@@ -1,5 +1,16 @@
 {
   "name": "super-token-gateway",
+  "version": "0.6.0",
+  "description": "CupLLM — High-throughput, commercial-grade LLM Gateway & Billing Platform",
+  "license": "MIT",
+  "homepage": "https://github.com/renxqoo/cupllm#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/renxqoo/cupllm.git"
+  },
+  "bugs": {
+    "url": "https://github.com/renxqoo/cupllm/issues"
+  },
   "private": true,
   "type": "module",
   "packageManager": "bun@1.5.0",

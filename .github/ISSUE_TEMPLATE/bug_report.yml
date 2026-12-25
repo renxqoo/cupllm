@@ -1,0 +1,78 @@
+name: Bug Report
+description: Report a reproducible bug or unexpected behavior in CupLLM
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Please search existing issues first and **never include real API keys, passwords, or `ENCRYPTION_KEYS`/`KEY_PEPPER` values**.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      description: Which part of CupLLM is affected?
+      options:
+        - Gateway (inference / routing / protocol translation)
+        - Console API (client or admin control plane)
+        - Worker (background jobs / health probes / rollups)
+        - Front-Client (developer portal UI)
+        - Front-Admin (admin console UI)
+        - Billing / Pricing / Payments
+        - Providers / Presets
+        - Database / Migrations / Archival
+        - Deployment / Docker / Caddy / Infra
+        - Documentation
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the Bug
+      description: A clear and concise description of what went wrong.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Exact commands, API requests, or UI steps needed to trigger the bug.
+      placeholder: |
+        1. Configure channel with preset ...
+        2. Send POST /v1/chat/completions with ...
+        3. Observe HTTP 502 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Runtime, database, and deployment details.
+      placeholder: |
+        - Deployment: Docker Compose / systemd / local native
+        - Commit or Tag:
+        - Bun version:
+        - PostgreSQL version:
+        - Redis version:
+        - Client / SDK / Agent (e.g. Claude Code, Codex, OpenAI SDK):
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, Error Codes, or Request IDs
+      description: Paste redacted logs, `error.code`, HTTP status, or `x-request-id`.
+      render: text

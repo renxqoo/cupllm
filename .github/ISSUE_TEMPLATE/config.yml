@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://github.com/renxqoo/cupllm/blob/main/docs/README.md
+    about: Browse deployment, configuration, client integration, and API guides
+  - name: Security Vulnerability Report
+    url: https://github.com/renxqoo/cupllm/security/advisories/new
+    about: Privately report security vulnerabilities (do not open a public issue)
