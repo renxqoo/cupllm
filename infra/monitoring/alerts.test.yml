@@ -1,0 +1,153 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 15s
+tests:
+  - name: StgWorkerPartitionRunwayLow fires below 2 months and clears once runway recovers
+    interval: 15s
+    input_series:
+      - series: 'stg_worker_partition_runway_months{job="stg-worker",stg_cluster="gateway-prod",instance="127.0.0.1:8082"}'
+        values: "1+0x23 3+0x8"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: StgWorkerPartitionRunwayLow
+        exp_alerts: []
+      - eval_time: 5m30s
+        alertname: StgWorkerPartitionRunwayLow
+        exp_alerts:
+          - exp_labels:
+              job: stg-worker
+              stg_cluster: gateway-prod
+              instance: "127.0.0.1:8082"
+              severity: critical
+            exp_annotations:
+              summary: usage_charges future partition runway fell below 2 months
+      - eval_time: 7m
+        alertname: StgWorkerPartitionRunwayLow
+        exp_alerts: []
+  - name: StgWorkerNoLeader fires when no replica holds leadership and clears on election
+    interval: 15s
+    input_series:
+      - series: 'stg_worker_is_leader{job="stg-worker",stg_cluster="gateway-prod",instance="a"}'
+        values: "0+0x7 1+0x4"
+      - series: 'stg_worker_is_leader{job="stg-worker",stg_cluster="gateway-prod",instance="b"}'
+        values: "0+0x12"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: StgWorkerNoLeader
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: No active Worker leader holds the PostgreSQL advisory lock
+      - eval_time: 2m30s
+        alertname: StgWorkerNoLeader
+        exp_alerts: []
+  - name: StgWorkerSplitBrain fires if two replicas report leader simultaneously
+    interval: 15s
+    input_series:
+      - series: 'stg_worker_is_leader{job="stg-worker",stg_cluster="gateway-prod",instance="a"}'
+        values: "1+0x8"
+      - series: 'stg_worker_is_leader{job="stg-worker",stg_cluster="gateway-prod",instance="b"}'
+        values: "1+0x8"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: StgWorkerSplitBrain
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: More than one Worker instance reports leadership
+  - name: StgGatewayDown and StgConsoleDown fire when all cluster replicas are unreachable
+    interval: 15s
+    input_series:
+      - series: 'up{job="stg-gateway",stg_cluster="degraded",instance="a"}'
+        values: "0+0x12"
+      - series: 'up{job="stg-gateway",stg_cluster="degraded",instance="b"}'
+        values: "1+0x12"
+      - series: 'up{job="stg-gateway",stg_cluster="outage",instance="a"}'
+        values: "0+0x12"
+      - series: 'up{job="stg-console",stg_cluster="outage",instance="a"}'
+        values: "0+0x12"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: StgGatewayDown
+        exp_alerts:
+          - exp_labels:
+              stg_cluster: outage
+              severity: critical
+            exp_annotations:
+              summary: No reachable Gateway instance in cluster
+      - eval_time: 1m30s
+        alertname: StgConsoleDown
+        exp_alerts:
+          - exp_labels:
+              stg_cluster: outage
+              severity: critical
+            exp_annotations:
+              summary: No reachable Console API instance in cluster
+      - eval_time: 1m30s
+        alertname: StgInstanceScrapeFailed
+        exp_alerts:
+          - exp_labels:
+              job: stg-gateway
+              stg_cluster: degraded
+              instance: a
+              severity: warning
+            exp_annotations:
+              summary: Gateway, Worker or Console metrics endpoint is unreachable
+          - exp_labels:
+              job: stg-gateway
+              stg_cluster: outage
+              instance: a
+              severity: warning
+            exp_annotations:
+              summary: Gateway, Worker or Console metrics endpoint is unreachable
+          - exp_labels:
+              job: stg-console
+              stg_cluster: outage
+              instance: a
+              severity: warning
+            exp_annotations:
+              summary: Gateway, Worker or Console metrics endpoint is unreachable
+  - name: StgGatewayHigh5xxRate alerts when 5xx ratio exceeds 2 percent over 100+ requests
+    interval: 15s
+    input_series:
+      - series: 'stg_gateway_requests_total{job="stg-gateway",stg_cluster="gateway-prod",instance="a",operation="chat",status="200"}'
+        values: "0+90x40"
+      - series: 'stg_gateway_requests_total{job="stg-gateway",stg_cluster="gateway-prod",instance="a",operation="chat",status="502"}'
+        values: "0+10x40"
+      - series: 'stg_gateway_requests_total{job="stg-gateway",stg_cluster="low-volume",instance="a",operation="chat",status="500"}'
+        values: "0+1x40"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: StgGatewayHigh5xxRate
+        exp_alerts:
+          - exp_labels:
+              stg_cluster: gateway-prod
+              severity: warning
+            exp_annotations:
+              summary: Gateway 5xx error ratio exceeds 2 percent
+  - name: StgGatewaySettlementErrors and StgWorkerSoftBudgetDisabled fire immediately on counter increase
+    interval: 15s
+    input_series:
+      - series: 'stg_gateway_settlement_errors_total{job="stg-gateway",stg_cluster="gateway-prod",instance="a"}'
+        values: "0 1+0x8"
+      - series: 'stg_worker_soft_budget_disables_total{job="stg-worker",stg_cluster="gateway-prod",instance="a"}'
+        values: "0 1+0x8"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: StgGatewaySettlementErrors
+        exp_alerts:
+          - exp_labels:
+              stg_cluster: gateway-prod
+              severity: critical
+            exp_annotations:
+              summary: Gateway micro-batch settlement encountered commit errors
+      - eval_time: 1m
+        alertname: StgWorkerSoftBudgetDisabled
+        exp_alerts:
+          - exp_labels:
+              stg_cluster: gateway-prod
+              severity: warning
+            exp_annotations:
+              summary: Worker auto-disabled one or more channels after soft budget exceeded

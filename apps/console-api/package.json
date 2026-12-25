@@ -1,0 +1,20 @@
+{
+  "name": "@gateway/console-api",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@gateway/ai": "workspace:*",
+    "@gateway/billing": "workspace:*",
+    "@gateway/contracts": "workspace:*",
+    "@gateway/db": "workspace:*",
+    "@gateway/kernel": "workspace:*",
+    "@gateway/payments": "workspace:*",
+    "@gateway/providers": "workspace:*",
+    "@gateway/runtime": "workspace:*",
+    "hono": "5.0.4",
+    "zod": "4.6.7"
+  }
+}

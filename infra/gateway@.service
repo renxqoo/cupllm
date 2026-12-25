@@ -1,0 +1,22 @@
+[Unit]
+Description=Super Token Gateway Node %i
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=llm-gateway
+Group=llm-gateway
+WorkingDirectory=/opt/super-token-gateway
+Environment=BUN_CONFIG_MAX_HTTP_REQUESTS=4096
+EnvironmentFile=/etc/super-token-gateway/gateway-%i.env
+ExecStart=/opt/super-token-gateway/dist/bin/stg-server gateway
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

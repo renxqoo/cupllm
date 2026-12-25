@@ -1,0 +1,61 @@
+name: verify
+on: [push, pull_request]
+jobs:
+  gateway:
+    runs-on: ubuntu-24.04
+    env:
+      DATABASE_URL: postgres://gateway:ci-only-password@127.0.0.1:55442/gateway_ci
+      REDIS_URL: redis://127.0.0.1:56382
+      PG_TOOLS_DIRECTORY: ${{ github.workspace }}/.local/toolchain/pg17/bin
+      DURABILITY_REDIS_SERVER: ${{ github.workspace }}/.local/toolchain/redis74/bin/redis-server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.5.0 }
+      - id: toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            .local/toolchain/pg17
+            .local/toolchain/redis74
+          key: native-${{ runner.os }}-postgresql-17.11-contrib-redis-7.4.12
+      - name: Build PostgreSQL 17.11 and Redis 7.4.12 from verified sources
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p .local/toolchain/src
+          cd .local/toolchain/src
+          curl -fsSLO https://ftp.postgresql.org/pub/source/v17.11/postgresql-17.11.tar.bz2
+          echo "dd27f2b3c59e73ed14aa3324901242bf69a032a6347805f274e6260322d42979  postgresql-17.11.tar.bz2" | sha256sum -c -
+          tar xjf postgresql-17.11.tar.bz2
+          (cd postgresql-17.11 && ./configure --prefix="$GITHUB_WORKSPACE/.local/toolchain/pg17" --without-icu --without-readline && make -j"$(nproc)" && make install && make -C contrib -j"$(nproc)" && make -C contrib install)
+          curl -fsSLO https://download.redis.io/releases/redis-7.4.12.tar.gz
+          echo "56588ee1648539556f2b6cf4e873e3734afbbe40fa952fec2fcd6b6d7dae2924  redis-7.4.12.tar.gz" | sha256sum -c -
+          tar xzf redis-7.4.12.tar.gz
+          (cd redis-7.4.12 && make -j"$(nproc)" && make PREFIX="$GITHUB_WORKSPACE/.local/toolchain/redis74" install)
+      - run: bun install --frozen-lockfile
+      - run: bun run infra:up
+      - run: bun run verify
+      - if: always()
+        run: bun run infra:down
+      - name: Install Playwright Chromium for frontend tests
+        run: bun run --cwd apps/front-admin test:browser:install
+      - name: Verify console-ui
+        run: |
+          bun run --cwd packages/console-ui typecheck
+          bun run --cwd packages/console-ui lint
+          bun run --cwd packages/console-ui format:check
+      - name: Verify front-client
+        run: |
+          bun run --cwd apps/front-client typecheck
+          bun run --cwd apps/front-client lint
+          bun run --cwd apps/front-client test
+          bun run --cwd apps/front-client build
+      - name: Verify front-admin
+        run: |
+          bun run --cwd apps/front-admin typecheck
+          bun run --cwd apps/front-admin lint
+          bun run --cwd apps/front-admin test
+          bun run --cwd apps/front-admin build
+      - uses: actions/upload-artifact@v4
+        with: { name: gateway-artifacts, path: dist }

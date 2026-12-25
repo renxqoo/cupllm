@@ -1,0 +1,517 @@
+import type { AttrValue, Operation, Usage } from "@gateway/ai/values";
+import type { PricingSnapshotSummary } from "@gateway/db";
+import {
+  applyCostMultiplierBps,
+  backfillCardCeilings,
+  compileSnapshot,
+  convertAtomsWithFx,
+  createOutputBudgetClamper,
+  currencyDecimals as resolveCurrencyDecimals,
+  DomainError,
+  evaluateCompiledSnapshotInternal,
+  findActiveFx,
+  normalizeUsageForSnapshot,
+  quoteCompiledSnapshotReservation,
+  resolveNativeSupplierCurrency,
+  resolvePricingSnapshot,
+  type CompiledRatingPlan,
+  type CompiledSnapshot,
+  type CostBreakdown,
+  type CurrencyCode,
+  type CurrencyDecimalsMap,
+  type EvaluateSnapshotOptions,
+  type ExecutionMode,
+  type Rational,
+  type SettlementCurrency,
+  type SnapshotReservationMeasurement,
+} from "@gateway/kernel";
+
+export { backfillCardCeilings, resolveNativeSupplierCurrency };
+import {
+  computeTimeCacheKey,
+  getPlanResolutionCache,
+  putBounded,
+  serializeAttrsCacheKey,
+  serializeDecimalsCacheKey,
+  tryEvaluateFastLinearAtoms,
+  tryQuoteFastLinearReservationAtoms,
+} from "./pricing-cache.ts";
+
+export type ModelPricingMeta = {
+  readonly modelId: string;
+  readonly rateCardIds: readonly string[];
+  readonly sourceDigests: readonly string[];
+};
+
+export type SupplierCostEvaluation = {
+  readonly supplierCurrency: CurrencyCode;
+  readonly supplierCostAtoms: bigint;
+  readonly supplierCostUsdAtoms: bigint;
+};
+
+export type BudgetClampDecision =
+  | {
+      readonly clamped: false;
+      readonly affordable: true;
+      readonly outputBound: number;
+      readonly maxEstAtoms: bigint;
+    }
+  | {
+      readonly clamped: true;
+      readonly affordable: true;
+      readonly outputBound: number;
+      readonly maxEstAtoms: bigint;
+    }
+  | {
+      readonly clamped: false;
+      readonly affordable: false;
+      readonly outputBound: number;
+      readonly maxEstAtoms: bigint;
+    };
+
+const priceDigestCache = new WeakMap<ModelPricingMeta, string>();
+
+export function getPriceDigest(meta: ModelPricingMeta): string {
+  let digest = priceDigestCache.get(meta);
+  if (!digest) {
+    digest = new Bun.CryptoHasher("sha256")
+      .update(
+        JSON.stringify({
+          modelId: meta.modelId,
+          rateCardIds: meta.rateCardIds,
+          sourceDigests: meta.sourceDigests,
+        }),
+      )
+      .digest("hex");
+    priceDigestCache.set(meta, digest);
+  }
+  return digest;
+}
+
+export function resolveCustomerPricingSnapshot(input: {
+  readonly plan: CompiledRatingPlan;
+  readonly modelPublicId: string;
+  readonly operation: Operation;
+  readonly currency: SettlementCurrency;
+  readonly ratedAtIso: string;
+  readonly ratedAtMs?: number | undefined;
+  readonly organizationId: string;
+  readonly customerGroupId?: string | null | undefined;
+  readonly channelId?: string | undefined;
+  readonly executionMode?: ExecutionMode | undefined;
+  readonly serviceTier?: string | undefined;
+  readonly region?: string | undefined;
+  readonly upstreamAccountId?: string | undefined;
+  readonly attrs?: Record<string, AttrValue> | undefined;
+}): CompiledSnapshot | null {
+  const cache = getPlanResolutionCache(input.plan);
+  const timeKey = computeTimeCacheKey(cache, input.ratedAtIso, input.ratedAtMs);
+  let cacheKey: string | null = null;
+  if (timeKey !== null) {
+    const orgKey =
+      cache.targetedOrgIds.size > 0
+        ? cache.targetedOrgIds.has(input.organizationId.toLowerCase())
+          ? input.organizationId.toLowerCase()
+          : ""
+        : "";
+    const groupKey =
+      input.customerGroupId && cache.targetedGroupIds.has(input.customerGroupId)
+        ? input.customerGroupId
+        : "";
+    const chLower =
+      input.channelId && cache.targetedChannelIds.size > 0 ? input.channelId.toLowerCase() : "";
+    const channelKey = chLower && cache.targetedChannelIds.has(chLower) ? chLower : "";
+    const execModeKey = cache.hasExecutionModeModifiers ? (input.executionMode ?? "SYNC") : "";
+    const tierKey = cache.hasServiceTierModifiers ? (input.serviceTier ?? "standard") : "";
+    const regionKey = cache.hasRegionModifiers ? (input.region ?? "") : "";
+    const acctLower =
+      input.upstreamAccountId && cache.targetedUpstreamAccountIds.size > 0
+        ? input.upstreamAccountId.toLowerCase()
+        : "";
+    const upstreamAcctKey =
+      acctLower && cache.targetedUpstreamAccountIds.has(acctLower) ? acctLower : "";
+    const attrsKey = cache.hasAttrsOrMatrix ? serializeAttrsCacheKey(input.attrs) : "";
+    cacheKey = `${input.modelPublicId}\x1f${input.operation}\x1f${input.currency}\x1f${orgKey}\x1f${groupKey}\x1f${channelKey}\x1f${execModeKey}\x1f${tierKey}\x1f${regionKey}\x1f${upstreamAcctKey}\x1f${attrsKey}\x1f${timeKey}`;
+    if (cache.customer.has(cacheKey)) {
+      return cache.customer.get(cacheKey) ?? null;
+    }
+  }
+  try {
+    const ratedAtIso = input.ratedAtIso || new Date(input.ratedAtMs ?? Date.now()).toISOString();
+    const snapshot = resolvePricingSnapshot(input.plan, {
+      side: "CUSTOMER",
+      model: input.modelPublicId,
+      operation: input.operation,
+      currency: input.currency,
+      rated_at: ratedAtIso,
+      billing_account_id: input.organizationId,
+      ...(input.customerGroupId ? { customer_group_id: input.customerGroupId } : {}),
+      ...(input.channelId ? { channel_id: input.channelId } : {}),
+      ...(input.executionMode ? { execution_mode: input.executionMode } : {}),
+      ...(input.serviceTier ? { service_tier: input.serviceTier } : {}),
+      ...(input.region ? { region: input.region } : {}),
+      ...(input.upstreamAccountId ? { upstream_account_id: input.upstreamAccountId } : {}),
+      ...(input.attrs ? { attrs: input.attrs } : {}),
+    });
+    const compiled = compileSnapshot(snapshot);
+    if (cacheKey !== null) putBounded(cache.customer, cacheKey, compiled);
+    return compiled;
+  } catch (error) {
+    if (error instanceof DomainError && error.code === "tariff_unavailable") {
+      if (cacheKey !== null) putBounded(cache.customer, cacheKey, null);
+      return null;
+    }
+    throw error;
+  }
+}
+
+export function resolveSupplierPricingSnapshot(input: {
+  readonly plan: CompiledRatingPlan;
+  readonly modelPublicId: string;
+  readonly operation: Operation;
+  readonly ratedAtIso: string;
+  readonly ratedAtMs?: number | undefined;
+  readonly channelId?: string | undefined;
+  readonly executionMode?: ExecutionMode | undefined;
+  readonly serviceTier?: string | undefined;
+  readonly region?: string | undefined;
+  readonly upstreamAccountId?: string | undefined;
+  readonly attrs?: Record<string, AttrValue> | undefined;
+}): CompiledSnapshot | null {
+  const cache = getPlanResolutionCache(input.plan);
+  const timeKey = computeTimeCacheKey(cache, input.ratedAtIso, input.ratedAtMs);
+  let cacheKey: string | null = null;
+  if (timeKey !== null) {
+    const chLower =
+      input.channelId && cache.targetedChannelIds.size > 0 ? input.channelId.toLowerCase() : "";
+    const channelKey = chLower && cache.targetedChannelIds.has(chLower) ? chLower : "";
+    const execModeKey = cache.hasExecutionModeModifiers ? (input.executionMode ?? "SYNC") : "";
+    const tierKey = cache.hasServiceTierModifiers ? (input.serviceTier ?? "standard") : "";
+    const regionKey = cache.hasRegionModifiers ? (input.region ?? "") : "";
+    const acctLower =
+      input.upstreamAccountId && cache.targetedUpstreamAccountIds.size > 0
+        ? input.upstreamAccountId.toLowerCase()
+        : "";
+    const upstreamAcctKey =
+      acctLower && cache.targetedUpstreamAccountIds.has(acctLower) ? acctLower : "";
+    const attrsKey = cache.hasAttrsOrMatrix ? serializeAttrsCacheKey(input.attrs) : "";
+    cacheKey = `${input.modelPublicId}\x1f${input.operation}\x1f${channelKey}\x1f${execModeKey}\x1f${tierKey}\x1f${regionKey}\x1f${upstreamAcctKey}\x1f${attrsKey}\x1f${timeKey}`;
+    if (cache.supplier.has(cacheKey)) {
+      return cache.supplier.get(cacheKey) ?? null;
+    }
+  }
+  const parsedRatedAtMs =
+    input.ratedAtMs ?? (input.ratedAtIso ? Date.parse(input.ratedAtIso) : undefined);
+  const effectiveRatedAtMs =
+    parsedRatedAtMs !== undefined && Number.isFinite(parsedRatedAtMs) ? parsedRatedAtMs : undefined;
+  const nativeCurrency = resolveNativeSupplierCurrency(
+    input.plan,
+    input.modelPublicId,
+    input.operation,
+    input.channelId,
+    effectiveRatedAtMs,
+  );
+  try {
+    const ratedAtIso = input.ratedAtIso || new Date(input.ratedAtMs ?? Date.now()).toISOString();
+    const snapshot = resolvePricingSnapshot(input.plan, {
+      side: "SUPPLIER",
+      model: input.modelPublicId,
+      operation: input.operation,
+      currency: nativeCurrency,
+      rated_at: ratedAtIso,
+      ...(input.channelId ? { channel_id: input.channelId } : {}),
+      ...(input.executionMode ? { execution_mode: input.executionMode } : {}),
+      ...(input.serviceTier ? { service_tier: input.serviceTier } : {}),
+      ...(input.region ? { region: input.region } : {}),
+      ...(input.upstreamAccountId ? { upstream_account_id: input.upstreamAccountId } : {}),
+      ...(input.attrs ? { attrs: input.attrs } : {}),
+    });
+    const compiled = compileSnapshot(snapshot);
+    if (cacheKey !== null) putBounded(cache.supplier, cacheKey, compiled);
+    return compiled;
+  } catch (error) {
+    if (error instanceof DomainError && error.code === "tariff_unavailable") {
+      if (cacheKey !== null) putBounded(cache.supplier, cacheKey, null);
+      return null;
+    }
+    throw error;
+  }
+}
+
+export type SnapshotEvalExtras = Omit<
+  EvaluateSnapshotOptions,
+  "inputCharacters" | "collectBreakdown" | "requireRatedDimensions"
+>;
+
+export function evaluateSnapshotCost(
+  compiled: CompiledSnapshot,
+  usage: Usage,
+  inputCharacters?: string,
+  extras?: SnapshotEvalExtras,
+): CostBreakdown {
+  const normalized = normalizeUsageForSnapshot(compiled, usage);
+  return evaluateCompiledSnapshotInternal(compiled, normalized, {
+    ...extras,
+    inputCharacters,
+    collectBreakdown: false,
+    requireRatedDimensions: false,
+  });
+}
+
+export function evaluateSnapshotAtoms(
+  compiled: CompiledSnapshot,
+  usage: Usage,
+  inputCharacters?: string,
+  extras?: SnapshotEvalExtras,
+): bigint {
+  const fast = tryEvaluateFastLinearAtoms(compiled, usage);
+  if (fast !== null) return fast;
+  return evaluateSnapshotCost(compiled, usage, inputCharacters, extras).total_atoms;
+}
+
+export function evaluateSupplierCost(input: {
+  readonly plan: CompiledRatingPlan;
+  readonly supplierSnapshot: CompiledSnapshot;
+  readonly usage: Usage;
+  readonly costMultiplierBps: number;
+  readonly ratedAtMs: number;
+  readonly currencyDecimals?: CurrencyDecimalsMap | undefined;
+  readonly inputCharacters?: string | undefined;
+  readonly evalExtras?: SnapshotEvalExtras | undefined;
+}): SupplierCostEvaluation {
+  const rawAtoms = evaluateSnapshotAtoms(
+    input.supplierSnapshot,
+    input.usage,
+    input.inputCharacters,
+    input.evalExtras,
+  );
+  const supplierCostAtoms = applyCostMultiplierBps(rawAtoms, input.costMultiplierBps);
+  const supplierCurrency = input.supplierSnapshot.snapshot.currency;
+  if (supplierCurrency === "USD") {
+    return {
+      supplierCurrency,
+      supplierCostAtoms,
+      supplierCostUsdAtoms: supplierCostAtoms,
+    };
+  }
+  const fx = findActiveFx(input.plan, supplierCurrency, "USD", input.ratedAtMs);
+  if (!fx) {
+    return {
+      supplierCurrency,
+      supplierCostAtoms,
+      supplierCostUsdAtoms: 0n,
+    };
+  }
+  const supplierCostUsdAtoms = convertAtomsWithFx({
+    atoms: supplierCostAtoms,
+    rateNumerator: fx.rate.numerator,
+    rateDenominator: fx.rate.denominator,
+    baseDecimals: resolveCurrencyDecimals(supplierCurrency, input.currencyDecimals),
+    quoteDecimals: resolveCurrencyDecimals("USD", input.currencyDecimals),
+    rounding: "ceil",
+  });
+  return {
+    supplierCurrency,
+    supplierCostAtoms,
+    supplierCostUsdAtoms,
+  };
+}
+
+export function quoteReservationAtoms(
+  compiled: CompiledSnapshot,
+  measurement: SnapshotReservationMeasurement,
+  outputBound: number,
+): bigint {
+  const fast = tryQuoteFastLinearReservationAtoms(compiled, measurement, outputBound);
+  if (fast !== null) return fast;
+  const normalizedOutputBound = outputBound <= 0 ? "zero" : outputBound;
+  const quote = quoteCompiledSnapshotReservation(compiled, measurement, normalizedOutputBound);
+  return BigInt(quote.amount_atoms);
+}
+
+export function quoteMaxReservationAtoms(
+  snapshots: readonly CompiledSnapshot[],
+  measurement: SnapshotReservationMeasurement,
+  outputBound: number,
+): bigint {
+  let maxAtoms = 0n;
+  for (const snapshot of snapshots) {
+    const cost = quoteReservationAtoms(snapshot, measurement, outputBound);
+    if (cost > maxAtoms) maxAtoms = cost;
+  }
+  return maxAtoms;
+}
+
+export function clampOutputForSnapshots(input: {
+  readonly snapshots: readonly CompiledSnapshot[];
+  readonly measurement: SnapshotReservationMeasurement;
+  readonly requestedOutputBound: number;
+  readonly availableBudgetAtoms: bigint;
+  readonly minClampedOutputTokens: number;
+  readonly requiredOutputTokens?: number | undefined;
+}): BudgetClampDecision {
+  const quoteCost = (bound: number) =>
+    quoteMaxReservationAtoms(input.snapshots, input.measurement, bound);
+  const fullCost = quoteCost(input.requestedOutputBound);
+  if (fullCost <= input.availableBudgetAtoms) {
+    return {
+      clamped: false,
+      affordable: true,
+      outputBound: input.requestedOutputBound,
+      maxEstAtoms: fullCost,
+    };
+  }
+  if (input.availableBudgetAtoms <= 0n || input.requestedOutputBound <= 0) {
+    return {
+      clamped: false,
+      affordable: false,
+      outputBound: input.requestedOutputBound,
+      maxEstAtoms: fullCost,
+    };
+  }
+  const clamper = createOutputBudgetClamper({
+    requestedOutputBound: input.requestedOutputBound,
+    minClampedOutputTokens: input.minClampedOutputTokens,
+    requiredOutputTokens: input.requiredOutputTokens ?? 0,
+    originalSupplierAtoms: fullCost,
+    quoteForBound: (bound) => {
+      const atoms = quoteCost(bound).toString();
+      return { customerAtoms: atoms, supplierAtoms: atoms };
+    },
+  });
+  const result = clamper?.(input.availableBudgetAtoms);
+  if (result?.clamped) {
+    return {
+      clamped: true,
+      affordable: true,
+      outputBound: result.output_bound,
+      maxEstAtoms: BigInt(result.customer_atoms),
+    };
+  }
+  return {
+    clamped: false,
+    affordable: false,
+    outputBound: input.requestedOutputBound,
+    maxEstAtoms: fullCost,
+  };
+}
+
+export function rankRouteSupplierCostUsdAtoms(input: {
+  readonly plan: CompiledRatingPlan;
+  readonly modelPublicId: string;
+  readonly operation: Operation;
+  readonly channelId: string;
+  readonly costMultiplierBps: number;
+  readonly ratedAtMs: number;
+  readonly currencyDecimals?: CurrencyDecimalsMap | undefined;
+  readonly executionMode?: ExecutionMode | undefined;
+  readonly region?: string | undefined;
+}): bigint | null {
+  const cache = getPlanResolutionCache(input.plan);
+  const timeKey = computeTimeCacheKey(cache, "", input.ratedAtMs);
+  let cacheKey: string | null = null;
+  if (timeKey !== null) {
+    const chLower = cache.targetedChannelIds.size > 0 ? input.channelId.toLowerCase() : "";
+    const channelKey = chLower && cache.targetedChannelIds.has(chLower) ? chLower : "";
+    const execModeKey = cache.hasExecutionModeModifiers ? (input.executionMode ?? "SYNC") : "";
+    const regionKey = cache.hasRegionModifiers ? (input.region ?? "") : "";
+    const decKey = cache.hasNonUsdSupplierCards
+      ? serializeDecimalsCacheKey(input.currencyDecimals)
+      : "";
+    cacheKey = `${input.modelPublicId}\x1f${input.operation}\x1f${channelKey}\x1f${execModeKey}\x1f${regionKey}\x1f${input.costMultiplierBps}\x1f${decKey}\x1f${timeKey}`;
+    if (cache.routeRank.has(cacheKey)) {
+      return cache.routeRank.get(cacheKey) ?? null;
+    }
+  }
+  const supplierSnapshot = resolveSupplierPricingSnapshot({
+    plan: input.plan,
+    modelPublicId: input.modelPublicId,
+    operation: input.operation,
+    ratedAtIso:
+      !cache.hasTimeWindows && cache.exactTransitionsMs.length === 0
+        ? ""
+        : new Date(input.ratedAtMs).toISOString(),
+    ratedAtMs: input.ratedAtMs,
+    channelId: input.channelId,
+    ...(input.executionMode ? { executionMode: input.executionMode } : {}),
+    ...(input.region ? { region: input.region } : {}),
+  });
+  if (!supplierSnapshot) {
+    if (cacheKey !== null) putBounded(cache.routeRank, cacheKey, null);
+    return null;
+  }
+  let sampleUsage: Usage = {};
+  let sampleChars: string | undefined;
+  if (supplierSnapshot.snapshot.basis === "REQUEST_COMPLETION") {
+    sampleUsage = { requests: "1" };
+  } else if (supplierSnapshot.snapshot.basis === "INPUT_CHARACTERS") {
+    sampleUsage = { characters: "1000" };
+    sampleChars = "1000";
+  } else {
+    const dims = supplierSnapshot.card.activeDimensions;
+    const hasInput = dims.includes("input_tokens");
+    const hasOutput = dims.includes("output_tokens");
+    if (hasInput || hasOutput) {
+      sampleUsage = {
+        ...(hasInput ? { input_tokens: "1000" } : {}),
+        ...(hasOutput ? { output_tokens: "1000" } : {}),
+      };
+    } else if (dims.includes("images")) {
+      sampleUsage = { images: "1" };
+    } else if (dims.includes("video_seconds")) {
+      sampleUsage = { video_seconds: "1" };
+    } else if (dims.includes("audio_seconds")) {
+      sampleUsage = { audio_seconds: "1" };
+    } else if (dims.length > 0) {
+      sampleUsage = { [dims[0]!]: "1" };
+    }
+  }
+  const evaluated = evaluateSupplierCost({
+    plan: input.plan,
+    supplierSnapshot,
+    usage: sampleUsage,
+    costMultiplierBps: input.costMultiplierBps,
+    ratedAtMs: input.ratedAtMs,
+    currencyDecimals: input.currencyDecimals,
+    inputCharacters: sampleChars,
+  });
+  if (cacheKey !== null) putBounded(cache.routeRank, cacheKey, evaluated.supplierCostUsdAtoms);
+  return evaluated.supplierCostUsdAtoms;
+}
+
+export function buildPricingSnapshotSummary(
+  customerSnapshot: CompiledSnapshot | null,
+  supplierSnapshot: CompiledSnapshot | null,
+  breakdown: CostBreakdown | null,
+): PricingSnapshotSummary | null {
+  if (!customerSnapshot && !supplierSnapshot) return null;
+  const summary: PricingSnapshotSummary = {};
+  if (customerSnapshot) {
+    summary.rc = customerSnapshot.snapshot.rate_card_id;
+    if (customerSnapshot.snapshot.applied_modifiers.length > 0) {
+      summary.mods = customerSnapshot.snapshot.applied_modifiers.map((mod) => mod.id);
+    }
+    if (customerSnapshot.snapshot.fx_version_id) {
+      summary.fx = customerSnapshot.snapshot.fx_version_id;
+    }
+  }
+  if (supplierSnapshot) {
+    summary.sc = supplierSnapshot.snapshot.rate_card_id;
+  }
+  if (breakdown && breakdown.matched_cliff_tier_index !== null) {
+    summary.tier = breakdown.matched_cliff_tier_index;
+  }
+  return summary;
+}
+
+export function formatFxNumericSnapshot(fxRate: Rational | null): string | null {
+  if (!fxRate) return null;
+  const num = BigInt(fxRate.numerator);
+  const den = BigInt(fxRate.denominator);
+  if (den <= 0n || num < 0n) return null;
+  const scaled = (num * 1_000_000n + den / 2n) / den;
+  const intPart = scaled / 1_000_000n;
+  if (intPart >= 10n ** 14n) return null;
+  const fracRaw = (scaled % 1_000_000n).toString().padStart(6, "0").replace(/0+$/, "");
+  return fracRaw.length > 0 ? `${intPart.toString()}.${fracRaw}` : intPart.toString();
+}

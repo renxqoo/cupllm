@@ -1,0 +1,99 @@
+groups:
+  - name: stg-gateway
+    rules:
+      - alert: StgGatewayDown
+        expr: max by (stg_cluster) (up{job="stg-gateway"}) == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: No reachable Gateway instance in cluster
+      - alert: StgGatewayHigh5xxRate
+        expr: |
+          (
+            sum by (stg_cluster) (rate(stg_gateway_requests_total{job="stg-gateway",status=~"5.."}[5m]))
+            / sum by (stg_cluster) (rate(stg_gateway_requests_total{job="stg-gateway"}[5m]))
+          ) > 0.02
+          and on (stg_cluster) sum by (stg_cluster) (increase(stg_gateway_requests_total{job="stg-gateway"}[5m])) >= 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Gateway 5xx error ratio exceeds 2 percent
+      - alert: StgGatewayHighLatency
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (stg_cluster, le) (rate(stg_gateway_request_duration_ms_bucket{job="stg-gateway"}[5m]))
+          ) > 2000
+          and on (stg_cluster) sum by (stg_cluster) (increase(stg_gateway_request_duration_ms_count{job="stg-gateway"}[5m])) >= 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Gateway request P99 latency exceeds 2 seconds
+      - alert: StgGatewaySettlementErrors
+        expr: sum by (stg_cluster) (increase(stg_gateway_settlement_errors_total{job="stg-gateway"}[5m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: Gateway micro-batch settlement encountered commit errors
+  - name: stg-worker
+    rules:
+      - alert: StgWorkerPartitionRunwayLow
+        expr: stg_worker_partition_runway_months < 2
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: usage_charges future partition runway fell below 2 months
+      - alert: StgWorkerNoLeader
+        expr: sum(stg_worker_is_leader) < 1
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: No active Worker leader holds the PostgreSQL advisory lock
+      - alert: StgWorkerSplitBrain
+        expr: sum(stg_worker_is_leader) > 1
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: More than one Worker instance reports leadership
+      - alert: StgWorkerDown
+        expr: max by (stg_cluster) (up{job="stg-worker"}) == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: No reachable Worker instance in cluster
+      - alert: StgWorkerSoftBudgetDisabled
+        expr: sum by (stg_cluster) (increase(stg_worker_soft_budget_disables_total{job="stg-worker"}[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: Worker auto-disabled one or more channels after soft budget exceeded
+      - alert: StgWorkerOrphanHoldsSpike
+        expr: sum by (stg_cluster) (increase(stg_worker_orphan_holds_swept_total{job="stg-worker"}[5m])) > 20
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Worker swept an elevated number of orphaned Redis quota holds
+  - name: stg-console
+    rules:
+      - alert: StgConsoleDown
+        expr: max by (stg_cluster) (up{job="stg-console"}) == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: No reachable Console API instance in cluster
+      - alert: StgInstanceScrapeFailed
+        expr: up{job=~"stg-gateway|stg-worker|stg-console"} == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Gateway, Worker or Console metrics endpoint is unreachable
