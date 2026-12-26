@@ -28,7 +28,6 @@ import {
   filterMailJobs,
   MAIL_JOB_CATEGORY_LABELS,
   MAIL_JOB_CATEGORY_ORDER,
-  resolveMailJobTemplateQuery,
   type MailJobCategoryFilter,
   type MailJobStatusFilter,
 } from './mail-job-helpers'
@@ -43,7 +42,7 @@ export function MailJobsPage() {
   const [inspecting, setInspecting] = useState<AdminMailJobRecord | null>(null)
   const [retryingJobId, setRetryingJobId] = useState<string | null>(null)
 
-  const templateQuery = resolveMailJobTemplateQuery(categoryFilter)
+  const templateQuery = categoryFilter === 'ALL' ? undefined : categoryFilter
 
   const jobsQuery = useQuery({
     queryKey: ['admin-mail-jobs', statusFilter, templateQuery ?? 'ALL'],

@@ -80,6 +80,13 @@ export const BUILTIN_PROVIDER_PRESETS: readonly ProviderPresetSummary[] = [
     description: 'Google Cloud Vertex AI 企业接口',
   },
   {
+    key: 'vertex_anthropic',
+    display_name: 'Anthropic on Vertex AI',
+    category: 'cloud_enterprise',
+    default_base_url: 'https://aiplatform.googleapis.com',
+    description: 'Vertex AI 托管的 Claude，地址需填写到 publishers/anthropic',
+  },
+  {
     key: 'deepseek',
     display_name: 'DeepSeek',
     category: 'china_frontier',

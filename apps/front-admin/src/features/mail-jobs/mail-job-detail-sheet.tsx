@@ -12,7 +12,6 @@ import {
   MAIL_JOB_CATEGORY_LABELS,
   MAIL_JOB_CATEGORY_SUBTITLES,
   MAIL_JOB_STATUS_LABELS,
-  resolveMailJobCategory,
 } from './mail-job-helpers'
 
 export function MailJobStatusPill({
@@ -101,13 +100,13 @@ export function MailJobDetailSheet({
                 <span
                   className={cn(
                     'inline-flex items-center rounded-md border px-2 py-0.5 text-[11.5px] font-semibold',
-                    categoryChipClass(resolveMailJobCategory(job))
+                    categoryChipClass(job.template)
                   )}
                 >
-                  {MAIL_JOB_CATEGORY_LABELS[resolveMailJobCategory(job)]}
+                  {MAIL_JOB_CATEGORY_LABELS[job.template]}
                 </span>
                 <span className='text-[12px] text-[var(--text-secondary)]'>
-                  {MAIL_JOB_CATEGORY_SUBTITLES[resolveMailJobCategory(job)]}
+                  {MAIL_JOB_CATEGORY_SUBTITLES[job.template]}
                 </span>
               </div>
             </div>

@@ -19,7 +19,6 @@ import {
   formatMailJobError,
   MAIL_JOB_CATEGORY_LABELS,
   MAIL_JOB_CATEGORY_SUBTITLES,
-  resolveMailJobCategory,
 } from './mail-job-helpers'
 
 export function MailJobsTable({
@@ -81,7 +80,7 @@ export function MailJobsTable({
           </TableHeader>
           <TableBody>
             {items.map((job) => {
-              const category = resolveMailJobCategory(job)
+              const category = job.template
               const formattedError = formatMailJobError(job.last_error)
               const isSelected = inspectingId === job.id
               const isFailed = job.status === 'FAILED'

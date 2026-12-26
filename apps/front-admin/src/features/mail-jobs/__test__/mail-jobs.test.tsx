@@ -4,12 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { userEvent } from 'vitest/browser'
 import { type AdminMailJobRecord } from '@/api/ops'
 import { useAuthStore } from '@/stores/auth-store'
-import {
-  filterMailJobs,
-  formatMailJobError,
-  resolveMailJobCategory,
-  resolveMailJobTemplateQuery,
-} from '../mail-job-helpers'
+import { filterMailJobs, formatMailJobError } from '../mail-job-helpers'
 
 vi.mock('@/api/client', async () => {
   const { http } = await import('@/test-utils/admin-server')
@@ -21,10 +16,9 @@ function buildSampleJobs(): AdminMailJobRecord[] {
     {
       id: '11111111-1111-4111-8111-111111111101',
       recipient_email: 'activate@example.test',
-      template: 'PASSWORD_RESET',
+      template: 'ACCOUNT_ACTIVATION',
       subject: 'Activate your Super Token Gateway account (Acme)',
       payload: {
-        purpose: 'ACCOUNT_ACTIVATION',
         organization_name: 'Acme',
         reset_token: '[redacted]',
       },
@@ -41,7 +35,6 @@ function buildSampleJobs(): AdminMailJobRecord[] {
       template: 'PASSWORD_RESET',
       subject: 'Reset your Super Token Gateway password',
       payload: {
-        purpose: 'PASSWORD_RESET',
         reset_token: '[redacted]',
       },
       status: 'SENT',
@@ -71,10 +64,9 @@ function buildSampleJobs(): AdminMailJobRecord[] {
     {
       id: '11111111-1111-4111-8111-111111111104',
       recipient_email: 'verify@example.test',
-      template: 'ALERT',
+      template: 'EMAIL_VERIFY',
       subject: 'Verify your Super Token Gateway email',
       payload: {
-        kind: 'EMAIL_VERIFY',
         verify_token: '[redacted]',
       },
       status: 'SENT',
@@ -104,55 +96,7 @@ function buildSampleJobs(): AdminMailJobRecord[] {
 }
 
 describe('mail-job-helpers', () => {
-  it('classifies all five business categories accurately from template, payload, and activation subject', () => {
-    const jobs = buildSampleJobs()
-    expect(jobs.map((job) => resolveMailJobCategory(job))).toEqual([
-      'ACCOUNT_ACTIVATION',
-      'PASSWORD_RESET',
-      'ORG_INVITE',
-      'EMAIL_VERIFY',
-      'ALERT',
-    ])
-    expect(
-      resolveMailJobCategory({
-        template: 'ACCOUNT_ACTIVATION',
-        subject: 'Welcome',
-        payload: {},
-      })
-    ).toBe('ACCOUNT_ACTIVATION')
-    expect(
-      resolveMailJobCategory({
-        template: 'EMAIL_VERIFY',
-        subject: 'Verify email',
-        payload: {},
-      })
-    ).toBe('EMAIL_VERIFY')
-    expect(
-      resolveMailJobCategory({
-        template: 'PASSWORD_RESET',
-        subject: 'Activate your account',
-        payload: {},
-      })
-    ).toBe('ACCOUNT_ACTIVATION')
-    expect(
-      resolveMailJobCategory({
-        template: 'PASSWORD_RESET',
-        subject: '请激活您的账号',
-        payload: {},
-      })
-    ).toBe('ACCOUNT_ACTIVATION')
-  })
-
-  it('maps category filters to backend template query parameters and filters accurately', () => {
-    expect(resolveMailJobTemplateQuery('ALL')).toBeUndefined()
-    expect(resolveMailJobTemplateQuery('ACCOUNT_ACTIVATION')).toBe(
-      'ACCOUNT_ACTIVATION'
-    )
-    expect(resolveMailJobTemplateQuery('PASSWORD_RESET')).toBe('PASSWORD_RESET')
-    expect(resolveMailJobTemplateQuery('ORG_INVITE')).toBe('ORG_INVITE')
-    expect(resolveMailJobTemplateQuery('EMAIL_VERIFY')).toBe('EMAIL_VERIFY')
-    expect(resolveMailJobTemplateQuery('ALERT')).toBe('ALERT')
-
+  it('filters loaded jobs by template and keyword', () => {
     const jobs = buildSampleJobs()
     expect(
       filterMailJobs(jobs, 'ACCOUNT_ACTIVATION', '').map((j) => j.id)
@@ -269,7 +213,9 @@ describe('MailJobsPage & MailSettingsPage separation', () => {
 
     await userEvent.click(screen.getByRole('button', { name: '详情' }).first())
     await expect.element(screen.getByText('邮件投递详情')).toBeVisible()
-    await expect.element(screen.getByText(/ACCOUNT_ACTIVATION/)).toBeVisible()
+    await expect
+      .element(screen.getByRole('dialog').getByText('客户首次激活邮件'))
+      .toBeVisible()
     await userEvent.keyboard('{Escape}')
 
     await userEvent.click(screen.getByRole('button', { name: '重试' }).first())

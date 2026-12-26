@@ -1,28 +1,17 @@
 import { type AdminMailJobRecord, type MailJobTemplate } from '@/api/ops'
 
-export type MailJobBusinessCategory =
-  | 'ACCOUNT_ACTIVATION'
-  | 'PASSWORD_RESET'
-  | 'ORG_INVITE'
-  | 'EMAIL_VERIFY'
-  | 'ALERT'
-
-export type MailJobCategoryFilter = 'ALL' | MailJobBusinessCategory
+export type MailJobCategoryFilter = 'ALL' | MailJobTemplate
 export type MailJobStatusFilter = 'ALL' | AdminMailJobRecord['status']
 
-export const MAIL_JOB_CATEGORY_LABELS: Record<MailJobBusinessCategory, string> =
-  {
-    ACCOUNT_ACTIVATION: '账号激活',
-    PASSWORD_RESET: '密码重置',
-    ORG_INVITE: '团队邀请',
-    EMAIL_VERIFY: '邮箱验证',
-    ALERT: '余额 / 消费告警',
-  }
+export const MAIL_JOB_CATEGORY_LABELS: Record<MailJobTemplate, string> = {
+  ACCOUNT_ACTIVATION: '账号激活',
+  PASSWORD_RESET: '密码重置',
+  ORG_INVITE: '团队邀请',
+  EMAIL_VERIFY: '邮箱验证',
+  ALERT: '余额 / 消费告警',
+}
 
-export const MAIL_JOB_CATEGORY_SUBTITLES: Record<
-  MailJobBusinessCategory,
-  string
-> = {
+export const MAIL_JOB_CATEGORY_SUBTITLES: Record<MailJobTemplate, string> = {
   ACCOUNT_ACTIVATION: '客户首次激活邮件',
   PASSWORD_RESET: '安全密码重置邮件',
   ORG_INVITE: '组织成员邀请邮件',
@@ -40,62 +29,13 @@ export const MAIL_JOB_STATUS_LABELS: Record<
   FAILED: '发送失败',
 }
 
-export const MAIL_JOB_CATEGORY_ORDER: readonly MailJobBusinessCategory[] = [
+export const MAIL_JOB_CATEGORY_ORDER: readonly MailJobTemplate[] = [
   'ACCOUNT_ACTIVATION',
   'PASSWORD_RESET',
   'ORG_INVITE',
   'EMAIL_VERIFY',
   'ALERT',
 ]
-
-export function resolveMailJobCategory(
-  job: Pick<AdminMailJobRecord, 'template' | 'payload'> & {
-    subject?: string
-  }
-): MailJobBusinessCategory {
-  if (job.template === 'ACCOUNT_ACTIVATION') {
-    return 'ACCOUNT_ACTIVATION'
-  }
-  if (job.template === 'EMAIL_VERIFY') {
-    return 'EMAIL_VERIFY'
-  }
-  if (job.template === 'ORG_INVITE') {
-    return 'ORG_INVITE'
-  }
-  if (job.template === 'PASSWORD_RESET') {
-    if (job.payload.purpose === 'ACCOUNT_ACTIVATION') {
-      return 'ACCOUNT_ACTIVATION'
-    }
-    const normalizedSubject = job.subject?.toLowerCase() ?? ''
-    if (
-      normalizedSubject.includes('activate') ||
-      normalizedSubject.includes('激活')
-    ) {
-      return 'ACCOUNT_ACTIVATION'
-    }
-    return 'PASSWORD_RESET'
-  }
-  return job.payload.kind === 'EMAIL_VERIFY' ? 'EMAIL_VERIFY' : 'ALERT'
-}
-
-export function resolveMailJobTemplateQuery(
-  category: MailJobCategoryFilter
-): MailJobTemplate | undefined {
-  switch (category) {
-    case 'ACCOUNT_ACTIVATION':
-      return 'ACCOUNT_ACTIVATION'
-    case 'PASSWORD_RESET':
-      return 'PASSWORD_RESET'
-    case 'ORG_INVITE':
-      return 'ORG_INVITE'
-    case 'EMAIL_VERIFY':
-      return 'EMAIL_VERIFY'
-    case 'ALERT':
-      return 'ALERT'
-    default:
-      return undefined
-  }
-}
 
 export function filterMailJobs(
   items: readonly AdminMailJobRecord[],
@@ -104,7 +44,7 @@ export function filterMailJobs(
 ): AdminMailJobRecord[] {
   const normalizedKeyword = keyword.trim().toLowerCase()
   return items.filter((job) => {
-    if (category !== 'ALL' && resolveMailJobCategory(job) !== category) {
+    if (category !== 'ALL' && job.template !== category) {
       return false
     }
     if (!normalizedKeyword) {
@@ -126,7 +66,7 @@ export function formatMailJobError(error: string | null): string | null {
   return error
 }
 
-export function categoryChipClass(category: MailJobBusinessCategory): string {
+export function categoryChipClass(category: MailJobTemplate): string {
   switch (category) {
     case 'ACCOUNT_ACTIVATION':
       return 'border-[var(--brand-border)] bg-[var(--brand-soft)] text-[var(--brand-on-soft)]'
