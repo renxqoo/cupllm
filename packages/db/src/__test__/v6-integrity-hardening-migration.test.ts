@@ -271,10 +271,16 @@ describe("0011_v6_integrity_and_pricing_hardening migration and runtime guards",
       organizationId: baseOrgId,
       modelPublicId: "m0011-lock",
       operation: "videos",
-      requestPricingContext: { resolution: "1080p", seconds: 5 },
+      requestPricingContext: {
+        attrs: { resolution: "1080p" },
+        requestMetrics: { seconds: "5" },
+      },
     });
     const [storedTask] = await orm.select().from(asyncTasks).where(eq(asyncTasks.id, taskId));
-    expect(storedTask?.requestPricingContext).toEqual({ resolution: "1080p", seconds: 5 });
+    expect(storedTask?.requestPricingContext).toEqual({
+      attrs: { resolution: "1080p" },
+      requestMetrics: { seconds: "5" },
+    });
 
     await expectPgError(
       () =>

@@ -98,6 +98,24 @@
           "checksum": "072edf1717666e7af4b5492ac69751cda2697d91f86c904eb688db64cf14ecce"
         }
       ]
+    },
+    {
+      "version": 2026122601,
+      "files": [
+        {
+          "path": "./migrations/0012_v6_stored_responses.sql",
+          "checksum": "fdcbbfff826a2ebd210e80b82cb5df050ce97540afb9a2756681fc0ccad82291"
+        }
+      ]
+    },
+    {
+      "version": 2026122602,
+      "files": [
+        {
+          "path": "./migrations/0013_v6_conversations_and_background.sql",
+          "checksum": "9d6b792d7babdd50812afbfe7a693d0c96f46d07ee38ff9e8eeda6058386725d"
+        }
+      ]
     }
   ]
 }

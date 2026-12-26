@@ -1,3 +1,4 @@
+export { extractPgCode, extractPgConstraint } from "./pg-error.ts";
 export {
   DB_POOL_PROFILES,
   checkDbReadiness,
@@ -103,6 +104,11 @@ export {
   referralRewards,
   schemaMigrations,
   sessions,
+  storedResponses,
+  storedResponseEvents,
+  conversations,
+  conversationItems,
+  providerFiles,
   subscriptions,
   usageCharges,
   usageChargesArchivedMonths,
@@ -119,6 +125,7 @@ export {
   type ApiKeySpendWindow,
   type AsyncTaskFailureCategory,
   type AsyncTaskOperation,
+  type AsyncTaskRequestPricingContext,
   type AsyncTaskRefundEligibility,
   type AsyncTaskStatus,
   type ChannelForcedStatus,
@@ -126,7 +133,6 @@ export {
   type ChannelRoutingPolicy,
   type ChannelSoftBudgetWindow,
   type CurrencyKind,
-  type DrizzleDb,
   type EnterpriseApplicationStatus,
   type EnterpriseOnboardingMode,
   type FallbackSubsidyPolicy,
@@ -169,3 +175,5 @@ export {
   type WalletTransactionGrantBreakdownItem,
   type WalletTransactionKind,
 } from "./schema/index.ts";
+
+export { readJsonObject, readJsonScalar } from "./json-column.ts";

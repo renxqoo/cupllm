@@ -5,6 +5,11 @@ import {
   asyncTasks,
   inferenceRequestLogs,
   pricingSnapshots,
+  storedResponses,
+  storedResponseEvents,
+  conversations,
+  conversationItems,
+  providerFiles,
   usageCharges,
   usageChargesArchivedMonths,
   usageDailyRollups,
@@ -86,6 +91,11 @@ export const userTables = {
   usageDailyRollups,
   inferenceRequestLogs,
   asyncTasks,
+  storedResponses,
+  storedResponseEvents,
+  conversations,
+  conversationItems,
+  providerFiles,
   plans,
   subscriptions,
   paymentOrders,
@@ -109,8 +119,6 @@ export const dbSchema = {
 export function createDrizzle(db: SQL) {
   return drizzle({ client: db, schema: dbSchema });
 }
-
-export type DrizzleDb = ReturnType<typeof createDrizzle>;
 
 export {
   schemaMigrations,
@@ -148,6 +156,11 @@ export {
   usageDailyRollups,
   inferenceRequestLogs,
   asyncTasks,
+  storedResponses,
+  storedResponseEvents,
+  conversations,
+  conversationItems,
+  providerFiles,
   plans,
   subscriptions,
   paymentOrders,
@@ -170,6 +183,7 @@ export type {
   ApiKeySpendWindow,
   AsyncTaskFailureCategory,
   AsyncTaskOperation,
+  AsyncTaskRequestPricingContext,
   AsyncTaskRefundEligibility,
   AsyncTaskStatus,
   ChannelForcedStatus,

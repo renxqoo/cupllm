@@ -19,6 +19,7 @@ import { channelKeys, channels } from "./catalog.ts";
 import {
   type AsyncTaskFailureCategory,
   type AsyncTaskOperation,
+  type AsyncTaskRequestPricingContext,
   type AsyncTaskRefundEligibility,
   type AsyncTaskStatus,
   type InferenceLogAttempt,
@@ -466,7 +467,7 @@ export const asyncTasks = pgTable(
       onDelete: "set null",
     }),
     resultJson: pgJsonb<Record<string, unknown>>("result_json"),
-    requestPricingContext: pgJsonb<Record<string, unknown>>("request_pricing_context"),
+    requestPricingContext: pgJsonb<AsyncTaskRequestPricingContext>("request_pricing_context"),
     createdAt: pgTimestamptz("created_at")
       .notNull()
       .default(sql`now()`),
@@ -504,5 +505,122 @@ export const asyncTasks = pgTable(
       "async_tasks_request_pricing_context_check",
       sql`${t.requestPricingContext} IS NULL OR jsonb_typeof(${t.requestPricingContext}) = 'object'`,
     ),
+  ],
+);
+
+export const storedResponses = pgTable(
+  "stored_responses",
+  {
+    id: uuid("id").primaryKey(),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    apiKeyId: uuid("api_key_id").references(() => apiKeys.id, { onDelete: "set null" }),
+    previousId: uuid("previous_id"),
+    payload: text("payload").notNull(),
+    createdAt: pgTimestamptz("created_at")
+      .notNull()
+      .default(sql`now()`),
+    expiresAt: pgTimestamptz("expires_at").notNull(),
+    status: text("status").notNull().default("completed"),
+    background: boolean("background").notNull().default(false),
+    retained: boolean("retained").notNull().default(true),
+    streamed: boolean("streamed").notNull().default(false),
+    heartbeatAt: pgTimestamptz("heartbeat_at"),
+  },
+  (t) => [
+    index("stored_responses_expires_idx").on(t.expiresAt),
+    index("stored_responses_organization_idx").on(t.organizationId),
+    index("stored_responses_api_key_idx").on(t.apiKeyId),
+    check("stored_responses_expiry_check", sql`${t.expiresAt} > ${t.createdAt}`),
+    check(
+      "stored_responses_status_check",
+      sql`${t.status} IN ('queued', 'in_progress', 'completed', 'incomplete', 'failed', 'cancelled')`,
+    ),
+  ],
+);
+
+export const storedResponseEvents = pgTable(
+  "stored_response_events",
+  {
+    responseId: uuid("response_id")
+      .notNull()
+      .references(() => storedResponses.id, { onDelete: "cascade" }),
+    firstSequence: bigint("first_sequence", { mode: "bigint" }).notNull(),
+    lastSequence: bigint("last_sequence", { mode: "bigint" }).notNull(),
+    payload: text("payload").notNull(),
+    createdAt: pgTimestamptz("created_at")
+      .notNull()
+      .default(sql`now()`),
+  },
+  (t) => [
+    primaryKey({ columns: [t.responseId, t.firstSequence] }),
+    index("stored_response_events_created_idx").on(t.createdAt),
+    check("stored_response_events_sequence_check", sql`${t.lastSequence} >= ${t.firstSequence}`),
+  ],
+);
+
+export const conversations = pgTable(
+  "conversations",
+  {
+    id: uuid("id").primaryKey(),
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    apiKeyId: uuid("api_key_id").references(() => apiKeys.id, { onDelete: "set null" }),
+    metadata: text("metadata").notNull(),
+    bytes: bigint("bytes", { mode: "bigint" }).notNull(),
+    createdAt: pgTimestamptz("created_at")
+      .notNull()
+      .default(sql`now()`),
+  },
+  (t) => [
+    index("conversations_organization_idx").on(t.organizationId),
+    index("conversations_api_key_idx").on(t.apiKeyId),
+  ],
+);
+
+export const conversationItems = pgTable(
+  "conversation_items",
+  {
+    id: uuid("id").primaryKey(),
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => conversations.id, { onDelete: "cascade" }),
+    position: bigint("position", { mode: "bigint" }).generatedAlwaysAsIdentity(),
+    payload: text("payload").notNull(),
+    createdAt: pgTimestamptz("created_at")
+      .notNull()
+      .default(sql`now()`),
+  },
+  (t) => [uniqueIndex("conversation_items_position_idx").on(t.conversationId, t.position)],
+);
+
+export const providerFiles = pgTable(
+  "provider_files",
+  {
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    fileId: text("file_id").notNull(),
+    containerId: text("container_id"),
+    apiKeyId: uuid("api_key_id").references(() => apiKeys.id, { onDelete: "set null" }),
+    channelId: uuid("channel_id")
+      .notNull()
+      .references(() => channels.id, { onDelete: "cascade" }),
+    channelKeyId: uuid("channel_key_id")
+      .notNull()
+      .references(() => channelKeys.id, { onDelete: "cascade" }),
+    bytes: bigint("bytes", { mode: "bigint" }),
+    mime: text("mime"),
+    createdAt: pgTimestamptz("created_at")
+      .notNull()
+      .default(sql`now()`),
+  },
+  (t) => [
+    primaryKey({ columns: [t.organizationId, t.fileId] }),
+    index("provider_files_api_key_idx").on(t.apiKeyId),
+    uniqueIndex("provider_files_channel_key_file_idx").on(t.channelKeyId, t.fileId),
+    index("provider_files_channel_idx").on(t.channelId),
   ],
 );

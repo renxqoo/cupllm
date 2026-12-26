@@ -36,91 +36,190 @@ GRANT SELECT ON public.schema_migrations TO stg_gateway, stg_worker, stg_console
 GRANT EXECUTE ON FUNCTION public.xid8_to_int8(xid8) TO stg_gateway, stg_worker, stg_console;
 
 GRANT SELECT ON
-  public.organizations,
-  public.api_keys,
-  public.platform_settings,
-  public.channels,
-  public.channel_keys,
-  public.models,
-  public.model_routes,
-  public.rate_limit_overrides,
-  public.pricing_catalog,
-  public.wallets,
-  public.wallet_grants,
-  public.subscriptions,
-  public.wallet_transactions,
   public.api_key_spend_buckets,
-  public.usage_charges
+  public.api_keys,
+  public.async_tasks,
+  public.channel_health_events,
+  public.channel_keys,
+  public.channel_runtime_overrides,
+  public.channels,
+  public.currencies,
+  public.enterprise_member_allocations,
+  public.fx_rate_versions,
+  public.model_routes,
+  public.models,
+  public.org_members,
+  public.org_pricing_overrides,
+  public.org_routing_preferences,
+  public.organizations,
+  public.platform_settings,
+  public.price_versions,
+  public.pricing_modifiers,
+  public.pricing_snapshots,
+  public.rate_limit_overrides,
+  public.subscriptions,
+  public.usage_charges,
+  public.users,
+  public.wallet_grants,
+  public.wallet_transactions,
+  public.wallets
   TO stg_gateway;
+GRANT UPDATE (last_used_at) ON public.api_keys TO stg_gateway;
+GRANT UPDATE (cooldown_until, consecutive_failures, last_error_code) ON public.channel_keys TO stg_gateway;
 GRANT UPDATE (cash_atoms, balance_version, updated_at) ON public.wallets TO stg_gateway;
-GRANT UPDATE (remaining_atoms) ON public.wallet_grants TO stg_gateway;
+GRANT INSERT, UPDATE (remaining_atoms) ON public.wallet_grants TO stg_gateway;
 GRANT UPDATE (remaining_atoms, updated_at) ON public.subscriptions TO stg_gateway;
-GRANT INSERT ON public.wallet_transactions, public.usage_charges TO stg_gateway;
+GRANT UPDATE (spent_atoms, allocation_version) ON public.enterprise_member_allocations TO stg_gateway;
+GRANT INSERT ON public.admin_audit_logs, public.inference_request_logs TO stg_gateway;
+GRANT INSERT, UPDATE (refunded_atoms) ON public.usage_charges TO stg_gateway;
+GRANT INSERT, UPDATE (
+  balance_version, batch_count, batch_request_ids, cash_delta_atoms,
+  grant_breakdown, grant_delta_atoms, sub_delta_atoms
+) ON public.wallet_transactions TO stg_gateway;
 GRANT INSERT, UPDATE (spent_atoms, spend_version, updated_at) ON public.api_key_spend_buckets TO stg_gateway;
+GRANT INSERT, UPDATE (snapshot) ON public.pricing_snapshots TO stg_gateway;
+GRANT SELECT, INSERT, UPDATE (refunded_atoms) ON public.usage_daily_rollups TO stg_gateway;
+GRANT INSERT, UPDATE (
+  charge_id, completed_at, failure_category, refund_eligibility, refund_tx_id,
+  result_json, status, updated_at, upstream_billed, user_cancelled
+) ON public.async_tasks TO stg_gateway;
+GRANT SELECT, INSERT, DELETE, UPDATE (expires_at, payload, status, heartbeat_at)
+  ON public.stored_responses TO stg_gateway;
+GRANT SELECT, INSERT ON public.stored_response_events TO stg_gateway;
+GRANT SELECT, INSERT, DELETE, UPDATE (metadata, bytes) ON public.conversations TO stg_gateway;
+GRANT SELECT, INSERT, DELETE ON public.conversation_items, public.provider_files TO stg_gateway;
 
 GRANT SELECT ON
-  public.plans,
-  public.models,
-  public.pricing_catalog,
-  public.channels,
-  public.channel_keys,
-  public.platform_settings,
-  public.subscriptions,
-  public.wallets,
-  public.wallet_grants,
-  public.wallet_transactions,
+  public.alert_deliveries,
+  public.alert_rules,
   public.api_key_spend_buckets,
+  public.api_keys,
+  public.async_tasks,
+  public.channel_health_events,
+  public.channel_keys,
+  public.channel_runtime_overrides,
+  public.channels,
+  public.currencies,
+  public.enterprise_member_allocations,
+  public.fx_rate_versions,
+  public.inference_request_logs,
+  public.mail_jobs,
+  public.models,
+  public.org_members,
+  public.org_pricing_overrides,
+  public.organizations,
+  public.payment_orders,
+  public.plans,
+  public.platform_settings,
+  public.price_versions,
+  public.pricing_modifiers,
+  public.referral_rewards,
+  public.subscriptions,
   public.usage_charges,
   public.usage_charges_archived_months,
-  public.usage_daily_rollups
+  public.usage_daily_rollups,
+  public.usage_monitor_findings,
+  public.wallet_grants,
+  public.wallet_transactions,
+  public.wallets
   TO stg_worker;
-GRANT INSERT ON public.admin_audit_logs, public.pricing_catalog, public.wallet_transactions TO stg_worker;
+GRANT INSERT ON
+  public.admin_audit_logs,
+  public.price_versions,
+  public.usage_monitor_findings
+  TO stg_worker;
 GRANT INSERT, UPDATE (value, updated_at) ON public.platform_settings TO stg_worker;
 GRANT UPDATE (id) ON public.models TO stg_worker;
-GRANT UPDATE (enabled, auto_disabled_reason) ON public.channels TO stg_worker;
+GRANT UPDATE (enabled, auto_disabled_reason, upstream_balance_snapshot) ON public.channels TO stg_worker;
 GRANT UPDATE (cooldown_until, consecutive_failures, last_error_code) ON public.channel_keys TO stg_worker;
-GRANT INSERT, UPDATE (status, allowance_atoms, remaining_atoms, period_start, period_end, next_allowance_reset_at, updated_at)
+GRANT INSERT, DELETE ON public.channel_health_events TO stg_worker;
+GRANT DELETE ON public.channel_runtime_overrides TO stg_worker;
+GRANT INSERT, UPDATE (status, allowance_atoms, remaining_atoms, period_start, period_end, plan_id, next_allowance_reset_at, updated_at)
   ON public.subscriptions TO stg_worker;
 GRANT UPDATE (cash_atoms, balance_version, updated_at) ON public.wallets TO stg_worker;
-GRANT UPDATE (remaining_atoms, expired_at) ON public.wallet_grants TO stg_worker;
+GRANT INSERT, UPDATE (remaining_atoms, expired_at) ON public.wallet_grants TO stg_worker;
+GRANT UPDATE (spent_atoms, allocation_version) ON public.enterprise_member_allocations TO stg_worker;
+GRANT INSERT, UPDATE (refunded_atoms) ON public.usage_charges TO stg_worker;
+GRANT INSERT, UPDATE (
+  balance_version, batch_count, batch_request_ids, cash_delta_atoms,
+  grant_breakdown, grant_delta_atoms, sub_delta_atoms
+) ON public.wallet_transactions TO stg_worker;
+GRANT INSERT, UPDATE (spent_atoms, spend_version, updated_at) ON public.api_key_spend_buckets TO stg_worker;
+GRANT UPDATE (
+  completed_at, failure_category, refund_eligibility, refund_tx_id,
+  result_json, status, updated_at, upstream_billed
+) ON public.async_tasks TO stg_worker;
+GRANT UPDATE (last_triggered_at, updated_at) ON public.alert_rules TO stg_worker;
+GRANT INSERT, UPDATE (attempts, delivered_at, last_error, last_http_status, next_attempt_at, status)
+  ON public.alert_deliveries TO stg_worker;
+GRANT INSERT, UPDATE (attempts, last_error, next_attempt_at, payload, sent_at, status)
+  ON public.mail_jobs TO stg_worker;
 GRANT INSERT, UPDATE ON public.usage_daily_rollups TO stg_worker;
-GRANT EXECUTE ON FUNCTION public.prepare_usage_charges_month(date) TO stg_worker;
+GRANT SELECT, UPDATE (expires_at), DELETE ON public.stored_responses TO stg_worker;
+GRANT SELECT, DELETE ON public.stored_response_events TO stg_worker;
+GRANT EXECUTE ON FUNCTION
+  public.prepare_usage_charges_month(date),
+  public.prepare_inference_request_logs_month(date),
+  public.drop_expired_inference_request_logs_partitions(integer)
+  TO stg_worker;
 
-GRANT SELECT ON public.api_key_spend_buckets, public.usage_charges_archived_months TO stg_console;
+GRANT SELECT, UPDATE (spent_atoms, spend_version, updated_at) ON public.api_key_spend_buckets TO stg_console;
+GRANT SELECT ON
+  public.inference_request_logs,
+  public.pricing_snapshots,
+  public.usage_charges_archived_months
+  TO stg_console;
 GRANT SELECT, INSERT ON
-  public.oauth_accounts,
   public.admin_audit_logs,
-  public.pricing_catalog,
-  public.wallet_transactions,
-  public.redeem_code_claims
+  public.alert_deliveries,
+  public.channel_health_events,
+  public.redeem_code_claims,
+  public.wallet_transactions
   TO stg_console;
 GRANT SELECT, INSERT, DELETE ON public.sessions TO stg_console;
 GRANT SELECT, INSERT, UPDATE ON
-  public.users,
-  public.organizations,
   public.api_keys,
-  public.platform_settings,
-  public.plans,
-  public.subscriptions,
-  public.wallets,
-  public.wallet_grants,
-  public.usage_daily_rollups,
+  public.enterprise_member_allocations,
+  public.fx_rate_versions,
+  public.invoices,
+  public.mail_jobs,
+  public.org_billing_profiles,
+  public.org_routing_preferences,
+  public.organizations,
   public.payment_orders,
   public.payment_refunds,
-  public.invoices,
+  public.plans,
+  public.price_versions,
   public.redeem_codes,
-  public.referral_rewards
+  public.referral_rewards,
+  public.subscriptions,
+  public.usage_daily_rollups,
+  public.users,
+  public.wallet_grants,
+  public.wallets
   TO stg_console;
 GRANT SELECT, INSERT, UPDATE, DELETE ON
-  public.org_members,
-  public.org_invitations,
-  public.enterprise_applications,
-  public.channels,
+  public.alert_rules,
   public.channel_keys,
-  public.models,
+  public.channel_runtime_overrides,
+  public.channels,
+  public.currencies,
+  public.enterprise_applications,
   public.model_routes,
+  public.models,
+  public.oauth_accounts,
+  public.org_invitations,
+  public.org_members,
+  public.org_pricing_overrides,
+  public.platform_settings,
+  public.pricing_modifiers,
   public.rate_limit_overrides
   TO stg_console;
+GRANT SELECT, UPDATE (
+  completed_at, failure_category, refund_eligibility, refund_tx_id,
+  status, updated_at, upstream_billed, user_cancelled
+) ON public.async_tasks TO stg_console;
+GRANT SELECT, INSERT, UPDATE (resolved_at, resolved_by_user_id, status) ON public.usage_monitor_findings TO stg_console;
 GRANT SELECT, UPDATE (refunded_atoms) ON public.usage_charges TO stg_console;
 
 COMMIT;
