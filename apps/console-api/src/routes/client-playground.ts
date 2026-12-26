@@ -1,12 +1,14 @@
 import { playgroundProtocolHeaders, preparePlaygroundForwardBody } from "@gateway/ai/playground";
 import { playgroundOperations, type PlaygroundOperation } from "@gateway/ai/values";
 import {
+  apiServiceTrialInputSchema,
   GatewayError,
   geminiModelRoutePrefixes,
   hasControlChar,
   publicApiKeyHeaders,
   publicInferencePath,
   publicInferencePaths,
+  publicServicesPath,
 } from "@gateway/contracts";
 import { inCidrs } from "@gateway/runtime";
 import type { Context, Hono } from "hono";
@@ -117,10 +119,17 @@ export function normalizeAllowedPlaygroundPath(rawPath: string): string | null {
   return `${parsed.pathname}?alt=sse`;
 }
 
+type TargetRequest = {
+  readonly url: string;
+  readonly method?: string | undefined;
+  readonly headers: Record<string, string>;
+  readonly body?: string | undefined;
+};
+
 function buildTargetRequest(
   gatewayBaseUrl: string,
   input: z.infer<typeof playgroundProxyBodySchema>,
-): { readonly url: string; readonly headers: Record<string, string>; readonly body: string } {
+): TargetRequest {
   const base = gatewayBaseUrl.replace(/\/+$/, "");
   if (input.protocol && input.model) {
     const protocol: PlaygroundOperation = input.protocol;
@@ -182,12 +191,35 @@ function buildTargetRequest(
   };
 }
 
+function buildServiceRequest(
+  gatewayBaseUrl: string,
+  input: z.infer<typeof apiServiceTrialInputSchema>,
+): TargetRequest {
+  const url = new URL(
+    `${gatewayBaseUrl.replace(/\/+$/, "")}${publicServicesPath}/${input.service}`,
+  );
+  const servicePath = `${url.pathname}/`;
+  url.pathname += input.path;
+  url.search = input.query;
+  if (!url.pathname.startsWith(servicePath))
+    throw new GatewayError(400, "invalid_playground_path", "Path must stay inside the service");
+  const sendsBody = input.method !== "GET" && input.body !== "";
+  return {
+    url: url.href,
+    method: input.method,
+    headers: {
+      authorization: `Bearer ${input.api_key}`,
+      ...(sendsBody ? { "content-type": input.content_type } : {}),
+    },
+    ...(sendsBody ? { body: input.body } : {}),
+  };
+}
+
 async function forwardPlaygroundToGateway(
   c: Context<ConsoleEnv>,
   deps: ConsoleDeps,
-  input: z.infer<typeof playgroundProxyBodySchema>,
+  target: TargetRequest,
 ): Promise<Response> {
-  const target = buildTargetRequest(deps.config.gatewayBaseUrl, input);
   const clientIp = getClientIp(c);
   const requestHeaders = clientIp
     ? { ...target.headers, "x-forwarded-for": clientIp }
@@ -195,9 +227,9 @@ async function forwardPlaygroundToGateway(
   const fetchFn = deps.playgroundFetch ?? fetch;
   const started = performance.now();
   const upstream = await fetchFn(target.url, {
-    method: "POST",
+    method: target.method ?? "POST",
     headers: requestHeaders,
-    body: target.body,
+    ...(target.body !== undefined ? { body: target.body } : {}),
     signal: c.req.raw.signal,
   }).catch((error: unknown) => {
     if (c.req.raw.signal.aborted) {
@@ -276,7 +308,11 @@ export function registerClientPlaygroundRoutes(app: Hono<ConsoleEnv>, deps: Cons
       );
     }
 
-    return forwardPlaygroundToGateway(c, deps, input);
+    return forwardPlaygroundToGateway(
+      c,
+      deps,
+      buildTargetRequest(deps.config.gatewayBaseUrl, input),
+    );
   });
 }
 
@@ -285,6 +321,18 @@ export function registerAdminPlaygroundRoutes(app: Hono<ConsoleEnv>, deps: Conso
 
   app.post("/admin/v1/playground/completions", requireAdmin, async (c) => {
     const input = await parseJsonBody(c, playgroundProxyBodySchema);
-    return forwardPlaygroundToGateway(c, deps, input);
+    return forwardPlaygroundToGateway(
+      c,
+      deps,
+      buildTargetRequest(deps.config.gatewayBaseUrl, input),
+    );
+  });
+  app.post("/admin/v1/playground/services", requireAdmin, async (c) => {
+    const input = await parseJsonBody(c, apiServiceTrialInputSchema);
+    return forwardPlaygroundToGateway(
+      c,
+      deps,
+      buildServiceRequest(deps.config.gatewayBaseUrl, input),
+    );
   });
 }

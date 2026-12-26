@@ -13,6 +13,7 @@ const ROUTE_META: Record<string, RouteMeta> = {
   '/channels': { group: '模型与定价', title: '渠道与密钥池' },
   '/channel-health': { group: '模型与定价', title: '渠道健康看板' },
   '/models': { group: '模型与定价', title: '模型与路由' },
+  '/services': { group: '模型与定价', title: 'API 服务' },
   '/pricing': { group: '模型与定价', title: '定价中心' },
   '/currencies': { group: '模型与定价', title: '币种与汇率' },
   '/request-logs': { group: '观测与风控', title: '请求日志与账单' },

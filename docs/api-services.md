@@ -11,6 +11,19 @@ curl "https://api.example.com/v1/services/web-data/search?lang=en" \
   -d '{"q": "coffee cups"}'
 ```
 
+## Set Up a Service
+
+In the admin console:
+
+1. Under **渠道与密钥池** (channels), create a channel with the `HTTP API` preset. Enter the upstream address, choose how the key is sent, and add the upstream key.
+2. Under **API 服务** (API services), create a service and select its channels.
+3. Add the endpoints with method and path, and set a price per call for each.
+4. Use **试用** (try out) with an API key to send a real, billed request.
+
+Method, path, and slug cannot be changed later, because customers and API key limits refer to them. To change them, delete the endpoint and create it again. For a price by quantity, create a formula price for the endpoint in the pricing center.
+
+The same actions are available under `/admin/v1/services`. Prices use `/admin/v1/pricing/versions` with the endpoint's `model_id`. Prices that charge neither per call nor by formula are refused with `422` `service_price_unsupported`.
+
 ## Definition
 
 | Part     | Table                   | Content                                                                     |

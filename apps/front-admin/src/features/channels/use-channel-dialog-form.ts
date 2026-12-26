@@ -10,13 +10,16 @@ import {
 import { toast } from 'sonner'
 import {
   type Channel,
+  type ChannelRoutingPolicy,
   type ChannelSoftBudgetWindow,
   type CreateChannelInput,
   type ProviderPresetItem,
   type UpdateChannelInput,
 } from '@/api/channels'
 import { describeError } from '@/lib/api-error'
+import { SERVICE_CHANNEL_PRESET } from '@/lib/provider-presets'
 import { useCurrencies } from '@/hooks/use-currencies'
+import { readChannelAuth, toChannelAuth } from './channel-auth'
 
 export function useChannelDialogForm({
   channel,
@@ -53,6 +56,9 @@ export function useChannelDialogForm({
   )
   const [zdr, setZdr] = useState(Boolean(channel?.routing_policy.zdr))
   const [region, setRegion] = useState(channel?.routing_policy.region ?? '')
+  const [auth, setAuth] = useState(() =>
+    readChannelAuth(channel?.routing_policy.auth)
+  )
   const [costMultiplierBps, setCostMultiplierBps] = useState(
     String(channel?.cost_multiplier_bps ?? 10_000)
   )
@@ -115,13 +121,18 @@ export function useChannelDialogForm({
         })
         budgetWindow = softBudgetWindow
       }
-      const routingPolicy = {
+      const routingPolicy: ChannelRoutingPolicy = {
         ...(channel?.routing_policy ?? {}),
         zdr,
         ...(region.trim() ? { region: region.trim() } : { region: undefined }),
       }
       if (!region.trim()) {
         delete routingPolicy.region
+      }
+      if (preset === SERVICE_CHANNEL_PRESET) {
+        routingPolicy.auth = toChannelAuth(auth)
+      } else if (channel?.provider_preset === SERVICE_CHANNEL_PRESET) {
+        delete routingPolicy.auth
       }
 
       if (channel) {
@@ -197,6 +208,9 @@ export function useChannelDialogForm({
     setZdr,
     region,
     setRegion,
+    auth,
+    setAuth,
+    usesHttpApi: preset === SERVICE_CHANNEL_PRESET,
     costMultiplierBps,
     setCostMultiplierBps,
     multiplierPreview,

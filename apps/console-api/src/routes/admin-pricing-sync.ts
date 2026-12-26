@@ -141,7 +141,7 @@ export function registerAdminPricingSyncRoutes(app: Hono<ConsoleEnv>, deps: Cons
 
       const modelIds = [...new Set(input.entries.map((entry) => entry.model_id))].sort();
       const lockedModels = await tx<ModelLockRow[]>`
-        SELECT id, public_id, context_window, max_output_tokens
+        SELECT id, public_id, context_window, max_output_tokens, kind
         FROM public.models
         WHERE id = ANY(${tx.array(modelIds, "UUID")})
         ORDER BY id ASC

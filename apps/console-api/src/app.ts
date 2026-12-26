@@ -13,6 +13,7 @@ import { registerAdminApiKeyRoutes } from "./routes/admin-api-keys.ts";
 import { registerAdminAuthRoutes } from "./routes/admin-auth.ts";
 import { registerAdminBillingRoutes } from "./routes/admin-billing.ts";
 import { registerAdminCatalogRoutes } from "./routes/admin-catalog.ts";
+import { registerAdminServiceRoutes } from "./routes/admin-services.ts";
 import { registerAdminChannelHealthRoutes } from "./routes/admin-channel-health.ts";
 import { registerAdminChannelRoutes } from "./routes/admin-channels.ts";
 import {
@@ -257,6 +258,7 @@ export function createConsoleApps(options: CreateConsoleAppsOptions): ConsoleApp
   registerAdminChannelHealthRoutes(adminApp, deps);
   registerAdminChannelRoutes(adminApp, deps);
   registerAdminCatalogRoutes(adminApp, deps);
+  registerAdminServiceRoutes(adminApp, deps);
   registerAdminOnboardingRoutes(adminApp, deps);
   registerAdminPricingRoutes(adminApp, deps);
   registerAdminPricingLifecycleRoutes(adminApp, deps);

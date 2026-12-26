@@ -120,7 +120,7 @@ export function registerAdminCatalogRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     const ip = getClientIp(c);
     const model = await deps.db.begin("isolation level read committed", async (tx) => {
       const [row] = await tx.unsafe<RawModelRow[]>(
-        `UPDATE public.models SET ${update.toSetClause()} WHERE id = ${modelIdParam}::uuid RETURNING ${MODEL_COLUMNS}`,
+        `UPDATE public.models SET ${update.toSetClause()} WHERE id = ${modelIdParam}::uuid AND kind = 'model' RETURNING ${MODEL_COLUMNS}`,
         update.params,
       );
       if (!row) throw new GatewayError(404, "model_not_found", "Model not found");
@@ -144,7 +144,7 @@ export function registerAdminCatalogRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     const ip = getClientIp(c);
     await deps.db.begin("isolation level read committed", async (tx) => {
       const [deleted] = await tx<{ id: string; public_id: string }[]>`
-        DELETE FROM public.models WHERE id = ${modelId}::uuid RETURNING id, public_id
+        DELETE FROM public.models WHERE id = ${modelId}::uuid AND kind = 'model' RETURNING id, public_id
       `;
       if (!deleted) throw new GatewayError(404, "model_not_found", "Model not found");
       await writeAuditLog(tx, {
@@ -184,6 +184,15 @@ export function registerAdminCatalogRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     const id = fastUuidV7();
     const ip = getClientIp(c);
     const route = await deps.db.begin("isolation level read committed", async (tx) => {
+      const [endpoint] = await tx<{ id: string }[]>`
+        SELECT id FROM public.models WHERE id = ${input.model_id}::uuid AND kind = 'service'
+      `;
+      if (endpoint)
+        throw new GatewayError(
+          422,
+          "service_endpoint_not_routable",
+          "Service endpoints use the channels of their service",
+        );
       const [row] = await tx.unsafe<RawRouteRow[]>(
         `INSERT INTO public.model_routes (
            id, model_id, channel_id, upstream_model_id, operations,

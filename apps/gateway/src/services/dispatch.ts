@@ -1,5 +1,5 @@
 import { GatewayError, UpstreamPreDispatchError } from "@gateway/contracts";
-import type { CompiledSnapshot } from "@gateway/kernel";
+import { pricesServiceCall } from "@gateway/kernel";
 import type { RequestAccounting } from "../inference/accounting.ts";
 import { getCachedKeySigner } from "../inference/ai.ts";
 import {
@@ -17,7 +17,6 @@ import {
   relayUpstreamError,
 } from "../inference/upstream-result.ts";
 import type { DispatchCandidate } from "../routing.ts";
-import type { CatalogModel } from "../snapshot-types.ts";
 import type { ServiceCall } from "./call.ts";
 import { relayServiceAnswer } from "./relay.ts";
 
@@ -30,12 +29,6 @@ const FORWARDED_HEADERS = [
   "idempotency-key",
   "range",
 ] as const;
-
-function pricesServiceCall(snapshot: CompiledSnapshot | null, model: CatalogModel): boolean {
-  if (!snapshot) return false;
-  const { formula, raw, activeDimensions } = snapshot.card;
-  return formula ? raw.model === model.publicId : activeDimensions.includes("requests");
-}
 
 async function prepareServiceRequest(
   deps: GatewayDeps,
@@ -81,9 +74,10 @@ export async function dispatchService(input: {
   readonly candidates: readonly DispatchCandidate[];
 }): Promise<Response> {
   const { deps, ctx, accounting, call } = input;
-  const candidates = input.candidates.filter((candidate) =>
-    pricesServiceCall(accounting.getCustomerSnapshot(candidate), candidate.model),
-  );
+  const candidates = input.candidates.filter((candidate) => {
+    const price = accounting.getCustomerSnapshot(candidate);
+    return price !== null && pricesServiceCall(price.card.raw, candidate.model.publicId);
+  });
   if (candidates.length === 0)
     throw new GatewayError(422, "service_not_priced", "This service endpoint has no price");
   const { allowPrivateUpstream, privateUpstreamCidrs, maxBodyBytes } = deps.config;

@@ -23,6 +23,7 @@ import {
   Terminal,
   UserCheck,
   Users,
+  Webhook,
 } from 'lucide-react'
 import { type NavGroup } from '../types'
 
@@ -69,6 +70,7 @@ export const navGroups: NavGroup[] = [
         badgeTone: 'danger',
       },
       { title: '模型与路由', url: '/models', icon: Route },
+      { title: 'API 服务', url: '/services', icon: Webhook },
       { title: '定价中心', url: '/pricing', icon: Percent },
       { title: '币种与汇率', url: '/currencies', icon: Coins },
     ],

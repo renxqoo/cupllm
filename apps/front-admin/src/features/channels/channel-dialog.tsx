@@ -26,6 +26,7 @@ import { AlertTriangle } from 'lucide-react'
 import { type Channel, type ProviderPresetItem } from '@/api/channels'
 import { PROVIDER_CATEGORY_LABELS } from '@/lib/provider-presets'
 import { ProviderBadge } from '@/components/display/provider-badge'
+import { ChannelAuthFields } from './channel-auth-fields'
 import { useChannelDialogForm } from './use-channel-dialog-form'
 
 type ChannelDialogProps = {
@@ -146,6 +147,10 @@ export function ChannelDialog({
                 required
               />
             </div>
+
+            {form.usesHttpApi && (
+              <ChannelAuthFields value={form.auth} onChange={form.setAuth} />
+            )}
 
             <div className='grid gap-4 sm:grid-cols-2'>
               <div className='grid gap-1.5'>

@@ -24,6 +24,7 @@ import {
   publicInferencePath,
 } from '@gateway/contracts/public-inference'
 import { toast } from 'sonner'
+import { selectModels } from '@/api/catalog'
 import { describeError } from '@/lib/api-error'
 import { resolveGatewayCurlOrigin } from '@/lib/quickstart'
 import { PageLayout } from '@/components/page/page-layout'
@@ -37,6 +38,7 @@ export function AdminPlaygroundPage() {
   const modelsQuery = useQuery({
     queryKey: ['admin-models'],
     queryFn: () => catalogApi.listModels(),
+    select: selectModels,
   })
   const modelOptions = modelsQuery.data?.items ?? []
 

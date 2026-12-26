@@ -7,7 +7,13 @@ export type ProviderPresetItem = ProviderPresetSummary & {
   digest?: string
 }
 
+export type ChannelAuth =
+  | { scheme: 'none' | 'bearer' }
+  | { scheme: 'header'; header_name: string; prefix?: string }
+  | { scheme: 'query'; param_name: string }
+
 export type ChannelRoutingPolicy = {
+  auth?: ChannelAuth
   zdr?: boolean
   region?: string
   data_collection?: 'allow' | 'deny'

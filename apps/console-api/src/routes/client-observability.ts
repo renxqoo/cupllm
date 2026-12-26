@@ -228,7 +228,7 @@ export function registerClientObservabilityRoutes(app: Hono<ConsoleEnv>, deps: C
         id, public_id, display_name, provider_family,
         capabilities, allowed_operations, context_window, max_output_tokens
       FROM public.models
-      WHERE public_id = ${publicId} AND enabled = true
+      WHERE public_id = ${publicId} AND enabled = true AND kind = 'model'
     `;
     if (!model) {
       throw new GatewayError(404, "model_not_found", `Model not found: ${publicId}`);

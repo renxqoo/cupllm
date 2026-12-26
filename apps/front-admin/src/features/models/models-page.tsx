@@ -7,8 +7,9 @@ import { Badge } from '@gateway/console-ui/ui/badge'
 import { Button } from '@gateway/console-ui/ui/button'
 import { Plus, Sparkles } from 'lucide-react'
 import { toast } from 'sonner'
-import { type AdminModel, type ModelRoute } from '@/api/catalog'
+import { selectModels, type AdminModel, type ModelRoute } from '@/api/catalog'
 import { describeError } from '@/lib/api-error'
+import { SERVICE_CHANNEL_PRESET } from '@/lib/provider-presets'
 import { TabbedPageLayout } from '@/components/page/tabbed-page-layout'
 import { ModelFormDialog, RouteFormDialog } from './model-dialogs'
 import { ModelOnboardingSheet } from './model-onboarding-sheet'
@@ -43,6 +44,7 @@ export function ModelsPage() {
   const modelsQuery = useQuery({
     queryKey: ['admin-models'],
     queryFn: () => catalogApi.listModels(),
+    select: selectModels,
   })
   const channelsQuery = useQuery({
     queryKey: ['admin-channels'],
@@ -64,7 +66,10 @@ export function ModelsPage() {
     [modelsQuery.data?.items]
   )
   const channels = useMemo(
-    () => channelsQuery.data?.items ?? [],
+    () =>
+      (channelsQuery.data?.items ?? []).filter(
+        (item) => item.provider_preset !== SERVICE_CHANNEL_PRESET
+      ),
     [channelsQuery.data?.items]
   )
   const routesCount = routesQuery.data?.items.length ?? 0

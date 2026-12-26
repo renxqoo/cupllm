@@ -80,7 +80,7 @@ async function frontendEndpoints() {
     for (const api of Object.values(modules)) {
       for (const [name, call] of Object.entries(api)) {
         const args =
-          name === "runPlayground"
+          name === "runPlayground" || name === "runService"
             ? [
                 {
                   protocol: "chat",

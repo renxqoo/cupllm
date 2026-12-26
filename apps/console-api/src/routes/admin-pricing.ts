@@ -165,7 +165,7 @@ export function registerAdminPricingRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
       let modelRow: ModelLockRow | null = null;
       if (input.model_id) {
         const [found] = await tx<ModelLockRow[]>`
-          SELECT id, public_id, context_window, max_output_tokens
+          SELECT id, public_id, context_window, max_output_tokens, kind
           FROM public.models
           WHERE id = ${input.model_id}::uuid
           FOR UPDATE

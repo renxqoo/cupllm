@@ -30,6 +30,7 @@ import { Route as AuthenticatedPlansRouteImport } from './routes/_authenticated/
 import { Route as AuthenticatedPlaygroundRouteImport } from './routes/_authenticated/playground'
 import { Route as AuthenticatedPricingRouteImport } from './routes/_authenticated/pricing'
 import { Route as AuthenticatedRequestLogsRouteImport } from './routes/_authenticated/request-logs'
+import { Route as AuthenticatedServicesRouteImport } from './routes/_authenticated/services'
 import { Route as AuthenticatedUsageMonitorRouteImport } from './routes/_authenticated/usage-monitor'
 import { Route as AuthenticatedUsersRouteImport } from './routes/_authenticated/users'
 import { Route as AuthenticatedSettingsIndexRouteImport } from './routes/_authenticated/settings/index'
@@ -145,6 +146,11 @@ const AuthenticatedRequestLogsRoute =
     path: '/request-logs',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
+const AuthenticatedServicesRoute = AuthenticatedServicesRouteImport.update({
+  id: '/services',
+  path: '/services',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
 const AuthenticatedUsageMonitorRoute =
   AuthenticatedUsageMonitorRouteImport.update({
     id: '/usage-monitor',
@@ -208,6 +214,7 @@ export interface FileRoutesByFullPath {
   '/playground': typeof AuthenticatedPlaygroundRoute
   '/pricing': typeof AuthenticatedPricingRoute
   '/request-logs': typeof AuthenticatedRequestLogsRoute
+  '/services': typeof AuthenticatedServicesRoute
   '/usage-monitor': typeof AuthenticatedUsageMonitorRoute
   '/users': typeof AuthenticatedUsersRoute
   '/settings/general': typeof AuthenticatedSettingsGeneralRoute
@@ -236,6 +243,7 @@ export interface FileRoutesByTo {
   '/playground': typeof AuthenticatedPlaygroundRoute
   '/pricing': typeof AuthenticatedPricingRoute
   '/request-logs': typeof AuthenticatedRequestLogsRoute
+  '/services': typeof AuthenticatedServicesRoute
   '/usage-monitor': typeof AuthenticatedUsageMonitorRoute
   '/users': typeof AuthenticatedUsersRoute
   '/': typeof AuthenticatedIndexRoute
@@ -267,6 +275,7 @@ export interface FileRoutesById {
   '/_authenticated/playground': typeof AuthenticatedPlaygroundRoute
   '/_authenticated/pricing': typeof AuthenticatedPricingRoute
   '/_authenticated/request-logs': typeof AuthenticatedRequestLogsRoute
+  '/_authenticated/services': typeof AuthenticatedServicesRoute
   '/_authenticated/usage-monitor': typeof AuthenticatedUsageMonitorRoute
   '/_authenticated/users': typeof AuthenticatedUsersRoute
   '/_authenticated/': typeof AuthenticatedIndexRoute
@@ -299,6 +308,7 @@ export interface FileRouteTypes {
     | '/playground'
     | '/pricing'
     | '/request-logs'
+    | '/services'
     | '/usage-monitor'
     | '/users'
     | '/settings/general'
@@ -327,6 +337,7 @@ export interface FileRouteTypes {
     | '/playground'
     | '/pricing'
     | '/request-logs'
+    | '/services'
     | '/usage-monitor'
     | '/users'
     | '/'
@@ -357,6 +368,7 @@ export interface FileRouteTypes {
     | '/_authenticated/playground'
     | '/_authenticated/pricing'
     | '/_authenticated/request-logs'
+    | '/_authenticated/services'
     | '/_authenticated/usage-monitor'
     | '/_authenticated/users'
     | '/_authenticated/'
@@ -522,6 +534,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedRequestLogsRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/services': {
+      id: '/_authenticated/services'
+      path: '/services'
+      fullPath: '/services'
+      preLoaderRoute: typeof AuthenticatedServicesRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/usage-monitor': {
       id: '/_authenticated/usage-monitor'
       path: '/usage-monitor'
@@ -592,6 +611,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedPlaygroundRoute: typeof AuthenticatedPlaygroundRoute
   AuthenticatedPricingRoute: typeof AuthenticatedPricingRoute
   AuthenticatedRequestLogsRoute: typeof AuthenticatedRequestLogsRoute
+  AuthenticatedServicesRoute: typeof AuthenticatedServicesRoute
   AuthenticatedUsageMonitorRoute: typeof AuthenticatedUsageMonitorRoute
   AuthenticatedUsersRoute: typeof AuthenticatedUsersRoute
   AuthenticatedIndexRoute: typeof AuthenticatedIndexRoute
@@ -621,6 +641,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedPlaygroundRoute: AuthenticatedPlaygroundRoute,
   AuthenticatedPricingRoute: AuthenticatedPricingRoute,
   AuthenticatedRequestLogsRoute: AuthenticatedRequestLogsRoute,
+  AuthenticatedServicesRoute: AuthenticatedServicesRoute,
   AuthenticatedUsageMonitorRoute: AuthenticatedUsageMonitorRoute,
   AuthenticatedUsersRoute: AuthenticatedUsersRoute,
   AuthenticatedIndexRoute: AuthenticatedIndexRoute,

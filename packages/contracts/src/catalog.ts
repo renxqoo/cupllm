@@ -214,6 +214,7 @@ export const modelSchema = z
     default_tpm_limit: z.number().int().min(1).nullable().optional(),
     default_max_concurrency: z.number().int().min(1).nullable().optional(),
     enabled: z.boolean(),
+    kind: z.enum(["model", "service"]),
     created_at: z.iso.datetime({ offset: true }),
   })
   .strict();

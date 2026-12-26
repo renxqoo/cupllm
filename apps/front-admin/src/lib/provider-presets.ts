@@ -14,6 +14,8 @@ export type ProviderPresetSummary = {
   default_base_url: string
 }
 
+export const SERVICE_CHANNEL_PRESET = 'http_api'
+
 export const PROVIDER_CATEGORY_LABELS: Record<ProviderCategory, string> = {
   global_frontier: '国际前沿模型',
   cloud_enterprise: '企业云平台',
@@ -225,5 +227,12 @@ export const BUILTIN_PROVIDER_PRESETS: readonly ProviderPresetSummary[] = [
     category: 'generic',
     default_base_url: 'https://api.openai.com',
     description: '通用 OpenAI 兼容 HTTP 模板',
+  },
+  {
+    key: SERVICE_CHANNEL_PRESET,
+    display_name: 'HTTP API',
+    category: 'generic',
+    default_base_url: 'https://api.example.com',
+    description: '任意 HTTP API，供「API 服务」使用',
   },
 ]

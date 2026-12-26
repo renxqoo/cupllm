@@ -20,6 +20,7 @@ export type FallbackSubsidyPolicy = {
 
 export type AdminModel = {
   id: string
+  kind: 'model' | 'service'
   public_id: string
   display_name: string
   provider_family: string
@@ -86,6 +87,10 @@ export type UpdateModelRouteInput = {
   priority?: number
   weight?: number
   enabled?: boolean
+}
+
+export function selectModels({ items }: { items: AdminModel[] }) {
+  return { items: items.filter((item) => item.kind !== 'service') }
 }
 
 export const catalogApi = {

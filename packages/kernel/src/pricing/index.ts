@@ -12,6 +12,7 @@ export * from "./resolver.ts";
 export * from "./evaluator.ts";
 export * from "./reserver.ts";
 export * from "./margin.ts";
+export * from "./service-price.ts";
 export * from "./hydration.ts";
 export * from "./plan-hydration.ts";
 export * from "./fx-convert.ts";

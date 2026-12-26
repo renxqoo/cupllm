@@ -432,7 +432,7 @@ export function registerClientMarketplaceRoutes(app: Hono<ConsoleEnv>, deps: Con
           JOIN public.channels ch ON ch.id = mr.channel_id AND ch.enabled = true
           WHERE mr.model_id = m.id AND mr.enabled = true
         ) r ON true
-        WHERE m.enabled = true
+        WHERE m.enabled = true AND m.kind = 'model'
         ORDER BY m.public_id ASC
       `,
       deps.db<MarketplacePriceRow[]>`

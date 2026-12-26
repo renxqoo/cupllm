@@ -47,6 +47,7 @@ export const MODEL_COLUMNS = `
   default_tpm_limit::text AS default_tpm_limit,
   default_max_concurrency,
   enabled,
+  kind,
   to_char(created_at AT TIME ZONE 'UTC', '${TS_ISO_FMT}') AS created_at
 `;
 

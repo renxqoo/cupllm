@@ -143,7 +143,7 @@ Machine-readable errors follow a structured contract keyed by `error.code` (plus
   - `POST /admin/v1/auth/login`
   - `GET /admin/v1/quickstart/status`
   - `POST /admin/v1/quickstart/bootstrap`
-- **Authenticated Domains**: Quickstart wizard, channel pools & key health/probes/overrides, model catalog & batch onboarding, currencies & FX versions, price versions/modifiers/org overrides/simulator & community catalog sync, wallets/orders/refunds/chargebacks/plans/redeem codes/invoices, organizations & enterprise applications, global API keys/request logs/charges/async tasks, margin & usage analytics, anomaly monitor, platform settings, mail/archives, and admin audit logs.
+- **Authenticated Domains**: Quickstart wizard, channel pools & key health/probes/overrides, model catalog & batch onboarding, API services with their endpoints and try-out, currencies & FX versions, price versions/modifiers/org overrides/simulator & community catalog sync, wallets/orders/refunds/chargebacks/plans/redeem codes/invoices, organizations & enterprise applications, global API keys/request logs/charges/async tasks, margin & usage analytics, anomaly monitor, platform settings, mail/archives, and admin audit logs.
 
 ---
 

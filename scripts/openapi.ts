@@ -1,6 +1,10 @@
 import { fileURLToPath } from "node:url";
 import { createMemoryQuotaGuard } from "@gateway/billing";
-import { geminiModelRoutePrefixes, publicInferencePaths } from "@gateway/contracts";
+import {
+  geminiModelRoutePrefixes,
+  publicInferencePaths,
+  publicServicesPath,
+} from "@gateway/contracts";
 import { createDbPool, SCHEMA_VERSION } from "@gateway/db";
 import {
   createConsoleApps,
@@ -178,9 +182,12 @@ function buildOperation(
 
   const requestContent: Record<string, unknown> = {};
   const omitBody = method === "POST" && bodylessPostPaths.has(path);
-  const optionalBody = method === "POST" && optionalBodyPostPaths.has(path);
+  const service = path.startsWith(`${publicServicesPath}/`);
+  const optionalBody = service || (method === "POST" && optionalBodyPostPaths.has(path));
   if (!omitBody && (method === "POST" || method === "PATCH" || method === "PUT")) {
-    if (path === "/api/v1/webhooks/payments/:provider") {
+    if (service) {
+      requestContent["*/*"] = { schema: {} };
+    } else if (path === "/api/v1/webhooks/payments/:provider") {
       requestContent["application/json"] = { schema: jsonObject };
       requestContent["application/x-www-form-urlencoded"] = { schema: { type: "string" } };
     } else {
@@ -228,9 +235,9 @@ function buildOperation(
       default: jsonError,
     };
   } else {
-    const responseContent: Record<string, unknown> = {
-      "application/json": { schema: jsonObject },
-    };
+    const responseContent: Record<string, unknown> = service
+      ? { "*/*": { schema: {} } }
+      : { "application/json": { schema: jsonObject } };
     if (
       inference ||
       path === "/api/v1/orgs/:orgId/playground/proxy" ||

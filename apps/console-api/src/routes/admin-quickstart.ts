@@ -119,7 +119,7 @@ export function registerAdminQuickstartRoutes(app: Hono<ConsoleEnv>, deps: Conso
           SELECT 1 FROM public.users WHERE role = 'SUPER_ADMIN' AND disabled = false
         ) AS has_active_super_admin,
         EXISTS (SELECT 1 FROM public.channels WHERE enabled = true) AS has_channel,
-        EXISTS (SELECT 1 FROM public.models WHERE enabled = true) AS has_model
+        EXISTS (SELECT 1 FROM public.models WHERE enabled = true AND kind = 'model') AS has_model
     `;
     const hasSuperAdmin = row?.has_super_admin === true;
     const hasActiveSuperAdmin = row?.has_active_super_admin === true;
@@ -407,6 +407,7 @@ export function registerAdminQuickstartRoutes(app: Hono<ConsoleEnv>, deps: Conso
               public_id: model.public_id,
               context_window: model.context_window,
               max_output_tokens: model.max_output_tokens,
+              kind: model.kind,
             },
             operation: "*",
             rates: payload.rates,

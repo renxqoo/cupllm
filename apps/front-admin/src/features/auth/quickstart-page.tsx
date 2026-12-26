@@ -23,6 +23,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import { describeError } from '@/lib/api-error'
 import {
   BUILTIN_PROVIDER_PRESETS,
+  SERVICE_CHANNEL_PRESET,
   type ProviderPresetSummary,
 } from '@/lib/provider-presets'
 import { resolveGatewayCurlOrigin } from '@/lib/quickstart'
@@ -61,10 +62,10 @@ export function QuickstartPage() {
   })
 
   const presets: readonly ProviderPresetSummary[] = useMemo(() => {
-    if (presetsQuery.data?.items && presetsQuery.data.items.length > 0) {
-      return presetsQuery.data.items
-    }
-    return BUILTIN_PROVIDER_PRESETS
+    const items = presetsQuery.data?.items.length
+      ? presetsQuery.data.items
+      : BUILTIN_PROVIDER_PRESETS
+    return items.filter((item) => item.key !== SERVICE_CHANNEL_PRESET)
   }, [presetsQuery.data])
 
   const groupedPresets = useMemo(() => {

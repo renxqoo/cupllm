@@ -179,7 +179,7 @@ export function registerAdminPricingLifecycleRoutes(
 
       const [existingModel] = existing.model_id
         ? await tx<ModelLockRow[]>`
-            SELECT id, public_id, context_window, max_output_tokens
+            SELECT id, public_id, context_window, max_output_tokens, kind
             FROM public.models WHERE id = ${existing.model_id}::uuid FOR UPDATE
           `
         : [];

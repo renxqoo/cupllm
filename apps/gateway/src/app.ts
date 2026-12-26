@@ -9,6 +9,7 @@ import {
   type QuotaGuard,
 } from "@gateway/billing";
 import {
+  apiServiceMethods,
   GatewayError,
   geminiModelRoutePrefixes,
   publicInferencePaths,
@@ -322,7 +323,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
     );
   }
 
-  app.all(`${publicServicesPath}/:slug/*`, (c) =>
+  app.on([...apiServiceMethods], `${publicServicesPath}/:slug/:path{.+}`, (c) =>
     proxyInferenceRequest({
       deps,
       request: c.req.raw,

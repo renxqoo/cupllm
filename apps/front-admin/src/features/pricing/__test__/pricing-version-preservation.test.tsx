@@ -31,6 +31,7 @@ const MODEL_ID = '91000000-0000-4000-8000-000000000001'
 
 const videoModel: AdminModel = {
   id: MODEL_ID,
+  kind: 'model',
   public_id: 'veo-ms-pro',
   display_name: 'Veo MS Pro',
   provider_family: 'google',

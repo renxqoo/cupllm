@@ -1,4 +1,4 @@
-import { computePriceVersionDigest } from "@gateway/db";
+import { computePriceVersionDigest, type CatalogItemKind } from "@gateway/db";
 import type { Dimension, Operation } from "@gateway/ai/values";
 import {
   GatewayError,
@@ -8,6 +8,7 @@ import {
 } from "@gateway/contracts";
 import {
   compileFormulaSpec,
+  pricesServiceCall,
   DEFAULT_CURRENCY_DECIMALS,
   validateRateCard,
   type CurrencyDecimalsMap,
@@ -54,6 +55,7 @@ export type ModelLockRow = {
   readonly public_id: string;
   readonly context_window: number;
   readonly max_output_tokens: number;
+  readonly kind: CatalogItemKind;
 };
 
 export function mapPriceVersionRow(row: RawPriceVersionRow): PriceVersionView {
@@ -123,7 +125,7 @@ export function validateAndPrepareRateCard(input: {
   readonly basis: "PROVIDER_USAGE" | "INPUT_CHARACTERS" | "REQUEST_COMPLETION";
   readonly modelRow: Pick<
     ModelLockRow,
-    "public_id" | "context_window" | "max_output_tokens"
+    "public_id" | "context_window" | "max_output_tokens" | "kind"
   > | null;
   readonly operation: Operation | "*";
   readonly rates: Partial<Record<Dimension, Rational>>;
@@ -160,6 +162,15 @@ export function validateAndPrepareRateCard(input: {
       error instanceof Error ? error.message : (input.fallbackErrorMessage ?? "Invalid rate card"),
     );
   }
+  if (
+    input.modelRow?.kind === "service" &&
+    !pricesServiceCall(candidateCard, input.modelRow.public_id)
+  )
+    throw new GatewayError(
+      422,
+      "service_price_unsupported",
+      "A service endpoint needs a requests rate or a formula",
+    );
   return candidateCard;
 }
 
