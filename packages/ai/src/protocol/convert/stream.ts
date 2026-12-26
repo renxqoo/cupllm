@@ -89,7 +89,7 @@ export class StreamTranslator {
     const { maxAggregate = 1_048_576, includeChatUsage = false } = options;
     this.codec = streamCodecs[source];
     this.metering = new StreamUsage(source, kind, options);
-    if (source === target)
+    if (source === target && !options.toolBindings)
       this.native = new NativeRelay({
         protocol: source,
         dialect: kind,

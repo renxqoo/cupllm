@@ -33,17 +33,18 @@ Defined declaratively in `packages/providers/src/presets/` with zero hardcoded v
 
 ### China Frontier
 
-| Preset Key    | Display Name             | Auth Scheme | Default Base URL                    |
-| ------------- | ------------------------ | ----------- | ----------------------------------- |
-| `deepseek`    | DeepSeek                 | `bearer`    | `https://api.deepseek.com`          |
-| `qwen`        | Alibaba DashScope (Qwen) | `bearer`    | `https://dashscope.aliyuncs.com`    |
-| `zhipu`       | Zhipu AI (GLM)           | `bearer`    | `https://open.bigmodel.cn`          |
-| `moonshot`    | Moonshot AI (Kimi)       | `bearer`    | `https://api.moonshot.cn`           |
-| `minimax`     | MiniMax                  | `bearer`    | `https://api.minimax.chat`          |
-| `volcengine`  | Volcengine Ark (Doubao)  | `bearer`    | `https://ark.cn-beijing.volces.com` |
-| `siliconflow` | SiliconFlow              | `bearer`    | `https://api.siliconflow.cn`        |
-| `baichuan`    | Baichuan AI              | `bearer`    | `https://api.baichuan-ai.com`       |
-| `stepfun`     | StepFun                  | `bearer`    | `https://api.stepfun.com`           |
+| Preset Key           | Display Name             | Auth Scheme | Default Base URL                     |
+| -------------------- | ------------------------ | ----------- | ------------------------------------ |
+| `deepseek`           | DeepSeek                 | `bearer`    | `https://api.deepseek.com`           |
+| `deepseek_anthropic` | DeepSeek (Anthropic)     | `bearer`    | `https://api.deepseek.com/anthropic` |
+| `qwen`               | Alibaba DashScope (Qwen) | `bearer`    | `https://dashscope.aliyuncs.com`     |
+| `zhipu`              | Zhipu AI (GLM)           | `bearer`    | `https://open.bigmodel.cn`           |
+| `moonshot`           | Moonshot AI (Kimi)       | `bearer`    | `https://api.moonshot.cn`            |
+| `minimax`            | MiniMax                  | `bearer`    | `https://api.minimax.chat`           |
+| `volcengine`         | Volcengine Ark (Doubao)  | `bearer`    | `https://ark.cn-beijing.volces.com`  |
+| `siliconflow`        | SiliconFlow              | `bearer`    | `https://api.siliconflow.cn`         |
+| `baichuan`           | Baichuan AI              | `bearer`    | `https://api.baichuan-ai.com`        |
+| `stepfun`            | StepFun                  | `bearer`    | `https://api.stepfun.com`            |
 
 ### Inference Clouds
 
@@ -72,6 +73,15 @@ Defined declaratively in `packages/providers/src/presets/` with zero hardcoded v
 > **Private / Local Upstreams**: To connect to self-hosted Ollama or vLLM on a private network without disabling global SSRF protection, add the upstream's subnet to `PRIVATE_UPSTREAM_CIDRS` instead of setting `ALLOW_PRIVATE_UPSTREAM=true`.
 
 > **Gemini embeddings**: The `gemini` preset covers text generation. For `/v1/embeddings`, add an `openai_compatible` channel and set the embeddings path to Google's OpenAI-compatible endpoint (`/v1beta/openai/embeddings`).
+
+### Tool Formats and Reasoning History
+
+Two settings on a preset, channel, or route describe upstreams that accept less than their protocol allows:
+
+- `function_tools_only`: the Chat upstream accepts only `tools` with functions. Custom tools and the legacy `functions` fields are then converted, although both sides speak Chat. The `deepseek` preset sets it, because DeepSeek refuses custom tools and ignores `functions` without an error.
+- `backfill_missing_reasoning_on_tool_turns`: the upstream refuses a tool call in the history that has no reasoning. An empty reasoning field or block is added. Both DeepSeek presets set it.
+
+Use `deepseek_anthropic`, not `anthropic`, for DeepSeek's Anthropic endpoint. The `anthropic` preset removes unsigned reasoning, which DeepSeek requires.
 
 ### PDF Input
 

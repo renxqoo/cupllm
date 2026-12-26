@@ -1,3 +1,4 @@
+import { usesBridgedChatTools } from "../protocol/chat/client-tools.ts";
 import { encodeRequest } from "../protocol/convert/request.ts";
 import { decodeRequest } from "../protocol/convert/request.ts";
 import { readGeminiGenerationConfig } from "../protocol/gemini/fields.ts";
@@ -301,7 +302,11 @@ export function prepareProviderPayload(options: {
     );
   let reasoningOff = normalizedParameters?.reasoningOff ?? false;
   if (isConversationalOperation(operation) && upstreamProtocol) {
-    if (operation === upstreamProtocol) {
+    const bridgesTools =
+      merged.function_tools_only === true &&
+      operation === "chat" &&
+      usesBridgedChatTools(clientBody);
+    if (operation === upstreamProtocol && !bridgesTools) {
       payload =
         options.canMutateClientBody && !needsOriginalClientBody
           ? clientBody

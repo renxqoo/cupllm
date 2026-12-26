@@ -93,6 +93,7 @@ A request that one route cannot serve moves to the next route without contacting
 
 - **Custom tools** in Chat and Responses requests reach other protocols as a function with one `input` string, and calls return to the client as custom calls with the original text. Because the input can only be checked when it is complete, a streamed custom call arrives in one piece. A `grammar` format becomes an instruction in the tool description, so the upstream does not enforce it. It is reported as `tool.format`, and `strict` mode refuses it.
 - **Legacy `functions`**, `function_call`, and `role: "function"` messages in Chat requests are converted like tools. The client receives `function_call` and the `function_call` finish reason. That format holds one call per answer, so the upstream is asked not to call tools in parallel. Gemini has no such setting: this is reported as `parallel_tool_calls`, only the first call is delivered, and `strict` mode refuses the request. `functions` and `tools` cannot be combined.
+- Both also work on Chat upstreams that accept only function tools, when the provider sets [`function_tools_only`](./providers-and-routing.md#tool-formats-and-reasoning-history).
 
 ## Responses
 

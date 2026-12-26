@@ -120,7 +120,7 @@ export function createProviderUnaryBody(
       if (
         isConversationalOperation(operation) &&
         upstreamProtocol &&
-        upstreamProtocol !== operation
+        (upstreamProtocol !== operation || prepared.toolBindings)
       ) {
         const completion = decodeResponse(
           adaptedBody,

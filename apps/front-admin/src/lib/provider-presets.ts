@@ -96,6 +96,13 @@ export const BUILTIN_PROVIDER_PRESETS: readonly ProviderPresetSummary[] = [
     description: 'DeepSeek 官方接口',
   },
   {
+    key: 'deepseek_anthropic',
+    display_name: 'DeepSeek (Anthropic)',
+    category: 'china_frontier',
+    default_base_url: 'https://api.deepseek.com/anthropic',
+    description: 'DeepSeek 的 Anthropic Messages 接口',
+  },
+  {
     key: 'qwen',
     display_name: 'Alibaba DashScope (Qwen)',
     category: 'china_frontier',

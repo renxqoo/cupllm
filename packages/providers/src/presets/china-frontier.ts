@@ -18,6 +18,7 @@ export const deepseekPreset = {
     stream_framing: "sse",
     auth: { scheme: "bearer" },
     include_stream_usage_option: true,
+    function_tools_only: true,
     reasoning_field: "reasoning_content",
     text_input_controls: {
       thinking: [null, { type: "disabled" }, { type: "enabled" }],
@@ -80,6 +81,39 @@ export const deepseekPreset = {
       miss_field: "prompt_cache_miss_tokens",
     },
     endpoints: OPENAI_CHAT_ENDPOINTS,
+  },
+} satisfies ProviderPresetDefinition;
+
+export const deepseekAnthropicPreset = {
+  key: "deepseek_anthropic",
+  display_name: "DeepSeek (Anthropic)",
+  category: "china_frontier",
+  version: "1.0.0",
+  description: "DeepSeek provider through its Anthropic Messages endpoint.",
+  default_base_url: "https://api.deepseek.com/anthropic",
+  config: {
+    base_dialect: "anthropic_messages",
+    usage_dialect: "anthropic",
+    stream_framing: "sse",
+    auth: { scheme: "bearer" },
+    extra_headers: { "anthropic-version": "2023-06-01" },
+    backfill_missing_reasoning_on_tool_turns: true,
+    model_profiles: {
+      "*": { reasoning: { kind: "effort", can_disable: true } },
+    },
+    token_count: {
+      messages: {
+        path: "/v1/messages/count_tokens",
+        input_tokens_path: "input_tokens",
+        request_transforms: [
+          { op: "drop", path: "stream" },
+          { op: "drop", path: "max_tokens" },
+        ],
+      },
+    },
+    endpoints: {
+      default: { path: "/v1/messages" },
+    },
   },
 } satisfies ProviderPresetDefinition;
 
@@ -352,6 +386,7 @@ export const stepfunPreset = {
 
 export const CHINA_FRONTIER_PRESETS: readonly ProviderPresetDefinition[] = [
   deepseekPreset,
+  deepseekAnthropicPreset,
   qwenPreset,
   zhipuPreset,
   moonshotPreset,

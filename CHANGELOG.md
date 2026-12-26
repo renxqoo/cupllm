@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Several answers per request (`n`, `candidateCount`) for Chat, text completions, and Gemini, including conversion between Chat and Gemini, streaming, and per-candidate content review.
 - Cross-protocol support for token log probabilities, hosted code execution, Gemini image output, and Chat `verbosity`.
 - Reasoning and sampling profiles for the current Claude models.
+- `deepseek_anthropic` preset for DeepSeek's Anthropic endpoint, and `function_tools_only` for Chat upstreams that accept only function tools. Custom tools and legacy `functions` now work on DeepSeek, which refused the first and ignored the second.
 - `vertex_anthropic` preset for Claude on Vertex AI, plus Azure Responses, image, and audio endpoints. Azure Responses requests now use the native Responses API instead of being converted to Chat.
 
 ### Changed

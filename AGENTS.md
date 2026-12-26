@@ -1,5 +1,12 @@
 # AGENTS.md
 
+## 事实来源
+
+- 当前代码、测试、`package.json` 和工具配置用于核实当前行为；现有测试代码、文档可能存在缺口或错误，不能自动作为目标行为的依据。
+- 本次用户明确要求及已确认的业务规则、接口契约用于确定目标行为；README、DESIGN、ADR 等用于理解设计意图，不能代替对实现与测试的核对。
+- 文档、实现与本次要求冲突时，指出具体差异，按本次授权更新实现、测试和相关文档，不以现有缺陷否定目标需求。
+- 不得猜测脚本名、导出、环境变量、错误码、数据库字段或 HTTP 契约；使用前必须在仓库中查到定义和现有用法，新增内容须在本次授权范围内明确定义。
+
 ## 项目目录结构
 
 - `apps/` 存放应用入口。
@@ -17,7 +24,7 @@
   - `packages/db` 负责单一 PostgreSQL 17 基线迁移（`0001_v6_baseline.sql`）、Drizzle Schema、连接池/超时装配、按月分区与校验式冷月归档卸载。
   - `packages/billing` 负责客户账本、Redis Lua ZSET+HASH `QuotaGuard`（含内存回退）、自适应同步微批结算、单调 `balance_version` 校准、退款/拒付回冲与 `auditBillingConservation`（I1–I6）。
   - `packages/payments` 负责统一 Payment SPI（Stripe、支付宝 RSA2、微信支付 v3、易支付主动核单）、发票与推广返佣编排。
-  - `packages/providers` 负责 30 个内置纯 TS Provider 预设、纯 TS PII 防护脱敏、可选审核 Webhook 客户端与社区价格目录同步解析。
+  - `packages/providers` 负责 31 个内置纯 TS Provider 预设、纯 TS PII 防护脱敏、可选审核 Webhook 客户端与社区价格目录同步解析。
 - `scripts/` 存放本地开发、迁移、归档、构建、代码行数门禁、基准（`bench-prod*.ts`）和验收脚本（`verify-quickstart.ts`、`verify-artifact.ts`、`verify-durability.ts`）。
 - `tests/` 存放跨模块测试和测试夹具。
   - `tests/compatibility` 存放主流客户端与 Agent（Claude Code、Codex、Cursor/Cline、Gemini/多模态/无损切换）兼容矩阵测试。
@@ -60,13 +67,6 @@
 - **安全策略默认 Fail-Closed**：所有 API 安全响应头统一经 `@gateway/runtime` 的 `applyApiSecurityHeaders` 输出，默认 `Cache-Control: no-store`（禁止使用过时的 HTTP/1.0 `Pragma: no-cache`）；仅明确可公开缓存的端点显式覆盖 `Cache-Control`，禁止维护“需保护的路径前缀白名单”。公开路由清单（如 `PUBLIC_ADMIN_ROUTES`）保持单一事实源，禁止在鉴权中间件与 OpenAPI 脚本中双份维护。
 - **DI 装配、领域逻辑与共享原语分层**：`deps.ts` 仅负责依赖实例化与生命周期装配，禁止混入业务 SQL 或领域编排（领域编排独立成模块，如 `org-provisioning.ts`）；被 2 个及以上服务共用的纯计算收敛到 `@gateway/kernel`（零 I/O），运行时基础设施收敛到 `@gateway/runtime`，禁止跨 `apps/*` 拷贝粘贴。
 - **结构化错误契约**：后端 `error.code` + `details` 是唯一机器可读契约，`error.message` 仅作开发排障英文描述；前端只按 `error.code` 与 `details` 映射本地化提示，禁止嗅探 `error.message` 子串做业务分支。
-
-## 事实来源
-
-- 当前代码、测试、`package.json` 和工具配置用于核实当前行为；现有测试可能存在缺口或错误，不能自动作为目标行为的依据。
-- 本次用户明确要求及已确认的业务规则、接口契约用于确定目标行为；README、DESIGN、ADR 等用于理解设计意图，不能代替对实现与测试的核对。
-- 文档、实现与本次要求冲突时，指出具体差异，按本次授权更新实现、测试和相关文档，不以现有缺陷否定目标需求。
-- 不得猜测脚本名、导出、环境变量、错误码、数据库字段或 HTTP 契约；使用前必须在仓库中查到定义和现有用法，新增内容须在本次授权范围内明确定义。
 
 ## 开始修改前
 

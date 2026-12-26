@@ -139,6 +139,22 @@ export function bridgeChatTools(source: JsonObject, ctx: RequestDecodeContext): 
   return copyExact(source, body);
 }
 
+export function usesBridgedChatTools(body: JsonObject): boolean {
+  const { functions, function_call: choice, tools, messages } = body;
+  return (
+    present(functions) ||
+    present(choice) ||
+    (Array.isArray(tools) && tools.some(isCustom)) ||
+    (Array.isArray(messages) &&
+      messages.some((raw) => {
+        const { role, function_call: call, tool_calls: calls } = optionalObject(raw);
+        return (
+          role === "function" || present(call) || (Array.isArray(calls) && calls.some(isCustom))
+        );
+      }))
+  );
+}
+
 export function isLegacyRequest(bindings: ToolBindings | undefined): boolean {
   const [first] = bindings?.values() ?? [];
   return first?.type === "legacy_function_call";

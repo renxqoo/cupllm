@@ -70,6 +70,7 @@ export function mergeAdapterOverrides(
   media_stream_image?: { event: string; parts?: string[] };
   backfill_missing_reasoning_on_tool_turns?: boolean;
   strip_custom_tool_type?: boolean;
+  function_tools_only?: boolean;
   requires_signed_thinking?: boolean;
   messages_compat?: MessagesCompatConfig;
   binary_response?: BinaryResponseConfig;
@@ -139,6 +140,10 @@ export function mergeAdapterOverrides(
     routeOverrides?.strip_custom_tool_type ??
     channelConfig?.strip_custom_tool_type ??
     base.strip_custom_tool_type;
+  const functionToolsOnly =
+    routeOverrides?.function_tools_only ??
+    channelConfig?.function_tools_only ??
+    base.function_tools_only;
   const requiresSignedThinking =
     routeOverrides?.requires_signed_thinking ??
     channelConfig?.requires_signed_thinking ??
@@ -193,6 +198,7 @@ export function mergeAdapterOverrides(
       : {}),
     ...(backfillMissingReasoning ? { backfill_missing_reasoning_on_tool_turns: true } : {}),
     ...(stripCustomTool ? { strip_custom_tool_type: true } : {}),
+    ...(functionToolsOnly ? { function_tools_only: true } : {}),
     ...(requiresSignedThinking ? { requires_signed_thinking: true } : {}),
     ...(messagesCompat ? { messages_compat: messagesCompat } : {}),
     ...(binaryResponse ? { binary_response: binaryResponse } : {}),

@@ -21,6 +21,7 @@ const EXPECTED_KEYS = [
   "vertex",
   "vertex_anthropic",
   "deepseek",
+  "deepseek_anthropic",
   "qwen",
   "zhipu",
   "moonshot",
@@ -78,13 +79,13 @@ const testSigner: RequestSigner = {
 };
 
 describe("built-in declarative provider presets", () => {
-  test("exposes all 30 unique declarative presets with usable names and URLs", () => {
+  test("exposes all 31 unique declarative presets with usable names and URLs", () => {
     const presets = listProviderPresets();
-    expect(presets).toHaveLength(30);
-    expect(PROVIDER_PRESETS).toHaveLength(30);
+    expect(presets).toHaveLength(31);
+    expect(PROVIDER_PRESETS).toHaveLength(31);
 
     const keys = presets.map((preset) => preset.key);
-    expect(new Set(keys).size).toBe(30);
+    expect(new Set(keys).size).toBe(31);
     expect(keys).toEqual(EXPECTED_KEYS);
 
     for (const preset of presets) {

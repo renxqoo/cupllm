@@ -297,6 +297,7 @@ export type DeclarativeProviderConfig = {
   reasoning_field?: string;
   backfill_missing_reasoning_on_tool_turns?: boolean;
   strip_custom_tool_type?: boolean;
+  function_tools_only?: boolean;
   requires_signed_thinking?: boolean;
   messages_compat?: MessagesCompatConfig;
   binary_response?: BinaryResponseConfig;
@@ -326,6 +327,7 @@ export type ProviderAdapterOverrides = {
   media_stream_image?: MediaStreamImageRule;
   backfill_missing_reasoning_on_tool_turns?: boolean;
   strip_custom_tool_type?: boolean;
+  function_tools_only?: boolean;
   requires_signed_thinking?: boolean;
   messages_compat?: MessagesCompatConfig;
   binary_response?: BinaryResponseConfig;
