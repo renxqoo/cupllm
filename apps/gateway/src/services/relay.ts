@@ -4,6 +4,7 @@ import { formatAtomsToDecimal } from "@gateway/kernel";
 import type { RequestFailure } from "../error-response.ts";
 import type { openAttempt } from "../inference/attempt/lifecycle.ts";
 import {
+  GATEWAY_DRAINING,
   recordFinalAttempt,
   settleAnswer,
   type AttemptScope,
@@ -22,6 +23,11 @@ const RELAYED_HEADERS = [
   "etag",
   "last-modified",
 ] as const;
+
+const disconnected = {
+  charge: true,
+  failure: { status: 499, code: "client_aborted", message: "Client disconnected" },
+};
 
 const ONE_CALL: Usage = { requests: "1", input_tokens: "0", output_tokens: "0" };
 
@@ -55,6 +61,7 @@ export async function relayServiceAnswer(input: RelayInput): Promise<Response> {
   if (!result.fast && !json && result.response.body)
     return streamAnswer(input, result.response.body, status, headers);
 
+  attempt.detachClient();
   const { maxBodyBytes } = deps.config;
   const bytes = result.fast
     ? result.body
@@ -62,6 +69,7 @@ export async function relayServiceAnswer(input: RelayInput): Promise<Response> {
   const { customerCostAtoms } = await settleAnswer({
     ...input,
     usage: ONE_CALL,
+    ...(ctx.clientSignal.aborted ? { failure: disconnected.failure } : {}),
     responseBody: json ? parseJsonBody(contentType, bytes) : undefined,
     latencyMs: performance.now() - attemptStartedAtMs,
     status,
@@ -102,13 +110,16 @@ function streamAnswer(
       const latencyMs = performance.now() - attemptStartedAtMs;
       const { charge, failure } = outcome;
       try {
+        interruption.removeEventListener("abort", interrupt);
         guard.dispose();
         await reader.cancel().catch(() => undefined);
+        reader.releaseLock();
         if (charge) {
           await settleAnswer({ ...input, usage: ONE_CALL, latencyMs, ttftMs, status, failure });
           return;
         }
-        deps.router.recordChannelFailure(candidate.route.channelId);
+        if (failure !== GATEWAY_DRAINING)
+          deps.router.recordChannelFailure(candidate.route.channelId);
         await accounting.releaseOnFailure({
           candidate,
           latencyMs,
@@ -122,13 +133,24 @@ function streamAnswer(
     })();
     return closing;
   };
-  const disconnected = {
-    charge: true,
-    failure: { status: 499, code: "client_aborted", message: "Client disconnected" },
-  };
 
+  const interruption = AbortSignal.any([ctx.clientSignal, ctx.drainSignal]);
+  let interrupt: () => void;
   const readable = new ReadableStream<Uint8Array>({
+    start(controller) {
+      interrupt = () => {
+        if (closing) return;
+        const outcome = ctx.clientSignal.aborted
+          ? disconnected
+          : { charge: false, failure: GATEWAY_DRAINING };
+        void close(outcome).catch(reportSettlement);
+        controller.error(interruption.reason);
+      };
+      if (interruption.aborted) interrupt();
+      else interruption.addEventListener("abort", interrupt, { once: true });
+    },
     async pull(controller) {
+      if (closing) return;
       try {
         const { done, value } = await guard.read(deps.config.streamIdleTimeoutMs);
         if (closing) return;
@@ -164,7 +186,7 @@ function streamAnswer(
     },
   });
 
-  const reportSettlement = (error: unknown): void => {
+  function reportSettlement(error: unknown): void {
     console.error(
       JSON.stringify({
         service: "gateway",
@@ -174,6 +196,6 @@ function streamAnswer(
         error: error instanceof Error ? error.message : String(error),
       }),
     );
-  };
+  }
   return new Response(readable, { status, headers });
 }

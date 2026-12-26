@@ -230,51 +230,60 @@ describe("Worker hardening regressions", () => {
     expect(backoffCalls[1]?.values[2]).toBe(badKeyId);
   });
 
-  test("symptom: one channel with a blocked address stops the probes of every later key", async () => {
-    const channelId = "01960000-0000-7000-8000-000000000930";
-    const blocked = "01960000-0000-7000-8000-000000000931";
-    const healthy = "01960000-0000-7000-8000-000000000932";
-    const row = (keyId: string, baseUrl: string) => ({
-      key_id: keyId,
-      channel_id: channelId,
-      encrypted_secret: encryptWithKeyring(
-        "sk-live",
-        TEST_KEYRING,
-        `channel_key:${channelId}:${keyId}`,
-      ),
-      consecutive_failures: 0,
-      cooldown_until: new Date(Date.now() - 5_000).toISOString(),
-      provider_preset: "openai",
-      base_url: baseUrl,
-      routing_policy: {},
-    });
-    const recovered: unknown[] = [];
-    const backedOff: unknown[] = [];
-    const db = Object.assign(
-      async (strings: TemplateStringsArray, ...values: unknown[]) => {
-        const query = strings.join("?").replace(/\s+/g, " ").trim();
-        if (query.startsWith("SELECT k.id AS key_id"))
-          return [row(blocked, "http://127.0.0.1:9"), row(healthy, "https://93.184.216.34")];
-        if (query.includes("SET cooldown_until = NULL")) {
-          recovered.push(values[0]);
-          return [{ id: values[0] }];
-        }
-        if (query.startsWith("UPDATE public.channel_keys")) backedOff.push(values[2]);
-        return [];
-      },
-      { json: (value: unknown) => value },
-    ) as unknown as SQL;
-    const result = await probeCooledDownKeys(db, {
-      keyring: TEST_KEYRING,
-      quotaGuard: null,
-      fetchImpl: Object.assign(async () => Response.json({ data: [] }), {
-        preconnect: () => undefined,
-      }),
-    });
-    expect(result).toEqual({ keysProbed: 2, keysRecovered: 1 });
-    expect(recovered).toEqual([healthy]);
-    expect(backedOff).toEqual([blocked]);
-  });
+  test.each([0, 1, 2])(
+    "property: a failed probe at position %i leaves all other keys recoverable",
+    async (position) => {
+      const channelId = "01960000-0000-7000-8000-000000000930";
+      const blocked = "01960000-0000-7000-8000-000000000931";
+      const healthy = [
+        "01960000-0000-7000-8000-000000000932",
+        "01960000-0000-7000-8000-000000000933",
+      ];
+      const row = (keyId: string, baseUrl: string) => ({
+        key_id: keyId,
+        channel_id: channelId,
+        encrypted_secret: encryptWithKeyring(
+          "sk-live",
+          TEST_KEYRING,
+          `channel_key:${channelId}:${keyId}`,
+        ),
+        consecutive_failures: 0,
+        cooldown_until: new Date(Date.now() - 5_000).toISOString(),
+        provider_preset: "openai",
+        base_url: baseUrl,
+        routing_policy: {},
+      });
+      const recovered: unknown[] = [];
+      const backedOff: unknown[] = [];
+      const db = Object.assign(
+        async (strings: TemplateStringsArray, ...values: unknown[]) => {
+          const query = strings.join("?").replace(/\s+/g, " ").trim();
+          if (query.startsWith("SELECT k.id AS key_id")) {
+            const rows = healthy.map((key) => row(key, "https://93.184.216.34"));
+            rows.splice(position, 0, row(blocked, "http://127.0.0.1:9"));
+            return rows;
+          }
+          if (query.includes("SET cooldown_until = NULL")) {
+            recovered.push(values[0]);
+            return [{ id: values[0] }];
+          }
+          if (query.startsWith("UPDATE public.channel_keys")) backedOff.push(values[2]);
+          return [];
+        },
+        { json: (value: unknown) => value },
+      ) as unknown as SQL;
+      const result = await probeCooledDownKeys(db, {
+        keyring: TEST_KEYRING,
+        quotaGuard: null,
+        fetchImpl: Object.assign(async () => Response.json({ data: [] }), {
+          preconnect: () => undefined,
+        }),
+      });
+      expect(result).toEqual({ keysProbed: 3, keysRecovered: 2 });
+      expect(recovered.toSorted()).toEqual(healthy);
+      expect(backedOff).toEqual([blocked]);
+    },
+  );
 
   test("refreshChannelBalances persists error snapshot with checked_at on decrypt and SSRF errors", async () => {
     const chDecryptErr = "01960000-0000-7000-8000-000000000921";

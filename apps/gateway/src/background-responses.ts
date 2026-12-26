@@ -306,6 +306,7 @@ export async function startBackgroundResponse(input: {
   controller: AbortController;
   track: (done: Promise<void>) => void;
   dispatch: () => Promise<Response>;
+  onStartFailure: (error: unknown) => Promise<void>;
 }): Promise<Response> {
   const { deps, apiKey, plan, controller, dispatch } = input;
   const { organizationId } = apiKey;
@@ -330,7 +331,7 @@ export async function startBackgroundResponse(input: {
     ? await streamBackgroundResponse(deps, apiKey, publicResponseId(plan.id), -1)
     : undefined;
   const run = new BackgroundRun(deps, organizationId, plan.id);
-  let beating = false;
+  let beating = true;
   const heartbeat = setInterval(() => {
     if (beating) return;
     beating = true;
@@ -345,7 +346,20 @@ export async function startBackgroundResponse(input: {
   const work = async () => {
     let failure = lost;
     try {
-      await run.beat();
+      let active: boolean;
+      try {
+        active = await run.beat();
+      } catch (error) {
+        await input.onStartFailure(error);
+        throw error;
+      }
+      if (!active) {
+        await input.onStartFailure(
+          new GatewayError(499, "response_cancelled", "Background response cancelled"),
+        );
+        return;
+      }
+      beating = false;
       failure = await consume(await dispatch(), run);
     } catch (error) {
       reportFailure("background_response_failed", plan.id, error);

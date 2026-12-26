@@ -203,7 +203,7 @@ export async function loadGatewaySnapshot(
       SELECT id, model_id, channel_id, upstream_model_id, operations,
         request_policy, retry_policy, fallback_subsidy_policy, priority, weight, enabled
       FROM public.model_routes
-      WHERE enabled = true
+      WHERE enabled = true AND model_id IN (SELECT id FROM public.models WHERE kind <> 'service')
       ORDER BY priority DESC, weight DESC, id ASC
     `,
     db<SettingRow[]>`

@@ -19,6 +19,7 @@ import {
 } from "../http.ts";
 import {
   DEFAULT_MODEL_CAPABILITIES,
+  assertRoutableModel,
   mapModel,
   mapRoute,
   MODEL_COLUMNS,
@@ -343,10 +344,11 @@ export function registerAdminOnboardingRoutes(app: Hono<ConsoleEnv>, deps: Conso
           modelsOut.push(mapModel(insertedModel));
         } else {
           skippedModels += 1;
-          const [existing] = await tx<{ id: string }[]>`
-            SELECT id FROM public.models WHERE public_id = ${item.public_id}
+          const [existing] = await tx<{ id: string; kind: string }[]>`
+            SELECT id, kind FROM public.models WHERE public_id = ${item.public_id}
           `;
           if (!existing) continue;
+          assertRoutableModel(existing.kind);
           targetModelId = existing.id;
         }
 

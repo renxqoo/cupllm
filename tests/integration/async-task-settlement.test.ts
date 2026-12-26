@@ -8,6 +8,7 @@ import {
 } from "./v6-async-parity-fixture.ts";
 
 const MODEL = "metered-video";
+const MARKUP = "cost-plus-video";
 const HOLD_ATOMS = 1_200_000_000n;
 const PER_SECOND = 300_000_000n;
 const PER_TOKEN = 1_000_000n;
@@ -43,6 +44,34 @@ beforeAll(async () => {
       1, '2026-01-01T00:00:00Z'::timestamptz, 'MANUAL', ${"c".repeat(64)}
     )
   `;
+  const markupId = fastUuidV7();
+  await f.db`
+    INSERT INTO public.models (id, public_id, display_name, provider_family, capabilities, allowed_operations, context_window, max_output_tokens)
+    SELECT ${markupId}::uuid, ${MARKUP}, ${MARKUP}, provider_family, capabilities, allowed_operations, context_window, max_output_tokens
+    FROM public.models WHERE id = ${modelId}::uuid
+  `;
+  await f.db`
+    INSERT INTO public.model_routes (id, model_id, channel_id, upstream_model_id, operations, priority, weight)
+    SELECT ${fastUuidV7()}::uuid, ${markupId}::uuid, channel_id, ${MARKUP}, operations, priority, weight
+    FROM public.model_routes WHERE model_id = ${modelId}::uuid
+  `;
+  const markup = {
+    version: 1,
+    mode: "cost_plus",
+    expr: "supplier_cost * 1.2",
+    async_calibrate: true,
+  };
+  await f.db`
+    INSERT INTO public.price_versions (
+      id, model_id, operation, side, currency, basis, rates, ceilings, pricing_spec,
+      version, effective_from, source, source_digest
+    ) VALUES
+      (${fastUuidV7()}::uuid, ${markupId}::uuid, 'videos', 'SUPPLIER', 'USD', 'PROVIDER_USAGE',
+       ${{ video_seconds: { numerator: "100000000", denominator: "1" } }}::jsonb,
+       ${{ video_seconds: "60" }}::jsonb, '{}'::jsonb, 1, '2026-01-01T00:00:00Z', 'MANUAL', ${"a".repeat(64)}),
+      (${fastUuidV7()}::uuid, ${markupId}::uuid, 'videos', 'CUSTOMER', 'USD', 'PROVIDER_USAGE',
+       '{}'::jsonb, '{}'::jsonb, ${{ formula: markup }}::jsonb, 1, '2026-01-01T00:00:00Z', 'MANUAL', ${"b".repeat(64)})
+  `;
   await f.gateway.deps.snapshotStore.reload();
 }, 60_000);
 
@@ -50,12 +79,12 @@ afterAll(async () => {
   await f?.stop();
 }, 60_000);
 
-async function createTask(answer: UpstreamVideoState) {
+async function createTask(answer: UpstreamVideoState, model = MODEL) {
   const org = await f.seedOrg({ slug: "metered", cashAtoms: 100_000_000_000n });
   const response = await fetch(`${f.gatewayBaseUrl}/v1/videos`, {
     method: "POST",
     headers: { authorization: `Bearer ${org.rawKey}`, "content-type": "application/json" },
-    body: JSON.stringify({ model: MODEL, prompt: "x", seconds: 4 }),
+    body: JSON.stringify({ model, prompt: "x", seconds: 4 }),
   });
   const { id } = (await response.json()) as { id: string };
   expect(response.status).toBe(200);
@@ -82,13 +111,13 @@ async function outcome({ taskId, orgId }: { taskId: string; orgId: string }) {
   return { ...task, paid: BigInt(paid!.atoms) };
 }
 
-async function settle(answer: UpstreamVideoState) {
-  const viaGateway = await createTask(answer);
+async function settle(answer: UpstreamVideoState, model = MODEL) {
+  const viaGateway = await createTask(answer, model);
   const response = await fetch(`${f.gatewayBaseUrl}/v1/videos/task_${viaGateway.taskId}`, {
     headers: { authorization: `Bearer ${viaGateway.rawKey}` },
   });
   expect(response.status).toBe(200);
-  const viaWorker = await createTask(answer);
+  const viaWorker = await createTask(answer, model);
   await runAsyncTasksJob(f.workerDb, {
     keyring,
     quotaGuard: f.quotaGuard,
@@ -132,3 +161,12 @@ test.each([
   expect(result.paid).toBe(paid);
   await f.assertConserved();
 });
+
+test.each([2, 4, 6])(
+  "property: cost-plus calibration tracks %i reported seconds on either polling path",
+  async (seconds) => {
+    const result = await settle({ status: "succeeded", usage: { video_seconds: seconds } }, MARKUP);
+    expect(result.paid).toBe(BigInt(seconds) * 120_000_000n);
+    await f.assertConserved();
+  },
+);

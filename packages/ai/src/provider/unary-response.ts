@@ -5,6 +5,7 @@ import {
   normalizeSameProtocolUnaryResponse,
 } from "../protocol/native/unary.ts";
 import { hasGeneratedResponseOutput, isReviewedOperation } from "../protocol/review/response.ts";
+import { assertSingleCandidate, splitCandidates } from "../protocol/wire/candidates.ts";
 import { retainInputEvidence } from "../protocol/usage/input.ts";
 import {
   attemptUsage,
@@ -146,6 +147,11 @@ export function createProviderUnaryBody(
         modified = true;
       } else {
         if (isReviewedOperation(operation)) assertSuccessfulResponse(adaptedBody, operation);
+        if (operation === "chat" || operation === "gemini") {
+          const count = prepared.candidates ?? 1;
+          if (count === 1) assertSingleCandidate(adaptedBody, operation);
+          else splitCandidates(adaptedBody, operation, count);
+        }
         body = adaptedBody;
         if (typeof body.model === "string" && body.model !== model) {
           body.model = model;

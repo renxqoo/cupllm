@@ -93,7 +93,7 @@ function readReportedUsage(body: JsonObject): { usage: Usage; reported: Set<stri
   return { usage, reported };
 }
 
-function canCalibrate(
+function hasCalibrationEvidence(
   compiled: CompiledSnapshot,
   body: JsonObject,
   usage: Usage,
@@ -106,12 +106,12 @@ function canCalibrate(
       activeDimensions.some((dimension) => reported.has(dimension)) &&
       hasRequiredSnapshotTokenUsage(compiled.snapshot, usage)
     );
-  if (formula.raw.async_calibrate !== true) return false;
   return (
     hasCustomMetric(body, formula.customExtractors, "response") ||
-    formula.expr.referencedDimensions.some(
-      (name) => name !== "requests" && Object.hasOwn(usage, name),
-    )
+    formula.expr.referencedDimensions.some((name) => reported.has(name)) ||
+    (formula.expr.usesSupplierCost &&
+      compiled.baselineSupplier !== null &&
+      hasCalibrationEvidence(compiled.baselineSupplier, body, usage, reported))
   );
 }
 
@@ -197,8 +197,8 @@ export async function calibrateSucceededAsyncTask(
     usage.video_seconds = requestMetrics.seconds!;
   if (
     !customer ||
-    (customer.card.formula && !context) ||
-    !canCalibrate(customer, body, usage, reported)
+    (customer.card.formula && (!context || customer.card.formula.raw.async_calibrate !== true)) ||
+    !hasCalibrationEvidence(customer, body, usage, reported)
   ) {
     await markNotApplicable(db, task.id, body, nowIso);
     return false;
@@ -209,9 +209,19 @@ export async function calibrateSucceededAsyncTask(
       attrs,
       requestMetrics,
       customMetrics: {
-        ...requestCustomMetrics,
+        ...(compiled === customer ? requestCustomMetrics : context?.supplierRequestCustomMetrics),
         ...extractCustomMetrics(body, compiled.card.formula?.customExtractors, "response"),
       },
+      baselineCustomMetrics: compiled.baselineSupplier
+        ? {
+            ...context?.baselineRequestCustomMetrics,
+            ...extractCustomMetrics(
+              body,
+              compiled.baselineSupplier.card.formula?.customExtractors,
+              "response",
+            ),
+          }
+        : undefined,
       collectBreakdown: false,
       requireRatedDimensions: false,
     }).total_atoms;

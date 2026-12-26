@@ -15,8 +15,8 @@ A request that one route cannot serve moves to the next route without contacting
 
 ### Conversation and tools
 
-- **Tool names and call IDs**: names the target does not accept are sent under a stable alias and restored in the response, streaming included. Call IDs the target does not accept are replaced consistently across the history.
-- **Tool results**: every call is followed by its results before the conversation is sent, because upstreams refuse anything else. Misplaced results move next to their call (`tool_calls.result_order`), a missing result is filled with a short note (`tool_calls.missing_result`), and a result without a call becomes text (`tool_result.without_call`).
+- **Tool names and call IDs**: names the target does not accept are sent under a stable alias and restored in the response, streaming included. Call IDs the target does not accept are replaced consistently across the history. Aliases cannot take an ID already used by another call.
+- **Tool results**: every call is followed by its results before the conversation is sent, because upstreams refuse anything else. Misplaced results, including results after text within one user turn, move next to their call (`tool_calls.result_order`), a missing result (including at the end of the history) is filled with a short note (`tool_calls.missing_result`), and a result without a call becomes text (`tool_result.without_call`).
 - **Null fields** count as absent, so assistant messages dumped by an SDK can be sent back unchanged.
 - **Tool loading hints** (`defer_loading`, `allowed_callers` that includes `direct`, `input_examples`) are dropped. A tool callable only from code execution is refused.
 - **Malformed tool arguments** in the history are wrapped as `{"raw_arguments": "..."}` when the target needs an object (`tool_calls.arguments`).
@@ -50,7 +50,7 @@ A request that one route cannot serve moves to the next route without contacting
 - **Sampling on Claude**: `temperature` is capped at `1`, `top_p` is dropped when `temperature` is also set, and values the model rejects are dropped.
 - **Stop sequences** are cut to 4 for Chat and 5 for Gemini. Whitespace-only sequences are dropped for Claude.
 
-- **Several candidates**: Chat `n` and Gemini `candidateCount` convert to each other, streaming included. Responses and Claude upstreams return one answer only, so those routes are skipped. The limit is 128 for Chat and text completions and 8 for Gemini. The output limit applies to each candidate, and the reservation covers all of them. Several candidates cannot be combined with server-side tools. Content review checks each candidate separately, and one blocked candidate blocks the whole answer.
+- **Several candidates**: Chat `n` and Gemini `candidateCount` convert to each other, streaming included. Responses and Claude upstreams return one answer only, so those routes are skipped. The limit is 128 for Chat and text completions and 8 for Gemini. Whole and streamed answers keep the provider's candidate indices even when fewer answers arrive. Indices must be unique within an event and fall in the requested range, starting at zero. The output limit applies to each candidate, and the reservation covers all of them. Several candidates cannot be combined with server-side tools. Content review checks each candidate separately, and one blocked candidate blocks the whole answer.
 - **Token log probabilities** convert between Chat, Responses, and Gemini, for requests and answers, streaming included. Claude has none, so the request is refused there.
 - **Verbosity**: Chat `verbosity` is sent to Responses as `text.verbosity`. Other targets drop it.
 
@@ -62,9 +62,9 @@ A request that one route cannot serve moves to the next route without contacting
 - Content is encrypted with `ENCRYPTION_KEYS` and deleted after `RESPONSE_STORE_TTL_DAYS` (30 by default, `0` turns storage off). Continuing a conversation renews all its turns.
 - Only the organization that created a response can read it. Keys of members with the `MEMBER` role see only that member's responses.
 - `instructions` and `tools` are not carried over. Send them with every request.
-- Earlier turns are billed as input tokens every time. A stored conversation larger than the request size limit returns `413 conversation_too_large`.
+- Earlier turns are billed as input tokens every time. A continued request whose combined history and new body exceed the UTF-8 request size limit returns `413 conversation_too_large`.
 - A `conversation` is created and managed under `/v1/conversations`. Each completed turn adds its input and output, also with `store: false`. A failed or cancelled turn adds nothing. Conversations do not expire; delete them when they are no longer needed.
-- Creating or changing a conversation counts toward the organization and API key RPM limits. Each organization can store `CONVERSATION_STORAGE_MB` (1024 by default, measured encrypted). When it is full, new conversations, new items, and `/v1/responses` requests with `conversation` return `403 conversation_storage_full` before any upstream call. A turn that was already running is still saved, so usage can pass the limit slightly.
+- Creating or changing a conversation counts toward the organization and API key RPM limits. Each organization can store `CONVERSATION_STORAGE_MB` (1024 by default, measured encrypted). When it is full, new conversations, new items, and `/v1/responses` requests with `conversation` return `403 conversation_storage_full` before any upstream call. Metadata growth is checked against the same limit. Shrinking metadata remains possible when full. A turn that was already running is still saved, so usage can pass the limit slightly.
 - `previous_response_id` and `conversation` cannot be combined, and a response made inside a conversation can only be continued through that conversation.
 - If storing fails, the answer is still delivered with `store: false`, and the gateway logs `response_store_failed`.
 

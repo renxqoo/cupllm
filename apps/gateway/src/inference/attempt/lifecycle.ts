@@ -16,10 +16,12 @@ export function openAttempt({ clientSignal, drainSignal }: RequestContext, timeo
   const onDrainAbort = () => controller.abort(drainSignal.reason);
   clientSignal.addEventListener("abort", onClientAbort, { once: true });
   drainSignal.addEventListener("abort", onDrainAbort, { once: true });
+  if (clientSignal.aborted) onClientAbort();
   if (drainSignal.aborted) onDrainAbort();
   return {
     signal: controller.signal,
     abort: (reason: unknown) => controller.abort(reason),
+    detachClient: () => clientSignal.removeEventListener("abort", onClientAbort),
     release() {
       clearTimeout(timer);
       clientSignal.removeEventListener("abort", onClientAbort);

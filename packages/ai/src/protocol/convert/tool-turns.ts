@@ -24,7 +24,7 @@ function answersEveryCall(messages: readonly Message[]): boolean {
       if (answers ? !open.delete(part.id) : open.size) return false;
     }
   }
-  return !(answering && open.size);
+  return open.size === 0;
 }
 
 function findResult(
@@ -66,13 +66,21 @@ export function answerToolCalls(messages: Message[], loss: Loss): Message[] {
     answered.push(message);
     calls.push(...message.parts.filter((part) => part.type === "call"));
     const rest = messages.slice(index + 1);
-    if (!calls.length || !rest.length || rest[0]!.role === "assistant") continue;
+    if (!calls.length || rest[0]?.role === "assistant") continue;
+    const adjacent = new Set<Part>();
+    adjacentResults: for (const next of rest) {
+      if (next.role !== "user") break;
+      for (const part of next.parts) {
+        if (part.type !== "result") break adjacentResults;
+        adjacent.add(part);
+      }
+    }
     let moved = false;
     const results = calls.map((call): Result => {
       const found = findResult(call, rest, consumed);
       if (found) {
         consumed.add(found);
-        if (!rest[0]!.parts.includes(found)) moved = true;
+        if (!adjacent.has(found)) moved = true;
         return found;
       }
       loss.lossy("tool_calls.missing_result", strictField);

@@ -229,43 +229,83 @@ test("a price for one server tool does not authorize another", async () => {
   expect(bodies).toHaveLength(0);
 });
 
-test("MCP calls made before a stream breaks off are billed", async () => {
-  const delivered = [
-    ...claudeEvents(mcpBlocks).slice(0, 10),
-    { type: "content_block_start", index: 4, content_block: { type: "text", text: "" } },
-    { type: "content_block_delta", index: 4, delta: { type: "text_delta", text: "partial" } },
-  ];
-  const run = async (toolRates: Partial<Record<HostedToolDimension, string>>) => {
-    const { promise: received, resolve: breakOff } = Promise.withResolvers<void>();
-    const reply = () =>
-      new Response(
-        new ReadableStream({
-          async start(controller) {
-            controller.enqueue(await streamed(delivered).bytes());
-            await received;
-            controller.close();
-          },
-        }),
-        { headers: { "content-type": "text/event-stream" } },
-      );
-    const { settled, send } = serveGateway(reply, { preset: "anthropic", toolRates });
-    const response = await send("messages", "/v1/messages", {
-      max_tokens: 64,
-      messages,
-      mcp_servers: mcpServers,
-      stream: true,
-    });
-    expect(response.status).toBe(200);
-    const reader = response.body!.getReader();
-    expect((await reader.read()).done).toBe(false);
-    breakOff();
-    while (!(await reader.read()).done);
-    expect(settled).toHaveLength(1);
-    return settled[0]!.customerCostAtoms;
-  };
-  const free = await run({ mcp_calls: "0" });
-  expect((await run({ mcp_calls: String(rate) })) - free).toBe(BigInt(2 * rate));
-});
+test.each(["messages", "completed", "failed"] as const)(
+  "property: MCP calls made before a stream breaks off are billed once (%s)",
+  async (status) => {
+    const responses = cases.find((item) => item.operation === "responses")!;
+    const delivered =
+      status === "messages"
+        ? [
+            ...claudeEvents(mcpBlocks).slice(0, 10),
+            { type: "content_block_start", index: 4, content_block: { type: "text", text: "" } },
+            {
+              type: "content_block_delta",
+              index: 4,
+              delta: { type: "text_delta", text: "partial" },
+            },
+          ]
+        : [
+            {
+              type: "response.created",
+              response: { id: "resp_1", status: "in_progress", output: [] },
+            },
+            ...responsesItems.flatMap((item, output_index) => {
+              const event = {
+                type: "response.output_item.done",
+                output_index,
+                item: { ...item, status },
+              };
+              return [event, event];
+            }),
+            {
+              type: "response.output_text.delta",
+              output_index: 4,
+              content_index: 0,
+              delta: "partial",
+            },
+          ];
+    const run = async (toolRates: Partial<Record<HostedToolDimension, string>>) => {
+      const { promise: received, resolve: breakOff } = Promise.withResolvers<void>();
+      const reply = () =>
+        new Response(
+          new ReadableStream({
+            async start(controller) {
+              controller.enqueue(await streamed(delivered).bytes());
+              await received;
+              controller.close();
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      const { settled, send } = serveGateway(reply, {
+        preset: status === "messages" ? "anthropic" : "openai",
+        toolRates,
+      });
+      const response =
+        status === "messages"
+          ? await send("messages", "/v1/messages", {
+              max_tokens: 64,
+              messages,
+              mcp_servers: mcpServers,
+              stream: true,
+            })
+          : await send("responses", "/v1/responses", {
+              ...responses.request,
+              store: false,
+              stream: true,
+            });
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      expect((await reader.read()).done).toBe(false);
+      breakOff();
+      while (!(await reader.read()).done);
+      expect(settled).toHaveLength(1);
+      return settled[0]!.customerCostAtoms;
+    };
+    const free = await run({ mcp_calls: "0" });
+    expect((await run({ mcp_calls: String(rate) })) - free).toBe(BigInt(2 * rate));
+  },
+);
 
 test.each(["mcp-client-2025-11-20", "mcp-client-2026-09-15", "mcp-client-2026-11-21"])(
   "symptom: the current MCP beta header %s never reached Claude",
@@ -291,3 +331,29 @@ test("usage that contradicts itself still bills the server tool calls", async ()
   expect(response.status).toBe(200);
   expect(settled.map((item) => item.customerCostAtoms)).toEqual([BigInt(tokenCost + 2 * rate)]);
 });
+
+test.each(cases)(
+  "property: unused $dimension pricing cannot block a plain request",
+  async ({ preset, operation, path, dimension, request }) => {
+    const body =
+      operation === "messages"
+        ? { messages, max_tokens: 64 }
+        : operation === "responses"
+          ? { input: "hello", max_output_tokens: 64, store: false }
+          : { contents: request.contents };
+    const answer =
+      operation === "messages"
+        ? claude([{ type: "text", text: "ok" }])
+        : operation === "responses"
+          ? { ...responsesAnswer, output: [] }
+          : geminiAnswer([], { finishReason: "STOP" });
+    const { bodies, settled, send } = serveGateway(() => Response.json(answer), {
+      preset,
+      toolRates: { [dimension]: "120000000" },
+    });
+    const res = await send(operation, path(false), body);
+    expect(res.status, await res.text()).toBe(200);
+    expect(bodies).toHaveLength(1);
+    expect(settled.map((item) => item.customerCostAtoms)).toEqual([BigInt(tokenCost)]);
+  },
+);

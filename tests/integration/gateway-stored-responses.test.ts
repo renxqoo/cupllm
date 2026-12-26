@@ -194,6 +194,7 @@ beforeAll(async () => {
       ENCRYPTION_KEYS,
       KEY_PEPPER,
       ALLOW_PRIVATE_UPSTREAM: "1",
+      MAX_BODY_BYTES: "8192",
       GATEWAY_INSTANCE_ID: "gw-stored",
     }),
   });
@@ -412,3 +413,38 @@ test("counting input tokens includes the stored conversation", async () => {
   const continued = await count({ previous_response_id: first.id, input: "next" });
   expect(continued).toBeGreaterThan(alone + 200);
 });
+
+test.each(["conversation", "previous_response_id"] as const)(
+  "property: %s history plus new UTF-8 input exceeding the request limit never reaches inference or token counting",
+  async (field) => {
+    const { rawKey } = await seedCustomer();
+    const text = "杯".repeat(1600);
+    const first =
+      field === "conversation"
+        ? ((await (
+            await call(rawKey, "POST", "/v1/conversations", {
+              items: [{ role: "user", content: text }],
+            })
+          ).json()) as Json)
+        : await respond(rawKey, { input: text });
+    expect(first.id).toBeString();
+    for (const path of ["/v1/responses/input_tokens", "/v1/responses"]) {
+      const request = (input: string) =>
+        call(rawKey, "POST", path, {
+          model: CLAUDE,
+          [field]: first.id,
+          input,
+          store: false,
+        });
+      const before = upstream.requests.length;
+      for (const input of ["a".repeat(3500), "界".repeat(1200)]) {
+        const response = await request(input);
+        expect(response.status).toBe(413);
+        expect(await response.json()).toMatchObject({ error: { code: "conversation_too_large" } });
+      }
+      expect(upstream.requests).toHaveLength(before);
+      const control = await request("ok");
+      expect(control.status, await control.text()).toBe(200);
+    }
+  },
+);

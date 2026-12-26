@@ -17,6 +17,7 @@ import type { StreamDecoder, StreamDecoderContext } from "../ir/stream.ts";
 export function createResponsesStreamDecoder({
   observed,
   sink,
+  toolNames,
   maxAggregate,
   thinkingDisplay,
 }: StreamDecoderContext): StreamDecoder {
@@ -75,7 +76,7 @@ export function createResponsesStreamDecoder({
           tool &&
           frame.kind === "close" &&
           ((frame.id && frame.id !== tool.id) ||
-            (frame.name && frame.name !== tool.name) ||
+            (frame.name && (toolNames?.get(frame.name) ?? frame.name) !== tool.name) ||
             (alreadyClosed && frame.arguments !== tool.args) ||
             (terminalSnapshot && !frame.arguments.startsWith(tool.args)))
         )

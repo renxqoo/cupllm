@@ -287,13 +287,21 @@ export async function updateConversation(
     deps.config.encryptionKeyring,
     metadataScope(row.id),
   );
-  await deps.db`
-    UPDATE public.conversations
-    SET metadata = ${payload},
-      bytes = bytes - octet_length(metadata) + ${Buffer.byteLength(payload)}::bigint
-    WHERE id = ${row.id}::uuid
-  `;
-  return describe(deps, { ...row, metadata: payload });
+  return deps.db.begin(async (tx) => {
+    const [locked] = await tx<{ size: number }[]>`
+      SELECT octet_length(metadata) AS size FROM public.conversations
+      WHERE id = ${row.id}::uuid FOR UPDATE
+    `;
+    if (!locked) throw notFound(publicId);
+    const delta = Buffer.byteLength(payload) - locked.size;
+    await tx`
+      UPDATE public.conversations
+      SET metadata = ${payload}, bytes = bytes + ${delta}::bigint
+      WHERE id = ${row.id}::uuid
+    `;
+    if (delta > 0) await enforceStorageLimit(tx, deps, apiKey.organizationId);
+    return describe(deps, { ...row, metadata: payload });
+  });
 }
 
 export async function deleteConversation(

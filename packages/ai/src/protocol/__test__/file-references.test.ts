@@ -155,3 +155,28 @@ test("customer data that merely contains a file_id field is not treated as a ref
     }),
   ).toEqual([]);
 });
+
+test.each(["tool_use", "server_tool_use", "mcp_tool_use"])(
+  "property: %s business data never turns into a provider file reference",
+  (type) => {
+    for (const input of [{ file_id: "business" }, { nested: { file_ids: ["one", "two"] } }]) {
+      const body = user(
+        { type, input },
+        { type: "document", source: { type: "file", file_id: "real" } },
+      );
+      expect(collectFileReferences(body)).toEqual([{ id: "real", readByModel: true }]);
+    }
+  },
+);
+
+test.each(["files", "v1/files", "prefix/v1beta/files"])(
+  "property: Cloud Storage object paths containing %s stay distinct from Gemini Files",
+  (path) => {
+    const parts = [`gs://bucket/${path}/doc`, "https://upstream.test/v1/files/real"].map(
+      (fileUri) => ({ fileData: { fileUri } }),
+    );
+    expect(collectFileReferences({ contents: [{ parts }] })).toEqual([
+      { id: "files/real", readByModel: true },
+    ]);
+  },
+);

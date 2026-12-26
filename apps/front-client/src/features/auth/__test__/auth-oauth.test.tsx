@@ -303,6 +303,31 @@ describe('auth views, OAuth 2.0 buttons, and cookie sessions', () => {
     expect(meReq?.withCredentials).toBe(true)
   })
 
+  it.each([1, 2])(
+    'clears the previous reset token and passwords across %i form switches',
+    async (rounds) => {
+      const { screen } = await renderApp('/reset-password')
+      const confirm = () =>
+        userEvent.click(
+          screen.getByRole('button', { name: '已有重置令牌？直接重设' })
+        )
+      await confirm()
+      for (let i = 0; i < rounds; i++) {
+        const token = screen.getByLabelText('重置令牌')
+        const password = screen.getByLabelText('新密码', { exact: true })
+        await userEvent.fill(token, 'reset-token-1234567890abcdef')
+        await userEvent.fill(password, 'NewStrongPass123!')
+        await userEvent.click(
+          screen.getByRole('button', { name: '重新申请重置邮件' })
+        )
+        await expect.element(screen.getByLabelText('注册邮箱')).toHaveValue('')
+        await confirm()
+        await expect.element(token).toHaveValue('')
+        await expect.element(password).toHaveValue('')
+      }
+    }
+  )
+
   it('requests and confirms password reset from /reset-password', async () => {
     clientServer.on('POST /auth/password-reset/request', () => ({
       status: 202,

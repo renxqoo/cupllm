@@ -105,7 +105,9 @@ export function extractUsage(
   if (kind === "custom") return undefined;
   const value = asRecord(body);
   if (!value) return undefined;
-  const raw = asRecord(kind === "gemini" ? value.usageMetadata : value.usage);
+  const raw =
+    asRecord(kind === "gemini" ? value.usageMetadata : value.usage) ??
+    (kind === "openai" && Array.isArray(value.output) ? {} : undefined);
   if (!raw) return undefined;
   assertSingleTurnUsage(kind, raw);
   if (envelope) assertSingleTurnUsage(kind, envelope);

@@ -12,6 +12,9 @@ type Options = {
   endpoints?: Endpoint[];
   second?: (request: Request) => Response | Promise<Response>;
   card?: Partial<RateCard> | null;
+  supplier?: Partial<RateCard>;
+  doubleBackupPrice?: boolean;
+  upstream?: () => Response;
   auth?: { scheme: "header"; header_name: string } | { scheme: "query"; param_name: string };
 };
 
@@ -44,7 +47,15 @@ function serve(reply: (request: Request) => Response | Promise<Response>) {
 
 function setup(
   reply: (request: Request) => Response | Promise<Response>,
-  { endpoints = [search], second, card = {}, auth }: Options = {},
+  {
+    endpoints = [search],
+    second,
+    card = {},
+    auth,
+    doubleBackupPrice,
+    supplier,
+    upstream,
+  }: Options = {},
 ) {
   const first = serve(reply);
   const backup = second && serve(second);
@@ -123,17 +134,48 @@ function setup(
     routesByModelId: routes,
     pricingPlan: compileRatingPlan({
       rateCards: card
-        ? models.map((model, index) => ({
-            id: `01960000-0000-7000-8000-00000000020${index}`,
-            side: "CUSTOMER",
-            currency: "USD",
-            basis: "REQUEST_COMPLETION",
-            model: model.publicId,
-            operation: "*",
-            rates: { requests: { numerator: String(price), denominator: "1" } },
-            ceilings: { requests: "1" },
-            ...card,
-          }))
+        ? models.flatMap((model, index): RateCard[] => [
+            {
+              id: `01960000-0000-7000-8000-00000000020${index}`,
+              side: "CUSTOMER",
+              currency: "USD",
+              basis: "REQUEST_COMPLETION",
+              model: model.publicId,
+              operation: "*",
+              rates: { requests: { numerator: String(price), denominator: "1" } },
+              ceilings: { requests: "1" },
+              ...card,
+            },
+            ...(supplier
+              ? [
+                  {
+                    id: `supplier-${index}`,
+                    side: "SUPPLIER" as const,
+                    currency: "USD",
+                    basis: "PROVIDER_USAGE" as const,
+                    model: model.publicId,
+                    operation: "*" as const,
+                    rates: {},
+                    ceilings: {},
+                    ...supplier,
+                  },
+                ]
+              : []),
+          ])
+        : [],
+      modifiers: doubleBackupPrice
+        ? [
+            {
+              id: "backup-price",
+              layer: "PRODUCT",
+              kind: "MULTIPLIER",
+              stacking: "MULTIPLY",
+              priority: 1,
+              enabled: true,
+              match: { side: "CUSTOMER", channel_id: channels[1]!.channel_id },
+              multiplier: { numerator: "2", denominator: "1" },
+            },
+          ]
         : [],
       currencyDecimals: fixture.snapshot.currencyDecimals,
     }),
@@ -141,6 +183,12 @@ function setup(
   const deps = {
     ...fixture.deps,
     snapshotStore: { ...fixture.deps.snapshotStore, get: () => snapshot },
+    transport: upstream
+      ? {
+          ...fixture.deps.transport,
+          fetchFast: async () => ({ fast: false as const, response: upstream() }),
+        }
+      : fixture.deps.transport,
   };
   const call = (path: string, init: RequestInit = { method: "POST", body: "{}" }) => {
     const url = `http://gw.local/v1/services${path}`;
@@ -157,7 +205,15 @@ function setup(
   const holds = async () =>
     (await fixture.quotaGuard.inspectOrgState(fixture.apiKeyRecord.organizationId))?.holdsCount;
   const charges = () => settled.map((item) => item.customerCostAtoms);
-  return { seen: first.seen, backup: backup?.seen ?? [], settled, charges, call, holds };
+  return {
+    seen: first.seen,
+    backup: backup?.seen ?? [],
+    settled,
+    charges,
+    call,
+    holds,
+    lifecycle: deps.lifecycle,
+  };
 }
 
 const ok = () => Response.json({ results: [1, 2, 3] });
@@ -426,3 +482,192 @@ describe("streamed answers", () => {
     expect(await holds()).toBe(0);
   });
 });
+
+test.each([4_999_999_999n, 5_000_000_000n, 5_000_000_001n, 7_000_000_000n])(
+  "property: service retry at twice %s atoms must fit the available balance before dispatch",
+  async (amount) => {
+    const { call, seen, backup, charges, holds } = setup(
+      () => new Response("down", { status: 500 }),
+      {
+        endpoints: [{ method: "GET", path: "/search" }],
+        second: ok,
+        doubleBackupPrice: true,
+        card: { rates: { requests: { numerator: String(amount), denominator: "1" } } },
+      },
+    );
+    const response = await call("/web-data/search", { method: "GET" });
+    const affordable = amount * 2n <= 10_000_000_000n;
+    expect(seen).toHaveLength(1);
+    expect(response.status).toBe(affordable ? 200 : 402);
+    if (!affordable)
+      expect(await response.json()).toMatchObject({ error: { code: "insufficient_balance" } });
+    expect(backup).toHaveLength(affordable ? 1 : 0);
+    expect(charges()).toEqual(affordable ? [2n * amount] : []);
+    expect(await holds()).toBe(0);
+  },
+);
+
+test.each([1, 3, 9])(
+  "property: a cost-plus service charges for the supplier's %i results",
+  async (count) => {
+    const { call, settled, holds } = setup(
+      () => Response.json({ results: Array(count).fill("x") }),
+      {
+        card: {
+          basis: "PROVIDER_USAGE",
+          rates: {},
+          ceilings: {},
+          max_charge_atoms: "1000000000",
+          formula: { version: 1, mode: "cost_plus", expr: "supplier_cost * 1.2" },
+        },
+        supplier: {
+          max_charge_atoms: "1000000000",
+          formula: {
+            version: 1,
+            mode: "expression",
+            expr: "custom.items * 0.001",
+            reserve_expr: "0.1",
+            custom_extractors: [
+              { name: "items", source: "response", path: "results.length", ceiling: "100" },
+            ],
+          },
+        },
+      },
+    );
+    const response = await call("/web-data/search");
+    expect(response.status, await response.text()).toBe(200);
+    expect(
+      settled.map(({ customerCostAtoms, supplierCostAtoms }) => [
+        customerCostAtoms,
+        supplierCostAtoms,
+      ]),
+    ).toEqual([[BigInt(count) * 1_200_000n, BigInt(count) * 1_000_000n]]);
+    expect(await holds()).toBe(0);
+  },
+);
+
+test.each([1, 2, 5])(
+  "property: client abort after HTTP 200 does not erase a JSON charge for %i results",
+  async (count) => {
+    const client = new AbortController();
+    const { call, charges, holds } = setup(ok, {
+      upstream: () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                controller.enqueue(Buffer.from('{"results":'));
+                client.abort();
+                controller.enqueue(Buffer.from(JSON.stringify(Array(count).fill(0)) + "}"));
+                controller.close();
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          { headers: { "content-type": "application/json" } },
+        ),
+      card: {
+        basis: "PROVIDER_USAGE",
+        rates: {},
+        ceilings: {},
+        max_charge_atoms: "1000000000",
+        formula: {
+          version: 1,
+          mode: "expression",
+          expr: "0.001 * custom.items",
+          reserve_expr: "0.1",
+          custom_extractors: [
+            { name: "items", source: "response", path: "results.length", ceiling: "100" },
+          ],
+        },
+      },
+    });
+    await call("/web-data/search", { method: "POST", signal: client.signal });
+    expect(client.signal.aborted).toBe(true);
+    expect(charges()).toEqual([BigInt(count) * 1_000_000n]);
+    expect(await holds()).toBe(0);
+  },
+);
+
+test.each(["client", "drain"])(
+  "property: %s abort while a service file is buffered settles without another pull",
+  async (reason) => {
+    const client = new AbortController();
+    const ready = Promise.withResolvers<void>();
+    const { call, charges, holds, lifecycle } = setup(ok, {
+      upstream: () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                controller.enqueue(Buffer.from("chunk"));
+                ready.resolve();
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          { headers: { "content-type": "application/pdf" } },
+        ),
+    });
+    const response = await call("/web-data/search", { method: "POST", signal: client.signal });
+    const reader = response.body!.getReader();
+    try {
+      expect((await reader.read()).done).toBe(false);
+      await ready.promise;
+      if (reason === "client") client.abort();
+      expect(await lifecycle.drain(reason === "client" ? 300 : 0, 300)).toBe(true);
+      expect(charges()).toEqual(reason === "client" ? [price] : []);
+      expect(await holds()).toBe(0);
+    } finally {
+      await reader.cancel().catch(() => undefined);
+    }
+  },
+);
+
+test.each([
+  [2, 3],
+  [8, 1],
+  [9, 1],
+])(
+  "property: cost-plus reserves and bills %i supplier units separately from %i customer units",
+  async (supplierUnits, customerUnits) => {
+    const metric = (path: string) => ({
+      name: "units",
+      source: "request" as const,
+      path,
+      ceiling: "10",
+    });
+    const { call, seen, settled, holds } = setup(ok, {
+      card: {
+        basis: "PROVIDER_USAGE",
+        rates: {},
+        ceilings: {},
+        formula: {
+          version: 1,
+          mode: "cost_plus",
+          expr: "supplier_cost * 1.2 + custom.units * 0.1",
+          custom_extractors: [metric("customerUnits")],
+        },
+      },
+      supplier: {
+        formula: {
+          version: 1,
+          mode: "expression",
+          expr: "custom.units",
+          custom_extractors: [metric("supplierUnits")],
+        },
+      },
+    });
+    const response = await call("/web-data/search", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ customerUnits, supplierUnits }),
+    });
+    const expected = BigInt(supplierUnits) * 1_200_000_000n + BigInt(customerUnits) * 100_000_000n;
+    const affordable = expected <= 10_000_000_000n;
+    expect(response.status, await response.text()).toBe(affordable ? 200 : 402);
+    expect(seen).toHaveLength(affordable ? 1 : 0);
+    expect(settled.map((item) => item.customerCostAtoms)).toEqual(affordable ? [expected] : []);
+    expect(await holds()).toBe(0);
+  },
+);

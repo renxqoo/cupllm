@@ -52,6 +52,8 @@ export type AsyncTaskRequestPricingContext = {
   readonly attrs?: Readonly<Record<string, string | number | boolean>> | undefined;
   readonly requestMetrics?: Readonly<Record<string, string>> | undefined;
   readonly requestCustomMetrics?: Readonly<Record<string, string>> | undefined;
+  readonly baselineRequestCustomMetrics?: Readonly<Record<string, string>> | undefined;
+  readonly supplierRequestCustomMetrics?: Readonly<Record<string, string>> | undefined;
 };
 export type AsyncTaskStatus = "QUEUED" | "PROCESSING" | "SUCCEEDED" | "FAILED" | "CANCELLED";
 export type AsyncTaskFailureCategory =

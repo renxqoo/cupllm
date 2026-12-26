@@ -208,7 +208,7 @@ describe('Channel Health, Channel Test/Balance & Model Onboarding', () => {
         granularity: 'minute',
         items: [
           {
-            bucket_start: '2026-12-22T07:56:00.000Z',
+            bucket: '2026-12-22T07:56:00.000Z',
             request_count: 60,
             error_count: 6,
             error_rate: 0.1,
@@ -226,7 +226,7 @@ describe('Channel Health, Channel Test/Balance & Model Onboarding', () => {
             cache_hit_rate: 0.35,
           },
           {
-            bucket_start: '2026-12-22T07:58:00.000Z',
+            bucket: '2026-12-22T07:58:00.000Z',
             request_count: 60,
             error_count: 6,
             error_rate: 0.1,
@@ -327,6 +327,13 @@ describe('Channel Health, Channel Test/Balance & Model Onboarding', () => {
       .toBeVisible()
     await expect.element(screen.getByText('上游限流 (429)')).toBeVisible()
     await expect.element(screen.getByText('上游服务异常 (5xx)')).toBeVisible()
+    const chart = screen.getByRole('img', { name: /渠道健康趋势/ })
+    for (const minute of ['56', '58']) {
+      const local = new Date(`2026-12-22T07:${minute}:00.000Z`)
+        .toTimeString()
+        .slice(0, 5)
+      await expect.element(chart).toHaveTextContent(local)
+    }
 
     await userEvent.click(screen.getByRole('button', { name: '测活' }))
     expect(

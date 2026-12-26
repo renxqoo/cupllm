@@ -304,9 +304,14 @@ export function quoteReservationAtoms(
   const fast = tryQuoteFastLinearReservationAtoms(compiled, measurement, outputBound);
   if (fast !== null) return fast;
   const customMetrics = readCustomMetrics(compiled, measurement.requestBody);
+  const baselineCustomMetrics = compiled.baselineSupplier
+    ? readCustomMetrics(compiled.baselineSupplier, measurement.requestBody)
+    : undefined;
   const quote = quoteCompiledSnapshotReservation(
     compiled,
-    customMetrics ? { ...measurement, customMetrics } : measurement,
+    customMetrics || baselineCustomMetrics
+      ? { ...measurement, customMetrics, baselineCustomMetrics }
+      : measurement,
     outputBound,
   );
   return BigInt(quote.amount_atoms);

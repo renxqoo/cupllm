@@ -135,6 +135,26 @@ describe("an upstream answer whose usage numbers disagree", () => {
         expect(String(fx.warn.mock.calls[0]?.[0])).toContain("upstream_usage_conflict");
       });
 
+  test.each(conversations)(
+    "property: unary %s keeps input-only evidence and estimates the delivered output",
+    async (operation, path, body) => {
+      let prompt_tokens = 1;
+      const fx = setup(() => chatUnary({ prompt_tokens }), "deepseek");
+      for (const input of [1, 50, 203]) {
+        prompt_tokens = input;
+        const response = await fx.send(operation, path, body);
+        expect(response.status).toBe(200);
+        expect(await response.text()).toContain(answer);
+        const item = fx.settled.at(-1)!;
+        expect(item.inputTokens).toBe(BigInt(input));
+        expect(item.outputTokens).toBeGreaterThanOrEqual(1n);
+        expect(item.outputTokens).toBeLessThanOrEqual(BigInt(answer.length));
+      }
+      expect(fx.settled).toHaveLength(3);
+      expect(new Set(fx.settled.map((item) => item.outputTokens)).size).toBe(1);
+    },
+  );
+
   for (const stream of [false, true])
     test(`a ${stream ? "streamed" : "unary"} answer reported as zero output is billed on an estimate, not for free`, async () => {
       const usage = { prompt_tokens: 50, completion_tokens: 0, total_tokens: 50 };

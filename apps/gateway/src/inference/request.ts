@@ -406,9 +406,7 @@ function buildReservationMeasurement(input: {
   if (operation === "videos" && requestMetrics.seconds !== "0") {
     measurement.durationSeconds = { video_seconds: requestMetrics.seconds };
   }
-  if (signals.hostedTools.size > 0) {
-    measurement.authorizedHostedTools = signals.hostedTools;
-  }
+  measurement.authorizedHostedTools = signals.hostedTools;
   if (signals.hostedToolLimits) {
     if (Object.keys(signals.hostedToolLimits.perDimension).length > 0) {
       measurement.maxToolCalls = signals.hostedToolLimits.perDimension;

@@ -23,7 +23,7 @@ const opaqueFields = new Set([
   "response_schema",
   "schema",
 ]);
-const toolCalls = new Set(["tool_use", "server_tool_use"]);
+const toolCalls = new Set(["tool_use", "server_tool_use", "mcp_tool_use"]);
 const storedFilePath = /^(?:.*\/v\d+(?:alpha|beta)?\d*)?\/files\/([^/?#:]+)/i;
 
 function decodePath(path: string): string {
@@ -37,7 +37,7 @@ function decodePath(path: string): string {
 
 function readStoredFileUri(uri: string): string | undefined {
   const url = URL.parse(uri.trim(), "relative:///");
-  if (!url) return undefined;
+  if (!url || url.protocol === "gs:") return undefined;
   const path = `/${decodePath(url.pathname).replaceAll("\\", "/")}`.replace(/\/+/g, "/");
   const [, name] = storedFilePath.exec(path) ?? [];
   return name && (url.protocol === "relative:" || /\/v\d/i.test(path))

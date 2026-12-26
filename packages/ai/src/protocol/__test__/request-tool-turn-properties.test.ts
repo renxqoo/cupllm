@@ -505,3 +505,163 @@ test.each(["chat", "messages", "responses"] as const)(
     }
   },
 );
+
+test.each(routes)(
+  "property: $source ending in unanswered calls $ids cannot leave $target tools pending",
+  ({ source, target, withIds }) => {
+    for (const count of [1, 2, 5]) {
+      const calls = Array.from({ length: count }, (_, i) => ({
+        id: `id_${i}`,
+        name: "lookup",
+        args: { i },
+        result: "",
+      }));
+      const body = buildRequest(
+        source,
+        [{ user: "go", text: "", calls, order: [] }],
+        withIds,
+        false,
+      );
+      const request = decodeRequest(body, source);
+      const droppedFields: string[] = [];
+      const encoded = encodeRequest(request, target, "m", { mode: "compat", droppedFields });
+      const events = readRequest(target, encoded);
+      expect(events.filter((event) => event.kind === "call")).toHaveLength(count);
+      expect(events.filter((event) => event.kind === "result").map((event) => event.index)).toEqual(
+        calls.map((_, i) => i),
+      );
+      expect(droppedFields).toEqual(["tool_calls.missing_result"]);
+      expect(() => encodeRequest(request, target, "m", { mode: "strict" })).toThrow(
+        expect.objectContaining({ status: 422, code: "conversion_loss" }),
+      );
+    }
+  },
+);
+
+test.each(["chat", "responses", "gemini"] as const)(
+  "property: converting to %s must report moving a result across user text even in one message",
+  (target) => {
+    for (const size of [1, 2, 3]) {
+      const calls = Array.from({ length: size }, (_, i) => ({
+        type: "tool_use",
+        id: "c" + i,
+        name: "lookup",
+        input: { i },
+      }));
+      for (let position = 0; position <= size; position++) {
+        const content: Json[] = calls.map(({ id }) => ({
+          type: "tool_result",
+          tool_use_id: id,
+          content: "answer " + id,
+        }));
+        content.splice(position, 0, { type: "text", text: "follow up" });
+        const request = decodeRequest(
+          {
+            messages: [
+              { role: "user", content: "hi" },
+              { role: "assistant", content: calls },
+              { role: "user", content },
+            ],
+          },
+          "messages",
+        );
+        const droppedFields: string[] = [];
+        const events = readRequest(
+          target,
+          encodeRequest(request, target, "m", { mode: "compat", droppedFields }),
+        );
+        expect(events.at(-1)).toEqual({ kind: "user", text: "follow up" });
+        expect(events.filter((e) => e.kind === "result").map((e) => e.index)).toEqual(
+          calls.map((_, i) => i),
+        );
+        const strict = () => encodeRequest(request, target, "m", { mode: "strict" });
+        if (position === size) {
+          expect(droppedFields).toEqual([]);
+          expect(strict).not.toThrow();
+        } else {
+          expect(droppedFields).toEqual(["tool_calls.result_order"]);
+          expect(strict).toThrow(expect.objectContaining({ status: 422, code: "conversion_loss" }));
+        }
+      }
+    }
+  },
+);
+
+test.each(["chat", "messages", "responses"] as const)(
+  "property: a valid call ID equal to an earlier %s alias cannot merge two distinct calls",
+  (target) => {
+    const send = (ids: string[]) => {
+      const calls = ids.map((id, i) => ({ id, name: "lookup", args: { i }, result: "value " + i }));
+      const body = buildRequest(
+        "gemini",
+        [{ user: "go", text: "", calls, order: ids.map((_, i) => i) }],
+        true,
+        false,
+      );
+      return encodeRequest(decodeRequest(body, "gemini"), target, "m", { mode: "strict" });
+    };
+    const original = "id".repeat(50);
+    const unary = send([original]) as ReturnType<typeof JSON.parse>;
+    const alias: string =
+      target === "chat"
+        ? unary.messages[1].tool_calls[0].id
+        : target === "messages"
+          ? unary.messages[1].content[0].id
+          : unary.input[1].call_id;
+    expect(alias).toBeString();
+    expect(alias).not.toEqual(original);
+    for (const ids of [
+      [original, alias],
+      [alias, original],
+    ]) {
+      const events = readRequest(target, send(ids));
+      expect(events.filter((e) => e.kind === "result").map((e) => [e.index, e.value])).toEqual([
+        [0, '{"output":"value 0"}'],
+        [1, '{"output":"value 1"}'],
+      ]);
+    }
+  },
+);
+
+test.each(routes)(
+  "property: every subset of three $source results $ids preserves observed values and closes exactly three $target calls",
+  ({ source, target, withIds }) => {
+    const calls = ["weather", "lookup", "search"].map((name, i) => ({
+      name,
+      id: `id_${i}`,
+      args: { i },
+      result: `observed-${i}`,
+    }));
+    for (let mask = 0; mask < 8; mask++) {
+      const order = [2, 0, 1].filter((i) => mask & (1 << i));
+      const turn = { user: "go", text: "", calls, order };
+      const decoded = decodeRequest(buildRequest(source, [turn], withIds, false), source);
+      const droppedFields: string[] = [];
+      const output = encodeRequest(decoded, target, "m", { mode: "compat", droppedFields });
+      const results = readRequest(target, output).filter((e) => e.kind === "result");
+      const label = JSON.stringify({ source, target, withIds, mask });
+      expect(results.map((e) => e.index).toSorted(), label).toEqual([0, 1, 2]);
+      for (const { index, value } of results) {
+        if (order.includes(index)) {
+          const observed = calls[index]!.result;
+          expect(value, label).toBe(
+            source === "gemini" ? JSON.stringify({ output: observed }) : observed,
+          );
+        } else {
+          expect(value, label).not.toContain("observed-");
+          expect(value.length, label).toBeGreaterThan(0);
+        }
+      }
+      const strict = () => encodeRequest(decoded, target, "m", { mode: "strict" });
+      if (mask === 7) {
+        expect(droppedFields, label).toEqual([]);
+        expect(strict, label).not.toThrow();
+      } else {
+        expect(droppedFields, label).toContain("tool_calls.missing_result");
+        expect(strict, label).toThrow(
+          expect.objectContaining({ status: 422, code: "conversion_loss" }),
+        );
+      }
+    }
+  },
+);

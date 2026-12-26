@@ -136,15 +136,15 @@ export const chatResponseCodec: ResponseCodec = {
     readCalls(message, output);
     return { parts: output.parts, finish: readFinish(choice.finish_reason, chatFinishes) };
   },
-  encode({ id, parts, finish, usage, alternatives = [] }, ctx) {
+  encode({ id, index, parts, finish, usage, alternatives = [] }, ctx) {
     const { created, model } = ctx;
     return {
       id,
       object: "chat.completion",
       created,
       model,
-      choices: [{ parts, finish }, ...alternatives].map((candidate, index) =>
-        encodeChoice(candidate, index, ctx),
+      choices: [{ index, parts, finish }, ...alternatives].map((candidate, position) =>
+        encodeChoice(candidate, candidate.index ?? position, ctx),
       ),
       ...(usage ? { usage: publicUsage(usage, "chat") } : {}),
     };

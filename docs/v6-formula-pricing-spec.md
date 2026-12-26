@@ -93,6 +93,7 @@ export type FormulaSpec = {
    - `req.est_input_tokens` is a point estimate, not a bound. A price that depends on it is charged from the same estimate it was reserved with. A price that depends on real token counts reserves its own upper bound.
    - `response`-sourced `custom.<name>` uses `[0, ceiling]`.
    - `if(cond, a, b)` prunes cleanly when `cond` is definite (`[true]` or `[false]`) and takes `[min(a.lo, b.lo), max(a.hi, b.hi)]` when ambiguous.
+   - Each card extracts its own custom metrics for both reservation and settlement. Identically named metrics on a customer card, its baseline supplier, and the actual channel supplier can refer to different fields.
    - `supplier_cost` evaluates the baseline `SUPPLIER` card's reservation upper bound in customer currency as `[0, sup_reserve]`.
    - Optional `reserve_expr` overrides auto-derived reservation when specified.
 2. **Save-Time Guardrails (`validateFormulaGuardrails`)**:
@@ -105,6 +106,7 @@ export type FormulaSpec = {
 1. **Async Task Final-State Calibration (`packages/billing/src/async-task-calibration.ts`)**:
    - When an async task (`videos` / `batches`) reaches `SUCCEEDED` and the active pricing card has `formula.async_calibrate === true`:
      - Re-evaluates actual cost from the terminal usage and response-sourced `custom.*` metrics. `attrs`, `req.*`, and request-sourced `custom.*` always come from `async_tasks.request_pricing_context`, recorded when the task was created. Without that record the original charge stands (`NOT_APPLICABLE`).
+     - A cost-plus formula also uses terminal evidence required by the baseline supplier card. The request context stores the three cards' request metrics separately. Missing terminal evidence leaves the original charge in place.
      - The gateway and the worker use the same function (`calibrateSucceededAsyncTask`), so it does not matter which one sees the task finish first.
      - Locks `async_tasks` row `FOR UPDATE`; idempotent via `result_json.billing_calibration`.
      - `actual < initial`: issues partial refund via `refundUsageChargeInTx` (`idempotencyKey = "async_calibrate_refund:" + taskId`), syncs Redis.

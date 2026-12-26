@@ -33,7 +33,10 @@ const listServices = async () =>
       200,
     )
   ).items;
-const createService = async (slug: string, channels: { channel_id: string }[] = []) =>
+const createService = async (
+  slug: string,
+  channels: { channel_id: string; weight?: number }[] = [],
+) =>
   (await post<{ service: ApiServiceView }>("/admin/v1/services", { slug, name: slug, channels }))
     .service;
 const addEndpoint = async (serviceId: string, body: Record<string, unknown>) =>
@@ -348,3 +351,75 @@ test("customers see only callable endpoints, without upstream details, and try t
   );
   expect((await listed()).some((item) => item.slug === "customer")).toBe(false);
 });
+
+test.each(["GET", "POST"])(
+  "property: bulk onboarding cannot attach a model route to a %s service endpoint",
+  async (method) => {
+    const service = await createService(`bulk-${method.toLowerCase()}`, [
+      { channel_id: channelId },
+    ]);
+    const endpoint = await addEndpoint(service.id, { method, path: "/lookup" });
+    const apply = (public_id: string) =>
+      h.adminReq("POST", "/admin/v1/models/onboarding/apply", {
+        channel_id: h.channelId,
+        items: [{ public_id, upstream_model_id: "ordinary" }],
+      });
+    await expectJson(await apply("boot-model"), 200);
+    await refused(await apply(endpoint.public_id), 422, "service_endpoint_not_routable");
+    const routes =
+      await h.db`SELECT id FROM public.model_routes WHERE model_id = ${endpoint.model_id}::uuid`;
+    expect(routes).toHaveLength(0);
+  },
+);
+
+test.each([
+  [false, 100],
+  [true, 0],
+  [true, 1],
+] as const)(
+  "property: service visibility follows enabled=%p and route weight=%p without removing admin bindings",
+  async (enabled, weight) => {
+    const { channel } = await post<{ channel: { id: string } }>("/admin/v1/channels", {
+      name: `availability-${weight}`,
+      provider_preset: "http_api",
+      base_url: `http://127.0.0.1:${upstream.port}/v2`,
+    });
+    await post(`/admin/v1/channels/${channel.id}/keys`, { label: "main", secret: "up-secret" });
+    const service = await createService(`availability-${weight}`, [
+      { channel_id: channel.id, weight },
+    ]);
+    const endpoint = await addEndpoint(service.id, { method: "GET", path: "/x" });
+    await post("/admin/v1/pricing/versions", perCall(endpoint.model_id, "1"));
+    await h.db`UPDATE public.channels SET enabled = ${enabled} WHERE id = ${channel.id}::uuid`;
+    const { items } = await expectJson<{ items: CustomerApiServiceView[] }>(
+      await h.clientReq("GET", "/api/v1/services", customerCookie),
+      200,
+    );
+    expect(items.some((item) => item.slug === service.slug)).toBe(enabled && weight > 0);
+    expect((await listServices()).find((item) => item.id === service.id)?.channels).toMatchObject([
+      { channel_id: channel.id, weight },
+    ]);
+  },
+);
+
+test.each(["GET", "POST"])(
+  "property: a pre-existing ordinary route cannot override the dedicated %s service binding after reload",
+  async (method) => {
+    const service = await createService(`stale-${method.toLowerCase()}`, [
+      { channel_id: channelId },
+    ]);
+    const endpoint = await addEndpoint(service.id, { method, path: "/only" });
+    await h.db`
+      INSERT INTO public.model_routes (model_id,channel_id,upstream_model_id,priority)
+      VALUES (${endpoint.model_id}::uuid,${h.channelId}::uuid,'stale',9999)
+    `;
+    const snapshot = await h.gateway.deps.snapshotStore.reload();
+    expect(
+      snapshot.routesByModelId.get(endpoint.model_id)?.map((route) => route.channelId),
+    ).toEqual([channelId]);
+    const boot = snapshot.modelsByPublicId.get("boot-model")!;
+    expect(snapshot.routesByModelId.get(boot.id)?.map((route) => route.channelId)).toContain(
+      h.channelId,
+    );
+  },
+);

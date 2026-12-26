@@ -3,6 +3,8 @@ import type { ReasoningProfile } from "../../provider/config.ts";
 import type { Protocol } from "../../values/vocabulary.ts";
 import type { ConversionMode, EncodeRequestOptions } from "../ir/request.ts";
 import { decodeRequest, encodeRequest } from "../convert/request.ts";
+import { StreamTranslator } from "../convert/stream.ts";
+import { SSEParser } from "../wire/sse.ts";
 import { signedGeminiCallId } from "../gemini/call-id.ts";
 
 type Json = Record<string, ReturnType<typeof JSON.parse>>;
@@ -474,3 +476,46 @@ test("symptom: an earlier refusal blocks the conversation from moving to Claude 
   expect(convert("chat", "gemini", body).payload.contents[1].parts).toEqual([{ text: "No." }]);
   expect(() => convert("chat", "messages", body, "strict")).toThrow(loss);
 });
+
+test.each(["lookup", "plugin.lookup", "x".repeat(78)])(
+  "property: Responses snapshots of %s retain the original tool name and detect provider changes",
+  (name) => {
+    const { payload, names } = convert("messages", "responses", {
+      messages: [hi],
+      max_tokens: 32,
+      tools: [{ name, input_schema: parameters }],
+    });
+    const sent: string = payload.tools[0].name;
+    const call = { type: "function_call", name: sent, call_id: "c1", arguments: "{}" };
+    function replay(done: boolean, finalName: string) {
+      const stream = new StreamTranslator("responses", "messages", "openai", "m", {
+        toolNames: names,
+      });
+      const frames = [
+        { type: "response.output_item.added", output_index: 0, item: { ...call, arguments: "" } },
+        { type: "response.function_call_arguments.delta", output_index: 0, delta: "{}" },
+        ...(done ? [{ type: "response.output_item.done", output_index: 0, item: call }] : []),
+        { type: "response.completed", response: { output: [{ ...call, name: finalName }] } },
+      ];
+      const chunks = frames.flatMap(
+        (frame) =>
+          stream.consume({
+            event: frame.type,
+            id: "",
+            wire: "",
+            data: JSON.stringify(frame),
+          }).chunks,
+      );
+      return new SSEParser()
+        .feed(Buffer.concat([...chunks, ...stream.finalize()]), true)
+        .map(({ data }) => JSON.parse(data).content_block)
+        .filter((block) => block?.type === "tool_use");
+    }
+    for (const done of [true, false]) {
+      expect(replay(done, sent)).toMatchObject([{ id: "c1", name }]);
+      expect(() => replay(done, "changed")).toThrow(
+        expect.objectContaining({ status: 502, code: "conversion_loss" }),
+      );
+    }
+  },
+);

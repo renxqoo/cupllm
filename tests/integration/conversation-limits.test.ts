@@ -113,6 +113,28 @@ describe("conversation limits", () => {
     await respond(rawKey, { input: "again", conversation: id });
   });
 
+  test("property: a full organization can shrink metadata but growth rolls back with its byte count", async () => {
+    const { orgId, rawKey } = await seedCustomer();
+    const { id } = await send(rawKey, "POST", "/v1/conversations", {
+      metadata: { label: "initial" },
+    });
+    await send(rawKey, "POST", "/v1/conversations", { items: [message("x".repeat(700_000))] });
+    await respond(rawKey, { input: "y".repeat(100_000), conversation: id });
+    const path = `/v1/conversations/${id}`;
+    const before = await usage(orgId);
+    expect(before.counted).toBeGreaterThan(1024 * 1024);
+    for (const label of ["a".repeat(64), "杯".repeat(512)]) {
+      const { error } = await send(rawKey, "POST", path, { metadata: { label } }, 403);
+      expect(error.code).toBe("conversation_storage_full");
+      expect(await usage(orgId)).toEqual(before);
+      expect((await send(rawKey, "GET", path)).metadata).toEqual({ label: "initial" });
+    }
+    expect((await send(rawKey, "POST", path, { metadata: {} })).metadata).toEqual({});
+    const after = await usage(orgId);
+    expect(after.counted).toBeLessThan(before.counted);
+    expect(after.counted).toBe(after.actual);
+  });
+
   test("the counted bytes follow every change to a conversation", async () => {
     const { orgId, rawKey } = await seedCustomer();
     const check = async () => {

@@ -16,6 +16,7 @@ import {
   writeAuditLog,
 } from "../http.ts";
 import {
+  assertRoutableModel,
   mapModel,
   mapRoute,
   MODEL_COLUMNS,
@@ -184,15 +185,10 @@ export function registerAdminCatalogRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     const id = fastUuidV7();
     const ip = getClientIp(c);
     const route = await deps.db.begin("isolation level read committed", async (tx) => {
-      const [endpoint] = await tx<{ id: string }[]>`
-        SELECT id FROM public.models WHERE id = ${input.model_id}::uuid AND kind = 'service'
+      const [model] = await tx<{ kind: string }[]>`
+        SELECT kind FROM public.models WHERE id = ${input.model_id}::uuid
       `;
-      if (endpoint)
-        throw new GatewayError(
-          422,
-          "service_endpoint_not_routable",
-          "Service endpoints use the channels of their service",
-        );
+      assertRoutableModel(model?.kind);
       const [row] = await tx.unsafe<RawRouteRow[]>(
         `INSERT INTO public.model_routes (
            id, model_id, channel_id, upstream_model_id, operations,

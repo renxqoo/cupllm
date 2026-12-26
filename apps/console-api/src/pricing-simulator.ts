@@ -87,6 +87,7 @@ function buildSimulatedSideResult(input: {
     inputCharacters: input.inputCharacters,
     requestMetrics: input.requestMetrics,
     customMetrics: input.customMetrics,
+    baselineCustomMetrics: input.customMetrics,
     attrs: input.attrs,
     estimatedInputTokens: input.reservationMeasurement?.estimatedInputTokens,
     outputBound: input.reservationOutputBound,
@@ -278,7 +279,9 @@ export async function simulatePricing(
       (input.usage.search_units !== undefined ? Number(input.usage.search_units) : undefined),
     durationSeconds,
     ...(input.request_metrics ? { requestMetrics: input.request_metrics } : {}),
-    ...(input.custom_metrics ? { customMetrics: input.custom_metrics } : {}),
+    ...(input.custom_metrics
+      ? { customMetrics: input.custom_metrics, baselineCustomMetrics: input.custom_metrics }
+      : {}),
     ...(input.attrs ? { attrs: input.attrs } : {}),
   };
   const rawOutBound =

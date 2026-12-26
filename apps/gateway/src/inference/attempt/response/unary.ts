@@ -29,7 +29,6 @@ import {
   updateAsyncTaskChargeId,
   type GatewayAsyncTaskRecord,
 } from "../../../async-tasks-store.ts";
-import { readCustomMetrics } from "../../../pricing.ts";
 import { buildRateLimitResponseHeaders } from "../../../rate-limit-headers.ts";
 import type { RequestFailure } from "../../../error-response.ts";
 import type { DispatchCandidate } from "../../../routing.ts";
@@ -437,7 +436,6 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
   const plannedChargeId = videoTaskUuid !== null ? fastUuidV7() : undefined;
   let persistedTask: GatewayAsyncTaskRecord | null = null;
   if (videoTaskUuid !== null && upstreamVideoTaskId !== null) {
-    const customerSnapshot = accounting.getCustomerSnapshot(candidate);
     try {
       persistedTask = await persistVideoAsyncTask(deps.db, {
         taskUuid: videoTaskUuid,
@@ -453,13 +451,7 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
           status: "QUEUED",
         },
         resultJson: rawJson,
-        requestPricingContext: {
-          attrs: decoded.pricingAttrs,
-          requestMetrics: decoded.requestMetrics,
-          requestCustomMetrics: customerSnapshot
-            ? readCustomMetrics(customerSnapshot, decoded.clientBody)
-            : undefined,
-        },
+        requestPricingContext: accounting.requestPricingContext(candidate),
         nowIso: new Date(deps.nowMs()).toISOString(),
       });
     } catch {

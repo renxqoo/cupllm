@@ -487,15 +487,18 @@ test("property: Chat cache tails without an initial hit count must admit a cumul
   }
 });
 
-test("a stream event larger than 1 MB, such as a Gemini image, is read instead of failing", () => {
-  const data = "A".repeat(3 * 1024 * 1024);
-  const body = JSON.stringify({
-    candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data } }] } }],
-  });
-  const wire = new TextEncoder().encode(`data: ${body}\n\n`);
-  const parser = getProviderStreamFraming("sse").createDecoder();
-  const events = [];
-  for (let start = 0; start < wire.length; start += 65_536)
-    events.push(...parser.feed(wire.subarray(start, start + 65_536)));
-  expect(events.map((event) => event.data.length)).toEqual([body.length]);
-});
+test.each([65536, 262143, 4 * 1024 * 1024])(
+  "property: a Gemini image over 1 MiB survives transport chunks of %i bytes",
+  (step) => {
+    const data = "A".repeat(3 * 1024 * 1024);
+    const body = JSON.stringify({
+      candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data } }] } }],
+    });
+    const wire = new TextEncoder().encode(`data: ${body}\n\n`);
+    const parser = getProviderStreamFraming("sse").createDecoder();
+    const events = [];
+    for (let start = 0; start < wire.length; start += step)
+      events.push(...parser.feed(wire.subarray(start, start + step)));
+    expect(events.map((event) => event.data)).toEqual([body]);
+  },
+);

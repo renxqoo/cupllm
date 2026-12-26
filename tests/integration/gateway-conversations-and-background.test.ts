@@ -309,24 +309,30 @@ describe("background responses", () => {
     expect(await remaining(true)).toBeGreaterThan(60 * 24 * 29);
   });
 
-  test("symptom: a long store:false response expires while it is still running", async () => {
-    const { orgId, rawKey } = await seedCustomer();
-    const release = holdUpstream();
-    const queued = await respond(rawKey, { background: true, store: false, input: "slow" });
-    await infra!.db`
-      UPDATE public.stored_responses SET expires_at = now() + interval '3 seconds'
+  test.each([3, 35])(
+    "property: a running store:false response renews with %i seconds remaining and finishes normally",
+    async (seconds) => {
+      const { orgId, rawKey } = await seedCustomer();
+      const release = holdUpstream();
+      const queued = await respond(rawKey, { background: true, store: false, input: "slow" });
+      try {
+        await infra!.db`
+      UPDATE public.stored_responses SET expires_at = now() + make_interval(secs => ${seconds})
       WHERE organization_id = ${orgId}::uuid
     `;
-    await waitFor(async () => {
-      const [row] = await infra!.db<{ extended: boolean }[]>`
+        await waitFor(async () => {
+          const [row] = await infra!.db<{ extended: boolean }[]>`
         SELECT expires_at > now() + interval '1 minute' AS extended
         FROM public.stored_responses WHERE organization_id = ${orgId}::uuid
       `;
-      return row!.extended ? true : null;
-    });
-    release();
-    expect(await settledStatus(rawKey, queued.id)).toMatchObject({ status: "completed" });
-  });
+          return row!.extended ? true : null;
+        });
+      } finally {
+        release();
+      }
+      expect(await settledStatus(rawKey, queued.id)).toMatchObject({ status: "completed" });
+    },
+  );
 
   test("old stream events are removed while the response stays readable", async () => {
     const { rawKey } = await seedCustomer();
@@ -467,12 +473,17 @@ describe("uploaded files", () => {
     expect(upstream.messageKeys).toHaveLength(seen);
   });
 
-  test("the reservation covers the size of the file", async () => {
-    const { orgId, rawKey } = await seedCustomer();
-    const small = await upload(rawKey, "x");
-    const large = await upload(rawKey, "x".repeat(400_000));
-    const limitedKey = `sk-limited-${crypto.randomUUID()}`;
-    await infra!.db`
+  test.each([
+    [1, 400000],
+    [64, 500000],
+  ])(
+    "property: a file of %i bytes fits the same budget that rejects a %i byte file before dispatch",
+    async (smallBytes, largeBytes) => {
+      const { orgId, rawKey } = await seedCustomer();
+      const small = await upload(rawKey, "x".repeat(smallBytes));
+      const large = await upload(rawKey, "x".repeat(largeBytes));
+      const limitedKey = `sk-limited-${crypto.randomUUID()}`;
+      await infra!.db`
       INSERT INTO public.api_keys (
         id, organization_id, name, key_prefix, key_hash, spend_limit_atoms, spend_limit_window
       )
@@ -481,9 +492,11 @@ describe("uploaded files", () => {
         ${verifier(limitedKey, KEY_PEPPER)}, 50000000, 'LIFETIME'
       )
     `;
-    await send(limitedKey, "POST", "/v1/messages", question(small));
-    const refused = await call(limitedKey, "POST", "/v1/messages", question(large));
-    expect((await refused.json()).error.message).toContain("limit");
-    expect(upstream.messageKeys).toHaveLength(1);
-  });
+      await send(limitedKey, "POST", "/v1/messages", question(small));
+      const refused = await call(limitedKey, "POST", "/v1/messages", question(large));
+      expect(refused.status).toBe(402);
+      expect((await refused.json()).error.message).toContain("limit");
+      expect(upstream.messageKeys).toHaveLength(1);
+    },
+  );
 });

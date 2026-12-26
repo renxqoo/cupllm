@@ -152,11 +152,11 @@ export const geminiResponseCodec: ResponseCodec = {
     applyGrounding(output.parts, candidate.groundingMetadata);
     return { parts: output.parts, finish: readFinish(candidate.finishReason, geminiFinishes) };
   },
-  encode({ parts, finish, usage, alternatives = [] }) {
+  encode({ index, parts, finish, usage, alternatives = [] }) {
     const exactArgs: object[] = [];
     const body = {
-      candidates: [{ parts, finish }, ...alternatives].map((candidate, index) =>
-        encodeCandidate(candidate, index, exactArgs),
+      candidates: [{ index, parts, finish }, ...alternatives].map((candidate, position) =>
+        encodeCandidate(candidate, candidate.index ?? position, exactArgs),
       ),
       ...(usage ? { usageMetadata: publicUsage(usage, "gemini") } : {}),
     };

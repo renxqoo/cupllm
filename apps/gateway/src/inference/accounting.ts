@@ -1,5 +1,6 @@
 import type { ModelError, Usage } from "@gateway/ai/values";
 import { BillingError, type SettlementItem, type SettlementItemResult } from "@gateway/billing";
+import type { AsyncTaskRequestPricingContext } from "@gateway/db";
 import type { CompiledSnapshot } from "@gateway/kernel";
 import {
   buildPricingSnapshotSummary,
@@ -29,6 +30,7 @@ import {
 export type RequestAccounting = {
   readonly isFinalized: boolean;
   getCustomerSnapshot(candidate: DispatchCandidate): CompiledSnapshot | null;
+  requestPricingContext(candidate: DispatchCandidate): AsyncTaskRequestPricingContext;
   setSubsidyReservation(token: SubsidyReservationToken | null): void;
   releaseSubsidyReservation(): void;
   estimateCustomerCostAtoms(candidate: DispatchCandidate, usage: Usage): bigint;
@@ -121,6 +123,21 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
     });
   };
 
+  const getSupplierSnapshot = (candidate: DispatchCandidate) =>
+    resolveSupplierPricingSnapshot({
+      plan: snapshot.pricingPlan,
+      modelPublicId: candidate.model.publicId,
+      operation,
+      ratedAtIso: admitted.admittedAtIso,
+      ratedAtMs: admitted.admittedAtMs,
+      channelId: candidate.route.channelId,
+      executionMode,
+      serviceTier,
+      region: channelRegion(candidate.route.channel),
+      upstreamAccountId: candidate.channelKey.id,
+      attrs: pricingAttrs,
+    });
+
   const reportUsageConflict = (candidate: DispatchCandidate, conflict: ModelError) => {
     deps.metrics.recordUsageConflict(candidate.route.channelId);
     console.warn(
@@ -140,6 +157,9 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
   ): SnapshotEvalExtras => ({
     requestMetrics,
     customMetrics: readCustomMetrics(compiled, clientBody, responseBody),
+    baselineCustomMetrics: compiled.baselineSupplier
+      ? readCustomMetrics(compiled.baselineSupplier, clientBody, responseBody)
+      : undefined,
     attrs: pricingAttrs,
     ...(admitted.effectiveOutputBound === "ceiling"
       ? {}
@@ -163,6 +183,22 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
     },
 
     getCustomerSnapshot,
+
+    requestPricingContext(candidate) {
+      const customer = getCustomerSnapshot(candidate);
+      const supplier = getSupplierSnapshot(candidate);
+      return {
+        attrs: pricingAttrs,
+        requestMetrics,
+        requestCustomMetrics: customer ? readCustomMetrics(customer, clientBody) : undefined,
+        baselineRequestCustomMetrics: customer?.baselineSupplier
+          ? readCustomMetrics(customer.baselineSupplier, clientBody)
+          : undefined,
+        supplierRequestCustomMetrics: supplier
+          ? readCustomMetrics(supplier, clientBody)
+          : undefined,
+      };
+    },
 
     setSubsidyReservation(token: SubsidyReservationToken | null) {
       if (activeSubsidyToken) {
@@ -278,19 +314,7 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
           subsidySettled = true;
         }
 
-        const supplierSnap = resolveSupplierPricingSnapshot({
-          plan: snapshot.pricingPlan,
-          modelPublicId: input.candidate.model.publicId,
-          operation,
-          ratedAtIso: admitted.admittedAtIso,
-          ratedAtMs: admitted.admittedAtMs,
-          channelId: input.candidate.route.channelId,
-          executionMode,
-          serviceTier,
-          region: channelRegion(input.candidate.route.channel),
-          upstreamAccountId: input.candidate.channelKey.id,
-          attrs: pricingAttrs,
-        });
+        const supplierSnap = getSupplierSnapshot(input.candidate);
         const supplierEval = supplierSnap
           ? evaluateSupplierCost({
               plan: snapshot.pricingPlan,

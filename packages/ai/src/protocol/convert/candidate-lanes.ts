@@ -1,7 +1,7 @@
 import { optionalObject } from "../../values/errors.ts";
 import type { Protocol } from "../../values/vocabulary.ts";
 import type { StreamDecoder } from "../ir/stream.ts";
-import { splitCandidates } from "../wire/candidates.ts";
+import { assertSingleCandidate, splitCandidates } from "../wire/candidates.ts";
 import type { ConvertedStream } from "./converted-stream.ts";
 
 export interface CandidateLane {
@@ -30,13 +30,14 @@ export class CandidateLanes {
 
   split(body: Record<string, unknown>): CandidateFrame[] {
     if (this.count === 1) {
+      assertSingleCandidate(body, this.source);
       this.first.seen = true;
       return [{ lane: this.first, body }];
     }
-    const parts = splitCandidates(body, this.source);
+    const parts = splitCandidates(body, this.source, this.count);
     if (!parts.length) return [{ lane: this.first, body }];
     return parts.map(({ index, body: part }) => {
-      const lane = index < this.count ? this.lane(index) : this.first;
+      const lane = this.lane(index);
       lane.seen = true;
       return { lane, body: part };
     });

@@ -28,7 +28,7 @@ function serve(reply: (body: Json) => Response) {
 
 function setup(
   preset: "openai" | "gemini" | "anthropic",
-  reply: () => Response,
+  reply: (body: Json) => Response,
   options: Partial<Parameters<typeof makeGatewayUnitFixture>[0]> = {},
 ) {
   const upstream = serve(reply);
@@ -118,17 +118,25 @@ function streamedText(wire: string, index: number): string {
 const chatPath = "/v1/chat/completions";
 
 describe("billing for several candidates", () => {
-  test("symptom: a native request for three answers reserves the price of one", async () => {
-    const fx = setup("openai", () => chatAnswer("a", "b", "c"));
-    await fx.send("chat", chatPath, { messages, max_tokens: 100 });
-    const response = await fx.send("chat", chatPath, { messages, max_tokens: 100, n: 3 });
-    expect(((await response.json()) as { choices: Json[] }).choices).toHaveLength(3);
-    const [one, three] = fx.reserve.mock.calls.map(([request]) => request);
-    expect(three!.maxEstAtoms - one!.maxEstAtoms).toBe(2n * 100n * 4000n);
-    expect(BigInt(three!.estTokens ?? 0) - BigInt(one!.estTokens ?? 0)).toBe(200n);
-    expect(fx.received[1]).toMatchObject({ n: 3, max_tokens: 100 });
-    expect(fx.settled[1]).toMatchObject({ inputTokens: 5n, outputTokens: 9n });
-  });
+  test.each([2, 3, 5])(
+    "property: native requests for %i answers reserve each output and settle the reported total once",
+    async (n) => {
+      const fx = setup("openai", (body) =>
+        chatAnswer(...Array.from({ length: Number(body.n ?? 1) }, (_, i) => String(i))),
+      );
+      const control = await fx.send("chat", chatPath, { messages, max_tokens: 100 });
+      expect((await control.json()).choices).toHaveLength(1);
+      const response = await fx.send("chat", chatPath, { messages, max_tokens: 100, n });
+      expect((await response.json()).choices).toHaveLength(n);
+      const [one, many] = fx.reserve.mock.calls.map(([request]) => request);
+      const extra = BigInt(n - 1) * 100n;
+      expect(many!.maxEstAtoms - one!.maxEstAtoms).toBe(extra * 4000n);
+      expect(BigInt(many!.estTokens ?? 0) - BigInt(one!.estTokens ?? 0)).toBe(extra);
+      expect(fx.received[1]).toMatchObject({ n, max_tokens: 100 });
+      expect(fx.settled).toHaveLength(2);
+      expect(fx.settled[1]).toMatchObject({ inputTokens: 5n, outputTokens: 9n });
+    },
+  );
 
   test("candidates without a token limit are not refused by the per-answer price ceiling", async () => {
     const fx = setup("openai", () => chatAnswer("a", "b"));
@@ -273,3 +281,25 @@ describe("content review of several candidates", () => {
       expect(fx.settled).toHaveLength(2);
     });
 });
+
+test.each([1, 2, 4])(
+  "property: native Chat cannot settle a choice outside the requested range of %i",
+  async (n) => {
+    let index = n - 1;
+    const fx = setup("openai", () =>
+      Response.json({
+        choices: [
+          { index, message: { role: "assistant", content: "answer" }, finish_reason: "stop" },
+        ],
+        usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+      }),
+    );
+    const send = () => fx.send("chat", chatPath, { messages, n });
+    expect((await send()).status).toBe(200);
+    index = n;
+    const rejected = await send();
+    expect(rejected.status).toBe(503);
+    expect((await rejected.json()).error.code).toBe("invalid_upstream");
+    expect(fx.settled).toHaveLength(1);
+  },
+);

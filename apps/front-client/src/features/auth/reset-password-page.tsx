@@ -97,6 +97,7 @@ export function ResetPasswordPage({
 
             {mode === 'request' ? (
               <ApiForm
+                key='request'
                 schema={requestResetSchema}
                 defaultValues={{ email: '' }}
                 submitText='发送重置邮件'
@@ -118,6 +119,7 @@ export function ResetPasswordPage({
               </ApiForm>
             ) : (
               <ApiForm
+                key='confirm'
                 schema={confirmResetSchema}
                 defaultValues={{
                   token: initialToken ?? '',

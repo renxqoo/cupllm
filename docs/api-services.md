@@ -26,7 +26,7 @@ The same actions are available under `/admin/v1/services`. Prices use `/admin/v1
 
 ## What Customers See
 
-The developer portal lists services under **API 服务**, with prices, a cURL example, and a try-out that sends a real, billed request with the customer's own key. The list comes from `GET /api/v1/services`. It contains only endpoints that can be called: enabled, priced, and part of an enabled service with a channel. Upstream addresses and channels are not included. Service endpoints can also be selected in API key limits, usage, and request logs.
+The developer portal lists services under **API 服务**, with prices, a cURL example, and a try-out that sends a real, billed request with the customer's own key. The list comes from `GET /api/v1/services`. It contains only endpoints that can be called: enabled, priced, and part of an enabled service with a positive-weight binding to an enabled channel with a usable key. Temporary routing limits may still prevent a call. Upstream addresses and channels are not included. Service endpoints can also be selected in API key limits, usage, and request logs.
 
 ## Definition
 
@@ -54,7 +54,7 @@ An endpoint without a price returns `422` `service_not_priced`. Two kinds of pri
 - a price with a `requests` rate, which charges per call
 - a formula price for this endpoint. It can read a number from a JSON answer, such as `results.length` for the number of results, with a response extractor.
 
-A price for all models counts only if it has a `requests` rate. Formula quantities are not available for files and streams.
+A price for all models counts only if it has a `requests` rate. Formula quantities are not available for files and streams. Cost-plus formulas read the baseline supplier's quantities using its own extractors. After a successful JSON response starts, the gateway finishes reading it for billing even if the client disconnects. The size and timeout limits still apply.
 
 | Outcome                                                        | Charged |
 | -------------------------------------------------------------- | ------- |
@@ -65,7 +65,7 @@ A price for all models counts only if it has a `requests` rate. Formula quantiti
 
 ## Failover
 
-`GET` endpoints, and endpoints marked `retry_safe`, move to the next channel after a network error, a timeout, `429`, or `5xx`. Other endpoints may already have taken effect upstream, so the gateway moves on only when the request was never sent.
+`GET` endpoints, and endpoints marked `retry_safe`, move to the next channel after a network error, a timeout, `429`, or `5xx`. Other endpoints may already have taken effect upstream, so the gateway moves on only when the request was never sent. Each candidate must fit the reserved budget before dispatch. The gateway skips a more expensive route if it cannot increase the reservation.
 
 ## Limits
 

@@ -24,7 +24,7 @@ bun run setup:local
 # Start isolated local PostgreSQL 17 (127.0.0.1:55442) and Redis
 bun run infra:up
 
-# Apply all 12 checksummed SQL migrations
+# Apply pending checksummed SQL migrations
 bun run db:migrate
 
 # Launch mock-providers (:9088), gateway (:8080), worker (:8082), and console-api (:8092/:8093)
@@ -110,6 +110,8 @@ dist/bin/stg-server healthcheck [--timeout-ms=2000] <url> [url...]
 ---
 
 ## 5. Testing Strategy
+
+See [Review invariants and counterexamples](review-invariants.md) for the coverage of the protocol, billing and storage properties.
 
 ### Backend Suites
 

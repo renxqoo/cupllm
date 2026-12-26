@@ -25,6 +25,7 @@ export type OutputPart =
   | ({ type: "audio" } & GeneratedAudio);
 
 export interface CompletionCandidate {
+  index?: number | undefined;
   parts: OutputPart[];
   finish: Finish;
 }

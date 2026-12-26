@@ -94,16 +94,19 @@ test.each([
     ["safetySettings", "cachedContent"],
   ],
 ] as const)(
-  "symptom: an unset optional field sent as null makes a strict %s request fail",
+  "property: each subset of unset optional fields is equivalent to omission in strict %s requests",
   (source, body, fields) => {
     for (const target of ["chat", "responses", "messages", "gemini"] as const) {
       if (target === source) continue;
       const plain = convert(source, target, body, "strict").payload;
-      for (const field of fields)
+      for (let mask = 1; mask < 2 ** fields.length; mask++) {
+        const unset = fields.filter((_, i) => mask & (1 << i));
+        const extra = Object.fromEntries(unset.map((field) => [field, null]));
         expect(
-          convert(source, target, { ...body, [field]: null }, "strict").payload,
-          field,
+          convert(source, target, { ...body, ...extra }, "strict").payload,
+          `${source} -> ${target}, null fields: ${unset.join(",")}`,
         ).toEqual(plain);
+      }
       expect(() => convert(source, target, { ...body, [fields[0]]: { a: "b" } }, "strict")).toThrow(
         loss,
       );

@@ -393,6 +393,10 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
         controller: background,
         track: handoffStreamLifecycle,
         dispatch: () => dispatch().catch(fail),
+        onStartFailure: async (error) => {
+          await release(error);
+          fail(error);
+        },
       });
       statusForMetrics = 200;
       return response;

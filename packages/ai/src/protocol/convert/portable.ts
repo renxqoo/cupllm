@@ -8,25 +8,19 @@ function digest(value: string, length: number): string {
   return new Bun.CryptoHasher("sha256").update(value).digest("hex").slice(0, length);
 }
 
-function planToolNames(
-  request: NormalRequest,
-  { pattern, maxLength }: RequestLimits["toolName"],
+function planAliases(
+  taken: Set<string>,
+  pattern: RegExp,
+  makeAlias: (value: string, seed: string) => string,
 ): Map<string, string> | undefined {
-  const taken = new Set<string>();
-  for (const tool of request.tools) taken.add(tool.name);
-  for (const message of request.messages)
-    for (const part of message.parts)
-      if (part.type === "call" || part.type === "result") taken.add(part.name);
   const invalid = [...taken].filter((name) => name && !pattern.test(name)).sort();
   if (!invalid.length) return undefined;
   const aliases = new Map<string, string>();
   for (const name of invalid) {
-    const readable = name.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/^(?=[0-9-])/, "_");
     let alias: string;
     let attempt = 0;
     do {
-      const suffix = `_${digest(attempt ? `${name}:${attempt}` : name, 12)}`;
-      alias = readable.slice(0, maxLength - suffix.length) + suffix;
+      alias = makeAlias(name, attempt ? `${name}:${attempt}` : name);
       attempt++;
     } while (taken.has(alias));
     taken.add(alias);
@@ -35,10 +29,28 @@ function planToolNames(
   return aliases;
 }
 
+function planTools(request: NormalRequest, { toolName, callId }: RequestLimits) {
+  const takenNames = new Set(request.tools.map((tool) => tool.name));
+  const takenIds = new Set<string>();
+  for (const message of request.messages)
+    for (const part of message.parts)
+      if (part.type === "call" || part.type === "result") {
+        takenNames.add(part.name);
+        if (callId && part.id) takenIds.add(part.id);
+      }
+  const names = planAliases(takenNames, toolName.pattern, (name, seed) => {
+    const readable = name.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/^(?=[0-9-])/, "_");
+    const suffix = `_${digest(seed, 12)}`;
+    return readable.slice(0, toolName.maxLength - suffix.length) + suffix;
+  });
+  const ids = callId && planAliases(takenIds, callId, (_, seed) => `call_${digest(seed, 32)}`);
+  return { names, ids };
+}
+
 function adaptPart(
   part: Part,
   limits: RequestLimits,
-  names: ReadonlyMap<string, string> | undefined,
+  { names, ids }: ReturnType<typeof planTools>,
   loss: Loss,
 ): Part | undefined {
   if (part.type === "text") return limits.acceptsText(part.text) ? part : undefined;
@@ -47,8 +59,7 @@ function adaptPart(
     return { type: "text", text: part.text };
   }
   if (part.type !== "call" && part.type !== "result") return part;
-  const { callId } = limits;
-  const id = part.id && callId && !callId.test(part.id) ? `call_${digest(part.id, 32)}` : part.id;
+  const id = ids?.get(part.id) ?? part.id;
   const name = names?.get(part.name) ?? part.name;
   if (part.type === "result" && part.blocks) {
     const blocks = part.blocks.filter(
@@ -115,10 +126,11 @@ export function adaptRequest(
   limits: RequestLimits,
   loss: Loss,
 ): { request: NormalRequest; toolNames?: ToolNames } {
-  const names = planToolNames(source, limits.toolName);
+  const aliases = planTools(source, limits);
+  const { names } = aliases;
   const request: NormalRequest = copyExact(source, { ...source });
   request.messages = adaptMessages(answerToolCalls(source.messages, loss), (part) =>
-    adaptPart(part, limits, names, loss),
+    adaptPart(part, limits, aliases, loss),
   );
   request.tools = source.tools.map((tool) => {
     const schema = portableSchema(tool.schema);

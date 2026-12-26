@@ -211,6 +211,12 @@ export async function prepareStoredTurn(
     ? [{ input: await loadConversationItems(deps, conversation), response: {} }]
     : history?.turns;
   const continued = turns && continueResponseRequest(body, turns);
+  if (continued && Buffer.byteLength(stringifyExact(continued.body)) > deps.config.maxBodyBytes)
+    throw new GatewayError(
+      413,
+      "conversation_too_large",
+      "The stored conversation exceeds the configured request size",
+    );
   const keeps = store && enabled && !zeroRetention;
   return {
     body: continued?.body ?? body,

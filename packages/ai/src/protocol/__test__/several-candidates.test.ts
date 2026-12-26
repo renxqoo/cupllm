@@ -268,3 +268,90 @@ describe("streams with several candidates", () => {
     expect(() => translate("gemini", "chat", [part(2, "x")])).toThrow("exceeds requested count");
   });
 });
+
+test.each(["chat", "gemini"] as const)(
+  "property: sparse %s candidate indices survive unary and streaming conversion without renumbering",
+  (source) => {
+    const target = source === "chat" ? "gemini" : "chat";
+    const kind = source === "chat" ? "openai" : "gemini";
+    for (const indices of [[2], [3, 1], [3, 0, 2]]) {
+      const content = (index: number) => `answer ${index}`;
+      const answer =
+        source === "chat"
+          ? {
+              choices: indices.map((index) => ({
+                index,
+                message: { content: content(index) },
+                finish_reason: "stop",
+              })),
+            }
+          : {
+              candidates: indices.map((index) => part(index, content(index), "STOP").candidates[0]),
+            };
+      const unary: Json = encodeResponse(
+        decodeResponse(answer, source, kind, undefined, undefined, undefined, 4),
+        target,
+        "m",
+      );
+      const { bodies } = translate(
+        source,
+        target,
+        source === "chat"
+          ? [...indices.flatMap((index) => [delta(index, content(index)), finish(index)]), "[DONE]"]
+          : [answer],
+        4,
+      );
+      const expected = indices.toSorted().map((index) => [index, content(index)]);
+      const actual =
+        target === "chat"
+          ? unary.choices.map((choice: Json) => [choice.index, choice.message.content])
+          : unary.candidates.map((item: Json) => [item.index, item.content.parts[0].text]);
+      expect(actual).toEqual(expected);
+      for (const index of indices)
+        expect((target === "chat" ? chatText : geminiText)(bodies, index)).toBe(content(index));
+    }
+  },
+);
+
+test.each([-1, 0.5, 2])(
+  "property: invalid candidate index %p cannot become a new lane",
+  (index) => {
+    const invalid = expect.objectContaining({ status: 502, code: "invalid_upstream" });
+    for (const source of ["chat", "gemini"] as const) {
+      const gemini = source === "gemini";
+      const answer = gemini
+        ? part(index, "x", "STOP")
+        : { choices: [{ index, message: { content: "x" } }] };
+      expect(() =>
+        decodeResponse(
+          answer,
+          source,
+          gemini ? "gemini" : "openai",
+          undefined,
+          undefined,
+          undefined,
+          2,
+        ),
+      ).toThrow(invalid);
+      expect(() =>
+        translate(
+          source,
+          gemini ? "chat" : "gemini",
+          gemini ? [answer] : [delta(index, "x"), finish(index), "[DONE]"],
+        ),
+      ).toThrow(invalid);
+    }
+  },
+);
+
+test.each([1, 2, 3])(
+  "property: an index equal to candidate count %i is outside both conversion paths",
+  (count) => {
+    const invalid = expect.objectContaining({ status: 502, code: "invalid_upstream" });
+    const answer = part(count, "x", "STOP");
+    expect(() =>
+      decodeResponse(answer, "gemini", "gemini", undefined, undefined, undefined, count),
+    ).toThrow(invalid);
+    expect(() => translate("gemini", "chat", [answer], count)).toThrow(invalid);
+  },
+);

@@ -236,7 +236,8 @@ test.each([
   },
 );
 
-test("symptom: prompts and embeddings given as token IDs are estimated as empty", () => {
+test("property: token ID prompt and embedding estimates equal the number of IDs across partitions", () => {
+  const random = createRandom(SEED);
   for (const [operation, field] of [
     ["completions", "prompt"],
     ["embeddings", "input"],
@@ -245,6 +246,12 @@ test("symptom: prompts and embeddings given as token IDs are estimated as empty"
       estimateRequestTokens(operation, { model: "m", [field]: value });
     expect(count([101, 7, 99_999]), operation).toBe(3);
     expect(count([[101, 7], [5], [6, 7, 8]]), operation).toBe(6);
+    for (let i = 0; i < 100; i++) {
+      const groups = random.times(1, 8, () => random.times(1, 30, () => random.int(0, 100000)));
+      const ids = groups.flat();
+      expect(count(groups), operation).toBe(ids.length);
+      expect(count(ids), operation).toBe(ids.length);
+    }
   }
 });
 
@@ -267,10 +274,19 @@ test("property: every CJK character of a prompt counts as at least one token", (
   }
 });
 
-test("symptom: music lyrics are missing from the input estimate", () => {
-  const prompt = "a calm song";
-  const lyrics = "words to sing ".repeat(100);
-  expect(estimateRequestTokens("music", { prompt, lyrics })).toBeGreaterThan(
-    estimateRequestTokens("music", { prompt }) + 300,
-  );
-});
+test.each(["words to sing ", "歌声与音乐", "여름의 노래"])(
+  "property: extending lyrics %s increases the music input estimate",
+  (line) => {
+    const prompt = "a calm song";
+    let last = estimateRequestTokens("music", { prompt });
+    for (const count of [1, 5, 10, 50, 100]) {
+      const estimate = estimateRequestTokens("music", { prompt, lyrics: line.repeat(count) });
+      expect(estimate).toBeGreaterThan(last);
+      last = estimate;
+    }
+    const lyrics = line.repeat(100);
+    expect(estimateRequestTokens("music", { prompt, lyrics })).toBeGreaterThan(
+      estimateRequestTokens("music", { prompt }) + 300,
+    );
+  },
+);

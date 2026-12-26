@@ -360,18 +360,38 @@ test("symptom: a background stream that cannot be opened keeps its reservation",
   expect(await holds()).toBe(0);
 });
 
-test("symptom: counting tokens sends personal data upstream that the request itself would redact", async () => {
-  const body = { messages: [{ role: "user", content: `Contact ${email} first` }] };
-  const reply = () => Response.json({ input_tokens: 9 });
-  const open = setup(reply, { preset: "anthropic" });
-  expect((await open.count(body)).status).toBe(200);
-  expect(JSON.stringify(open.bodies)).toContain(email);
-  const guarded = setup(reply, { preset: "anthropic", piiMode: "redact" });
-  const counted = await guarded.count(body);
-  expect(await counted.json()).toEqual({ input_tokens: 9 });
-  expect(JSON.stringify(guarded.bodies)).toContain("Contact");
-  expect(JSON.stringify(guarded.bodies)).not.toContain(email);
-});
+test.each(["message", "blocks", "system"] as const)(
+  "property: a guarded count redacts the same address in %s text while retaining neighboring content",
+  async (shape) => {
+    const value = `Contact ${email} first`;
+    const body = {
+      ...(shape === "system" ? { system: value } : {}),
+      messages: [
+        {
+          role: "user",
+          content:
+            shape === "blocks"
+              ? [
+                  { type: "text", text: "hello" },
+                  { type: "text", text: value },
+                ]
+              : shape === "message"
+                ? value
+                : "hi",
+        },
+      ],
+    };
+    const reply = () => Response.json({ input_tokens: 9 });
+    const open = setup(reply, { preset: "anthropic" });
+    expect((await open.count(body)).status).toBe(200);
+    expect(JSON.stringify(open.bodies)).toContain(email);
+    const guarded = setup(reply, { preset: "anthropic", piiMode: "redact" });
+    const counted = await guarded.count(body);
+    expect(await counted.json()).toEqual({ input_tokens: 9 });
+    expect(JSON.stringify(guarded.bodies)).toContain("Contact");
+    expect(JSON.stringify(guarded.bodies)).not.toContain(email);
+  },
+);
 
 test("symptom: a tool call comes back under the name rewritten for the upstream", async () => {
   const name = "files.read/v2";

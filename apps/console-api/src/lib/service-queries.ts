@@ -68,7 +68,11 @@ function pricesOf(
     .map((row) => describePrice(row, decimalsMap));
 }
 
-export async function loadApiServices(db: SQL, serviceId?: string): Promise<ApiServiceView[]> {
+export async function loadApiServices(
+  db: SQL,
+  serviceId?: string,
+  callableOnly = false,
+): Promise<ApiServiceView[]> {
   const id = serviceId ?? null;
   const [services, channels, endpoints, prices, decimalsMap] = await Promise.all([
     db<ServiceRow[]>`
@@ -79,10 +83,18 @@ export async function loadApiServices(db: SQL, serviceId?: string): Promise<ApiS
       ORDER BY slug ASC
     `,
     db<ChannelRow[]>`
-      SELECT service_id, channel_id, priority, weight
-      FROM public.api_service_channels
-      WHERE ${id}::uuid IS NULL OR service_id = ${id}::uuid
-      ORDER BY priority DESC, weight DESC, channel_id ASC
+      SELECT sc.service_id, sc.channel_id, sc.priority, sc.weight
+      FROM public.api_service_channels sc
+      JOIN public.channels c ON c.id = sc.channel_id
+      WHERE (${id}::uuid IS NULL OR sc.service_id = ${id}::uuid)
+        AND (NOT ${callableOnly} OR (
+          sc.weight > 0 AND c.enabled AND c.weight > 0
+          AND EXISTS (
+            SELECT 1 FROM public.channel_keys k
+            WHERE k.channel_id = c.id AND k.enabled AND k.weight > 0
+          )
+        ))
+      ORDER BY sc.priority DESC, sc.weight DESC, sc.channel_id ASC
     `,
     db<EndpointRow[]>`
       SELECT e.service_id, e.model_id, m.public_id, e.method, e.path, e.description,
@@ -127,7 +139,7 @@ export async function loadApiServices(db: SQL, serviceId?: string): Promise<ApiS
 }
 
 export async function loadCustomerApiServices(db: SQL): Promise<CustomerApiServiceView[]> {
-  return (await loadApiServices(db))
+  return (await loadApiServices(db, undefined, true))
     .filter((service) => service.enabled && service.channels.length > 0)
     .map(({ slug, name, description, endpoints }) => ({
       slug,

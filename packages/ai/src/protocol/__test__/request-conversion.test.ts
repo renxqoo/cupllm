@@ -267,6 +267,7 @@ test("symptom: encodeRequest fails on empty tool arguments, accepts non-object t
               { id: "call_1", type: "function", function: { name: "lookup", arguments: args } },
             ],
           },
+          { role: "tool", tool_call_id: "call_1", content: "result" },
         ],
       },
       "chat",
@@ -280,12 +281,22 @@ test("symptom: encodeRequest fails on empty tool arguments, accepts non-object t
         role: "assistant",
         content: [{ type: "tool_use", id: "call_1", name: "lookup", input: {} }],
       },
+      {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "call_1", content: "result" }],
+      },
     ],
   });
   expect(encodeRequest(emptyReq, "gemini", "gemini-1")).toMatchObject({
     contents: [
       { role: "user", parts: [{ text: "run" }] },
       { role: "model", parts: [{ functionCall: { id: "call_1", name: "lookup", args: {} } }] },
+      {
+        role: "user",
+        parts: [
+          { functionResponse: { id: "call_1", name: "lookup", response: { result: "result" } } },
+        ],
+      },
     ],
   });
 

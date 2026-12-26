@@ -274,6 +274,7 @@ export type SnapshotReservationMeasurement = {
   durationSeconds?: Partial<Record<"audio_seconds" | "video_seconds", string>> | undefined;
   requestMetrics?: Readonly<Record<string, string>> | undefined;
   customMetrics?: Readonly<Record<string, string>> | undefined;
+  baselineCustomMetrics?: Readonly<Record<string, string>> | undefined;
   attrs?: Readonly<Record<string, AttrValue>> | undefined;
 };
 

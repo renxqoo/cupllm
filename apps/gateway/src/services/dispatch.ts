@@ -1,6 +1,7 @@
 import { GatewayError, UpstreamPreDispatchError } from "@gateway/contracts";
 import { pricesServiceCall } from "@gateway/kernel";
 import type { RequestAccounting } from "../inference/accounting.ts";
+import { createAttemptBudget } from "../inference/attempt/budget.ts";
 import { getCachedKeySigner } from "../inference/ai.ts";
 import {
   applyRetryHealthEffects,
@@ -81,12 +82,14 @@ export async function dispatchService(input: {
   if (candidates.length === 0)
     throw new GatewayError(422, "service_not_priced", "This service endpoint has no price");
   const { allowPrivateUpstream, privateUpstreamCidrs, maxBodyBytes } = deps.config;
+  const budget = createAttemptBudget(deps, ctx, accounting, candidates[0]);
   let last: AttemptRetrySignal | undefined;
 
   for (const candidate of candidates) {
     const scope = { ctx, accounting, candidate };
     const interrupted = await endInterruptedRequest(scope);
     if (interrupted) return interrupted;
+    if (!(await budget.reserve(candidate))) continue;
     const attemptStartedAtMs = performance.now();
     const attempt = openAttempt(ctx, deps.config.firstContentTimeoutMs);
     let executed = false;
@@ -154,7 +157,7 @@ export async function dispatchService(input: {
   await accounting.releaseOnFailure({
     candidate: candidates[0],
     latencyMs: performance.now() - ctx.decoded.startedAtMs,
-    errorCode: last?.code ?? "no_healthy_channel",
+    errorCode: budget.rejection?.code ?? last?.code ?? "no_healthy_channel",
   });
-  throw exhaustedError(last);
+  throw budget.rejection ?? exhaustedError(last);
 }

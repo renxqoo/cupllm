@@ -33,6 +33,7 @@ export type EvaluateSnapshotOptions = {
   requireRatedDimensions?: boolean;
   requestMetrics?: Readonly<Record<string, string>> | undefined;
   customMetrics?: Readonly<Record<string, string>> | undefined;
+  baselineCustomMetrics?: Readonly<Record<string, string>> | undefined;
   attrs?: Readonly<Record<string, AttrValue>> | undefined;
   estimatedInputTokens?: number | undefined;
   outputBound?: number | undefined;
@@ -127,6 +128,7 @@ function evaluateFormulaSnapshot(
     }
     const supBreakdown = evaluateCompiledSnapshotInternal(compiled.baselineSupplier, rawUsage, {
       ...options,
+      customMetrics: options?.baselineCustomMetrics,
       collectBreakdown: false,
     });
     const supPre: ExactRational = {

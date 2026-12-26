@@ -6,7 +6,7 @@ import type { Completion, CompletionCandidate } from "../ir/response.ts";
 import { assertSuccessfulResponse } from "../native/unary.ts";
 import type { ToolBindings } from "../ir/request.ts";
 import { extractFinalUsage } from "../usage/usage.ts";
-import { splitCandidates } from "../wire/candidates.ts";
+import { assertSingleCandidate, splitCandidates } from "../wire/candidates.ts";
 import { responseCodecs } from "./codecs.ts";
 
 export function decodeResponse(
@@ -28,12 +28,16 @@ export function decodeResponse(
     const called = parts.some(({ type }) => type === "call");
     return { parts, finish: settleFinish(finish, called) };
   };
-  const separate = candidates > 1 && items.length > 1 && items.length <= candidates;
-  const [first, ...alternatives] = separate
-    ? splitCandidates(body, source)
+  const separate = candidates > 1 ? splitCandidates(body, source, candidates) : [];
+  const [first, ...alternatives] = separate.length
+    ? separate
         .sort((a, b) => a.index - b.index)
-        .map((part) => read(assertSuccessfulResponse(part.body, source)))
+        .map(({ index, body: part }) => ({
+          ...read(assertSuccessfulResponse(part, source)),
+          index,
+        }))
     : [read(items)];
+  if (candidates === 1) assertSingleCandidate(body, source);
   return {
     id: text(body.id, `gen_${crypto.randomUUID()}`),
     ...first!,

@@ -276,7 +276,7 @@ export function quoteCompiledSnapshotReservation(
       }
       const supQuote = quoteCompiledSnapshotReservation(
         compiled.baselineSupplier,
-        measurement,
+        { ...measurement, customMetrics: measurement.baselineCustomMetrics },
         outputBound,
       );
       supplierReserveMajor = scaleAtomsToMajorRational(

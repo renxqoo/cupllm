@@ -73,9 +73,11 @@ export function createHostedToolHistory() {
     if (slot !== undefined) slots.set(slot, key);
   }
   return (body: Record<string, unknown>, type: string, terminal: boolean) => {
-    if (type === "response.output_item.done") {
-      const status = optionalObject(body.item).status;
-      if (status === undefined || status === "completed") remember(body.item, body.output_index);
+    const done = type === "response.output_item.done";
+    if (done) {
+      const { status, type: itemType } = optionalObject(body.item);
+      if (status === undefined || status === "completed" || itemType === "mcp_call")
+        remember(body.item, body.output_index);
     }
     const response = optionalObject(body.response ?? body);
     const output = response.output;
@@ -83,7 +85,7 @@ export function createHostedToolHistory() {
       output.forEach((entry, index) => {
         if (terminal || optionalObject(entry).status === "completed") remember(entry, index);
       });
-    if (!terminal || !completed.size) return body;
+    if ((!terminal && !done) || !completed.size) return body;
     const merged = { ...response, output: [...completed.values()] };
     return body.response ? { ...body, response: merged } : merged;
   };

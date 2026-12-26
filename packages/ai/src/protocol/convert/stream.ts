@@ -116,6 +116,7 @@ export class StreamTranslator {
       const decoder = this.codec.createDecoder({
         candidate,
         sink: converted,
+        toolNames: options.toolNames,
         observed: this.observedOutput,
         metering: this.metering,
         maxAggregate,

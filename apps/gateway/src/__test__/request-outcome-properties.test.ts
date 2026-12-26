@@ -170,3 +170,67 @@ test.each([
     ]);
   },
 );
+
+test.each(["active", "cancelled", "unavailable"] as const)(
+  "property: a background task with %s initial heartbeat releases admission and dispatches only when active",
+  async (state) => {
+    const fixture = makeGatewayUnitFixture({
+      upstreamBaseUrl: "http://127.0.0.1:9999",
+      preset: "openai",
+    });
+    const { deps, quotaGuard, apiKeyRecord } = fixture;
+    let attempts = 0;
+    let beats = 0;
+    const logs: InferenceRequestLogEntry[] = [];
+    const db = Object.assign(async (parts: TemplateStringsArray) => {
+      if (parts.join("").includes("heartbeat_at = now()")) {
+        beats++;
+        if (state === "unavailable") throw new Error("heartbeat unavailable");
+        return state === "active" ? [{ id: "active" }] : [];
+      }
+      return [];
+    }, deps.db) as unknown as typeof deps.db;
+    try {
+      const response = await proxyInferenceRequest({
+        deps: {
+          ...deps,
+          db,
+          requestLogWriter: {
+            ...deps.requestLogWriter,
+            mode: "full",
+            enqueue: (entry) => void logs.push(entry),
+          },
+          transport: {
+            ...deps.transport,
+            tryPrepareDispatchSync: () => null,
+            fetchFast: async () => {
+              attempts++;
+              return {
+                fast: false,
+                response: Response.json({ error: { message: "bad" } }, { status: 400 }),
+              };
+            },
+          },
+        },
+        operation: "responses",
+        request: new Request("http://gw.local/v1/responses", {
+          method: "POST",
+          headers: { authorization: `Bearer ${TEST_RAW_KEY}`, ...json },
+          body: JSON.stringify({ model: fixture.model.publicId, input: "hi", background: true }),
+        }),
+      });
+      expect(await response.json()).toMatchObject({ status: "queued" });
+      expect(await deps.lifecycle.drain(1000)).toBe(true);
+      expect(beats).toBeGreaterThan(0);
+      expect(attempts).toBe(state === "active" ? 1 : 0);
+      expect(await quotaGuard.inspectOrgState(apiKeyRecord.organizationId)).toMatchObject({
+        holdsCount: 0,
+        reservedAtoms: 0n,
+        inflight: 0,
+      });
+      expect(logs).toHaveLength(1);
+    } finally {
+      fixture.close();
+    }
+  },
+);

@@ -1,5 +1,19 @@
-import type { ChannelView, ModelRouteView, ModelView } from "@gateway/contracts";
+import {
+  GatewayError,
+  type ChannelView,
+  type ModelRouteView,
+  type ModelView,
+} from "@gateway/contracts";
 import { parseJsonField, TS_ISO_FMT } from "../http.ts";
+
+export function assertRoutableModel(kind: string | undefined): void {
+  if (kind === "service")
+    throw new GatewayError(
+      422,
+      "service_endpoint_not_routable",
+      "Service endpoints use the channels of their service",
+    );
+}
 
 export const DEFAULT_MODEL_CAPABILITIES = ["chat"] as const;
 

@@ -170,6 +170,40 @@ describe("built-in declarative provider presets", () => {
     return { url: prepared.url, body: JSON.parse(body) as Record<string, unknown> };
   }
 
+  test.each(["anthropic", "openai", "openai_compatible", "azure"])(
+    "property: multipart uploads for %s keep the file and use the file endpoint regardless of model",
+    async (preset) => {
+      const baseUrl = "https://upstream.example";
+      const { provider } = resolveChannelProvider(preset, { base_url: baseUrl })!;
+      for (const upstreamModel of ["model-one", "dep@2"]) {
+        const prepared = await prepareUpstreamRequest({
+          binding: compileProviderBinding(provider, {
+            baseUrl,
+            upstreamModel,
+            channelAdapterConfig: undefined,
+            routeAdapterOverrides: undefined,
+            requestPolicy: {},
+          }),
+          signer: testSigner,
+          operation: "files",
+          clientBody: { model: "public" },
+          multipartEntries: [
+            ["model", "public"],
+            ["file", new File(["a 文档"], "notes.txt")],
+          ],
+          isStream: false,
+          signal: new AbortController().signal,
+        });
+        expect(prepared.url.pathname).toBe(preset === "azure" ? "/openai/v1/files" : "/v1/files");
+        const form = await new Response(prepared.body as BodyInit, {
+          headers: prepared.headers,
+        }).formData();
+        expect(form.has("model")).toBe(false);
+        expect(await (form.get("file") as File).text()).toBe("a 文档");
+      }
+    },
+  );
+
   test("symptom: switching a conversation to Claude mid-session fails on unsigned thinking", async () => {
     const request = {
       max_tokens: 8,
