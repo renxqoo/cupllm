@@ -83,8 +83,9 @@ export function recoverUsage(
   const components = copyExact(raw, { ...raw });
   if (kind !== "anthropic") delete components[TOTAL_FIELDS[kind]];
   const current =
-    attemptUsage(() => extractUsage({ [field]: components }, kind, undefined, cachePartition)) ??
-    readComponentTotals(components, kind);
+    attemptUsage(() =>
+      extractUsage({ ...container, [field]: components }, kind, undefined, cachePartition),
+    ) ?? readComponentTotals(components, kind);
   if (!current) return previous;
   if (kind !== "anthropic" && current.input_tokens !== undefined)
     return preferReliableUsage(

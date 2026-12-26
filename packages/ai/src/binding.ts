@@ -182,14 +182,9 @@ export function bindingExtractsHostedTool(
   const upstreamProto = tryPlannedProtocol(binding, operation, isStream ?? false);
   const usageDialect = resolved.config.usage_dialect;
   if (upstreamProto === "responses" && usageDialect === "openai") return true;
-  if (
-    upstreamProto === "messages" &&
-    usageDialect === "anthropic" &&
-    toolDim !== "file_search_calls"
-  ) {
-    return true;
-  }
-  return false;
+  if (upstreamProto === "messages" && usageDialect === "anthropic")
+    return toolDim !== "file_search_calls";
+  return upstreamProto === "gemini" && usageDialect === "gemini" && toolDim === "web_fetch_calls";
 }
 
 export function bindingUsesSharedConversion(

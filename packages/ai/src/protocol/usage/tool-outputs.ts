@@ -1,43 +1,42 @@
 import { ModelError, optionalObject } from "../../values/errors.ts";
+import type { HostedToolDimension } from "../../values/vocabulary.ts";
+import { hostedItemDimension } from "./hosted-tools.ts";
 
-export function countHostedToolOutputs(output: unknown, observedIds?: Set<string>) {
-  let webSearch = 0;
-  let fileSearch = 0;
-  let interpreterCalls = 0;
-  let unknownContainer = false;
+export function countHostedToolOutputs(
+  output: unknown,
+): Partial<Record<HostedToolDimension, string>> {
+  const calls = new Map<HostedToolDimension, number>();
   const containers = new Set<string>();
-  if (Array.isArray(output)) {
-    for (const value of output) {
-      const tool = identity(value);
-      if (!tool) continue;
-      const { type, container_id, id } = tool;
-      if (type === "web_search_call") webSearch++;
-      else if (type === "file_search_call") fileSearch++;
-      else if (type === "code_interpreter_call") {
-        interpreterCalls++;
-        if (container_id) containers.add(container_id);
-        else unknownContainer = true;
-      }
-      if (id) observedIds?.add(id);
-    }
+  let unknownContainer = false;
+  for (const value of Array.isArray(output) ? output : []) {
+    const tool = identity(value);
+    if (!tool) continue;
+    const { dimension, container_id } = tool;
+    if (dimension !== "code_interpreter_sessions")
+      calls.set(dimension, (calls.get(dimension) ?? 0) + 1);
+    else if (container_id) containers.add(container_id);
+    else unknownContainer = true;
   }
-  return {
-    invocations: webSearch + fileSearch + interpreterCalls,
-    webSearch: webSearch ? String(webSearch) : undefined,
-    fileSearch: fileSearch ? String(fileSearch) : undefined,
-    interpreterSessions: containers.size && !unknownContainer ? String(containers.size) : undefined,
-  };
+  if (containers.size && !unknownContainer) calls.set("code_interpreter_sessions", containers.size);
+  return Object.fromEntries([...calls].map(([dimension, count]) => [dimension, String(count)]));
 }
 
-type ToolIdentity = { type: string; id?: string; container_id?: string };
+type ToolIdentity = {
+  type: string;
+  dimension: HostedToolDimension;
+  id?: string;
+  container_id?: string;
+};
+
 function identity(value: unknown): ToolIdentity | undefined {
   const { type, id, container_id, status } = optionalObject(value);
-  if (type !== "file_search_call" && type !== "web_search_call" && type !== "code_interpreter_call")
-    return;
+  const dimension = hostedItemDimension(type);
+  if (!dimension) return;
   return {
-    type,
+    type: String(type),
+    dimension,
     ...(typeof id === "string" && id.trim() && { id }),
-    ...(type === "code_interpreter_call" &&
+    ...(dimension === "code_interpreter_sessions" &&
       (status === undefined || status === "completed") &&
       typeof container_id === "string" &&
       container_id.trim() && { container_id }),

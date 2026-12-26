@@ -188,6 +188,8 @@ export const dimensions = [
   "web_search_calls",
   "code_interpreter_sessions",
   "file_search_calls",
+  "web_fetch_calls",
+  "mcp_calls",
   "search_units",
   "pages",
 ] as const;
@@ -200,6 +202,8 @@ export const hostedToolDimensions = [
   "web_search_calls",
   "code_interpreter_sessions",
   "file_search_calls",
+  "web_fetch_calls",
+  "mcp_calls",
 ] as const;
 export type HostedToolDimension = (typeof hostedToolDimensions)[number];
 

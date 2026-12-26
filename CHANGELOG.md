@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Background responses for every upstream, with polling, cancellation, and streams that resume after a disconnect. Requires migration `0013_v6_conversations_and_background.sql` and the updated `infra/postgres/roles.sql`.
 - Files written by hosted code can be listed in the answer, downloaded, and deleted, also across protocols.
 - Video input and audio output between Chat and Gemini.
+- Per-call billing for web fetch (`web_fetch_calls`: Claude `web_fetch`, Gemini `urlContext`) and remote MCP servers (`mcp_calls`: Responses and Claude) on native routes. Both are refused until they are priced.
 - Cross-protocol support for Chat `custom` tools and the legacy `functions`, `function_call`, and `role: "function"` fields, including history, tool choice, and streamed answers. Responses `tool_choice` can name a custom tool.
 - Several answers per request (`n`, `candidateCount`) for Chat, text completions, and Gemini, including conversion between Chat and Gemini, streaming, and per-candidate content review.
 - Cross-protocol support for token log probabilities, hosted code execution, Gemini image output, and Chat `verbosity`.
@@ -34,6 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Native requests no longer carry search results, signatures, or unsigned thinking left over from a different upstream.
 - In `compat` mode, unsupported effort levels, sampling values, stop sequences, and Claude output schema constraints are adapted and reported instead of failing with `422` or an upstream `400`.
 - **Breaking**: native routes now refuse hosted tools, non-default `service_tier`, Claude `speed`, and `inference_geo` with `422` unless they are priced. They were previously forwarded without charging for them. Configure `web_search_calls` rates before upgrading if clients use built-in web search.
+- **Breaking**: Claude requests with `mcp_servers` now need an `mcp_calls` price. They were previously forwarded without charging for the calls.
 - **Breaking**: `/v1/responses` now stores requests and answers by default, encrypted, for 30 days. Set `RESPONSE_STORE_TTL_DAYS=0` to turn this off, or send `store: false` per request.
 - **Breaking**: native routes now refuse Responses `prompt` and `item_reference`, Claude `container` and context compaction, Gemini `cachedContent`, and text completions with several prompts with `422`. They were previously forwarded although their cost could not be reserved.
 - **Breaking**: files uploaded before this release, or directly at the provider, must be uploaded again through `POST /v1/files` before requests can use them.

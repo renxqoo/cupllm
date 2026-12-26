@@ -17,6 +17,7 @@ import {
   type PriceModifier,
   type RateCard,
 } from "@gateway/kernel";
+import type { HostedToolDimension } from "@gateway/ai/values";
 import type { SQL } from "bun";
 import { createApiKeyUsageTracker } from "../api-key-usage-tracker.ts";
 import type { ApiKeyCache, AuthenticatedApiKey } from "../auth.ts";
@@ -54,7 +55,7 @@ export function makeGatewayUnitFixture(opts: {
   operationCap?: string[];
   modelPublicId?: string;
   conversionMode?: "strict" | "compat";
-  webSearchRate?: string;
+  toolRates?: Partial<Record<HostedToolDimension, string>>;
   customerModifiers?: readonly PriceModifier[];
   customerCard?: Partial<RateCard>;
   errorRules?: readonly {
@@ -76,9 +77,12 @@ export function makeGatewayUnitFixture(opts: {
     maxOutputTokens: 4_096,
     enabled: true,
   };
-  const webSearchRates = opts.webSearchRate
-    ? { web_search_calls: { numerator: opts.webSearchRate, denominator: "1" } }
-    : {};
+  const toolRates = Object.fromEntries(
+    Object.entries(opts.toolRates ?? {}).map(([dimension, numerator]) => [
+      dimension,
+      { numerator, denominator: "1" },
+    ]),
+  );
   const pricingPlan = compileRatingPlan({
     rateCards: [
       backfillCardCeilings(
@@ -92,7 +96,7 @@ export function makeGatewayUnitFixture(opts: {
           rates: {
             input_tokens: { numerator: "1000", denominator: "1" },
             output_tokens: { numerator: "2000", denominator: "1" },
-            ...webSearchRates,
+            ...toolRates,
           },
           ceilings: {},
         },
@@ -109,7 +113,7 @@ export function makeGatewayUnitFixture(opts: {
           rates: {
             input_tokens: { numerator: "2000", denominator: "1" },
             output_tokens: { numerator: "4000", denominator: "1" },
-            ...webSearchRates,
+            ...toolRates,
           },
           ceilings: {},
           ...opts.customerCard,

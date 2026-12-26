@@ -35,6 +35,8 @@ export const EXTRA_SIMPLE_DIMENSIONS: readonly {
     label: '代码解释器 (code_interpreter_sessions)',
   },
   { value: 'file_search_calls', label: '文件搜索 (file_search_calls)' },
+  { value: 'web_fetch_calls', label: '网页抓取 (web_fetch_calls)' },
+  { value: 'mcp_calls', label: 'MCP 调用 (mcp_calls)' },
   { value: 'pages', label: '文档页数 (pages)' },
   { value: 'search_units', label: '检索单元 (search_units)' },
   {

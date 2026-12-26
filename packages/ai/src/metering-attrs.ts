@@ -11,6 +11,7 @@ import {
   isResponsesNamespace,
   responsesToolLists,
 } from "./protocol/responses/tools.ts";
+import { hostedToolDimension } from "./protocol/usage/hosted-tools.ts";
 import { hasValue } from "./metering-bounds.ts";
 
 const clientMessageTools = /^(?:custom|(?:bash|text_editor|computer|memory)_\d{8})$/;
@@ -75,48 +76,25 @@ function classifyHostedTool(
 ): HostedToolDimension | "client" | "unknown" {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return "unknown";
   const tool = value as Record<string, unknown>;
+  if (!isConversationalOperation(operation)) return "unknown";
+  const hosted = hostedToolDimension(tool, operation);
+  if (hosted) return hosted;
   if (operation === "gemini") {
     const keys = Object.keys(tool);
-    if (keys.length === 0) return "unknown";
-    if (keys.every((key) => clientGeminiTools.has(key))) return "client";
-    if (keys.every((key) => key === "googleSearch" || key === "google_search")) {
-      return "web_search_calls";
-    }
-    if (keys.every((key) => key === "codeExecution" || key === "code_execution")) {
-      return "code_interpreter_sessions";
-    }
-    return "unknown";
+    return keys.length > 0 && keys.every((key) => clientGeminiTools.has(key))
+      ? "client"
+      : "unknown";
   }
-  if (operation === "chat") {
-    if (tool.type === "function" || tool.type === "custom") return "client";
-    return "unknown";
-  }
-  if (operation === "responses") {
-    const type = String(tool.type ?? "");
-    if (isResponsesNamespace(tool) || isClientToolSearch(tool)) return "client";
-    if (type === "shell") {
-      return optionalObject(tool.environment).type === "local" ? "client" : "unknown";
-    }
-    if (clientResponseTools.has(type)) return "client";
-    if (
-      type === "web_search" ||
-      type === "web_search_preview" ||
-      type.startsWith("web_search_preview_")
-    ) {
-      return "web_search_calls";
-    }
-    if (type === "code_interpreter") return "code_interpreter_sessions";
-    if (type === "file_search") return "file_search_calls";
-    return "unknown";
-  }
-  if (operation === "messages") {
-    if (tool.type === undefined || clientMessageTools.test(String(tool.type))) return "client";
-    const type = String(tool.type);
-    if (/^web_search(?:_\d{8})?$/.test(type)) return "web_search_calls";
-    if (/^code_execution(?:_\d{8})?$/.test(type)) return "code_interpreter_sessions";
-    return "unknown";
-  }
-  return "unknown";
+  if (operation === "chat")
+    return tool.type === "function" || tool.type === "custom" ? "client" : "unknown";
+  if (operation === "messages")
+    return tool.type === undefined || clientMessageTools.test(String(tool.type))
+      ? "client"
+      : "unknown";
+  if (isResponsesNamespace(tool) || isClientToolSearch(tool)) return "client";
+  if (tool.type === "shell")
+    return optionalObject(tool.environment).type === "local" ? "client" : "unknown";
+  return clientResponseTools.has(String(tool.type)) ? "client" : "unknown";
 }
 
 function optionalToolCallLimit(value: unknown): number | undefined {
@@ -181,8 +159,8 @@ export function inspectMeteredRequestSignals(
       : operation === "messages"
         ? optionalObject(body.tool_choice).type === "none"
         : body.tool_choice === "none";
-  let webSearchLimit: number | undefined;
-  let uncappedWebSearch = false;
+  const maxUses = new Map<HostedToolDimension, number>();
+  const uncapped = new Set<HostedToolDimension>();
   let hasUnknownServerTool = false;
   if (hasValue(body.web_search_options) && !toolsDisabled) {
     hostedTools.add("web_search_calls");
@@ -202,25 +180,31 @@ export function inspectMeteredRequestSignals(
         }
         if (classified !== "client" && !toolsDisabled) {
           hostedTools.add(classified);
-          if (operation === "messages" && classified === "web_search_calls") {
-            const maxUses = optionalToolCallLimit(optionalObject(tool).max_uses);
-            if (maxUses === undefined) uncappedWebSearch = true;
-            else webSearchLimit = optionalToolCallLimit((webSearchLimit ?? 0) + maxUses);
+          if (operation === "messages") {
+            const limit = optionalToolCallLimit(optionalObject(tool).max_uses);
+            if (limit === undefined || classified === "mcp_calls") uncapped.add(classified);
+            else maxUses.set(classified, (maxUses.get(classified) ?? 0) + limit);
           }
         }
       }
     }
   }
 
-  const total =
+  if (operation === "messages" && hasValue(body.mcp_servers)) {
+    if (!Array.isArray(body.mcp_servers)) hasUnknownServerTool = true;
+    else if (body.mcp_servers.length > 0 && !toolsDisabled) hostedTools.add("mcp_calls");
+  }
+
+  const declaredTotal =
     operation === "responses" && hostedTools.size > 0
       ? optionalToolCallLimit(body.max_tool_calls)
       : undefined;
-  const maxSearches = uncappedWebSearch ? undefined : webSearchLimit;
+  const total = hostedTools.has("mcp_calls") ? undefined : declaredTotal;
+  for (const dimension of uncapped) maxUses.delete(dimension);
   const hostedToolLimits =
-    maxSearches !== undefined || total !== undefined
+    maxUses.size > 0 || total !== undefined
       ? {
-          perDimension: maxSearches === undefined ? {} : { web_search_calls: maxSearches },
+          perDimension: Object.fromEntries(maxUses),
           ...(total !== undefined ? { total } : {}),
         }
       : undefined;

@@ -184,15 +184,10 @@ export function extractUsage(
     envelope,
   );
   const videoDuration = measureDuration(usage, raw, "video_seconds", "video_ms", false, envelope);
-  const { webSearchCalls, codeInterpreterSessions, fileSearchCalls, searchUnits, pages } =
-    extractExtendedToolUsage(value, raw, kind, read, envelope);
+  const extended = extractExtendedToolUsage(value, raw, kind, read, envelope);
   const media = readModalityUsage(raw, kind, prompt, output, priorEvidence?.nativeMedia, envelope);
   const hasExtendedUsage =
-    webSearchCalls !== undefined ||
-    codeInterpreterSessions !== undefined ||
-    fileSearchCalls !== undefined ||
-    searchUnits !== undefined ||
-    pages !== undefined ||
+    Object.keys(extended).length > 0 ||
     media.geminiBreakdown ||
     Object.keys(media.usage).length > 0;
   const totalInput =
@@ -309,14 +304,7 @@ export function extractUsage(
     Object.assign(usage, cacheWrites);
   }
   if (reasoning !== undefined) usage.reasoning_tokens = reasoning;
-  if (webSearchCalls !== undefined) usage.web_search_calls = webSearchCalls;
-  if (codeInterpreterSessions !== undefined) {
-    usage.code_interpreter_sessions = codeInterpreterSessions;
-  }
-  if (fileSearchCalls !== undefined) usage.file_search_calls = fileSearchCalls;
-  if (searchUnits !== undefined) usage.search_units = searchUnits;
-  if (pages !== undefined) usage.pages = pages;
-  Object.assign(usage, media.usage);
+  Object.assign(usage, extended, media.usage);
   if (kind === "gemini") {
     providerInputs.set(usage, {
       prompt: geminiPrompt,

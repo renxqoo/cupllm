@@ -84,7 +84,10 @@ A request that one route cannot serve moves to the next route without contacting
 - **Web search**: Responses `web_search`, Claude `web_search_*`, Gemini `googleSearch`, and Chat `web_search_options` convert to each other. A converted search runs only when the model has a `web_search_calls` price and the upstream reports search counts. Chat and Gemini upstreams also need a `usage_aliases` rule for `web_search_calls`. Call limits and domain filters are never widened: a target that cannot express them is skipped.
 - **Code execution**: Responses `code_interpreter`, Claude `code_execution_*`, and Gemini `codeExecution` convert to each other, and clients see the code and its output in their own format. The model needs a `code_interpreter_sessions` price, and Gemini upstreams need a `usage_aliases` rule for it. Existing containers, preloaded files, network policies, and forced execution on Gemini are refused. Earlier runs are left out when a conversation is converted.
 - **Files written by hosted code**: files from Claude reach Responses clients as `container_file_citation` annotations at the end of the last message, and files from a Responses upstream reach Claude clients as code execution output. Chat and Gemini have no field for them. Download them from `/v1/containers/:containerId/files/:fileId/content` or `/v1/files/:fileId/content`. Only the organization that generated a file can access it, until it is deleted or the provider removes it. The gateway does not delete files at the provider by itself; use the `DELETE` route.
-- **Priced options**: on native and converted routes alike, options that cost extra are refused with `422` until the operator prices them. Hosted web search, file search, and code execution need a rate for their call count; otherwise the error is `unmetered_tool`. A non-default `service_tier`, Claude `speed: "fast"`, and a non-global `inference_geo` need a matching price rule; otherwise the error is `billing_ceiling`. A rate of `0` counts as a price.
+- **Web fetch**: Claude `web_fetch_*` and Gemini `urlContext` are billed by the `web_fetch_calls` price. Claude reports the number of fetches. Gemini lists the pages, and each distinct URL in an answer counts once.
+- **MCP**: remote MCP servers in Responses (`mcp` tools) and Claude (`mcp_servers` and `mcp_toolset`) are billed by the `mcp_calls` price. Every call counts, including a failed one. Listing a server's tools and asking for approval are free. OpenAI documents `max_tool_calls` only for built-in tools, so it does not lower the amount reserved when MCP is used. Claude also needs an `mcp-client-*` value in the `anthropic-beta` header.
+- **Per-call prices**: the fee is added to the token price. Both tools run at the provider, which connects to the pages and servers itself, and fetched content is billed as input tokens. The gateway reserves up to 100 calls per tool unless the request or the price's `ceilings` sets a lower number. Calls made before a delivered stream breaks off are billed.
+- **Priced options**: on native and converted routes alike, options that cost extra are refused with `422` until the operator prices them. Hosted web search, web fetch, file search, code execution, and MCP need a rate for their call count; otherwise the error is `unmetered_tool`. A non-default `service_tier`, Claude `speed: "fast"`, and a non-global `inference_geo` need a matching price rule; otherwise the error is `billing_ceiling`. A rate of `0` counts as a price.
 
 ### Custom tools and legacy functions
 
@@ -112,6 +115,7 @@ A stream that ends without a finish signal, or that carries an upstream error, e
 These requests return `422` when conversion is needed. A route that speaks the client's protocol can still serve them, subject to the pricing rules above:
 
 - Function tools combined with web search or code execution on Gemini
+- Web fetch and MCP, which only run on a route that speaks the client's protocol
 - Hosted file search, because a vector store exists only at the provider that created it
 - Code execution for Chat upstreams, which have no such tool
 - Video input for Responses and Claude upstreams, and audio output for Responses and Claude
@@ -121,4 +125,4 @@ These are refused on every route because their cost cannot be bounded or metered
 - More than one prompt in a text completion
 - Gemini `cachedContent` and Claude context compaction
 - Responses `prompt` and `item_reference`, and Claude `container`
-- Server-side tools without a billing dimension, such as web fetch, `image_generation`, and MCP
+- Server-side tools without a billing dimension, such as `image_generation`

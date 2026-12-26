@@ -42,6 +42,7 @@ function defaultReserveCeiling(
     const raw = ceilings[dim as Dimension];
     if (raw !== undefined) return parseQtyString(raw);
   }
+  if (HOSTED_TOOL_SET.has(dim)) return { numerator: 100n, denominator: 1n };
   switch (dim) {
     case "output_tokens":
     case "reasoning_tokens":
@@ -63,9 +64,6 @@ function defaultReserveCeiling(
     case "pages":
       return { numerator: 1_000n, denominator: 1n };
     case "search_units":
-    case "web_search_calls":
-    case "code_interpreter_sessions":
-    case "file_search_calls":
       return { numerator: 100n, denominator: 1n };
     default:
       return { numerator: 128_000n, denominator: 1n };

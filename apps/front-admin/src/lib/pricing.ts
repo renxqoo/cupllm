@@ -98,6 +98,8 @@ const DIMENSION_LABELS: Record<string, string> = {
   web_search_calls: '联网搜索',
   code_interpreter_sessions: '代码解释器',
   file_search_calls: '文件搜索',
+  web_fetch_calls: '网页抓取',
+  mcp_calls: 'MCP 调用',
   formula: '公式计算',
   input_cost: '输入费用',
   output_cost: '输出费用',
@@ -136,6 +138,8 @@ const UNIT_LABELS: Record<string, string> = {
   web_search_calls: '次',
   code_interpreter_sessions: '次',
   file_search_calls: '次',
+  web_fetch_calls: '次',
+  mcp_calls: '次',
 }
 
 export function dimensionLabel(dim: string): string {

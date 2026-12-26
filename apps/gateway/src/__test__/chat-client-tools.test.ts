@@ -1,14 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
-import type { SettlementBatcher, SettlementItem } from "@gateway/billing";
-import { proxyInferenceRequest } from "../proxy.ts";
-import { makeGatewayUnitFixture, TEST_RAW_KEY } from "./test-fixture.ts";
+import { releaseGateways, serveGateway, type Json } from "./upstream-fixture.ts";
 
-type Json = Record<string, unknown>;
-
-const cleanups: (() => void)[] = [];
-afterEach(() => {
-  for (const cleanup of cleanups.splice(0)) cleanup();
-});
+afterEach(releaseGateways);
 
 const input = '*** "patch"\n中文';
 const usage = { input_tokens: 5, output_tokens: 9 };
@@ -53,52 +46,17 @@ function claudeStream(name: string, args: Json): Response {
 }
 
 async function ask(name: string, args: Json, stream: boolean, body: Json) {
-  const received: Json[] = [];
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(request) {
-      received.push((await request.json()) as Json);
-      return stream ? claudeStream(name, args) : claudeAnswer(name, args);
-    },
-  });
-  cleanups.push(() => void server.stop(true));
-  const settled: SettlementItem[] = [];
-  const batcher: SettlementBatcher = {
-    submit: async (item) => {
-      settled.push(item);
-      await fixture.quotaGuard.releaseHold(item.organizationId, item.requestId);
-      return {
-        requestId: item.requestId,
-        chargeId: "01960000-0000-7000-8000-000000000099",
-        organizationId: item.organizationId,
-        status: "COMMITTED",
-        subDeductedAtoms: 0n,
-        grantDeductedAtoms: 0n,
-        cashDeductedAtoms: item.customerCostAtoms,
-      };
-    },
-    drain: async () => undefined,
-  };
-  const fixture = makeGatewayUnitFixture({
-    batcher,
+  const {
+    bodies: received,
+    settled,
+    send,
+  } = serveGateway(() => (stream ? claudeStream(name, args) : claudeAnswer(name, args)), {
     preset: "anthropic",
-    upstreamBaseUrl: `http://127.0.0.1:${server.port}`,
   });
-  cleanups.push(fixture.close);
-  const response = await proxyInferenceRequest({
-    deps: fixture.deps,
-    operation: "chat",
-    request: new Request("http://gw.local/v1/chat/completions", {
-      method: "POST",
-      headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        model: fixture.model.publicId,
-        messages: [{ role: "user", content: "hi" }],
-        stream,
-        ...body,
-      }),
-    }),
+  const response = await send("chat", "/v1/chat/completions", {
+    messages: [{ role: "user", content: "hi" }],
+    stream,
+    ...body,
   });
   const text = await response.text();
   expect(response.status, text).toBe(200);

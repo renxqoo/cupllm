@@ -1,4 +1,9 @@
-import type { AttrValue, Dimension, Operation } from "@gateway/ai/values";
+import {
+  hostedToolDimensions,
+  type AttrValue,
+  type Dimension,
+  type Operation,
+} from "@gateway/ai/values";
 import type { CurrencyCode } from "../money.ts";
 import type { CompiledRatingPlan } from "./compiler.ts";
 import { cardSpecificity, isModifierActiveAt } from "./modifier-match.ts";
@@ -31,6 +36,7 @@ export type HydratablePriceVersionRow = {
   readonly source_digest?: string | null | undefined;
 };
 
+const HOSTED_TOOL_DIMS: ReadonlySet<Dimension> = new Set<Dimension>(hostedToolDimensions);
 const CONTEXT_CEILING_DIMS: ReadonlySet<Dimension> = new Set<Dimension>([
   "input_tokens",
   "cached_input_tokens",
@@ -56,6 +62,7 @@ function defaultCeilingForDimension(
   dim: Dimension,
   model?: { readonly contextWindow: number; readonly maxOutputTokens: number },
 ): string {
+  if (HOSTED_TOOL_DIMS.has(dim)) return "100";
   switch (dim) {
     case "output_tokens":
       return String(Math.max(1, model?.maxOutputTokens ?? 16_384));
@@ -76,9 +83,6 @@ function defaultCeilingForDimension(
     case "pages":
       return "1000";
     case "search_units":
-    case "web_search_calls":
-    case "code_interpreter_sessions":
-    case "file_search_calls":
       return "100";
     default:
       return String(Math.max(1, model?.contextWindow ?? 128_000));

@@ -1,77 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import type { SettlementBatcher, SettlementItem } from "@gateway/billing";
-import type { Operation } from "@gateway/ai/values";
 import type { PriceModifier } from "@gateway/kernel";
-import { proxyCountTokensRequest, proxyInferenceRequest } from "../proxy.ts";
-import { makeGatewayUnitFixture, TEST_RAW_KEY } from "./test-fixture.ts";
+import { releaseGateways, serveGateway as setup, type Json } from "./upstream-fixture.ts";
 
-type Json = Record<string, ReturnType<typeof JSON.parse>>;
-
-const cleanups: (() => void)[] = [];
-afterEach(() => {
-  for (const cleanup of cleanups.splice(0)) cleanup();
-});
-
-function setup(
-  reply: () => Response,
-  options: Omit<Parameters<typeof makeGatewayUnitFixture>[0], "upstreamBaseUrl">,
-) {
-  const bodies: Json[] = [];
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(request) {
-      bodies.push((await request.json()) as Json);
-      return reply();
-    },
-  });
-  const settled: SettlementItem[] = [];
-  const batcher: SettlementBatcher = {
-    submit: async (item) => {
-      settled.push(item);
-      await fixture.quotaGuard.releaseHold(item.organizationId, item.requestId);
-      return {
-        requestId: item.requestId,
-        chargeId: "01960000-0000-7000-8000-000000000099",
-        organizationId: item.organizationId,
-        status: "COMMITTED",
-        subDeductedAtoms: 0n,
-        grantDeductedAtoms: 0n,
-        cashDeductedAtoms: item.customerCostAtoms,
-      };
-    },
-    drain: async () => undefined,
-  };
-  const fixture = makeGatewayUnitFixture({
-    ...options,
-    batcher,
-    upstreamBaseUrl: `http://127.0.0.1:${server.port}`,
-  });
-  cleanups.push(fixture.close, () => void server.stop(true));
-  const send = (operation: Operation, path: string, body: Json) =>
-    proxyInferenceRequest({
-      deps: fixture.deps,
-      operation,
-      request: new Request(`http://gw.local${path}`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
-        body: JSON.stringify({ model: fixture.model.publicId, ...body }),
-      }),
-    });
-  const count = (body: Json) =>
-    proxyCountTokensRequest({
-      deps: fixture.deps,
-      protocol: "messages",
-      request: new Request("http://gw.local/v1/messages/count_tokens", {
-        method: "POST",
-        headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
-        body: JSON.stringify({ model: fixture.model.publicId, ...body }),
-      }),
-    });
-  const holds = async () =>
-    (await fixture.quotaGuard.inspectOrgState(fixture.apiKeyRecord.organizationId))?.holdsCount;
-  return { bodies, settled, send, count, holds };
-}
+afterEach(releaseGateways);
 
 const claude = (content: Json[], usage: Json = {}) => ({
   id: "msg_1",
@@ -126,7 +57,10 @@ test("symptom: a converted web search runs upstream but its calls are not billed
         { server_tool_use: { web_search_requests: 2 } },
       ),
     );
-  const { bodies, settled, send } = setup(reply, { preset: "anthropic", webSearchRate: "50000" });
+  const { bodies, settled, send } = setup(reply, {
+    preset: "anthropic",
+    toolRates: { web_search_calls: "50000" },
+  });
   const input = [{ role: "user", content: "news" }];
   const response = await send("responses", "/v1/responses", {
     input,
@@ -160,7 +94,7 @@ test("a streamed converted web search bills the searches reported upstream", asy
       new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), {
         headers: { "content-type": "text/event-stream" },
       }),
-    { preset: "anthropic", webSearchRate: "50000" },
+    { preset: "anthropic", toolRates: { web_search_calls: "50000" } },
   );
   const response = await send("chat", "/v1/chat/completions", { ...search, stream: true });
   expect(await response.text()).toContain("[DONE]");
@@ -223,7 +157,7 @@ test("symptom: an unpriced web search on a native route runs upstream for free",
 test("a priced web search on a native route is forwarded unchanged and billed per call", async () => {
   const { bodies, settled, send } = setup(searchedReply, {
     preset: "anthropic",
-    webSearchRate: "50000",
+    toolRates: { web_search_calls: "50000" },
   });
   const response = await send("messages", "/v1/messages", { ...ask, ...claudeSearch });
   expect(response.status).toBe(200);
@@ -232,15 +166,21 @@ test("a priced web search on a native route is forwarded unchanged and billed pe
 });
 
 test("a web search explicitly priced at zero is allowed", async () => {
-  const { settled, send } = setup(searchedReply, { preset: "anthropic", webSearchRate: "0" });
+  const { settled, send } = setup(searchedReply, {
+    preset: "anthropic",
+    toolRates: { web_search_calls: "0" },
+  });
   const response = await send("messages", "/v1/messages", { ...ask, ...claudeSearch });
   expect(response.status).toBe(200);
   expect(settled.map((item) => item.customerCostAtoms)).toEqual([BigInt(tokenCost)]);
 });
 
 test("a server tool that has no billing dimension is refused on a native route", async () => {
-  const { bodies, send } = setup(searchedReply, { preset: "anthropic", webSearchRate: "50000" });
-  const tools = [{ type: "web_fetch_20250910", name: "web_fetch" }];
+  const { bodies, send } = setup(searchedReply, {
+    preset: "anthropic",
+    toolRates: { web_search_calls: "50000" },
+  });
+  const tools = [{ type: "advisor_20260301", name: "advisor" }];
   expect((await send("messages", "/v1/messages", { ...ask, tools })).status).toBe(422);
   expect(bodies).toHaveLength(0);
 });

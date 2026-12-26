@@ -6,6 +6,7 @@ import {
   estimateUncachedInput,
   retainInputEvidence,
 } from "./input.ts";
+import { fetchedUrls, hostedTools } from "./hosted-tools.ts";
 import { countHostedToolOutputs } from "./tool-outputs.ts";
 import { hasExactLiterals } from "../wire/json.ts";
 import { agree, partitionQuantity, quantity } from "./quantities.ts";
@@ -171,74 +172,30 @@ export function extractExtendedToolUsage(
   kind: UsageDialect,
   read: (key: string) => string | undefined,
   envelope?: Record<string, unknown>,
-): {
-  webSearchCalls?: string | undefined;
-  codeInterpreterSessions?: string | undefined;
-  fileSearchCalls?: string | undefined;
-  searchUnits?: string | undefined;
-  pages?: string | undefined;
-} {
-  const serverToolRequests = (key: string) =>
-    kind === "anthropic"
-      ? agree(partitionQuantity(raw, key), envelope && partitionQuantity(envelope, key))
-      : undefined;
-  const {
-    webSearch: outputWebSearch,
-    interpreterSessions: outputCodeInterpreter,
-    fileSearch: outputFileSearch,
-  } = countHostedToolOutputs(kind === "openai" ? value.output : undefined);
-  const billableWebSearch = kind === "openai" ? searchRequests(value.tool_usage) : undefined;
-  const webSearchRaw = read("web_search_calls");
-  const webSearchAnthropic = serverToolRequests("server_tool_use.web_search_requests");
-  if (
-    (webSearchRaw !== undefined &&
-      webSearchAnthropic !== undefined &&
-      webSearchRaw !== webSearchAnthropic) ||
-    (webSearchRaw !== undefined &&
-      billableWebSearch !== undefined &&
-      webSearchRaw !== billableWebSearch) ||
-    (billableWebSearch === undefined &&
-      webSearchRaw !== undefined &&
-      outputWebSearch !== undefined &&
-      webSearchRaw !== outputWebSearch) ||
-    (webSearchAnthropic !== undefined &&
-      outputWebSearch !== undefined &&
-      webSearchAnthropic !== outputWebSearch)
-  ) {
-    throw new ModelError(502, "usage_alias_conflict", "Provider web search usage aliases disagree");
+): Usage {
+  const outputs = countHostedToolOutputs(kind === "openai" ? value.output : value.content);
+  const urls = kind === "gemini" ? new Set(fetchedUrls(value)).size : 0;
+  if (urls) outputs.web_fetch_calls = String(urls);
+  const usage: Usage = {};
+  for (const { dimension, label, messagesUsage } of hostedTools) {
+    const aliased = read(dimension);
+    const key = `server_tool_use.${messagesUsage}`;
+    const reported =
+      kind === "anthropic" && messagesUsage
+        ? agree(partitionQuantity(raw, key), envelope && partitionQuantity(envelope, key))
+        : kind === "openai" && dimension === "web_search_calls"
+          ? searchRequests(value.tool_usage)
+          : undefined;
+    const observed = outputs[dimension];
+    const evidence = reported ?? (dimension === "code_interpreter_sessions" ? undefined : observed);
+    if (aliased !== undefined && evidence !== undefined && aliased !== evidence)
+      throw new ModelError(502, "usage_alias_conflict", `Provider ${label} usage aliases disagree`);
+    const calls = aliased ?? reported ?? observed;
+    if (calls !== undefined) usage[dimension] = calls;
   }
-  const webSearchCalls = billableWebSearch ?? webSearchRaw ?? webSearchAnthropic ?? outputWebSearch;
-  const codeInterpreterRaw = read("code_interpreter_sessions");
-  const codeExecutionAnthropic = serverToolRequests("server_tool_use.code_execution_requests");
-  if (
-    codeInterpreterRaw !== undefined &&
-    codeExecutionAnthropic !== undefined &&
-    codeInterpreterRaw !== codeExecutionAnthropic
-  )
-    throw new ModelError(
-      502,
-      "usage_alias_conflict",
-      "Provider code execution usage aliases disagree",
-    );
-  const codeInterpreterSessions =
-    codeInterpreterRaw ?? codeExecutionAnthropic ?? outputCodeInterpreter;
-  const fileSearchRaw = read("file_search_calls");
-  if (
-    fileSearchRaw !== undefined &&
-    outputFileSearch !== undefined &&
-    fileSearchRaw !== outputFileSearch
-  ) {
-    throw new ModelError(
-      502,
-      "usage_alias_conflict",
-      "Provider file search usage aliases disagree",
-    );
+  for (const dimension of ["search_units", "pages"] as const) {
+    const quantity = read(dimension);
+    if (quantity !== undefined) usage[dimension] = quantity;
   }
-  return {
-    webSearchCalls,
-    codeInterpreterSessions,
-    fileSearchCalls: fileSearchRaw ?? outputFileSearch,
-    searchUnits: read("search_units"),
-    pages: read("pages"),
-  };
+  return usage;
 }

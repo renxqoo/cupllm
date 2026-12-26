@@ -101,9 +101,9 @@ function describe({ config }: StorageDeps, row: ConversationRow): JsonObject {
 function describeItem({ id, item }: StoredItem): JsonObject {
   const hasStatus = item.type === "message" || item.type === "function_call";
   return {
-    id: publicItemId(id, item),
     ...(hasStatus && item.status === undefined ? { status: "completed" } : {}),
     ...item,
+    id: publicItemId(id, item),
   };
 }
 

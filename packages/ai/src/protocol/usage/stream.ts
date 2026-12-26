@@ -1,6 +1,7 @@
 import { isUsageConflict, recoverUsage } from "./recover.ts";
 import { ModelError, optionalObject } from "../../values/errors.ts";
 import type {
+  HostedToolDimension,
   Protocol,
   Usage,
   UsageCachePartition,
@@ -22,6 +23,7 @@ import {
 import { hasPositivePromptCache, retainInputEvidence, withoutPromptPartition } from "./input.ts";
 import { geminiOutputTokens } from "./evidence.ts";
 
+import { fetchedUrls, hostedItemDimension } from "./hosted-tools.ts";
 import { createHostedToolHistory } from "./tool-outputs.ts";
 import { createOpenAIStreamTotals } from "./openai-totals.ts";
 
@@ -101,6 +103,8 @@ export class StreamUsage {
   private pendingGeminiTotal: string | undefined;
   private openAITotals: ReturnType<typeof createOpenAIStreamTotals> | undefined;
   private completedTools: ReturnType<typeof createHostedToolHistory> | undefined;
+  private readonly fetchedUrls = new Set<string>();
+  private readonly startedCalls = new Map<HostedToolDimension, number>();
   private usesAliasedCacheWrites = false;
   private chatCompleted = false;
   private chatText = false;
@@ -419,6 +423,7 @@ export class StreamUsage {
       event.outputChunks,
       inlineChatUsageFrame,
     );
+    this.countHostedCalls(body, event.type);
     const frame = finalUsageFrame
       ? confirmsOutput
         ? FINAL_OUTPUT_FRAME
@@ -436,6 +441,20 @@ export class StreamUsage {
       ...(replaceInputUsage && { replaceInputUsage: true }),
       ...(chatOutputSample !== undefined && { chatOutputSample }),
     };
+  }
+
+  private countHostedCalls(body: Record<string, unknown>, type: string | undefined): void {
+    if (this.kind === "gemini") {
+      for (const url of fetchedUrls(body)) this.fetchedUrls.add(url);
+      if (this.fetchedUrls.size) this.startedCalls.set("web_fetch_calls", this.fetchedUrls.size);
+    } else if (this.kind === "anthropic" && type === "content_block_start") {
+      const dimension = hostedItemDimension(optionalObject(body.content_block).type);
+      if (dimension) this.startedCalls.set(dimension, (this.startedCalls.get(dimension) ?? 0) + 1);
+    }
+    if (!this.startedCalls.size) return;
+    const counted: Usage = { ...this.usage };
+    for (const [dimension, calls] of this.startedCalls) counted[dimension] = String(calls);
+    this.usage = this.usage ? retainInputEvidence(this.usage, counted) : counted;
   }
 
   observeChatDelta(plain: boolean, hasText: boolean) {

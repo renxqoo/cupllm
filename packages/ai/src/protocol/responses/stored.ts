@@ -92,7 +92,7 @@ export function conversationItem(value: unknown): JsonObject {
   if (item.type !== undefined && item.type !== "message") {
     if (typeof item.type !== "string" || !item.type)
       return invalidRequest("Every conversation item needs a type");
-    return copyExact(value, item);
+    return item.type === "mcp_approval_request" ? value : copyExact(value, item);
   }
   if (typeof item.role !== "string" || item.content === undefined)
     return invalidRequest("A conversation message needs a role and content");

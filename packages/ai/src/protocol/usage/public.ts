@@ -1,5 +1,6 @@
 import { ModelError } from "../../values/errors.ts";
 import { type Protocol, type Usage } from "../../values/vocabulary.ts";
+import { hostedTools } from "./hosted-tools.ts";
 
 function promptCacheWrites(usage: Usage): bigint {
   return usage.cache_write_tokens === undefined
@@ -34,23 +35,17 @@ export function publicUsage(usage: Usage | undefined, target: Protocol): Record<
   if (target === "messages") {
     const has5m = usage.cache_write_5m_tokens !== undefined;
     const has1h = usage.cache_write_1h_tokens !== undefined;
+    const serverTools = hostedTools.flatMap(({ dimension, messagesUsage }) =>
+      messagesUsage && usage[dimension] !== undefined
+        ? [[messagesUsage, number(value(dimension))] as const]
+        : [],
+    );
     return {
       input_tokens: number(input),
       output_tokens: number(output),
       cache_read_input_tokens: number(cached),
       cache_creation_input_tokens: number(write),
-      ...(usage.web_search_calls === undefined && usage.code_interpreter_sessions === undefined
-        ? {}
-        : {
-            server_tool_use: {
-              ...(usage.web_search_calls === undefined
-                ? {}
-                : { web_search_requests: number(value("web_search_calls")) }),
-              ...(usage.code_interpreter_sessions === undefined
-                ? {}
-                : { code_execution_requests: number(value("code_interpreter_sessions")) }),
-            },
-          }),
+      ...(serverTools.length ? { server_tool_use: Object.fromEntries(serverTools) } : {}),
       ...(has5m || has1h
         ? {
             cache_creation: {

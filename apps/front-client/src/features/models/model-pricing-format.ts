@@ -1,4 +1,8 @@
-import { type AttrValue, type Dimension } from '@gateway/ai/values'
+import {
+  hostedToolDimensions,
+  type AttrValue,
+  type Dimension,
+} from '@gateway/ai/values'
 import {
   currencyDecimalsFor,
   formatDisplayRateNumber,
@@ -48,6 +52,8 @@ export const dimensionLabels: Record<Dimension | 'reasoning_tokens', string> = {
   web_search_calls: '联网搜索',
   code_interpreter_sessions: '代码解释器',
   file_search_calls: '文件检索',
+  web_fetch_calls: '网页抓取',
+  mcp_calls: 'MCP 调用',
   search_units: '搜索单位',
   pages: '文档页数',
 }
@@ -107,9 +113,7 @@ export function dimensionUnitSuffix(dimension: string): string {
   if (dimension === 'pages') return '页'
   if (
     dimension === 'requests' ||
-    dimension === 'web_search_calls' ||
-    dimension === 'code_interpreter_sessions' ||
-    dimension === 'file_search_calls' ||
+    hostedToolDimensions.some((tool) => tool === dimension) ||
     dimension === 'search_units'
   ) {
     return '次'

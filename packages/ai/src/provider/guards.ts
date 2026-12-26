@@ -25,6 +25,9 @@ const SUPPORTED_ANTHROPIC_BETA_FLAGS = new Set([
   "computer-use-2025-01-24",
   "web-search-2025-03-05",
   "mcp-client-2025-04-04",
+  "mcp-client-2025-11-20",
+  "mcp-client-2026-09-15",
+  "mcp-client-2026-11-21",
   "context-management-2025-06-27",
   "adaptive-thinking-2026-01-28",
 ]);

@@ -1,6 +1,7 @@
 import {
   cacheWritePartitionMatches,
   dimensions,
+  hostedToolDimensions,
   type Dimension,
   type Usage,
 } from '@gateway/ai/values'
@@ -42,9 +43,7 @@ const preferredDimensionOrder: readonly (Dimension | 'reasoning_tokens')[] = [
   'requests',
   'pages',
   'search_units',
-  'web_search_calls',
-  'code_interpreter_sessions',
-  'file_search_calls',
+  ...hostedToolDimensions,
 ]
 
 const validUsageKeys = new Set<string>([...dimensions, 'reasoning_tokens'])
@@ -143,6 +142,8 @@ export function defaultUsageForDimension(
     case 'web_search_calls':
     case 'code_interpreter_sessions':
     case 'file_search_calls':
+    case 'web_fetch_calls':
+    case 'mcp_calls':
       return '1'
     default:
       return '0'
