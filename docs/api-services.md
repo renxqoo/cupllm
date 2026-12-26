@@ -24,6 +24,10 @@ Method, path, and slug cannot be changed later, because customers and API key li
 
 The same actions are available under `/admin/v1/services`. Prices use `/admin/v1/pricing/versions` with the endpoint's `model_id`. Prices that charge neither per call nor by formula are refused with `422` `service_price_unsupported`.
 
+## What Customers See
+
+The developer portal lists services under **API 服务**, with prices, a cURL example, and a try-out that sends a real, billed request with the customer's own key. The list comes from `GET /api/v1/services`. It contains only endpoints that can be called: enabled, priced, and part of an enabled service with a channel. Upstream addresses and channels are not included. Service endpoints can also be selected in API key limits, usage, and request logs.
+
 ## Definition
 
 | Part     | Table                   | Content                                                                     |

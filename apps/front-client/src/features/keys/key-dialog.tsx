@@ -40,8 +40,8 @@ import {
   type CreateApiKeyResponse,
   type SpendLimitWindow,
 } from '@/api/keys'
-import { type MarketplaceModel } from '@/api/marketplace'
 import { type MemberAllocationSummary, type OrgKind } from '@/api/orgs'
+import { type CallableItem } from '@/hooks/use-callable-items'
 import { KeyModelLimitsSection } from './key-model-limits-section'
 
 const optionalPosInt = (max: number) =>
@@ -138,7 +138,7 @@ export function KeyDialog({
   myAllocation: MemberAllocationSummary | null
   currency: SettlementCurrency
   currencies?: CurrencyCatalog
-  models: readonly MarketplaceModel[]
+  models: readonly CallableItem[]
   modelOptions: { value: string; label: string }[]
   memberOptions: { value: string; label: string }[]
   canEditModelLimits: boolean
@@ -403,7 +403,7 @@ export function KeyDialog({
             <MultiSelectField
               control={control}
               name='allowed_models'
-              label='允许模型白名单（留空允许全部模型）'
+              label='允许的模型与服务接口（留空允许全部）'
               options={modelOptions}
               allowCustom
             />

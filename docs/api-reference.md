@@ -131,7 +131,7 @@ Machine-readable errors follow a structured contract keyed by `error.code` (plus
   - Auth & OAuth: `POST /api/v1/auth/register`, `POST /api/v1/auth/login`, `POST /api/v1/auth/password-reset/{request,confirm}`, `POST /api/v1/auth/verify-email/confirm`, `GET /api/v1/auth/oauth/{providers,:provider/start,:provider/callback}`
   - Public catalog & discovery: `GET /api/v1/currencies`, `GET /api/v1/models`, `GET /api/v1/models/:publicId/endpoints`, `GET /api/v1/plans`, `GET /api/v1/payments/providers`, `GET /api/v1/invitations/preview`
   - Payment webhooks: `POST /api/v1/webhooks/payments/:provider`, `GET /api/v1/webhooks/payments/epay`
-- **Authenticated Domains**: Profile & active session management, organizations, members & invitations, enterprise member allocations, org IP allowlists & rate-limit overrides, API key management, multi-protocol Playground, usage logs/rollups, wallets/topups/subscriptions/invoices/redeem codes/referrals, async tasks, and alert rules.
+- **Authenticated Domains**: Profile & active session management, organizations, members & invitations, enterprise member allocations, org IP allowlists & rate-limit overrides, API key management, multi-protocol Playground, API service list and try-out, usage logs/rollups, wallets/topups/subscriptions/invoices/redeem codes/referrals, async tasks, and alert rules.
 
 ---
 

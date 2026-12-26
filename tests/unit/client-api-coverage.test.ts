@@ -94,9 +94,11 @@ async function frontendEndpoints() {
                 { protocol: "chat", model: "fixture", stream: false, body: {} },
                 new AbortController().signal,
               ]
-            : name === "oauthStartUrl"
-              ? ["github"]
-              : [placeholder, placeholder, placeholder];
+            : name === "runService"
+              ? [placeholder, {}, new AbortController().signal]
+              : name === "oauthStartUrl"
+                ? ["github"]
+                : [placeholder, placeholder, placeholder];
         try {
           await Promise.resolve(call(...args));
         } catch {}

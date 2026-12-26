@@ -13,6 +13,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Terminal,
+  Webhook,
 } from 'lucide-react'
 
 export type NavItem = {
@@ -33,6 +34,7 @@ export const clientNavGroups: NavGroup[] = [
     items: [
       { title: '概览', url: '/', icon: LayoutDashboard },
       { title: '模型市场', url: '/models', icon: Sparkles },
+      { title: 'API 服务', url: '/services', icon: Webhook },
       { title: 'Playground', url: '/playground', icon: Terminal },
       { title: 'API 文档', url: '/docs', icon: BookOpen },
     ],

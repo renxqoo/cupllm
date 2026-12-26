@@ -38,7 +38,7 @@ export function ServiceTrial({
   send,
 }: {
   slug: string
-  endpoint: ApiServiceEndpointView
+  endpoint: Pick<ApiServiceEndpointView, 'method' | 'path'>
   gatewayOrigin: string
   send: (body: ServiceTrialBody, signal: AbortSignal) => Promise<Response>
 }) {

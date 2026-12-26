@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
-import { billingApi, keysApi, marketplaceApi } from '@/api'
+import { billingApi, keysApi } from '@/api'
 import { ErrorAlert } from '@gateway/console-ui/display/error-alert'
 import { currencyBadgeLabel } from '@gateway/console-ui/lib/money'
 import { QueryContent } from '@gateway/console-ui/page/query-content'
@@ -29,6 +29,7 @@ import {
 } from '@/api/billing'
 import { describeError } from '@/lib/api-error'
 import { triggerCsvDownload } from '@/lib/download'
+import { useCallableItems } from '@/hooks/use-callable-items'
 import { useCurrencies } from '@/hooks/use-currencies'
 import { useWorkspace } from '@/hooks/use-workspace'
 import { PageLayout } from '@/components/page/page-layout'
@@ -76,10 +77,7 @@ function UsageContent() {
   )
   const fromIso = `${fromDay}T00:00:00.000Z`
 
-  const modelsQuery = useQuery({
-    queryKey: ['client-models', workspace.currency],
-    queryFn: () => marketplaceApi.listModels({ currency: workspace.currency }),
-  })
+  const callableItems = useCallableItems()
   const keysQuery = useQuery({
     queryKey: ['client-api-keys', orgId],
     queryFn: () => keysApi.list(orgId!),
@@ -133,11 +131,8 @@ function UsageContent() {
   })
 
   const modelNameById = useMemo(
-    () =>
-      new Map(
-        (modelsQuery.data?.items ?? []).map((item) => [item.id, item.public_id])
-      ),
-    [modelsQuery.data]
+    () => new Map(callableItems.map((item) => [item.id, item.public_id])),
+    [callableItems]
   )
   const keyNameById = useMemo(
     () =>
@@ -250,7 +245,7 @@ function UsageContent() {
           </SelectTrigger>
           <SelectContent>
             <SelectItem value='ALL'>全部模型</SelectItem>
-            {(modelsQuery.data?.items ?? []).map((model) => (
+            {callableItems.map((model) => (
               <SelectItem key={model.id} value={model.id}>
                 {model.public_id}
               </SelectItem>

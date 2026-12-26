@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react'
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
+import { useInfiniteQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { type ColumnDef } from '@tanstack/react-table'
-import { marketplaceApi, observabilityApi } from '@/api'
+import { observabilityApi } from '@/api'
 import { operations } from '@gateway/ai/values'
 import { CopyableText } from '@gateway/console-ui/display/copyable-text'
 import { ErrorAlert } from '@gateway/console-ui/display/error-alert'
@@ -26,7 +26,7 @@ import {
   type RequestLogCursor,
 } from '@/api/observability'
 import { formatOperationLabel } from '@/lib/operations'
-import { useWorkspace } from '@/hooks/use-workspace'
+import { useCallableItems } from '@/hooks/use-callable-items'
 import { httpStatusToneClass } from './log-status-tone'
 import { RequestLogDetailSheet } from './request-log-detail-sheet'
 
@@ -42,7 +42,6 @@ type ActiveLogFilters = {
 }
 
 export function RequestLogsPanel({ orgId }: { orgId: string }) {
-  const workspace = useWorkspace()
   const [modelSelect, setModelSelect] = useState('ALL')
   const [operationSelect, setOperationSelect] = useState('ALL')
   const [statusInput, setStatusInput] = useState('')
@@ -54,10 +53,7 @@ export function RequestLogsPanel({ orgId }: { orgId: string }) {
     null
   )
 
-  const modelsQuery = useQuery({
-    queryKey: ['client-models', workspace.currency],
-    queryFn: () => marketplaceApi.listModels({ currency: workspace.currency }),
-  })
+  const callableItems = useCallableItems()
 
   const activeFilters = useMemo<ActiveLogFilters>(
     () => ({
@@ -236,7 +232,7 @@ export function RequestLogsPanel({ orgId }: { orgId: string }) {
           </SelectTrigger>
           <SelectContent>
             <SelectItem value='ALL'>全部模型</SelectItem>
-            {(modelsQuery.data?.items ?? []).map((item) => (
+            {callableItems.map((item) => (
               <SelectItem key={item.id} value={item.public_id}>
                 {item.public_id}
               </SelectItem>

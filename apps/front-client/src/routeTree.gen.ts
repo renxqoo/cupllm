@@ -26,6 +26,7 @@ import { Route as AuthenticatedLogsRouteImport } from './routes/_authenticated/l
 import { Route as AuthenticatedOrganizationRouteImport } from './routes/_authenticated/organization'
 import { Route as AuthenticatedPlaygroundRouteImport } from './routes/_authenticated/playground'
 import { Route as AuthenticatedPreferencesRouteImport } from './routes/_authenticated/preferences'
+import { Route as AuthenticatedServicesRouteImport } from './routes/_authenticated/services'
 import { Route as AuthenticatedUsageRouteImport } from './routes/_authenticated/usage'
 import { Route as AuthenticatedModelsIndexRouteImport } from './routes/_authenticated/models/index'
 import { Route as AuthenticatedModelsModelNameRouteImport } from './routes/_authenticated/models/$modelName'
@@ -116,6 +117,11 @@ const AuthenticatedPreferencesRoute =
     path: '/preferences',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
+const AuthenticatedServicesRoute = AuthenticatedServicesRouteImport.update({
+  id: '/services',
+  path: '/services',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
 const AuthenticatedUsageRoute = AuthenticatedUsageRouteImport.update({
   id: '/usage',
   path: '/usage',
@@ -151,6 +157,7 @@ export interface FileRoutesByFullPath {
   '/organization': typeof AuthenticatedOrganizationRoute
   '/playground': typeof AuthenticatedPlaygroundRoute
   '/preferences': typeof AuthenticatedPreferencesRoute
+  '/services': typeof AuthenticatedServicesRoute
   '/usage': typeof AuthenticatedUsageRoute
   '/models/$modelName': typeof AuthenticatedModelsModelNameRoute
   '/models/': typeof AuthenticatedModelsIndexRoute
@@ -171,6 +178,7 @@ export interface FileRoutesByTo {
   '/organization': typeof AuthenticatedOrganizationRoute
   '/playground': typeof AuthenticatedPlaygroundRoute
   '/preferences': typeof AuthenticatedPreferencesRoute
+  '/services': typeof AuthenticatedServicesRoute
   '/usage': typeof AuthenticatedUsageRoute
   '/': typeof AuthenticatedIndexRoute
   '/models/$modelName': typeof AuthenticatedModelsModelNameRoute
@@ -194,6 +202,7 @@ export interface FileRoutesById {
   '/_authenticated/organization': typeof AuthenticatedOrganizationRoute
   '/_authenticated/playground': typeof AuthenticatedPlaygroundRoute
   '/_authenticated/preferences': typeof AuthenticatedPreferencesRoute
+  '/_authenticated/services': typeof AuthenticatedServicesRoute
   '/_authenticated/usage': typeof AuthenticatedUsageRoute
   '/_authenticated/': typeof AuthenticatedIndexRoute
   '/_authenticated/models/$modelName': typeof AuthenticatedModelsModelNameRoute
@@ -218,6 +227,7 @@ export interface FileRouteTypes {
     | '/organization'
     | '/playground'
     | '/preferences'
+    | '/services'
     | '/usage'
     | '/models/$modelName'
     | '/models/'
@@ -238,6 +248,7 @@ export interface FileRouteTypes {
     | '/organization'
     | '/playground'
     | '/preferences'
+    | '/services'
     | '/usage'
     | '/'
     | '/models/$modelName'
@@ -260,6 +271,7 @@ export interface FileRouteTypes {
     | '/_authenticated/organization'
     | '/_authenticated/playground'
     | '/_authenticated/preferences'
+    | '/_authenticated/services'
     | '/_authenticated/usage'
     | '/_authenticated/'
     | '/_authenticated/models/$modelName'
@@ -397,6 +409,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedPreferencesRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/services': {
+      id: '/_authenticated/services'
+      path: '/services'
+      fullPath: '/services'
+      preLoaderRoute: typeof AuthenticatedServicesRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/usage': {
       id: '/_authenticated/usage'
       path: '/usage'
@@ -431,6 +450,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedOrganizationRoute: typeof AuthenticatedOrganizationRoute
   AuthenticatedPlaygroundRoute: typeof AuthenticatedPlaygroundRoute
   AuthenticatedPreferencesRoute: typeof AuthenticatedPreferencesRoute
+  AuthenticatedServicesRoute: typeof AuthenticatedServicesRoute
   AuthenticatedUsageRoute: typeof AuthenticatedUsageRoute
   AuthenticatedIndexRoute: typeof AuthenticatedIndexRoute
   AuthenticatedModelsModelNameRoute: typeof AuthenticatedModelsModelNameRoute
@@ -447,6 +467,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedOrganizationRoute: AuthenticatedOrganizationRoute,
   AuthenticatedPlaygroundRoute: AuthenticatedPlaygroundRoute,
   AuthenticatedPreferencesRoute: AuthenticatedPreferencesRoute,
+  AuthenticatedServicesRoute: AuthenticatedServicesRoute,
   AuthenticatedUsageRoute: AuthenticatedUsageRoute,
   AuthenticatedIndexRoute: AuthenticatedIndexRoute,
   AuthenticatedModelsModelNameRoute: AuthenticatedModelsModelNameRoute,

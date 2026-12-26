@@ -1,4 +1,8 @@
-import type { ApiServicePrice, ApiServiceView } from "@gateway/contracts/console-types";
+import type {
+  ApiServicePrice,
+  ApiServiceView,
+  CustomerApiServiceView,
+} from "@gateway/contracts/console-types";
 import { loadCurrencyDecimalsMap } from "@gateway/db";
 import {
   ceilRational,
@@ -120,4 +124,26 @@ export async function loadApiServices(db: SQL, serviceId?: string): Promise<ApiS
         return { ...endpoint, prices: pricesOf(row, prices, decimalsMap) };
       }),
   }));
+}
+
+export async function loadCustomerApiServices(db: SQL): Promise<CustomerApiServiceView[]> {
+  return (await loadApiServices(db))
+    .filter((service) => service.enabled && service.channels.length > 0)
+    .map(({ slug, name, description, endpoints }) => ({
+      slug,
+      name,
+      description,
+      endpoints: endpoints
+        .filter((endpoint) => endpoint.enabled && endpoint.prices.length > 0)
+        .map((endpoint) => ({
+          model_id: endpoint.model_id,
+          public_id: endpoint.public_id,
+          method: endpoint.method,
+          path: endpoint.path,
+          description: endpoint.description,
+          default_rpm_limit: endpoint.default_rpm_limit,
+          prices: endpoint.prices,
+        })),
+    }))
+    .filter((service) => service.endpoints.length > 0);
 }

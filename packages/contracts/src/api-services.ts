@@ -134,3 +134,12 @@ export type ApiServiceView = {
   }[];
   readonly endpoints: readonly ApiServiceEndpointView[];
 };
+
+export type CustomerApiServiceEndpointView = Pick<
+  ApiServiceEndpointView,
+  "model_id" | "public_id" | "method" | "path" | "description" | "default_rpm_limit" | "prices"
+>;
+
+export type CustomerApiServiceView = Pick<ApiServiceView, "slug" | "name" | "description"> & {
+  readonly endpoints: readonly CustomerApiServiceEndpointView[];
+};

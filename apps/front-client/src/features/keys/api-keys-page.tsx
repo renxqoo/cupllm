@@ -1,6 +1,6 @@
 import { createContext, useContext, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { enterpriseApi, keysApi, marketplaceApi, orgsApi } from '@/api'
+import { enterpriseApi, keysApi, orgsApi } from '@/api'
 import { ConfirmAction } from '@gateway/console-ui/form'
 import { currencyBadgeLabel } from '@gateway/console-ui/lib/money'
 import { QueryContent } from '@gateway/console-ui/page/query-content'
@@ -21,6 +21,7 @@ import { type ApiKeyRecord, type CreateApiKeyResponse } from '@/api/keys'
 import { type OrgMember } from '@/api/orgs'
 import { useAuthStore } from '@/stores/auth-store'
 import { describeError } from '@/lib/api-error'
+import { useCallableItems } from '@/hooks/use-callable-items'
 import { useCurrencies } from '@/hooks/use-currencies'
 import { useWorkspace } from '@/hooks/use-workspace'
 import { PageLayout } from '@/components/page/page-layout'
@@ -142,10 +143,7 @@ function ApiKeysContent() {
     )
   }, [memberAllocQuery.data, memberAllocQuery.dataUpdatedAt])
 
-  const modelsQuery = useQuery({
-    queryKey: ['client-models', workspace.currency],
-    queryFn: () => marketplaceApi.listModels({ currency: workspace.currency }),
-  })
+  const callableItems = useCallableItems()
 
   const membersQuery = useQuery({
     queryKey: ['client-org-members', orgId],
@@ -185,11 +183,11 @@ function ApiKeysContent() {
 
   const modelOptions = useMemo(
     () =>
-      (modelsQuery.data?.items ?? []).map((item) => ({
+      callableItems.map((item) => ({
         value: item.public_id,
-        label: `${item.display_name || item.public_id} (${item.public_id})`,
+        label: `${item.name} (${item.public_id})`,
       })),
-    [modelsQuery.data]
+    [callableItems]
   )
 
   const memberKeyCreationBlocked =
@@ -351,7 +349,7 @@ function ApiKeysContent() {
           myAllocation={workspace.org?.my_allocation ?? null}
           currency={workspace.currency}
           currencies={byCode}
-          models={modelsQuery.data?.items ?? []}
+          models={callableItems}
           modelOptions={modelOptions}
           memberOptions={memberOptions}
           canEditModelLimits={workspace.isOrgAdmin}
@@ -368,7 +366,7 @@ function ApiKeysContent() {
           myAllocation={workspace.org?.my_allocation ?? null}
           currency={workspace.currency}
           currencies={byCode}
-          models={modelsQuery.data?.items ?? []}
+          models={callableItems}
           modelOptions={modelOptions}
           memberOptions={memberOptions}
           canEditModelLimits={workspace.isOrgAdmin}

@@ -46,6 +46,7 @@ export const OPERATION_OPTIONS: readonly OperationOption[] = [
   { value: 'moderations', label: '内容审核 (moderations)', modality: 'text' },
   { value: 'files', label: '文件处理 (files)', modality: 'text' },
   { value: 'batches', label: '批处理 (batches)', modality: 'text' },
+  { value: 'services', label: 'API 服务 (services)', modality: 'text' },
 ]
 
 export const SIMULATOR_OPERATIONS: readonly (OperationOption & {

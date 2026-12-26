@@ -39,6 +39,7 @@ import { registerClientBillingRoutes } from "./routes/client-billing.ts";
 import { registerClientCommerceRoutes } from "./routes/client-commerce.ts";
 import { registerClientEnterpriseRoutes } from "./routes/client-enterprise.ts";
 import { registerClientObservabilityRoutes } from "./routes/client-observability.ts";
+import { registerClientServiceRoutes } from "./routes/client-services.ts";
 import { registerClientOrgRoutes } from "./routes/client-orgs.ts";
 import {
   registerAdminPlaygroundRoutes,
@@ -192,6 +193,7 @@ export function createConsoleApps(options: CreateConsoleAppsOptions): ConsoleApp
   registerClientObservabilityRoutes(clientApp, deps);
   registerClientCommerceRoutes(clientApp, deps);
   registerClientPlaygroundRoutes(clientApp, deps);
+  registerClientServiceRoutes(clientApp, deps);
   clientApp.notFound((c) =>
     c.json({ error: { code: "not_found", message: "Route not found" } }, 404),
   );

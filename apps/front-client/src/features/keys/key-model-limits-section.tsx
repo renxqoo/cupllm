@@ -20,8 +20,8 @@ import {
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { type MarketplaceModel } from '@/api/marketplace'
 import { describeError } from '@/lib/api-error'
+import { type CallableItem } from '@/hooks/use-callable-items'
 
 export function KeyModelLimitsSection({
   orgId,
@@ -30,7 +30,7 @@ export function KeyModelLimitsSection({
 }: {
   orgId: string
   keyId: string
-  models: readonly MarketplaceModel[]
+  models: readonly CallableItem[]
 }) {
   const queryClient = useQueryClient()
   const [open, setOpen] = useState(false)

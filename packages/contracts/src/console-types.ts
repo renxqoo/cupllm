@@ -3,7 +3,13 @@ export type {
   AlertRuleView,
   UsageMonitorFindingView,
 } from "./alerts-and-monitoring.ts";
-export type { ApiServiceEndpointView, ApiServicePrice, ApiServiceView } from "./api-services.ts";
+export type {
+  ApiServiceEndpointView,
+  ApiServicePrice,
+  ApiServiceView,
+  CustomerApiServiceEndpointView,
+  CustomerApiServiceView,
+} from "./api-services.ts";
 export type { ResolveAsyncTaskInput } from "./async-tasks.ts";
 export type { AuthSessionResponse, AuthUserView, SessionView } from "./auth.ts";
 export type {

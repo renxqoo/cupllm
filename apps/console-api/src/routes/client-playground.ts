@@ -253,6 +253,59 @@ async function forwardPlaygroundToGateway(
   return new Response(upstream.body, { status: upstream.status, headers });
 }
 
+async function requireOrgApiKey(
+  c: Context<ConsoleEnv>,
+  deps: ConsoleDeps,
+  orgId: string,
+  apiKey: string,
+): Promise<void> {
+  const keyHash = hashApiKey(apiKey, deps.config.keyPepper);
+  const [keyRow] = await deps.db<
+    {
+      id: string;
+      enabled: boolean;
+      allowed_ip_cidrs: string[] | null;
+      org_allowed_ip_cidrs: string[] | null;
+    }[]
+  >`
+    SELECT
+      k.id,
+      k.enabled,
+      k.allowed_ip_cidrs,
+      o.allowed_ip_cidrs AS org_allowed_ip_cidrs
+    FROM public.api_keys k
+    JOIN public.organizations o ON o.id = k.organization_id
+    WHERE k.organization_id = ${orgId}::uuid AND k.key_hash = ${keyHash}
+  `;
+  if (!keyRow || !keyRow.enabled) {
+    throw new GatewayError(
+      403,
+      "invalid_api_key",
+      "API key does not belong to this organization or is disabled",
+    );
+  }
+
+  const clientIp = getClientIp(c);
+  const orgCidrs = Array.isArray(keyRow.org_allowed_ip_cidrs) ? keyRow.org_allowed_ip_cidrs : [];
+  if (orgCidrs.length > 0 && (!clientIp || !inCidrs(clientIp, orgCidrs))) {
+    throw new DetailedGatewayError(
+      403,
+      "ip_not_allowed",
+      "Client IP is not permitted by organization allowed_ip_cidrs",
+      { client_ip: clientIp, organization_id: orgId },
+    );
+  }
+  const keyCidrs = Array.isArray(keyRow.allowed_ip_cidrs) ? keyRow.allowed_ip_cidrs : [];
+  if (keyCidrs.length > 0 && (!clientIp || !inCidrs(clientIp, keyCidrs))) {
+    throw new DetailedGatewayError(
+      403,
+      "ip_not_allowed",
+      "Client IP is not permitted by API key allowed_ip_cidrs",
+      { client_ip: clientIp, api_key_id: keyRow.id },
+    );
+  }
+}
+
 export function registerClientPlaygroundRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
   const requireClient = createSessionMiddleware(deps.db, deps.config, "client");
 
@@ -262,56 +315,23 @@ export function registerClientPlaygroundRoutes(app: Hono<ConsoleEnv>, deps: Cons
     await requireOrgMember(deps.db, orgId, auth.user.id);
     const input = await parseJsonBody(c, playgroundProxyBodySchema);
 
-    const keyHash = hashApiKey(input.api_key, deps.config.keyPepper);
-    const [keyRow] = await deps.db<
-      {
-        id: string;
-        enabled: boolean;
-        allowed_ip_cidrs: string[] | null;
-        org_allowed_ip_cidrs: string[] | null;
-      }[]
-    >`
-      SELECT
-        k.id,
-        k.enabled,
-        k.allowed_ip_cidrs,
-        o.allowed_ip_cidrs AS org_allowed_ip_cidrs
-      FROM public.api_keys k
-      JOIN public.organizations o ON o.id = k.organization_id
-      WHERE k.organization_id = ${orgId}::uuid AND k.key_hash = ${keyHash}
-    `;
-    if (!keyRow || !keyRow.enabled) {
-      throw new GatewayError(
-        403,
-        "invalid_api_key",
-        "API key does not belong to this organization or is disabled",
-      );
-    }
-
-    const clientIp = getClientIp(c);
-    const orgCidrs = Array.isArray(keyRow.org_allowed_ip_cidrs) ? keyRow.org_allowed_ip_cidrs : [];
-    if (orgCidrs.length > 0 && (!clientIp || !inCidrs(clientIp, orgCidrs))) {
-      throw new DetailedGatewayError(
-        403,
-        "ip_not_allowed",
-        "Client IP is not permitted by organization allowed_ip_cidrs",
-        { client_ip: clientIp, organization_id: orgId },
-      );
-    }
-    const keyCidrs = Array.isArray(keyRow.allowed_ip_cidrs) ? keyRow.allowed_ip_cidrs : [];
-    if (keyCidrs.length > 0 && (!clientIp || !inCidrs(clientIp, keyCidrs))) {
-      throw new DetailedGatewayError(
-        403,
-        "ip_not_allowed",
-        "Client IP is not permitted by API key allowed_ip_cidrs",
-        { client_ip: clientIp, api_key_id: keyRow.id },
-      );
-    }
-
+    await requireOrgApiKey(c, deps, orgId, input.api_key);
     return forwardPlaygroundToGateway(
       c,
       deps,
       buildTargetRequest(deps.config.gatewayBaseUrl, input),
+    );
+  });
+  app.post("/api/v1/orgs/:orgId/playground/services", requireClient, async (c) => {
+    const auth = c.get("auth")!;
+    const orgId = requireUuid(c.req.param("orgId"), "orgId");
+    await requireOrgMember(deps.db, orgId, auth.user.id);
+    const input = await parseJsonBody(c, apiServiceTrialInputSchema);
+    await requireOrgApiKey(c, deps, orgId, input.api_key);
+    return forwardPlaygroundToGateway(
+      c,
+      deps,
+      buildServiceRequest(deps.config.gatewayBaseUrl, input),
     );
   });
 }

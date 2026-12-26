@@ -1,5 +1,9 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import type { ApiServiceEndpointView, ApiServiceView } from "@gateway/contracts/console-types";
+import type {
+  ApiServiceEndpointView,
+  ApiServiceView,
+  CustomerApiServiceView,
+} from "@gateway/contracts/console-types";
 import {
   expectJson,
   extractCookie,
@@ -13,6 +17,8 @@ let upstream: ReturnType<typeof Bun.serve>;
 let received: { method: string; path: string; token: string | null; body: string }[] = [];
 let channelId = "";
 let apiKey = "";
+let customerCookie = "";
+let organizationId = "";
 
 const post = async <T>(path: string, body: unknown, status = 201) =>
   expectJson<T>(await h.adminReq("POST", path, body), status);
@@ -101,6 +107,8 @@ beforeAll(async () => {
     201,
   );
   apiKey = key.secret_key;
+  customerCookie = cookie;
+  organizationId = organization.id;
 }, 60_000);
 
 afterAll(async () => {
@@ -276,4 +284,67 @@ test("deleting a service removes its endpoints and stops calls", async () => {
     SELECT action FROM public.admin_audit_logs WHERE target_id = ${service.id} ORDER BY created_at
   `;
   expect(audit.map((row) => row.action)).toEqual(["service.create", "service.delete"]);
+});
+
+test("customers see only callable endpoints, without upstream details, and try them with their own key", async () => {
+  const service = await createService("customer", [{ channel_id: channelId }]);
+  const priced = await addEndpoint(service.id, { method: "GET", path: "/priced" });
+  const disabled = await addEndpoint(service.id, {
+    method: "GET",
+    path: "/disabled",
+    enabled: false,
+  });
+  await addEndpoint(service.id, { method: "GET", path: "/unpriced" });
+  for (const { model_id } of [priced, disabled])
+    await post("/admin/v1/pricing/versions", perCall(model_id, "2500000"));
+  const unbound = await createService("unbound");
+  const orphan = await addEndpoint(unbound.id, { method: "GET", path: "/x" });
+  await post("/admin/v1/pricing/versions", perCall(orphan.model_id, "1"));
+
+  const listed = async () =>
+    (
+      await expectJson<{ items: CustomerApiServiceView[] }>(
+        await h.clientReq("GET", "/api/v1/services", customerCookie),
+        200,
+      )
+    ).items;
+  const visible = await listed();
+  expect(visible.some((item) => item.slug === "unbound")).toBe(false);
+  expect(visible.find((item) => item.slug === "customer")).toEqual({
+    slug: "customer",
+    name: "customer",
+    description: "",
+    endpoints: [
+      {
+        model_id: priced.model_id,
+        public_id: "service:customer:GET /priced",
+        method: "GET",
+        path: "/priced",
+        description: "",
+        default_rpm_limit: null,
+        prices: [{ currency: "USD", per_call: "0.0025", formula: null, unit_label: null }],
+      },
+    ],
+  });
+  expect((await h.clientReq("GET", "/api/v1/services")).status).toBe(401);
+
+  await h.gateway.deps.snapshotStore.reload();
+  const tryAsCustomer = (api_key: string) =>
+    h.clientReq("POST", `/api/v1/orgs/${organizationId}/playground/services`, customerCookie, {
+      api_key,
+      service: "customer",
+      method: "GET",
+      path: "/priced",
+    });
+  received = [];
+  await refused(await tryAsCustomer("sk_of_someone_else"), 403, "invalid_api_key");
+  expect(received).toEqual([]);
+  expect(await expectJson(await tryAsCustomer(apiKey), 200)).toEqual({ results: ["a", "b"] });
+  expect(received).toHaveLength(1);
+
+  await expectJson(
+    await h.adminReq("PATCH", `/admin/v1/services/${service.id}`, { enabled: false }),
+    200,
+  );
+  expect((await listed()).some((item) => item.slug === "customer")).toBe(false);
 });
