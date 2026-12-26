@@ -7,11 +7,14 @@ import {
   index,
   integer,
   pgTable,
+  primaryKey,
   text,
   unique,
   uuid,
 } from "drizzle-orm/pg-core";
 import {
+  type ApiServiceMethod,
+  type CatalogItemKind,
   type ChannelForcedStatus,
   type ChannelHealthEventKind,
   type ChannelRoutingPolicy,
@@ -244,11 +247,13 @@ export const models = pgTable(
     defaultTpmLimit: bigint("default_tpm_limit", { mode: "bigint" }),
     defaultMaxConcurrency: integer("default_max_concurrency"),
     enabled: boolean("enabled").notNull().default(true),
+    kind: text("kind").$type<CatalogItemKind>().notNull().default("model"),
     createdAt: pgTimestamptz("created_at")
       .notNull()
       .default(sql`now()`),
   },
   (t) => [
+    check("models_kind_check", sql`${t.kind} IN ('model', 'service')`),
     check("models_context_window_check", sql`${t.contextWindow} > 0`),
     check("models_max_output_tokens_check", sql`${t.maxOutputTokens} > 0`),
     check(
@@ -306,5 +311,65 @@ export const modelRoutes = pgTable(
       "model_routes_fallback_subsidy_policy_check",
       sql`jsonb_typeof(${t.fallbackSubsidyPolicy}) = 'object'`,
     ),
+  ],
+);
+
+export const apiServices = pgTable(
+  "api_services",
+  {
+    id: uuid("id")
+      .primaryKey()
+      .default(sql`gen_random_uuid()`),
+    slug: text("slug").notNull().unique("api_services_slug_key"),
+    name: text("name").notNull(),
+    description: text("description").notNull().default(""),
+    enabled: boolean("enabled").notNull().default(true),
+    createdAt: pgTimestamptz("created_at")
+      .notNull()
+      .default(sql`now()`),
+  },
+  (t) => [check("api_services_slug_check", sql`${t.slug} ~ '^[a-z0-9][a-z0-9-]{0,62}$'`)],
+);
+
+export const apiServiceChannels = pgTable(
+  "api_service_channels",
+  {
+    serviceId: uuid("service_id")
+      .notNull()
+      .references(() => apiServices.id, { onDelete: "cascade" }),
+    channelId: uuid("channel_id")
+      .notNull()
+      .references(() => channels.id, { onDelete: "cascade" }),
+    priority: integer("priority").notNull().default(100),
+    weight: integer("weight").notNull().default(100),
+  },
+  (t) => [
+    primaryKey({ name: "api_service_channels_pkey", columns: [t.serviceId, t.channelId] }),
+    index("api_service_channels_channel_idx").on(t.channelId),
+    check("api_service_channels_weight_check", sql`${t.weight} >= 0`),
+  ],
+);
+
+export const apiServiceEndpoints = pgTable(
+  "api_service_endpoints",
+  {
+    modelId: uuid("model_id")
+      .primaryKey()
+      .references(() => models.id, { onDelete: "cascade" }),
+    serviceId: uuid("service_id")
+      .notNull()
+      .references(() => apiServices.id, { onDelete: "restrict" }),
+    method: text("method").$type<ApiServiceMethod>().notNull(),
+    path: text("path").notNull(),
+    description: text("description").notNull().default(""),
+    retrySafe: boolean("retry_safe").notNull().default(false),
+  },
+  (t) => [
+    unique("api_service_endpoints_route_key").on(t.serviceId, t.method, t.path),
+    check(
+      "api_service_endpoints_method_check",
+      sql`${t.method} IN ('GET', 'POST', 'PUT', 'PATCH', 'DELETE')`,
+    ),
+    check("api_service_endpoints_path_check", sql`${t.path} LIKE '/%'`),
   ],
 );

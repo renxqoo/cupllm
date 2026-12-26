@@ -1,5 +1,4 @@
 import { parseGeminiActionPath, parseGeminiCountTokensModel } from "@gateway/ai";
-import type { Operation } from "@gateway/ai/values";
 import {
   createMemoryEdgeIpGuard,
   createMemoryQuotaGuard,
@@ -9,7 +8,12 @@ import {
   type EdgeIpGuard,
   type QuotaGuard,
 } from "@gateway/billing";
-import { GatewayError, geminiModelRoutePrefixes, publicInferencePaths } from "@gateway/contracts";
+import {
+  GatewayError,
+  geminiModelRoutePrefixes,
+  publicInferencePaths,
+  publicServicesPath,
+} from "@gateway/contracts";
 import { checkDbReadiness, getPartitionRunwayMonths } from "@gateway/db";
 import { createModerationWebhookClient, createPiiGuard } from "@gateway/providers";
 import {
@@ -34,6 +38,7 @@ import { createSnapshotStore } from "./snapshot.ts";
 import { registerConversationRoutes } from "./conversation-routes.ts";
 import { registerProviderFileRoutes } from "./provider-file-routes.ts";
 import { registerStoredResponseRoutes } from "./stored-response-routes.ts";
+import { readServiceTarget } from "./services/call.ts";
 import { createSubsidyBudgetTracker } from "./subsidy.ts";
 
 export type GatewayHonoEnv = {
@@ -304,7 +309,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
   );
 
   for (const [opName, path] of Object.entries(publicInferencePaths) as [
-    Exclude<Operation, "gemini">,
+    keyof typeof publicInferencePaths,
     string,
   ][]) {
     app.post(path, (c) =>
@@ -316,6 +321,16 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
       }),
     );
   }
+
+  app.all(`${publicServicesPath}/:slug/*`, (c) =>
+    proxyInferenceRequest({
+      deps,
+      request: c.req.raw,
+      operation: "services",
+      service: readServiceTarget(c.req.url),
+      peerIp: c.env?.peerIp,
+    }),
+  );
 
   for (const prefix of geminiModelRoutePrefixes) {
     app.post(`${prefix}:action`, (c) => {

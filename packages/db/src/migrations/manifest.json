@@ -116,6 +116,15 @@
           "checksum": "9d6b792d7babdd50812afbfe7a693d0c96f46d07ee38ff9e8eeda6058386725d"
         }
       ]
+    },
+    {
+      "version": 2026122603,
+      "files": [
+        {
+          "path": "./migrations/0014_v6_api_services.sql",
+          "checksum": "1cfea4283b73f71d5103f28d8d43c716a07ef0cb14655de02d0caf42d612bc3e"
+        }
+      ]
     }
   ]
 }

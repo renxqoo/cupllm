@@ -47,6 +47,14 @@ All public inference paths are defined in `packages/contracts/src/public-inferen
 
 > `/v1/models/{model}:generateContent` and `/v1/models/{model}:streamGenerateContent` aliases are also accepted for Gemini clients.
 
+### API Services
+
+| Method                                  | Path                         | Operation  |
+| --------------------------------------- | ---------------------------- | ---------- |
+| `GET`, `POST`, `PUT`, `PATCH`, `DELETE` | `/v1/services/{slug}/{path}` | `services` |
+
+Operators define the services and their endpoints. See [API Services](./api-services.md).
+
 ### Token Counting Endpoints
 
 | Method | Path                                 | Protocol  |

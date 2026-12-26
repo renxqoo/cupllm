@@ -3,6 +3,7 @@ import {
   type DeclarativeProvider,
   type DeclarativeProviderConfig,
 } from "@gateway/ai";
+import type { AuthSchemeConfig } from "@gateway/ai/values";
 import { getProviderPreset } from "./presets/index.ts";
 import type { ProviderPreset } from "./presets/types.ts";
 
@@ -12,6 +13,7 @@ export type ChannelProviderConfig = {
   readonly routing_policy?:
     | {
         readonly extra_headers?: Readonly<Record<string, string>> | undefined;
+        readonly auth?: AuthSchemeConfig | undefined;
       }
     | undefined;
 };
@@ -48,7 +50,9 @@ export function resolveChannelProvider(
 ): ResolvedChannelProvider | null {
   const preset = getProviderPreset(presetKey);
   if (!preset) return null;
-  const config = mergeExtraHeaders(preset.config, channelConfig);
+  const auth = channelConfig?.routing_policy?.auth;
+  const merged = mergeExtraHeaders(preset.config, channelConfig);
+  const config = auth ? { ...merged, auth } : merged;
   const baseUrl = channelConfig?.base_url?.trim() || preset.default_base_url;
   return {
     preset,

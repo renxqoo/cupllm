@@ -17,6 +17,7 @@ export const localizedOperationLabels: Record<Operation, string> = {
   videos: '视频生成 (videos)',
   music: '音乐生成 (music)',
   rerank: '重排序 (rerank)',
+  services: 'API 服务 (services)',
   moderations: '内容审核 (moderations)',
 }
 

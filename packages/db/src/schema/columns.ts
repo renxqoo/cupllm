@@ -100,6 +100,9 @@ export type UsageRollupWatermark = {
   last_id: string;
 };
 
+export type CatalogItemKind = "model" | "service";
+export type ApiServiceMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+
 export type ChannelRoutingPolicy = {
   zdr?: boolean;
   region?: string;

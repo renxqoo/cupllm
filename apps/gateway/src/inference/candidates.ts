@@ -1,6 +1,7 @@
 import type { Operation } from "@gateway/ai/values";
 import { GatewayError } from "@gateway/contracts";
 import type { AuthenticatedApiKey } from "../auth.ts";
+import type { ServiceCall } from "../services/call.ts";
 import type { FilePin } from "../provider-files.ts";
 import {
   resolveModelSuffix,
@@ -42,18 +43,21 @@ export function selectDispatchCandidates(
   input: SelectionInput & {
     readonly apiKey: AuthenticatedApiKey;
     readonly primaryModel: CatalogModel;
+    readonly service: ServiceCall | undefined;
   },
 ): DispatchCandidate[] {
   const { snapshot, apiKey, primaryModel, operation, routing, filePin } = input;
-  const models = [routing.primaryModel, ...routing.fallbackModels].flatMap((name) => {
-    const { modelName } = resolveModelSuffix(name, snapshot.modelsByPublicId);
-    const model = snapshot.modelsByPublicId.get(modelName);
-    const usable =
-      model &&
-      (apiKey.allowedModels === null || apiKey.allowedModels.includes(model.publicId)) &&
-      (model.allowedOperations.length === 0 || model.allowedOperations.includes(operation));
-    return usable ? [model] : [];
-  });
+  const models = input.service
+    ? [primaryModel]
+    : [routing.primaryModel, ...routing.fallbackModels].flatMap((name) => {
+        const { modelName } = resolveModelSuffix(name, snapshot.modelsByPublicId);
+        const model = snapshot.modelsByPublicId.get(modelName);
+        const usable =
+          model &&
+          (apiKey.allowedModels === null || apiKey.allowedModels.includes(model.publicId)) &&
+          (model.allowedOperations.length === 0 || model.allowedOperations.includes(operation));
+        return usable ? [model] : [];
+      });
   const candidates = models.flatMap((model) => candidatesForModel({ ...input, model }));
   if (candidates.length > 0) return candidates;
   const routes = snapshot.routesByModelId.get(primaryModel.id) ?? [];

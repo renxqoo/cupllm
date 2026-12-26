@@ -38,6 +38,9 @@ GRANT EXECUTE ON FUNCTION public.xid8_to_int8(xid8) TO stg_gateway, stg_worker, 
 GRANT SELECT ON
   public.api_key_spend_buckets,
   public.api_keys,
+  public.api_service_channels,
+  public.api_service_endpoints,
+  public.api_services,
   public.async_tasks,
   public.channel_health_events,
   public.channel_keys,
@@ -200,6 +203,9 @@ GRANT SELECT, INSERT, UPDATE ON
   TO stg_console;
 GRANT SELECT, INSERT, UPDATE, DELETE ON
   public.alert_rules,
+  public.api_service_channels,
+  public.api_service_endpoints,
+  public.api_services,
   public.channel_keys,
   public.channel_runtime_overrides,
   public.channels,

@@ -13,7 +13,7 @@ export type StreamFraming = (typeof streamFramings)[number];
 export type AuthSchemeConfig =
   | { scheme: "none" }
   | { scheme: "bearer" }
-  | { scheme: "header"; header_name: string; prefix?: string }
+  | { scheme: "header"; header_name: string; prefix?: string | undefined }
   | { scheme: "query"; param_name: string }
   | { scheme: "azure_key"; default_api_version?: string }
   | { scheme: "aws_sigv4"; service: string }
@@ -100,6 +100,7 @@ export const operations = [
   "rerank",
   "moderations",
   "completions",
+  "services",
 ] as const;
 export type Operation = (typeof operations)[number];
 export const binaryResponseOperations = ["speech", "music"] as const;
@@ -122,6 +123,7 @@ export const modelCapabilities = [
   "moderation",
   "files",
   "batches",
+  "service",
 ] as const;
 export type ModelCapability = (typeof modelCapabilities)[number];
 
@@ -143,6 +145,7 @@ const operationCapabilities: Record<Operation, ModelCapability> = {
   music: "music",
   rerank: "rerank",
   moderations: "moderation",
+  services: "service",
 };
 
 export function capabilitiesForOperations(

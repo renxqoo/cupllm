@@ -21,6 +21,8 @@ import type { DispatchCandidate } from "./routing.ts";
 import { attachStoredTurn, publicResponseId } from "./stored-responses.ts";
 import { registerResponseFiles, registerUploadedFile } from "./provider-files.ts";
 import { startBackgroundResponse } from "./background-responses.ts";
+import { decodeServiceRequest, type ServiceTarget } from "./services/call.ts";
+import { dispatchService } from "./services/dispatch.ts";
 import { resolveActiveFallbackSubsidy } from "./subsidy.ts";
 
 function parseRequestTags(headers: Headers, apiKeyTags: readonly string[]): string[] {
@@ -41,6 +43,7 @@ export type ProxyInferenceInput = {
   readonly operation: Operation;
   readonly modelFromPath?: string | undefined;
   readonly streamFromPath?: boolean | undefined;
+  readonly service?: ServiceTarget | undefined;
   readonly peerIp?: string | undefined;
 };
 
@@ -137,7 +140,7 @@ export function formatErrorResponse(
 }
 
 export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise<Response> {
-  const { deps, request, operation, modelFromPath, streamFromPath } = input;
+  const { deps, request, operation, modelFromPath, streamFromPath, service } = input;
   const startedAtMs = performance.now();
   const startedEpochMs = deps.nowMs();
   const drainController = new AbortController();
@@ -219,26 +222,31 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
       },
     });
     const snapshot = deps.snapshotStore.get();
-    const decoded = await decodeInferenceRequest({
-      deps,
-      request,
-      operation,
-      apiKey,
-      snapshot,
-      requestId,
-      modelFromPath,
-      streamFromPath,
-    });
+    const decoded = service
+      ? await decodeServiceRequest({ deps, request, apiKey, snapshot, requestId, target: service })
+      : await decodeInferenceRequest({
+          deps,
+          request,
+          operation,
+          apiKey,
+          snapshot,
+          requestId,
+          modelFromPath,
+          streamFromPath,
+        });
     requestId = decoded.requestId;
     if (decoded.storedTurn) storedResponseId = publicResponseId(decoded.storedTurn.id);
     resolvedModelPublicId = decoded.routing.primaryModel || decoded.rawModel;
 
-    const primaryModel = snapshot.modelsByPublicId.get(decoded.routing.primaryModel)!;
+    const primaryModel =
+      decoded.service?.endpoint.model ??
+      snapshot.modelsByPublicId.get(decoded.routing.primaryModel)!;
     resolvedModelPublicId = primaryModel.publicId;
     const candidates = selectDispatchCandidates({
       router: deps.router,
       snapshot,
       apiKey,
+      service: decoded.service,
       primaryModel,
       operation,
       isStream: decoded.isStream,
@@ -329,6 +337,17 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
     };
     const dispatch = async (): Promise<Response> => {
       try {
+        if (decoded.service) {
+          const response = await dispatchService({
+            deps,
+            ctx,
+            accounting,
+            call: decoded.service,
+            candidates: admittedCandidates,
+          });
+          statusForMetrics = response.status;
+          return response;
+        }
         const uploads = operation === "files";
         const writesFiles =
           uploads || Boolean(decoded.reservationMeasurement.authorizedHostedTools?.size);

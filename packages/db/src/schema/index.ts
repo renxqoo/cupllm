@@ -19,6 +19,9 @@ import {
 } from "./billing.ts";
 import {
   adminAuditLogs,
+  apiServiceChannels,
+  apiServiceEndpoints,
+  apiServices,
   channelHealthEvents,
   channelKeys,
   channelRuntimeOverrides,
@@ -81,6 +84,9 @@ export const userTables = {
   channelHealthEvents,
   models,
   modelRoutes,
+  apiServices,
+  apiServiceChannels,
+  apiServiceEndpoints,
   wallets,
   walletGrants,
   walletTransactions,
@@ -186,6 +192,8 @@ export type {
   AsyncTaskRequestPricingContext,
   AsyncTaskRefundEligibility,
   AsyncTaskStatus,
+  ApiServiceMethod,
+  CatalogItemKind,
   ChannelForcedStatus,
   ChannelHealthEventKind,
   ChannelRoutingPolicy,

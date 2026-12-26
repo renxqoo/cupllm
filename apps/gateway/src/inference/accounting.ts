@@ -10,6 +10,7 @@ import {
   readCustomMetrics,
   resolveCustomerPricingSnapshot,
   resolveSupplierPricingSnapshot,
+  type JsonBody,
   type SnapshotEvalExtras,
 } from "../pricing.ts";
 import { getPlanResolutionCache } from "../pricing-cache.ts";
@@ -135,7 +136,7 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
   };
   const buildEvalExtras = (
     compiled: CompiledSnapshot,
-    responseBody?: Record<string, unknown>,
+    responseBody?: JsonBody,
   ): SnapshotEvalExtras => ({
     requestMetrics,
     customMetrics: readCustomMetrics(compiled, clientBody, responseBody),

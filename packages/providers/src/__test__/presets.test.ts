@@ -40,6 +40,7 @@ const EXPECTED_KEYS = [
   "novita",
   "ollama",
   "openai_compatible",
+  "http_api",
 ];
 
 const testSigner: RequestSigner = {
@@ -77,13 +78,13 @@ const testSigner: RequestSigner = {
 };
 
 describe("built-in declarative provider presets", () => {
-  test("exposes all 29 unique declarative presets with usable names and URLs", () => {
+  test("exposes all 30 unique declarative presets with usable names and URLs", () => {
     const presets = listProviderPresets();
-    expect(presets).toHaveLength(29);
-    expect(PROVIDER_PRESETS).toHaveLength(29);
+    expect(presets).toHaveLength(30);
+    expect(PROVIDER_PRESETS).toHaveLength(30);
 
     const keys = presets.map((preset) => preset.key);
-    expect(new Set(keys).size).toBe(29);
+    expect(new Set(keys).size).toBe(30);
     expect(keys).toEqual(EXPECTED_KEYS);
 
     for (const preset of presets) {
@@ -232,9 +233,9 @@ describe("built-in declarative provider presets", () => {
     }
   });
 
-  test("resolveChannelProvider round-trips all 29 presets through @gateway/ai prepareUpstreamRequest", async () => {
+  test("resolveChannelProvider round-trips every model preset through @gateway/ai prepareUpstreamRequest", async () => {
     const controller = new AbortController();
-    for (const preset of PROVIDER_PRESETS) {
+    for (const preset of PROVIDER_PRESETS.filter(({ key }) => key !== "http_api")) {
       const resolved = resolveChannelProvider(preset.key, {
         extra_headers: { "x-channel-tag": "canary" },
       });

@@ -10,5 +10,6 @@ export const modelCapabilityLabels: Record<ModelCapability, string> = {
   rerank: '重排',
   moderation: '内容审核',
   files: '文件',
+  service: 'API 服务',
   batches: '批任务',
 }

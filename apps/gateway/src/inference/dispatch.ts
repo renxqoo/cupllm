@@ -1,8 +1,5 @@
 import {
   bindingExtractsHostedTool,
-  classifyUpstreamErrorSubcode,
-  evaluateErrorRules,
-  parseProviderJson,
   prepareUpstreamRequest,
   type PreparedUpstreamRequest,
 } from "@gateway/ai";
@@ -15,6 +12,13 @@ import { resolveActiveFallbackSubsidy, type SubsidyReservationToken } from "../s
 import type { RequestAccounting } from "./accounting.ts";
 import { getCachedKeySigner } from "./ai.ts";
 import { endInterruptedRequest, endRequest, recordAttempt } from "./attempt/outcome.ts";
+import {
+  applyRetryHealthEffects,
+  classifyUpstreamRefusal,
+  exhaustedError,
+  networkFailure,
+  openAttempt,
+} from "./attempt/lifecycle.ts";
 import { handleStreamResponse } from "./attempt/response/stream.ts";
 import { handleUnaryResponse } from "./attempt/response/unary.ts";
 import {
@@ -23,12 +27,7 @@ import {
   type GatewayDeps,
   type RequestContext,
 } from "./types.ts";
-import {
-  readUpstreamError,
-  readUpstreamHead,
-  relayUpstreamError,
-  type UpstreamHeaders,
-} from "./upstream-result.ts";
+import { readUpstreamError, readUpstreamHead, relayUpstreamError } from "./upstream-result.ts";
 
 const ROUTE_COMPATIBILITY_CODES = new Set([
   "billing_ceiling",
@@ -47,122 +46,9 @@ function isRouteCompatibilityError(error: unknown): error is ModelError {
   );
 }
 
-const utf8LenientDecoder = new TextDecoder("utf-8");
-
-function readHeader(headers: UpstreamHeaders, name: string): string | null {
-  if (headers instanceof Headers) return headers.get(name);
-  const direct = headers[name];
-  if (direct !== undefined) return direct;
-  const lower = name.toLowerCase();
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === lower) return v;
-  }
-  return null;
-}
-
-function parseRetryAfterMs(headers: UpstreamHeaders): number | undefined {
-  const raw = readHeader(headers, "retry-after")?.trim();
-  if (!raw) return undefined;
-  const seconds = Number(raw);
-  if (Number.isFinite(seconds) && seconds > 0) {
-    return Math.trunc(seconds * 1000);
-  }
-  const parsedDate = Date.parse(raw);
-  if (Number.isFinite(parsedDate)) {
-    const delta = parsedDate - Date.now();
-    if (delta > 0) return delta;
-  }
-  return undefined;
-}
-
 function isSseContentType(contentType: string): boolean {
   const mime = contentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
   return mime === "text/event-stream" || mime === "application/vnd.amazon.eventstream";
-}
-
-function applyRetryHealthEffects(
-  deps: GatewayDeps,
-  candidate: DispatchCandidate,
-  retry: AttemptRetrySignal,
-): void {
-  deps.metrics.recordFailover(retry.reason);
-  if (retry.reason === "rate_limit") {
-    deps.router.recordKeyRateLimit(candidate.channelKey.id, retry.retryAfterMs);
-    return;
-  }
-  if (retry.reason === "auth_error") {
-    deps.router.recordKeyFailure(candidate.channelKey.id, "auth", retry.code);
-    return;
-  }
-  deps.router.recordKeyFailure(
-    candidate.channelKey.id,
-    retry.reason === "network" ? "network" : "5xx",
-    retry.code,
-  );
-  deps.router.recordChannelFailure(candidate.route.channelId);
-}
-
-function networkFailure(error: unknown): AttemptRetrySignal {
-  return {
-    kind: "retry",
-    status: error instanceof ModelError ? error.status : 502,
-    code: error instanceof ModelError ? error.code : "upstream_network_error",
-    message: error instanceof Error ? error.message : "Upstream request failed",
-    reason: "network",
-  };
-}
-
-function parseErrorBody(bytes: Uint8Array): unknown {
-  try {
-    const text = utf8LenientDecoder.decode(bytes);
-    return text.trimStart().startsWith("{") ? parseProviderJson(text) : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function classifyUpstreamRefusal(input: {
-  readonly status: number;
-  readonly headers: UpstreamHeaders;
-  readonly body: Uint8Array;
-  readonly rules: Parameters<typeof evaluateErrorRules>[2];
-}): AttemptRetrySignal | undefined {
-  const { status, headers } = input;
-  const body = parseErrorBody(input.body);
-  const rule = evaluateErrorRules(status, body, input.rules);
-  const subcode = classifyUpstreamErrorSubcode(status, body);
-  if (status === 429 || rule?.retry_kind === "rate_limit")
-    return {
-      kind: "retry",
-      status: 429,
-      code: "rate_limited",
-      message: "Upstream rate limit exceeded",
-      reason: "rate_limit",
-      retryAfterMs: rule?.retry_after_ms ?? parseRetryAfterMs(headers),
-    };
-  if (
-    [401, 402, 403].includes(status) ||
-    subcode === "auth_error" ||
-    subcode === "upstream_quota_depleted" ||
-    rule?.retry_kind === "auth_error" ||
-    rule?.retry_kind === "quota_depleted"
-  )
-    return {
-      kind: "retry",
-      status,
-      code: subcode ?? `upstream_http_${status}`,
-      message: "Upstream key authentication or quota error",
-      reason: "auth_error",
-    };
-  if (status >= 500 || rule?.retry_kind === "retryable")
-    return {
-      kind: "retry",
-      status,
-      code: `upstream_http_${status}`,
-      message: `Upstream returned HTTP ${status}`,
-      reason: "upstream_5xx",
-    };
-  return undefined;
 }
 
 function mapTopUpRejectError(reason: string): GatewayError {
@@ -390,17 +276,7 @@ export async function dispatchInference(input: {
     }
 
     const attemptStartedAtMs = performance.now();
-    const attemptController = new AbortController();
-    const timeoutMs = deps.config.firstContentTimeoutMs;
-    const attemptTimer = setTimeout(() => {
-      attemptController.abort(new Error("upstream_attempt_timeout"));
-    }, timeoutMs);
-    attemptTimer.unref();
-    const onClientAbort = () => attemptController.abort(ctx.clientSignal.reason);
-    const onDrainAbort = () => attemptController.abort(ctx.drainSignal.reason);
-    ctx.clientSignal.addEventListener("abort", onClientAbort, { once: true });
-    ctx.drainSignal.addEventListener("abort", onDrainAbort, { once: true });
-    if (ctx.drainSignal.aborted) onDrainAbort();
+    const attempt = openAttempt(ctx, deps.config.firstContentTimeoutMs);
     let handedOffResponse = false;
 
     try {
@@ -435,10 +311,10 @@ export async function dispatchInference(input: {
           alreadyValidated: true,
           meteredValidation: { ...meteredValidation, candidates: decoded.candidates },
           ...(decoded.operation === "videos" ? { unboundProviderRelease: true } : {}),
-          signal: attemptController.signal,
+          signal: attempt.signal,
         });
       } catch (error) {
-        if (attemptController.signal.aborted || !isRouteCompatibilityError(error)) throw error;
+        if (attempt.signal.aborted || !isRouteCompatibilityError(error)) throw error;
         recordAttempt(ctx, candidate, {
           status: error.status,
           latencyMs: performance.now() - attemptStartedAtMs,
@@ -456,7 +332,7 @@ export async function dispatchInference(input: {
         method: "POST",
         headers: prepared.headers,
         body: prepared.body as BodyInit,
-        signal: attemptController.signal,
+        signal: attempt.signal,
         dispatchDeadline: performance.now() + deps.config.connectTimeoutMs,
         ...(prepared.headersValidated ? { headersValidated: true } : {}),
       };
@@ -484,7 +360,7 @@ export async function dispatchInference(input: {
         const errorBytes = await readUpstreamError(
           fastResult,
           deps.config.maxBodyBytes,
-          attemptController.signal,
+          attempt.signal,
         );
         const refusal = classifyUpstreamRefusal({
           status: upstreamStatus,
@@ -515,9 +391,7 @@ export async function dispatchInference(input: {
 
       let result: AttemptResult;
       if (decoded.isStream && isSseContentType(upstreamContentType)) {
-        clearTimeout(attemptTimer);
-        ctx.clientSignal.removeEventListener("abort", onClientAbort);
-        ctx.drainSignal.removeEventListener("abort", onDrainAbort);
+        attempt.release();
         result = await handleStreamResponse({
           deps,
           ctx,
@@ -528,7 +402,7 @@ export async function dispatchInference(input: {
           fastResult,
           upstreamStatus,
           attemptStartedAtMs,
-          abortUpstream: (reason) => attemptController.abort(reason),
+          abortUpstream: attempt.abort,
         });
       } else {
         result = await handleUnaryResponse({
@@ -543,7 +417,7 @@ export async function dispatchInference(input: {
           upstreamContentType,
           upstreamHeaders,
           attemptStartedAtMs,
-          attemptSignal: attemptController.signal,
+          attemptSignal: attempt.signal,
         });
       }
       if (result.kind === "response") {
@@ -586,9 +460,7 @@ export async function dispatchInference(input: {
       }
       retryLater(candidate, networkFailure(error), attemptStartedAtMs);
     } finally {
-      clearTimeout(attemptTimer);
-      ctx.clientSignal.removeEventListener("abort", onClientAbort);
-      ctx.drainSignal.removeEventListener("abort", onDrainAbort);
+      attempt.release();
       if (!handedOffResponse) {
         accounting.releaseSubsidyReservation();
       }
@@ -619,9 +491,5 @@ export async function dispatchInference(input: {
     latencyMs: performance.now() - decoded.startedAtMs,
     errorCode: lastError?.code ?? "no_healthy_channel",
   });
-  throw new GatewayError(
-    lastError?.status === 429 ? 429 : 503,
-    lastError?.code ?? "no_healthy_channel",
-    lastError?.message ?? "No healthy upstream channel or key available",
-  );
+  throw exhaustedError(lastError);
 }

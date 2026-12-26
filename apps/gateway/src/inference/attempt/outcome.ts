@@ -2,7 +2,7 @@ import type { ModelError, Usage } from "@gateway/ai/values";
 import { protocolErrorResponse, type RequestFailure } from "../../error-response.ts";
 import type { DispatchCandidate } from "../../routing.ts";
 import type { RequestAccounting } from "../accounting.ts";
-import type { GatewayDeps, RequestContext } from "../types.ts";
+import type { GatewayDeps, RequestContext, SettleSuccessInput } from "../types.ts";
 
 export type AttemptScope = {
   readonly ctx: RequestContext;
@@ -140,7 +140,7 @@ export async function settleAnswer(
       readonly primaryCandidate?: DispatchCandidate | undefined;
       readonly usage: Usage;
       readonly usageConflict?: ModelError | undefined;
-      readonly responseBody?: Record<string, unknown> | undefined;
+      readonly responseBody?: SettleSuccessInput["responseBody"];
       readonly chargeId?: string | undefined;
       readonly responseId?: string | null | undefined;
       readonly status?: number | undefined;

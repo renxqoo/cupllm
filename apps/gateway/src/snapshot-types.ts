@@ -83,6 +83,13 @@ export type CatalogModelRoute = {
   readonly binding: ProviderBinding;
 };
 
+export type CatalogServiceEndpoint = {
+  readonly model: CatalogModel;
+  readonly method: string;
+  readonly segments: readonly string[];
+  readonly retrySafe: boolean;
+};
+
 export type PlatformSettings = {
   readonly defaultSettlementCurrency: SettlementCurrency;
   readonly globalMinBalanceUsdAtoms: bigint;
@@ -111,6 +118,7 @@ export type GatewaySnapshot = {
   readonly settings: PlatformSettings;
   readonly modelsByPublicId: ReadonlyMap<string, CatalogModel>;
   readonly modelsById: ReadonlyMap<string, CatalogModel>;
+  readonly servicesBySlug: ReadonlyMap<string, readonly CatalogServiceEndpoint[]>;
   readonly channelsById: ReadonlyMap<string, CatalogChannel>;
   readonly routesByModelId: ReadonlyMap<string, readonly CatalogModelRoute[]>;
   readonly routingPrefsByOrgId: ReadonlyMap<string, OrgRoutingPreference>;

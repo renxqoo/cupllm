@@ -1,6 +1,7 @@
 import { compileProviderBinding, type RequestPolicy } from "@gateway/ai";
 import type { ChannelRoutingPolicy, RouteRetryPolicyContract } from "@gateway/contracts";
 import type {
+  CatalogItemKind,
   ChannelForcedStatus,
   ChannelSoftBudgetWindow,
   FallbackSubsidyPolicy,
@@ -17,6 +18,7 @@ import {
   queryPricingRules,
 } from "./pricing-loader.ts";
 import type { ModelRateLimitOverride } from "./rate-limit-headers.ts";
+import { buildServiceIndex, queryServices, serviceRoutes } from "./services/catalog.ts";
 import {
   filterNonEmptyStrings,
   parseFallbackSubsidyPolicy,
@@ -48,6 +50,7 @@ type ModelRow = {
   default_tpm_limit: string | null;
   default_max_concurrency: number | null;
   enabled: boolean;
+  kind: CatalogItemKind;
 };
 
 type ChannelRow = {
@@ -78,7 +81,7 @@ type ChannelKeyRow = {
   last_error_code: string | null;
 };
 
-type RouteRow = {
+export type RouteRow = {
   id: string;
   model_id: string;
   channel_id: string;
@@ -176,7 +179,7 @@ export async function loadGatewaySnapshot(
     db<ModelRow[]>`
       SELECT id, public_id, display_name, provider_family, capabilities, allowed_operations,
         context_window, max_output_tokens,
-        default_rpm_limit, default_tpm_limit::text, default_max_concurrency, enabled
+        default_rpm_limit, default_tpm_limit::text, default_max_concurrency, enabled, kind
       FROM public.models
       WHERE enabled = true
       ORDER BY public_id ASC
@@ -220,6 +223,7 @@ export async function loadGatewaySnapshot(
       )
     `,
   ]);
+  const services = await queryServices(db);
 
   const [overrideRows, circuitResetRows, orgPrefRows, pricingMetadata] = await Promise.all([
     db<ChannelRuntimeOverrideRow[]>`
@@ -322,12 +326,12 @@ export async function loadGatewaySnapshot(
       defaultMaxConcurrency: row.default_max_concurrency ?? null,
       enabled: row.enabled,
     };
-    modelsByPublicId.set(model.publicId, model);
+    if (row.kind !== "service") modelsByPublicId.set(model.publicId, model);
     modelsById.set(model.id, model);
   }
 
   const routesByModelId = new Map<string, CatalogModelRoute[]>();
-  for (const row of routeRows) {
+  for (const row of [...routeRows, ...serviceRoutes(services)]) {
     const channel = channelsById.get(row.channel_id);
     if (!channel || !modelsById.has(row.model_id)) continue;
     const rawRequestPolicy = parseOptionalObject<RequestPolicy>(row.request_policy);
@@ -360,6 +364,8 @@ export async function loadGatewaySnapshot(
     if (list) list.push(route);
     else routesByModelId.set(row.model_id, [route]);
   }
+
+  const servicesBySlug = buildServiceIndex(services.endpoints, modelsById);
 
   const routingPrefsByOrgId = new Map<string, OrgRoutingPreference>();
   for (const row of orgPrefRows) {
@@ -402,6 +408,7 @@ export async function loadGatewaySnapshot(
     settings,
     modelsByPublicId,
     modelsById,
+    servicesBySlug,
     channelsById,
     routesByModelId,
     routingPrefsByOrgId,

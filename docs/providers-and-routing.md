@@ -1,10 +1,10 @@
 # Providers & Smart Routing
 
-CupLLM ships with **29 built-in pure-TypeScript provider presets**, multi-key channel pools with isolated 429 cooldowns, 4 routing strategies, 4-layer organization routing preferences, OpenRouter-compatible per-request routing extensions, pre-first-byte lossless failover, PII guard, moderation webhooks, and community price catalog synchronization.
+CupLLM ships with **30 built-in pure-TypeScript provider presets**, multi-key channel pools with isolated 429 cooldowns, 4 routing strategies, 4-layer organization routing preferences, OpenRouter-compatible per-request routing extensions, pre-first-byte lossless failover, PII guard, moderation webhooks, and community price catalog synchronization.
 
 ---
 
-## 29 Built-In Provider Presets
+## 30 Built-In Provider Presets
 
 Defined declaratively in `packages/providers/src/presets/` with zero hardcoded vendor `switch` statements in `@gateway/ai`:
 
@@ -65,6 +65,9 @@ Defined declaratively in `packages/providers/src/presets/` with zero hardcoded v
 | ------------------- | ----------------- | ----------- | ------------------------ |
 | `ollama`            | Ollama (Local)    | `bearer`    | `http://127.0.0.1:11434` |
 | `openai_compatible` | OpenAI Compatible | `bearer`    | `https://api.openai.com` |
+| `http_api`          | HTTP API          | `bearer`    | none, set `base_url`     |
+
+`http_api` serves [API services](./api-services.md), not models.
 
 > **Private / Local Upstreams**: To connect to self-hosted Ollama or vLLM on a private network without disabling global SSRF protection, add the upstream's subnet to `PRIVATE_UPSTREAM_CIDRS` instead of setting `ALLOW_PRIVATE_UPSTREAM=true`.
 

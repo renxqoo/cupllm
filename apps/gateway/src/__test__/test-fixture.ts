@@ -227,6 +227,7 @@ export function makeGatewayUnitFixture(opts: {
       reservationOutputCapTokens: null,
     },
     modelsByPublicId: new Map([[model.publicId, model]]),
+    servicesBySlug: new Map(),
     modelsById: new Map([[model.id, model]]),
     channelsById,
     routesByModelId: new Map([[model.id, routes]]),

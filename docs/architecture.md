@@ -91,7 +91,7 @@ flowchart TD
   db["@gateway/db (PG 17 migrations, Drizzle, partitions, archive)"]
   billing["@gateway/billing (QuotaGuard Lua, micro-batch settlement, I1–I6)"]
   payments["@gateway/payments (Stripe, Alipay, WeChat, EPay, invoices)"]
-  providers["@gateway/providers (29 presets, PII guard, probes, price sync)"]
+  providers["@gateway/providers (30 presets, PII guard, probes, price sync)"]
   ui["@gateway/console-ui (shared React UI primitives & form/table kit)"]
 
   kernel --> ai
@@ -129,7 +129,7 @@ flowchart TD
 - **`packages/db`**: Single PostgreSQL 17 schema (13 checksummed migrations embedded in the binary), Drizzle definitions, pool presets, monthly partition runway helpers, and verified cold-month archival/drop.
 - **`packages/billing`**: Redis Lua ZSET+HASH `QuotaGuard` (with in-memory fallback for unit tests), adaptive synchronous micro-batch settlement, tiered wallet mutations, and `auditBillingConservation` (I1–I6).
 - **`packages/payments`**: Unified Payment SPI (`stripe`, `alipay`, `wechat`, `epay`), invoice generation, redeem codes, and cross-currency referral rewards.
-- **`packages/providers`**: 29 built-in pure-TS provider presets, pure-TS PII guard, moderation webhook client, channel/balance probes, async task polling, and OpenRouter/LiteLLM pricing catalog parsers.
+- **`packages/providers`**: 30 built-in pure-TS provider presets, pure-TS PII guard, moderation webhook client, channel/balance probes, async task polling, and OpenRouter/LiteLLM pricing catalog parsers.
 - **`packages/console-ui`**: Shared UI components, forms, tables, and HTTP/error helpers used by both `front-client` and `front-admin`.
 
 ---

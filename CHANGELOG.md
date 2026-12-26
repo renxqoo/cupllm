@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Background responses for every upstream, with polling, cancellation, and streams that resume after a disconnect. Requires migration `0013_v6_conversations_and_background.sql` and the updated `infra/postgres/roles.sql`.
 - Files written by hosted code can be listed in the answer, downloaded, and deleted, also across protocols.
 - Video input and audio output between Chat and Gemini.
+- API services: operators can offer any HTTP API under `/v1/services/{slug}/{path}`, billed per call or by a quantity in the answer. Requires migration `0014_v6_api_services.sql` and the updated `infra/postgres/roles.sql`.
 - Per-call billing for web fetch (`web_fetch_calls`: Claude `web_fetch`, Gemini `urlContext`) and remote MCP servers (`mcp_calls`: Responses and Claude) on native routes. Both are refused until they are priced.
 - Cross-protocol support for Chat `custom` tools and the legacy `functions`, `function_call`, and `role: "function"` fields, including history, tool choice, and streamed answers. Responses `tool_choice` can name a custom tool.
 - Several answers per request (`n`, `candidateCount`) for Chat, text completions, and Gemini, including conversion between Chat and Gemini, streaming, and per-candidate content review.

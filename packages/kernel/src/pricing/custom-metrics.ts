@@ -19,9 +19,11 @@ function readPath(payload: unknown, path: string): unknown {
   const segments = path.split(".");
   if (segments.length > MAX_PATH_DEPTH) return undefined;
   let current = payload;
-  for (const segment of segments) {
+  for (const [index, segment] of segments.entries()) {
     if (!segment || FORBIDDEN_SEGMENTS.has(segment)) return undefined;
-    if (current === null || typeof current !== "object" || Array.isArray(current)) return undefined;
+    if (current === null || typeof current !== "object") return undefined;
+    if (Array.isArray(current))
+      return segment === "length" && index === segments.length - 1 ? current.length : undefined;
     if (!Object.hasOwn(current, segment)) return undefined;
     current = Reflect.get(current, segment);
   }

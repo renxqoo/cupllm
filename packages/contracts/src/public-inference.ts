@@ -2,7 +2,11 @@ import type { Operation } from "@gateway/ai/values";
 
 export { isRejectedConsoleSession, postPlaygroundRequest } from "./playground-session.ts";
 
-export const publicInferencePaths: Readonly<Record<Exclude<Operation, "gemini">, string>> = {
+export const publicServicesPath = "/v1/services";
+
+type FixedPathOperation = Exclude<Operation, "gemini" | "services">;
+
+export const publicInferencePaths: Readonly<Record<FixedPathOperation, string>> = {
   chat: "/v1/chat/completions",
   responses: "/v1/responses",
   messages: "/v1/messages",
@@ -28,13 +32,18 @@ export const nativeApiKeyHeaders = {
   gemini: "x-goog-api-key",
 } as const satisfies Partial<Record<Operation, string>>;
 
-export function publicInferencePath(operation: Operation, model: string, stream: boolean): string {
+export function publicInferencePath(
+  operation: Exclude<Operation, "services">,
+  model: string,
+  stream: boolean,
+): string {
   if (operation !== "gemini") return publicInferencePaths[operation];
   const action = stream ? "streamGenerateContent?alt=sse" : "generateContent";
   return `${geminiModelRoutePrefixes[0]}${encodeURIComponent(model)}:${action}`;
 }
 
 export function publicInferenceDisplayPath(operation: Operation): string {
+  if (operation === "services") return publicServicesPath;
   return operation === "gemini"
     ? `${geminiModelRoutePrefixes[0]}:model`
     : publicInferencePaths[operation];

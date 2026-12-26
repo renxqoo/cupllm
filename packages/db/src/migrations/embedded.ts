@@ -11,6 +11,7 @@ import m0010 from "./0010_v6_deep_review_hardening.sql" with { type: "text" };
 import m0011 from "./0011_v6_integrity_and_pricing_hardening.sql" with { type: "text" };
 import m0012 from "./0012_v6_stored_responses.sql" with { type: "text" };
 import m0013 from "./0013_v6_conversations_and_background.sql" with { type: "text" };
+import m0014 from "./0014_v6_api_services.sql" with { type: "text" };
 
 export const EMBEDDED_MIGRATION_SOURCES: Readonly<Record<string, string>> = {
   "./migrations/0001_v6_baseline.sql": m0001,
@@ -26,4 +27,5 @@ export const EMBEDDED_MIGRATION_SOURCES: Readonly<Record<string, string>> = {
   "./migrations/0011_v6_integrity_and_pricing_hardening.sql": m0011,
   "./migrations/0012_v6_stored_responses.sql": m0012,
   "./migrations/0013_v6_conversations_and_background.sql": m0013,
+  "./migrations/0014_v6_api_services.sql": m0014,
 };

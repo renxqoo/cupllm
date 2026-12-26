@@ -74,11 +74,50 @@ export const channelQuarantineConfigSchema = z
   })
   .strict();
 
+const TRANSPORT_HEADERS = new Set([
+  "host",
+  "connection",
+  "content-length",
+  "content-type",
+  "content-encoding",
+  "transfer-encoding",
+  "upgrade",
+  "expect",
+  "te",
+  "trailer",
+]);
+
+export const channelAuthSchema = z.discriminatedUnion("scheme", [
+  z.object({ scheme: z.literal("none") }).strict(),
+  z.object({ scheme: z.literal("bearer") }).strict(),
+  z
+    .object({
+      scheme: z.literal("header"),
+      header_name: headerNameSchema.refine(
+        (name) => !TRANSPORT_HEADERS.has(name.toLowerCase()),
+        "This header is managed by the gateway",
+      ),
+      prefix: z
+        .string()
+        .max(64)
+        .regex(/^[\x20-\x7e]*$/)
+        .optional(),
+    })
+    .strict(),
+  z
+    .object({
+      scheme: z.literal("query"),
+      param_name: z.string().regex(/^[A-Za-z0-9_.-]{1,64}$/),
+    })
+    .strict(),
+]);
+
 export const channelRoutingPolicySchema = z
   .object({
     zdr: z.boolean().optional(),
     region: z.string().trim().min(1).max(64).optional(),
     extra_headers: z.record(headerNameSchema, headerValueSchema).optional(),
+    auth: channelAuthSchema.optional(),
     data_collection: z.enum(["allow", "deny"]).optional(),
     quantization: z.string().trim().min(1).max(64).optional(),
     tags: z.array(z.string().trim().min(1).max(64)).max(32).optional(),

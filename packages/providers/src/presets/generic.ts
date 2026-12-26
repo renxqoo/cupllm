@@ -40,7 +40,23 @@ export const openaiCompatiblePreset = {
   },
 } satisfies ProviderPresetDefinition;
 
+export const httpApiPreset = {
+  key: "http_api",
+  display_name: "HTTP API",
+  category: "generic",
+  version: "1.0.0",
+  description: "Any HTTP API, for services whose endpoints the operator defines.",
+  default_base_url: "https://api.example.com",
+  config: {
+    base_dialect: "passthrough",
+    usage_dialect: "custom",
+    auth: { scheme: "bearer" },
+    endpoints: { services: { path: "/" } },
+  },
+} satisfies ProviderPresetDefinition;
+
 export const GENERIC_PRESETS: readonly ProviderPresetDefinition[] = [
   ollamaPreset,
   openaiCompatiblePreset,
+  httpApiPreset,
 ];

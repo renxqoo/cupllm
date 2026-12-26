@@ -584,6 +584,7 @@ describe("GatewayRouter strategies and OpenRouter extensions", () => {
         reservationOutputCapTokens: null,
       },
       modelsByPublicId: new Map([[model.publicId, model]]),
+      servicesBySlug: new Map(),
       modelsById: new Map([[model.id, model]]),
       channelsById: new Map([
         [route.channel.id, { ...route.channel, keys: [cooledKey, localKey] }],

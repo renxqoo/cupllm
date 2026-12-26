@@ -1,0 +1,55 @@
+# API Services
+
+An API service makes any HTTP API available to customers through the gateway, for example a search or company data API. An operator defines it as configuration. No code or release is needed.
+
+Customers call `/v1/services/{slug}/{path}` with their existing API key:
+
+```bash
+curl "https://api.example.com/v1/services/web-data/search?lang=en" \
+  -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"q": "coffee cups"}'
+```
+
+## Definition
+
+| Part     | Table                   | Content                                                                     |
+| -------- | ----------------------- | --------------------------------------------------------------------------- |
+| Service  | `api_services`          | `slug`, name, description, enabled                                          |
+| Endpoint | `api_service_endpoints` | Method, path, description, and whether a write is safe to retry             |
+| Upstream | `api_service_channels`  | Channels that serve every endpoint of the service, with priority and weight |
+
+- A path can contain parameters such as `/company/{id}`. A parameter matches exactly one path segment. Fixed segments win over parameters. Anything that is not defined returns `404` `service_endpoint_not_found`.
+- Each endpoint owns a `models` row with `kind = 'service'` and the public ID `service:<slug>:<METHOD> <path>`. Prices, rate limits, API key `allowed_models`, organization routing preferences, usage, and request logs use this ID. Service endpoints are not listed in `/v1/models` and cannot be called as models.
+- Channels use the `http_api` preset. The upstream address is the channel's `base_url` followed by the endpoint path. `routing_policy.auth` sets how the channel key is sent: `bearer` (default), `header` with `header_name` and an optional `prefix`, `query` with `param_name`, or `none`. `routing_policy.extra_headers` adds fixed headers.
+
+## What Is Forwarded
+
+- The body and the query are forwarded unchanged. JSON, forms, and files all work, up to `MAX_BODY_BYTES`.
+- Only these request headers are forwarded: `Accept`, `Accept-Language`, `Content-Type`, `Content-Encoding`, `Content-Language`, `Range`, and `Idempotency-Key`. The customer's API key, cookies, and IP address are never sent upstream. A gateway key in the query is removed.
+- JSON answers are returned as received. Files and streams are relayed as they arrive. An upstream redirect is not followed and returns `502` `upstream_redirect`.
+- The SSRF protection for channels also applies to services.
+
+## Price
+
+An endpoint without a price returns `422` `service_not_priced`. Two kinds of prices count:
+
+- a price with a `requests` rate, which charges per call
+- a formula price for this endpoint. It can read a number from a JSON answer, such as `results.length` for the number of results, with a response extractor.
+
+A price for all models counts only if it has a `requests` rate. Formula quantities are not available for files and streams.
+
+| Outcome                                                        | Charged |
+| -------------------------------------------------------------- | ------- |
+| Upstream answered with `2xx`                                   | Yes     |
+| The client disconnected after the upstream answered with `2xx` | Yes     |
+| Upstream error, timeout, or redirect                           | No      |
+| The upstream broke off a file or stream                        | No      |
+
+## Failover
+
+`GET` endpoints, and endpoints marked `retry_safe`, move to the next channel after a network error, a timeout, `429`, or `5xx`. Other endpoints may already have taken effect upstream, so the gateway moves on only when the request was never sent.
+
+## Limits
+
+Asynchronous tasks, WebSocket, and converting parameters between different upstreams are not supported.

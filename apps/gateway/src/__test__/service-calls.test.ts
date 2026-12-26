@@ -1,0 +1,428 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import type { SettlementBatcher, SettlementItem } from "@gateway/billing";
+import { compileRatingPlan, type RateCard } from "@gateway/kernel";
+import { proxyInferenceRequest } from "../proxy.ts";
+import { buildServiceIndex, serviceRoutes } from "../services/catalog.ts";
+import { readServiceTarget } from "../services/call.ts";
+import type { CatalogModel, CatalogModelRoute, GatewaySnapshot } from "../snapshot.ts";
+import { makeGatewayUnitFixture, TEST_RAW_KEY } from "./test-fixture.ts";
+
+type Endpoint = { method: "GET" | "POST"; path: string; retry_safe?: boolean };
+type Options = {
+  endpoints?: Endpoint[];
+  second?: (request: Request) => Response | Promise<Response>;
+  card?: Partial<RateCard> | null;
+  auth?: { scheme: "header"; header_name: string } | { scheme: "query"; param_name: string };
+};
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0)) cleanup();
+});
+
+const price = 50_000n;
+const search: Endpoint = { method: "POST", path: "/search" };
+
+function serve(reply: (request: Request) => Response | Promise<Response>) {
+  const seen: { method: string; url: URL; headers: Headers; body: string }[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      seen.push({
+        method: request.method,
+        url: new URL(request.url),
+        headers: request.headers,
+        body: await request.clone().text(),
+      });
+      return reply(request);
+    },
+  });
+  cleanups.push(() => void server.stop(true));
+  return { seen, url: `http://127.0.0.1:${server.port}/base` };
+}
+
+function setup(
+  reply: (request: Request) => Response | Promise<Response>,
+  { endpoints = [search], second, card = {}, auth }: Options = {},
+) {
+  const first = serve(reply);
+  const backup = second && serve(second);
+  const settled: SettlementItem[] = [];
+  const batcher: SettlementBatcher = {
+    submit: async (item) => {
+      settled.push(item);
+      await fixture.quotaGuard.releaseHold(item.organizationId, item.requestId);
+      return {
+        requestId: item.requestId,
+        chargeId: "01960000-0000-7000-8000-000000000099",
+        organizationId: item.organizationId,
+        status: "COMMITTED",
+        subDeductedAtoms: 0n,
+        grantDeductedAtoms: 0n,
+        cashDeductedAtoms: item.customerCostAtoms,
+      };
+    },
+    drain: async () => undefined,
+  };
+  const fixture = makeGatewayUnitFixture({
+    preset: "http_api",
+    batcher,
+    upstreamBaseUrl: first.url,
+    ...(backup ? { secondUpstreamBaseUrl: backup.url } : {}),
+  });
+  cleanups.push(fixture.close);
+
+  const rows = endpoints.map((endpoint, index) => ({
+    model_id: `01960000-0000-7000-8000-00000000010${index}`,
+    service_id: "service",
+    slug: "web-data",
+    retry_safe: false,
+    ...endpoint,
+  }));
+  const models: CatalogModel[] = rows.map(({ model_id, method, path }) => ({
+    ...fixture.model,
+    id: model_id,
+    publicId: `service:web-data:${method} ${path}`,
+    allowedOperations: ["services"],
+  }));
+  const modelsById = new Map(models.map((model) => [model.id, model]));
+  const templates = fixture.snapshot.routesByModelId.get(fixture.model.id)!;
+  const routes = new Map<string, CatalogModelRoute[]>();
+  const channels = templates.map(({ channelId, priority, weight }) => ({
+    service_id: "service",
+    channel_id: channelId,
+    priority,
+    weight,
+  }));
+  for (const row of serviceRoutes({ endpoints: rows, channels })) {
+    const template = templates.find(({ channelId }) => channelId === row.channel_id)!;
+    const { provider } = template.channel.resolvedProvider;
+    const channel = auth
+      ? {
+          ...template.channel,
+          resolvedProvider: {
+            ...template.channel.resolvedProvider,
+            provider: { ...provider, config: { ...provider.config, auth } },
+          },
+        }
+      : template.channel;
+    const route: CatalogModelRoute = {
+      ...template,
+      id: row.id,
+      modelId: row.model_id,
+      operations: ["services"],
+      channel,
+    };
+    routes.set(row.model_id, [...(routes.get(row.model_id) ?? []), route]);
+  }
+  const snapshot: GatewaySnapshot = {
+    ...fixture.snapshot,
+    modelsById,
+    servicesBySlug: buildServiceIndex(rows, modelsById),
+    routesByModelId: routes,
+    pricingPlan: compileRatingPlan({
+      rateCards: card
+        ? models.map((model, index) => ({
+            id: `01960000-0000-7000-8000-00000000020${index}`,
+            side: "CUSTOMER",
+            currency: "USD",
+            basis: "REQUEST_COMPLETION",
+            model: model.publicId,
+            operation: "*",
+            rates: { requests: { numerator: String(price), denominator: "1" } },
+            ceilings: { requests: "1" },
+            ...card,
+          }))
+        : [],
+      currencyDecimals: fixture.snapshot.currencyDecimals,
+    }),
+  };
+  const deps = {
+    ...fixture.deps,
+    snapshotStore: { ...fixture.deps.snapshotStore, get: () => snapshot },
+  };
+  const call = (path: string, init: RequestInit = { method: "POST", body: "{}" }) => {
+    const url = `http://gw.local/v1/services${path}`;
+    const headers = new Headers(init.headers);
+    if (!headers.has("x-api-key") && !url.includes("key="))
+      headers.set("authorization", `Bearer ${TEST_RAW_KEY}`);
+    return proxyInferenceRequest({
+      deps,
+      operation: "services",
+      service: readServiceTarget(url),
+      request: new Request(url, { ...init, headers }),
+    });
+  };
+  const holds = async () =>
+    (await fixture.quotaGuard.inspectOrgState(fixture.apiKeyRecord.organizationId))?.holdsCount;
+  const charges = () => settled.map((item) => item.customerCostAtoms);
+  return { seen: first.seen, backup: backup?.seen ?? [], settled, charges, call, holds };
+}
+
+const ok = () => Response.json({ results: [1, 2, 3] });
+
+test("a call reaches the defined upstream path unchanged and costs one call", async () => {
+  const { seen, settled, charges, call, holds } = setup(ok);
+  const body = '{ "q": "cup",  "n": 12345678901234567890 }';
+  const response = await call("/web-data/search?lang=zh&lang=en", {
+    method: "POST",
+    headers: { "content-type": "application/json", "idempotency-key": "k-1" },
+    body,
+  });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ results: [1, 2, 3] });
+  expect(seen).toHaveLength(1);
+  expect(seen[0]!.method).toBe("POST");
+  expect(seen[0]!.url.pathname + seen[0]!.url.search).toBe("/base/search?lang=zh&lang=en");
+  expect(seen[0]!.body).toBe(body);
+  expect(seen[0]!.headers.get("idempotency-key")).toBe("k-1");
+  expect(charges()).toEqual([price]);
+  expect(settled[0]).toMatchObject({ operation: "services", inputTokens: 0n, outputTokens: 0n });
+  expect(await holds()).toBe(0);
+});
+
+describe("credentials", () => {
+  test("the upstream gets the channel key and never the client's credentials", async () => {
+    const { seen, call } = setup(ok);
+    const headers = {
+      "x-api-key": TEST_RAW_KEY,
+      cookie: "session=1",
+      "x-forwarded-for": "9.9.9.9",
+    };
+    expect((await call("/web-data/search", { method: "POST", headers })).status).toBe(200);
+    const sent = JSON.stringify([...seen[0]!.headers]);
+    expect(seen[0]!.headers.get("authorization")).toBe("Bearer sk-up-secret");
+    expect(sent).not.toContain(TEST_RAW_KEY);
+    expect(sent).not.toContain("session=1");
+    expect(sent).not.toContain("9.9.9.9");
+  });
+
+  test("a gateway key sent in the query is removed and other parameters stay", async () => {
+    const { seen, call } = setup(ok);
+    const response = await call(`/web-data/search?q=a%20b&key=${TEST_RAW_KEY}`);
+    expect(response.status).toBe(200);
+    expect(seen[0]!.url.searchParams.get("q")).toBe("a b");
+    expect(seen[0]!.url.href).not.toContain(TEST_RAW_KEY);
+  });
+
+  test("a channel can send its key in a named header or query parameter", async () => {
+    const header = setup(ok, { auth: { scheme: "header", header_name: "X-Token" } });
+    await header.call("/web-data/search");
+    expect(header.seen[0]!.headers.get("x-token")).toBe("sk-up-secret");
+    expect(header.seen[0]!.headers.get("authorization")).toBeNull();
+
+    const query = setup(ok, { auth: { scheme: "query", param_name: "token" } });
+    await query.call("/web-data/search?token=mine");
+    expect(query.seen[0]!.url.searchParams.getAll("token")).toEqual(["sk-up-secret"]);
+  });
+});
+
+describe("routing", () => {
+  const endpoints: Endpoint[] = [
+    { method: "GET", path: "/company/{id}" },
+    { method: "GET", path: "/company/list" },
+  ];
+
+  test("a fixed path wins over a parameter", async () => {
+    const { settled, call } = setup(ok, { endpoints });
+    for (const path of ["list", "42"])
+      expect((await call(`/web-data/company/${path}`, { method: "GET" })).status).toBe(200);
+    expect(settled.map((item) => item.modelId.at(-1))).toEqual(["1", "0"]);
+  });
+
+  test.each([
+    ["an undefined path", "/web-data/other", "GET"],
+    ["an undefined method", "/web-data/company/42", "POST"],
+    ["an unknown service", "/nope/company/42", "GET"],
+    ["a longer path", "/web-data/company/42/secret", "GET"],
+    ["an encoded slash", "/web-data/company/42%2Fsecret", "GET"],
+    ["an encoded backslash", "/web-data/company/42%5Csecret", "GET"],
+    ["a broken escape", "/web-data/company/%zz", "GET"],
+    ["an empty parameter", "/web-data/company/", "GET"],
+  ])("%s is refused before the upstream", async (_name, path, method) => {
+    const { seen, call } = setup(ok, { endpoints });
+    const response = await call(path, { method });
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ error: { code: "service_endpoint_not_found" } });
+    expect(seen).toHaveLength(0);
+  });
+});
+
+describe("price", () => {
+  test.each([
+    ["no price", null],
+    [
+      "only a token price",
+      {
+        basis: "PROVIDER_USAGE" as const,
+        rates: { input_tokens: { numerator: "1", denominator: "1" } },
+        ceilings: { input_tokens: "1000" },
+      },
+    ],
+    [
+      "only a formula shared by every model",
+      {
+        model: "*",
+        basis: "PROVIDER_USAGE" as const,
+        rates: {},
+        ceilings: {},
+        max_charge_atoms: "1000000000",
+        formula: { version: 1 as const, mode: "expression" as const, expr: "input_tokens * 0.001" },
+      },
+    ],
+  ])("an endpoint with %s is refused before the upstream", async (_name, card) => {
+    const { seen, settled, call, holds } = setup(ok, { card });
+    const response = await call("/web-data/search");
+    expect(response.status).toBe(422);
+    expect(await response.json()).toMatchObject({ error: { code: "service_not_priced" } });
+    expect(seen).toHaveLength(0);
+    expect(settled).toHaveLength(0);
+    expect(await holds()).toBe(0);
+  });
+
+  test("a formula can charge for each returned item", async () => {
+    const { charges, call } = setup(ok, {
+      card: {
+        basis: "PROVIDER_USAGE",
+        rates: {},
+        ceilings: {},
+        max_charge_atoms: "1000000000",
+        formula: {
+          version: 1,
+          mode: "expression",
+          expr: "0.001 * custom.items",
+          reserve_expr: "0.1",
+          custom_extractors: [
+            { name: "items", source: "response", path: "results.length", ceiling: "100" },
+          ],
+        },
+      },
+    });
+    expect((await call("/web-data/search")).status).toBe(200);
+    expect(charges()).toEqual([3_000_000n]);
+  });
+});
+
+describe("failures", () => {
+  test("an upstream client error is relayed and free", async () => {
+    const { charges, call, holds } = setup(() => Response.json({ why: "bad" }, { status: 400 }));
+    const response = await call("/web-data/search");
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ why: "bad" });
+    expect(charges()).toEqual([]);
+    expect(await holds()).toBe(0);
+  });
+
+  test("a redirect is neither followed nor shown to the client", async () => {
+    const location = "http://internal.example/secret";
+    const { seen, charges, call } = setup(
+      () => new Response(null, { status: 302, headers: { location } }),
+    );
+    const response = await call("/web-data/search");
+    expect(response.status).toBe(502);
+    expect(response.headers.get("location")).toBeNull();
+    expect(await response.text()).not.toContain("internal.example");
+    expect(seen).toHaveLength(1);
+    expect(charges()).toEqual([]);
+  });
+
+  const broken = () => new Response("down", { status: 500 });
+
+  test("a write that may have run is not repeated on another channel", async () => {
+    const { seen, backup, charges, call, holds } = setup(broken, { second: ok });
+    expect((await call("/web-data/search")).status).toBe(503);
+    expect(seen).toHaveLength(1);
+    expect(backup).toHaveLength(0);
+    expect(charges()).toEqual([]);
+    expect(await holds()).toBe(0);
+  });
+
+  test.each([
+    ["a read", { method: "GET" as const, path: "/search" }],
+    ["a write marked safe to retry", { ...search, retry_safe: true }],
+  ])("%s moves to the next channel and is charged once", async (_name, endpoint) => {
+    const { seen, backup, charges, call } = setup(broken, { endpoints: [endpoint], second: ok });
+    expect((await call("/web-data/search", { method: endpoint.method })).status).toBe(200);
+    expect([seen.length, backup.length]).toEqual([1, 1]);
+    expect(charges()).toEqual([price]);
+  });
+});
+
+describe("streamed answers", () => {
+  const file = (body: ReadableStream<Uint8Array>) =>
+    new Response(body, {
+      headers: {
+        "content-type": "application/pdf",
+        "content-disposition": 'attachment; filename="a.pdf"',
+      },
+    });
+
+  test("a file arrives intact and is charged once it is complete", async () => {
+    const chunk = new Uint8Array(200_000).fill(7);
+    const { charges, call, holds } = setup(() =>
+      file(
+        new ReadableStream({
+          async start(controller) {
+            for (let i = 0; i < 5; i++) {
+              controller.enqueue(chunk);
+              await Bun.sleep(1);
+            }
+            controller.close();
+          },
+        }),
+      ),
+    );
+    const response = await call("/web-data/search");
+    expect(response.headers.get("content-disposition")).toContain("a.pdf");
+    expect(charges()).toEqual([]);
+    const bytes = await response.bytes();
+    expect(bytes.byteLength).toBe(1_000_000);
+    expect(bytes.every((byte) => byte === 7)).toBe(true);
+    expect(charges()).toEqual([price]);
+    expect(await holds()).toBe(0);
+  });
+
+  const endless = () =>
+    file(
+      new ReadableStream({
+        async pull(controller) {
+          controller.enqueue(new Uint8Array(1000));
+          await Bun.sleep(5);
+        },
+      }),
+    );
+
+  test("a client that leaves early still pays for the call", async () => {
+    const { charges, call, holds } = setup(endless);
+    const reader = (await call("/web-data/search")).body!.getReader();
+    expect((await reader.read()).done).toBe(false);
+    await reader.cancel();
+    expect(charges()).toEqual([price]);
+    expect(await holds()).toBe(0);
+  });
+
+  test("an answer the upstream breaks off is an error and free", async () => {
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data(socket) {
+          socket.write(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/pdf\r\ncontent-length: 1000000\r\n\r\npartial",
+          );
+          setTimeout(() => socket.terminate(), 30);
+        },
+      },
+    });
+    cleanups.push(() => server.stop(true));
+    const { charges, call, holds } = setup(() =>
+      fetch(`http://127.0.0.1:${server.port}`).then((r) => file(r.body!)),
+    );
+    const response = await call("/web-data/search");
+    expect(response.status).toBe(200);
+    await expect(response.bytes()).rejects.toThrow();
+    expect(charges()).toEqual([]);
+    expect(await holds()).toBe(0);
+  });
+});

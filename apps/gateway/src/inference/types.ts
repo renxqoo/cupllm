@@ -16,8 +16,9 @@ import type { ApiKeyCache, AuthenticatedApiKey } from "../auth.ts";
 import type { GatewayConfig } from "../config.ts";
 import type { GatewayMetrics } from "../metrics.ts";
 import type { RequestLogWriter } from "../request-log-writer.ts";
+import type { ServiceCall } from "../services/call.ts";
 import type { FilePin } from "../provider-files.ts";
-import type { RequestMeasurement } from "../pricing.ts";
+import type { JsonBody, RequestMeasurement } from "../pricing.ts";
 import type { DispatchCandidate, GatewayRouter, ParsedRoutingRequest } from "../routing.ts";
 import type { CatalogModel, GatewaySnapshot, SnapshotStore } from "../snapshot.ts";
 import type { SubsidyBudgetTracker } from "../subsidy.ts";
@@ -81,6 +82,7 @@ export type StoredTurnPlan = {
 };
 
 export type DecodedInferenceRequest = {
+  readonly service?: ServiceCall | undefined;
   readonly storedTurn?: StoredTurnPlan | undefined;
   readonly filePin?: FilePin | undefined;
   readonly requestId: string;
@@ -163,7 +165,7 @@ export type SettleSuccessInput = {
   readonly candidate: DispatchCandidate;
   readonly primaryCandidate?: DispatchCandidate | undefined;
   readonly usage: Usage;
-  readonly responseBody?: Record<string, unknown> | undefined;
+  readonly responseBody?: JsonBody | undefined;
   readonly latencyMs: number;
   readonly ttftMs?: number | null | undefined;
   readonly responseId?: string | null | undefined;

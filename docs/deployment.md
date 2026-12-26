@@ -85,7 +85,7 @@ docker compose up -d --build
 
 1. Navigate to `https://admin.example.com`.
 2. Complete the first-boot wizard to create the initial `SUPER_ADMIN` account (enter `ADMIN_BOOTSTRAP_TOKEN` if configured).
-3. Add your first upstream provider channel (choose from 29 built-in presets), bind models, and configure pricing or trigger community price sync (`openrouter` / `litellm`).
+3. Add your first upstream provider channel (choose from 30 built-in presets), bind models, and configure pricing or trigger community price sync (`openrouter` / `litellm`).
 4. Issue an API key from the Developer Portal (`https://app.example.com`) and verify inference against `https://api.example.com/v1/models`.
 
 ---

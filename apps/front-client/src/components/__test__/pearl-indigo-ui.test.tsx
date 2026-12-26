@@ -147,8 +147,8 @@ describe('Pearl Indigo UI primitives, theme presets, unpriced models, and locali
     expect(window.localStorage.getItem('stg-client-brand')).toBe('cobalt')
   })
 
-  it('localizes all 17 operations in formatOperationLabel and /logs filter dropdown', async () => {
-    expect(operations).toHaveLength(17)
+  it('localizes all 18 operations in formatOperationLabel and /logs filter dropdown', async () => {
+    expect(operations).toHaveLength(18)
     for (const op of operations) {
       const label = formatOperationLabel(op)
       expect(label).not.toBe(op)

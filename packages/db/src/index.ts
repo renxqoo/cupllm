@@ -128,6 +128,8 @@ export {
   type AsyncTaskRequestPricingContext,
   type AsyncTaskRefundEligibility,
   type AsyncTaskStatus,
+  type ApiServiceMethod,
+  type CatalogItemKind,
   type ChannelForcedStatus,
   type ChannelHealthEventKind,
   type ChannelRoutingPolicy,

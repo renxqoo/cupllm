@@ -86,7 +86,7 @@ function modelListRequest(
   if (!resolved) return null;
   const { config } = resolved.provider;
   const auth = config.model_list_probe?.auth ?? config.auth;
-  if (!authenticatesWithKey(auth)) return null;
+  if (config.base_dialect === "passthrough" || !authenticatesWithKey(auth)) return null;
   const { path, originRelative } = deriveModelListPath(config);
   return {
     providerFamily: resolved.preset.key,

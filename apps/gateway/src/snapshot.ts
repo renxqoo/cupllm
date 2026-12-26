@@ -51,6 +51,7 @@ export function createSnapshotStore(options: SnapshotStoreOptions): SnapshotStor
     },
     modelsByPublicId: new Map(),
     modelsById: new Map(),
+    servicesBySlug: new Map(),
     channelsById: new Map(),
     routesByModelId: new Map(),
     routingPrefsByOrgId: new Map(),

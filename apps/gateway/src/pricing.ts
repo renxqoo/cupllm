@@ -281,10 +281,12 @@ export type RequestMeasurement = SnapshotReservationMeasurement & {
   readonly requestBody?: Record<string, unknown> | undefined;
 };
 
+export type JsonBody = Readonly<Record<string, unknown>> | readonly unknown[];
+
 export function readCustomMetrics(
   { card }: CompiledSnapshot,
-  requestBody: Record<string, unknown> | undefined,
-  responseBody?: Record<string, unknown>,
+  requestBody: JsonBody | undefined,
+  responseBody?: JsonBody,
 ): Record<string, string> | undefined {
   const extractors = card.formula?.customExtractors;
   if (!extractors?.length) return undefined;

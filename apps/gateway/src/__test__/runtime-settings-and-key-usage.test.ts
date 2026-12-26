@@ -373,6 +373,7 @@ describe("Stage 1B: platform settings runtime wiring (P1-1)", () => {
         reservationOutputCapTokens: cap,
       },
       modelsByPublicId: new Map([[bigModel.publicId, bigModel]]),
+      servicesBySlug: new Map(),
       modelsById: new Map([[bigModel.id, bigModel]]),
     });
     try {

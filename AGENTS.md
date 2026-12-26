@@ -3,7 +3,7 @@
 ## 项目目录结构
 
 - `apps/` 存放应用入口。
-  - `apps/gateway` 提供无状态公开推理数据面（`/v1/*`、`/v1beta/models/*`、`/livez`、`/readyz`、`/metrics`），直连单一 PostgreSQL 17 与 Redis 7/8。
+  - `apps/gateway` 提供无状态公开推理数据面（`/v1/*`（含运营自定义 API 服务 `/v1/services/*`）、`/v1beta/models/*`、`/livez`、`/readyz`、`/metrics`），直连单一 PostgreSQL 17 与 Redis 7/8。
   - `apps/worker` 负责基于 PostgreSQL 咨询锁选主的后台任务（孤儿 hold 清扫、Redis↔PG 对账、增量 `usage_daily_rollups` 刷新、渠道与 Key 健康探活、软预算保护、价格同步与 3 个月 `usage_charges` 分区跑道维护）。
   - `apps/console-api` 提供双端口商业控制面（开发者面 `:8092` `/api/v1/*` 与管理面 `:8093` `/admin/v1/*`），直连单一 PostgreSQL 17 与 Redis 7/8，覆盖 OAuth 2.0、组织权限、渠道号池、模型价格、支付/订阅/发票/兑换码/返佣与用量报表。
   - `apps/front-admin` 提供平台管理前端，通过 `/admin/v1` 调用 Console 管理 API，使用独立的 Vite、Vitest、ESLint 和 Prettier 配置。
@@ -17,7 +17,7 @@
   - `packages/db` 负责单一 PostgreSQL 17 基线迁移（`0001_v6_baseline.sql`）、Drizzle Schema、连接池/超时装配、按月分区与校验式冷月归档卸载。
   - `packages/billing` 负责客户账本、Redis Lua ZSET+HASH `QuotaGuard`（含内存回退）、自适应同步微批结算、单调 `balance_version` 校准、退款/拒付回冲与 `auditBillingConservation`（I1–I6）。
   - `packages/payments` 负责统一 Payment SPI（Stripe、支付宝 RSA2、微信支付 v3、易支付主动核单）、发票与推广返佣编排。
-  - `packages/providers` 负责 29 个内置纯 TS Provider 预设、纯 TS PII 防护脱敏、可选审核 Webhook 客户端与社区价格目录同步解析。
+  - `packages/providers` 负责 30 个内置纯 TS Provider 预设、纯 TS PII 防护脱敏、可选审核 Webhook 客户端与社区价格目录同步解析。
 - `scripts/` 存放本地开发、迁移、归档、构建、代码行数门禁、基准（`bench-prod*.ts`）和验收脚本（`verify-quickstart.ts`、`verify-artifact.ts`、`verify-durability.ts`）。
 - `tests/` 存放跨模块测试和测试夹具。
   - `tests/compatibility` 存放主流客户端与 Agent（Claude Code、Codex、Cursor/Cline、Gemini/多模态/无损切换）兼容矩阵测试。
