@@ -52,6 +52,7 @@ export function compileFormulaExpression(input: {
   const refDims = new Set<string>();
   const refReq = new Set<string>();
   const refAttrs = new Set<string>();
+  const refContext = new Set<string>();
   const refCustom = new Set<string>();
   const locals = new Map<string, FormulaValueType>();
 
@@ -115,6 +116,7 @@ export function compileFormulaExpression(input: {
         if (!CTX_STRING_SET.has(key)) {
           throw new DomainError("invalid_formula", `Unknown context variable: ${name}`);
         }
+        refContext.add(key);
         return { kind: "var", name, namespace: "ctx", key, type: "string" };
       }
       if (ns === "custom") {
@@ -461,6 +463,7 @@ export function compileFormulaExpression(input: {
     referencedDimensions: [...refDims].sort() as Dimension[],
     referencedRequestMetrics: [...refReq].sort(),
     referencedAttrs: [...refAttrs].sort(),
+    referencedContext: [...refContext].sort(),
     referencedCustom: [...refCustom].sort(),
   };
 }

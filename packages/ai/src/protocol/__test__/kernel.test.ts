@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { SSEParser } from "../sse.ts";
+import { SSEParser } from "../wire/sse.ts";
 import { extractUsage, parseProviderJson, stringifyExact } from "../../index.ts";
 
 describe("precise cost and usage evidence", () => {

@@ -1,9 +1,12 @@
-import { joinBase, type DeclarativeProviderConfig } from "@gateway/ai";
+import {
+  isForbiddenPathSegment,
+  joinBase,
+  scalarText,
+  type DeclarativeProviderConfig,
+} from "@gateway/ai";
 import { publicInferencePaths, UpstreamPreDispatchError } from "@gateway/contracts";
 
-export type PolledAsyncTaskStatus = "QUEUED" | "PROCESSING" | "SUCCEEDED" | "FAILED" | "CANCELLED";
-
-export type PolledAsyncTaskFailureCategory =
+type PolledAsyncTaskFailureCategory =
   | "UPSTREAM_SYSTEM"
   | "TIMEOUT"
   | "USER_CANCELLED"
@@ -20,7 +23,6 @@ export type AsyncTaskPollClassification =
       readonly upstreamBilled: boolean;
     };
 
-const FORBIDDEN_PATH_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
 const DEFAULT_SUCCEEDED = new Set(["succeeded", "completed", "success", "done"]);
 const DEFAULT_FAILED = new Set(["failed", "fail", "error"]);
 const DEFAULT_CANCELLED = new Set(["cancelled", "canceled"]);
@@ -35,15 +37,37 @@ const VALID_FAILURE_CATEGORIES = new Set<PolledAsyncTaskFailureCategory>([
   "UNKNOWN",
 ]);
 
-function readDotPath(obj: Record<string, unknown>, path: string): unknown {
-  const parts = path.split(".");
-  let cur: unknown = obj;
-  for (const part of parts) {
-    if (!part || FORBIDDEN_PATH_SEGMENTS.has(part)) return undefined;
-    if (cur === null || typeof cur !== "object" || !Object.hasOwn(cur, part)) return undefined;
-    cur = (cur as Record<string, unknown>)[part];
+type Field = { readonly parent: object; readonly key: string };
+
+function findField(body: object, path: string): Field | null {
+  let parent = body;
+  const segments = path.split(".");
+  for (const [index, key] of segments.entries()) {
+    if (!key || isForbiddenPathSegment(key) || !Object.hasOwn(parent, key)) return null;
+    if (index === segments.length - 1) return { parent, key };
+    const child: unknown = Reflect.get(parent, key);
+    if (child === null || typeof child !== "object") return null;
+    parent = child;
   }
-  return cur;
+  return null;
+}
+
+function readValue(body: object, path: string): unknown {
+  const field = findField(body, path);
+  return field ? Reflect.get(field.parent, field.key) : undefined;
+}
+
+function firstText(
+  body: object,
+  paths: readonly string[],
+  accepts: (value: string) => boolean = Boolean,
+) {
+  for (const path of paths) {
+    const field = findField(body, path);
+    const value = field && scalarText(field.parent, field.key);
+    if (value && accepts(value)) return value;
+  }
+  return null;
 }
 
 function joinAsyncTaskUrl(baseUrl: string, relativePath: string): URL {
@@ -68,45 +92,9 @@ export function extractUpstreamAsyncTaskId(
   body: Record<string, unknown>,
   config?: DeclarativeProviderConfig,
 ): string | null {
-  const customPath = config?.async_task_config?.task_id_path;
-  const paths = customPath ? [customPath] : ["id", "task_id", "data.task_id", "name"];
-  for (const path of paths) {
-    const value = readDotPath(body, path);
-    if (typeof value === "string") {
-      const trimmed = value.trim();
-      if (trimmed.length > 0 && trimmed.length <= 256 && trimmed !== "." && trimmed !== "..") {
-        return trimmed;
-      }
-    }
-    if (typeof value === "number" && Number.isFinite(value)) {
-      return String(value);
-    }
-  }
-  return null;
-}
-
-export function normalizeInitialAsyncTaskStatus(
-  body: Record<string, unknown>,
-  config?: DeclarativeProviderConfig,
-): PolledAsyncTaskStatus {
-  const statusPath = config?.async_task_config?.status_path ?? "status";
-  const raw = readDotPath(body, statusPath);
-  const normalized = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-  if (!normalized || DEFAULT_QUEUED.has(normalized)) return "QUEUED";
-  if (
-    config?.async_task_config?.succeeded_values?.some((v) => v.toLowerCase() === normalized) ||
-    DEFAULT_SUCCEEDED.has(normalized)
-  ) {
-    return "SUCCEEDED";
-  }
-  if (DEFAULT_CANCELLED.has(normalized)) return "CANCELLED";
-  if (
-    config?.async_task_config?.failed_values?.some((v) => v.toLowerCase() === normalized) ||
-    DEFAULT_FAILED.has(normalized)
-  ) {
-    return "FAILED";
-  }
-  return "PROCESSING";
+  const custom = config?.async_task_config?.task_id_path;
+  const paths = custom ? [custom] : ["id", "task_id", "data.task_id", "name"];
+  return firstText(body, paths, (id) => id.length <= 256 && id !== "." && id !== "..");
 }
 
 export function buildAsyncTaskStatusUrl(
@@ -154,6 +142,24 @@ export function buildAsyncTaskCancelUrl(
   return joinAsyncTaskUrl(baseUrl, `${basePath.replace(/\/+$/, "")}/${encodedId}/cancel`);
 }
 
+export function buildGeneratedFileUrl(
+  baseUrl: string,
+  config: DeclarativeProviderConfig,
+  file: { readonly id: string; readonly containerId: string | null },
+  content: boolean,
+): URL {
+  const files = (config.endpoints.files?.path ?? publicInferencePaths.files).replace(/\/+$/, "");
+  const parent =
+    file.containerId === null
+      ? files
+      : `${files.replace(/files$/, "containers")}/${encodeURIComponent(file.containerId)}/files`;
+  const path = `${parent}/${encodeURIComponent(file.id)}${content ? "/content" : ""}`;
+  const url = joinAsyncTaskUrl(baseUrl, path);
+  for (const [name, value] of Object.entries(config.endpoints.files?.query ?? {}))
+    url.searchParams.set(name, value);
+  return url;
+}
+
 function parseBilledFlag(value: unknown): boolean {
   if (value === true) return true;
   if (typeof value === "number" && Number.isFinite(value) && value > 0) return true;
@@ -173,12 +179,7 @@ function extractFailureCode(
   const paths = custom
     ? [custom, "error_code", "error.code", "error.type"]
     : ["error_code", "error.code", "error.type", "code"];
-  for (const path of paths) {
-    const val = readDotPath(body, path);
-    if (typeof val === "string" && val.trim().length > 0) return val.trim();
-    if (typeof val === "number" && Number.isFinite(val)) return String(val);
-  }
-  return null;
+  return firstText(body, paths);
 }
 
 function classifyFailureCode(code: string): PolledAsyncTaskFailureCategory {
@@ -227,7 +228,7 @@ export function classifyAsyncTaskPollResponse(
   config?: DeclarativeProviderConfig,
 ): AsyncTaskPollClassification | null {
   const asyncCfg = config?.async_task_config;
-  const rawStatus = readDotPath(body, asyncCfg?.status_path ?? "status");
+  const rawStatus = readValue(body, asyncCfg?.status_path ?? "status");
   const normalized = typeof rawStatus === "string" ? rawStatus.trim().toLowerCase() : "";
   if (!normalized) return null;
 
@@ -248,7 +249,7 @@ export function classifyAsyncTaskPollResponse(
   }
 
   const billedFromPath = asyncCfg?.billed_indicator_path
-    ? parseBilledFlag(readDotPath(body, asyncCfg.billed_indicator_path))
+    ? parseBilledFlag(readValue(body, asyncCfg.billed_indicator_path))
     : false;
   const billedDirect = parseBilledFlag(body.upstream_billed);
   if (billedFromPath || billedDirect) {

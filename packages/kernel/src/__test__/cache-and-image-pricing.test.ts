@@ -1,16 +1,16 @@
 import { expect, test } from "bun:test";
 import {
-  calculateCompiledCostAtoms,
-  compilePricing,
   compileRatingPlan,
   evaluateSnapshotAtoms,
-  evaluateSnapshotBreakdown,
-  quoteReservation,
-  quoteSnapshotReservation,
   resolvePricingSnapshot,
   validateRateCard,
   type RateCard,
 } from "../index.ts";
+import {
+  evaluateSnapshotBreakdown,
+  quoteSnapshotReservation,
+  flatCostAtoms,
+} from "../../../../tests/support/snapshot-pricing.ts";
 
 function rate(atoms: number) {
   return { numerator: String(atoms), denominator: "1" };
@@ -39,8 +39,8 @@ function resolve(card: RateCard, size?: string) {
 test("12h writes must replace the standard price only for their share of the total", () => {
   const usage = { input_tokens: "1", cache_write_tokens: "10", cache_write_12h_tokens: "3" };
   const standard = { currency: "USD", rates: { cache_write_tokens: rate(2) } };
-  expect(calculateCompiledCostAtoms(usage, compilePricing(standard))).toBe(20n);
-  expect(calculateCompiledCostAtoms(usage, compilePricing(base))).toBe(30n);
+  expect(flatCostAtoms(usage, standard)).toBe(20n);
+  expect(flatCostAtoms(usage, base)).toBe(30n);
   expect(
     evaluateSnapshotAtoms(resolve(base), { input_tokens: "1", cache_write_tokens: "10" }),
   ).toBe(21n);
@@ -84,13 +84,11 @@ test.each([
       rates: { ...base.rates, cache_write_tokens: rate(short), cache_write_12h_tokens: rate(long) },
     };
     const snapshot = resolve(card);
-    const flat = [{ ...card, provider_id: "provider" }];
     for (const [measurement, expected] of [
       [{ estimatedInputTokens: 4 }, "20"],
       [{}, "60"],
     ] as const) {
       expect(quoteSnapshotReservation(snapshot, measurement, 0).amount_atoms).toBe(expected);
-      expect(quoteReservation(flat, "USD", measurement, 0).amount_atoms).toBe(expected);
     }
   },
 );

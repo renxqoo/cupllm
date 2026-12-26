@@ -1,29 +1,31 @@
-import { ModelError, providerObject } from "../values/errors.ts";
-import type { Protocol, Usage, UsageDialect } from "../values/vocabulary.ts";
-import { copyExact, parseProviderJson } from "../protocol/json.ts";
-import type { ThinkingDisplay } from "../protocol/request.ts";
-import type { ResponsesToolBindings } from "../protocol/responses-tools.ts";
-import type { SSEEvent } from "../protocol/sse.ts";
-import { isNamedStreamFailure } from "../protocol/finish.ts";
-import { StreamTranslator } from "../protocol/stream.ts";
-import type { StreamNonTextOutput } from "../protocol/stream-decode.ts";
-import { clearStreamMediaUsage } from "../protocol/stream-usage.ts";
-import { cacheWriteUsage, clearCacheWriteUsage } from "../protocol/usage.ts";
+import { type ThinkingDisplay } from "../protocol/ir/request.ts";
+import { type StreamNonTextOutput } from "../protocol/ir/stream.ts";
+import { StreamTranslator } from "../protocol/convert/stream.ts";
+import { type ToolNames } from "../protocol/ir/request.ts";
+import { type ResponsesToolBindings } from "../protocol/ir/request.ts";
 import {
   hasPositivePromptCache,
   observedOutputUsageFloor,
   streamUsageForSettlement,
   withoutOutputUsage,
-} from "../protocol/usage-input.ts";
+} from "../protocol/usage/input.ts";
+import { clearStreamMediaUsage } from "../protocol/usage/stream.ts";
+import { cacheWriteUsage, clearCacheWriteUsage } from "../protocol/usage/usage.ts";
+import { isUsageConflict, preferReliableUsage } from "../protocol/usage/recover.ts";
+import { isNamedStreamFailure } from "../protocol/wire/finish.ts";
+import { copyExact, parseProviderJson } from "../protocol/wire/json.ts";
+import { type SSEEvent } from "../protocol/wire/sse.ts";
 import {
-  evaluateErrorRules,
+  UpstreamStreamError,
   classifyProviderResponseError,
+  evaluateErrorRules,
   mergeUsageSources,
   mergeUsageWithAliases,
   type MatchedProviderError,
-  UpstreamStreamError,
 } from "./declarative.ts";
-import type { MergedProviderOverrides } from "./request-config.ts";
+import { type MergedProviderOverrides } from "./request-config.ts";
+import { ModelError, providerObject } from "../values/errors.ts";
+import { type Protocol, type Usage, type UsageDialect } from "../values/vocabulary.ts";
 
 export type StreamBillingEvidence = {
   finalInputUsage?: boolean;
@@ -33,7 +35,6 @@ export type StreamBillingEvidence = {
   requiresReportedOutput?: true;
   outputTokenFloor?: string | undefined;
   reportedTotal?: string | undefined;
-  validateUsage?: (usage: Usage | undefined) => void;
 };
 
 export type ProviderStreamFrame = ReturnType<StreamTranslator["consume"]>;
@@ -47,10 +48,11 @@ export type ProviderStreamOptions = {
   upstreamStatus: number;
   eagerInputTools?: ReadonlySet<string> | undefined;
   responsesToolBindings?: ResponsesToolBindings | undefined;
+  toolNames?: ToolNames | undefined;
   thinkingDisplay?: ThinkingDisplay | undefined;
   includeChatUsage: boolean;
   estimatedInputTokens?: number | undefined;
-  observeTerminalUsageError?: (error: ModelError) => void;
+  candidates?: number | undefined;
   observeResponse?: (
     body: Record<string, unknown> | undefined,
     event: string,
@@ -294,14 +296,26 @@ function readNativeBillingEvidence(
     BigInt(usage.output_tokens) < BigInt(outputTokenFloor)
   )
     throw new ModelError(502, "usage_alias_conflict", "Final usage is below observed output usage");
-  const validateUsage = (usage: Usage | undefined) => translator.assertUsageTotal(usage);
-  validateUsage(usage && !finalOutputUsage ? withoutOutputUsage(usage) : usage);
+  translator.assertUsageTotal(usage && !finalOutputUsage ? withoutOutputUsage(usage) : usage);
   return {
     ...streamOutputEvidence(translator, usage, finalOutputUsage, outputTokenFloor),
     finalInputUsage: native.finalInputUsage,
     canOmitChatUsage: native.canOmitChatUsage,
     reportedTotal: native.reportedTotal,
-    validateUsage,
+  };
+}
+
+function readRecoveredBillingEvidence(
+  translator: StreamTranslator,
+  aliases: Usage | undefined,
+): StreamBillingEvidence {
+  const usage: Usage = { ...preferReliableUsage(aliases, translator.usage) };
+  if (usage.output_tokens === "0" && translator.observedOutput.chunks > 0)
+    delete usage.output_tokens;
+  return {
+    usage,
+    finalOutputUsage: translator.protocolComplete && usage.output_tokens !== undefined,
+    outputTokenFloor: observedOutputUsageFloor(usage).toString(),
   };
 }
 
@@ -325,15 +339,18 @@ export function createProviderStream(options: ProviderStreamOptions) {
       reasoningPath: overrides.chatReasoningPath,
       eagerInputTools: options.eagerInputTools,
       responsesToolBindings: options.responsesToolBindings,
+      toolNames: options.toolNames,
       thinkingDisplay: options.thinkingDisplay,
       includeChatUsage: options.includeChatUsage,
       estimatedInputTokens: options.estimatedInputTokens,
+      candidates: options.candidates,
     },
   );
   const errorRules = overrides.error_rules;
   const usageAliases = overrides.usage_aliases;
   let hasTargetOutput = false;
   let aliases: StreamAliasedUsage | undefined;
+  let latestAliases: Usage | undefined;
   let failedFrame: Record<string, unknown> | undefined;
 
   function translate(
@@ -391,14 +408,12 @@ export function createProviderStream(options: ProviderStreamOptions) {
     }
     const reportChatOutputSample = translator.source === "chat" && usageAliases.length > 0;
     let reported: Usage | undefined;
-    let aliasFailure: { error: unknown } | undefined;
-    if (!translator.terminalChatUsageError) {
-      try {
-        reported = mergeUsageWithAliases(undefined, providerBody, usageAliases);
-      } catch (error) {
-        if (translator.source !== "chat") throw error;
-        aliasFailure = { error };
-      }
+    let aliasConflict: ModelError | undefined;
+    try {
+      reported = mergeUsageWithAliases(undefined, providerBody, usageAliases);
+    } catch (error) {
+      if (!isUsageConflict(error)) throw error;
+      aliasConflict = error;
     }
     const aliasedCacheWrites = cacheWriteUsage(reported);
     if (aliasedCacheWrites && reported) clearCacheWriteUsage(reported);
@@ -411,10 +426,10 @@ export function createProviderStream(options: ProviderStreamOptions) {
       aliasedCacheWrites,
       reported,
     );
-    const aliasError = aliasFailure;
-    translator.observeTerminalChatUsage(() => {
-      if (aliasError) throw aliasError.error;
-      if (usageAliases.length > 0)
+    if (aliasConflict) translator.reportUsageConflict(aliasConflict);
+    if (usageAliases.length > 0) {
+      if (reported) latestAliases = { ...latestAliases, ...reported };
+      translator.guardUsage(() => {
         aliases = mergeStreamUsageAliases(
           aliases,
           reported && Object.keys(reported).length ? reported : undefined,
@@ -423,7 +438,8 @@ export function createProviderStream(options: ProviderStreamOptions) {
           hasPositivePromptCache(translator.usage),
           reportChatOutputSample ? { nativeOutput: frame.chatOutputSample } : undefined,
         );
-    });
+      });
+    }
     return frame;
   }
 
@@ -432,13 +448,7 @@ export function createProviderStream(options: ProviderStreamOptions) {
     trackSourceContent: boolean,
     parsedBody?: Record<string, unknown>,
   ): ProviderStreamFrame {
-    const previousUsageError = translator.terminalChatUsageError;
     const frame = translate(event, trackSourceContent, parsedBody);
-    const usageError = translator.terminalChatUsageError;
-    if (usageError) {
-      if (usageError !== previousUsageError) options.observeTerminalUsageError?.(usageError);
-      return { chunks: [], terminal: frame.terminal };
-    }
     if (frame.hasTargetContent) hasTargetOutput = true;
     return frame;
   }
@@ -473,7 +483,18 @@ export function createProviderStream(options: ProviderStreamOptions) {
       translator.assertComplete();
     },
     billingEvidence(): StreamBillingEvidence {
-      return readNativeBillingEvidence(translator, aliases);
+      if (!translator.usageConflict) {
+        try {
+          return readNativeBillingEvidence(translator, aliases);
+        } catch (error) {
+          if (!isUsageConflict(error)) throw error;
+          translator.reportUsageConflict(error);
+        }
+      }
+      return readRecoveredBillingEvidence(translator, latestAliases);
+    },
+    get usageConflict(): ModelError | undefined {
+      return translator.usageConflict;
     },
     finalize(usage: Usage | undefined): Uint8Array[] {
       return translator.finalize(usage);

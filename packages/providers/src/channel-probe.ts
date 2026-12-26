@@ -1,27 +1,14 @@
+import { sanitizeProviderHeaders, type DeclarativeProviderConfig } from "@gateway/ai";
+import { GatewayError, geminiModelRoutePrefixes, publicInferencePaths } from "@gateway/contracts";
 import {
-  joinBase,
-  sanitizeProviderHeaders,
-  type AuthSchemeConfig,
-  type DeclarativeProviderConfig,
-} from "@gateway/ai";
-import { GatewayError, readBounded, UpstreamPreDispatchError } from "@gateway/contracts";
-import { safeFetch } from "@gateway/runtime";
-import { resolveChannelProvider, type ChannelProviderConfig } from "./resolve.ts";
-
-const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
-const MAX_PROBE_BODY_BYTES = 8 * 1024 * 1024;
-const utf8Decoder = new TextDecoder();
-
-export type ChannelProbeInput = {
-  readonly providerPreset: string;
-  readonly baseUrl?: string | undefined;
-  readonly routingPolicy?: ChannelProviderConfig["routing_policy"] & Record<string, unknown>;
-  readonly secret: string;
-  readonly allowPrivateUpstream?: boolean | undefined;
-  readonly privateUpstreamCidrs?: readonly string[] | undefined;
-  readonly timeoutMs?: number | undefined;
-  readonly fetchImpl?: typeof fetch | undefined;
-};
+  authenticatesWithKey,
+  joinProviderUrl,
+  sendProbe,
+  type ChannelProbeInput,
+  type ProbeAnswer,
+  type ProbeRequest,
+} from "./probe-http.ts";
+import { resolveChannelProvider } from "./resolve.ts";
 
 export type ChannelConnectionTestResult = {
   readonly ok: boolean;
@@ -42,78 +29,6 @@ export type DiscoveredChannelModel = {
   readonly context_window: number;
   readonly max_output_tokens: number;
 };
-
-export type ProbeRequestSpec = {
-  readonly url: URL;
-  readonly headers: Record<string, string>;
-  readonly providerFamily: string;
-};
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-export function redactProbeErrorMessage(
-  message: string,
-  auth: AuthSchemeConfig,
-  secret: string,
-): string {
-  if (auth.scheme !== "query" || secret.length === 0) return message;
-  const rawParam = escapeRegExp(auth.param_name);
-  const encodedParam = escapeRegExp(encodeURIComponent(auth.param_name));
-  const paramPattern = rawParam === encodedParam ? rawParam : `(?:${rawParam}|${encodedParam})`;
-  const queryParamRe = new RegExp(`([?&])(${paramPattern})=[^&\\s"'<>#]*`, "g");
-  let redacted = message.replace(queryParamRe, "$1$2=[REDACTED]");
-  const searchEncoded = new URLSearchParams([["k", secret]]).toString().slice(2);
-  const candidates = new Set([secret, encodeURIComponent(secret), searchEncoded]);
-  for (const candidate of candidates) {
-    if (candidate.length >= 4) {
-      redacted = redacted.replaceAll(candidate, "[REDACTED]");
-    }
-  }
-  return redacted;
-}
-
-export function joinProviderUrl(baseUrl: string, relPath: string, originRelative = false): URL {
-  try {
-    return joinBase(baseUrl, relPath, { originRelative });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Invalid upstream URL";
-    throw new UpstreamPreDispatchError("unsafe_upstream", message, error);
-  }
-}
-
-export function applyProbeAuth(
-  url: URL,
-  headers: Record<string, string>,
-  auth: AuthSchemeConfig,
-  secret: string,
-): boolean {
-  switch (auth.scheme) {
-    case "none":
-      return true;
-    case "bearer":
-      if (secret) headers.authorization = `Bearer ${secret}`;
-      return true;
-    case "header":
-      if (secret) headers[auth.header_name] = `${auth.prefix ?? ""}${secret}`;
-      return true;
-    case "query":
-      if (secret) url.searchParams.set(auth.param_name, secret);
-      return true;
-    case "azure_key":
-      if (secret && !secret.startsWith("{")) {
-        headers["api-key"] = secret;
-        if (auth.default_api_version) {
-          url.searchParams.set("api-version", auth.default_api_version);
-        }
-        return true;
-      }
-      return false;
-    default:
-      return false;
-  }
-}
 
 function finalizeDerivedModelListPath(
   config: DeclarativeProviderConfig,
@@ -161,37 +76,70 @@ function deriveModelListPath(config: DeclarativeProviderConfig): {
   return { path: "/v1/models", originRelative: false };
 }
 
-type ChannelProbeContext = ProbeRequestSpec & {
-  readonly auth: AuthSchemeConfig;
-};
-
-function buildChannelProbeContext(input: ChannelProbeInput): ChannelProbeContext | null {
+function modelListRequest(
+  input: ChannelProbeInput,
+): { readonly request: ProbeRequest; readonly providerFamily: string } | null {
   const resolved = resolveChannelProvider(input.providerPreset, {
     base_url: input.baseUrl,
     routing_policy: input.routingPolicy,
   });
   if (!resolved) return null;
-  const config = resolved.provider.config;
-  const derived = deriveModelListPath(config);
-  const url = joinProviderUrl(resolved.baseUrl, derived.path, derived.originRelative);
-  const headers: Record<string, string> = {
-    accept: "application/json",
-    ...sanitizeProviderHeaders(config.extra_headers),
-  };
+  const { config } = resolved.provider;
   const auth = config.model_list_probe?.auth ?? config.auth;
-  if (!applyProbeAuth(url, headers, auth, input.secret)) {
-    return null;
-  }
-  return { url, headers, providerFamily: resolved.preset.key, auth };
+  if (!authenticatesWithKey(auth)) return null;
+  const { path, originRelative } = deriveModelListPath(config);
+  return {
+    providerFamily: resolved.preset.key,
+    request: {
+      url: joinProviderUrl(resolved.baseUrl, path, originRelative),
+      method: "GET",
+      headers: { accept: "application/json", ...sanitizeProviderHeaders(config.extra_headers) },
+      auth,
+    },
+  };
 }
 
-export function buildChannelProbeSpec(input: ChannelProbeInput): ProbeRequestSpec | null {
-  const context = buildChannelProbeContext(input);
-  if (!context) return null;
+function chatRequest(input: ChannelProbeInput, model: string): ProbeRequest | null {
+  const resolved = resolveChannelProvider(input.providerPreset, {
+    base_url: input.baseUrl,
+    routing_policy: input.routingPolicy,
+  });
+  if (!resolved) return null;
+  const { config } = resolved.provider;
+  const { endpoints } = config;
+  const chat = endpoints.chat?.path ?? endpoints.default?.path;
+  const message = { role: "user", content: "ping" };
+  const [path, body] =
+    config.base_dialect === "anthropic_messages"
+      ? [
+          endpoints.messages?.path ?? chat ?? publicInferencePaths.messages,
+          { model, max_tokens: 1, messages: [message] },
+        ]
+      : config.base_dialect === "openai_responses"
+        ? [
+            endpoints.responses?.path ?? chat ?? publicInferencePaths.responses,
+            { model, max_output_tokens: 1, input: "ping" },
+          ]
+        : config.base_dialect === "gemini"
+          ? [
+              endpoints.gemini?.path ??
+                endpoints.default?.path ??
+                geminiModelRoutePrefixes[0] + "${encoded_model}:generateContent",
+              { contents: [{ role: "user", parts: [{ text: "ping" }] }] },
+            ]
+          : [chat ?? publicInferencePaths.chat, { model, max_tokens: 1, messages: [message] }];
+  const encoded = encodeURIComponent(model);
+  const relative = path.replaceAll("${encoded_model}", encoded).replaceAll("${model}", encoded);
   return {
-    url: context.url,
-    headers: context.headers,
-    providerFamily: context.providerFamily,
+    url: joinProviderUrl(resolved.baseUrl, relative),
+    method: "POST",
+    headers: {
+      accept: "application/json",
+      "content-type": "application/json",
+      ...sanitizeProviderHeaders(config.extra_headers),
+    },
+    body: JSON.stringify(body),
+    auth: config.auth,
   };
 }
 
@@ -327,19 +275,6 @@ function parseDiscoveredModelsPayload(
   return out;
 }
 
-function extractUpstreamErrorMessage(payload: unknown, rawText: string): string | null {
-  const rec = asRecord(payload);
-  const errObj = asRecord(rec?.error);
-  if (typeof errObj?.message === "string" && errObj.message.trim().length > 0) {
-    return errObj.message.trim().slice(0, 1000);
-  }
-  if (typeof rec?.message === "string" && rec.message.trim().length > 0) {
-    return rec.message.trim().slice(0, 1000);
-  }
-  const trimmed = rawText.trim();
-  return trimmed.length > 0 ? trimmed.slice(0, 1000) : null;
-}
-
 function countModelsInPayload(payload: unknown): number | null {
   if (Array.isArray(payload)) return payload.length;
   const rec = asRecord(payload);
@@ -349,174 +284,66 @@ function countModelsInPayload(payload: unknown): number | null {
   return null;
 }
 
+function testResult(
+  answer: ProbeAnswer | null,
+  unsupported: { readonly code: string; readonly message: string },
+  modelsCount: number | null = null,
+): ChannelConnectionTestResult {
+  const error = answer ? answer.error : unsupported;
+  return {
+    ok: error === null,
+    http_status: answer?.httpStatus ?? null,
+    latency_ms: answer?.latencyMs ?? 0,
+    error_code: error?.code ?? null,
+    error_message: error?.message ?? null,
+    models_count: error ? null : modelsCount,
+    tested_at: new Date().toISOString(),
+  };
+}
+
 export async function testChannelConnection(
   input: ChannelProbeInput,
 ): Promise<ChannelConnectionTestResult> {
-  const testedAt = new Date().toISOString();
-  const target = buildChannelProbeContext(input);
-  if (!target) {
-    return {
-      ok: false,
-      http_status: null,
-      latency_ms: 0,
-      error_code: "unsupported_probe_auth",
-      error_message: `Provider preset ${input.providerPreset} does not support model-list probing`,
-      models_count: null,
-      tested_at: testedAt,
-    };
-  }
+  const target = modelListRequest(input);
+  const answer = target && (await sendProbe(input, target.request));
+  return testResult(
+    answer,
+    {
+      code: "unsupported_probe_auth",
+      message: `Provider preset ${input.providerPreset} does not support model-list probing`,
+    },
+    countModelsInPayload(answer?.payload),
+  );
+}
 
-  const timeoutMs = input.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error("probe_timeout")), timeoutMs);
-  timer.unref?.();
-  const startedAt = performance.now();
-  const send = input.fetchImpl;
-
-  try {
-    const response = await safeFetch(
-      target.url,
-      {
-        method: "GET",
-        headers: target.headers,
-        signal: controller.signal,
-      },
-      input.allowPrivateUpstream ?? false,
-      input.privateUpstreamCidrs ?? [],
-      send ? (url, init) => send(url, init) : fetch,
-    );
-    const bytes = await readBounded(response.body, MAX_PROBE_BODY_BYTES, controller.signal);
-    const latencyMs = Math.max(1, Math.ceil(performance.now() - startedAt));
-    const text = bytes.byteLength > 0 ? utf8Decoder.decode(bytes) : "";
-    let parsed: unknown;
-    try {
-      parsed = text.trim() ? JSON.parse(text) : null;
-    } catch {
-      parsed = null;
-    }
-
-    if (response.status >= 200 && response.status < 300) {
-      return {
-        ok: true,
-        http_status: response.status,
-        latency_ms: latencyMs,
-        error_code: null,
-        error_message: null,
-        models_count: countModelsInPayload(parsed),
-        tested_at: testedAt,
-      };
-    }
-
-    const rawErrorMessage =
-      extractUpstreamErrorMessage(parsed, text) ?? `Upstream returned HTTP ${response.status}`;
-    return {
-      ok: false,
-      http_status: response.status,
-      latency_ms: latencyMs,
-      error_code: `upstream_http_${response.status}`,
-      error_message: redactProbeErrorMessage(rawErrorMessage, target.auth, input.secret).slice(
-        0,
-        1000,
-      ),
-      models_count: null,
-      tested_at: testedAt,
-    };
-  } catch (error) {
-    if (error instanceof UpstreamPreDispatchError && error.code === "unsafe_upstream") {
-      throw error;
-    }
-    const latencyMs = Math.max(1, Math.ceil(performance.now() - startedAt));
-    const code = controller.signal.aborted
-      ? "probe_timeout"
-      : error instanceof GatewayError
-        ? error.code
-        : "probe_network_error";
-    const rawMessage = error instanceof Error ? error.message : String(error);
-    return {
-      ok: false,
-      http_status: null,
-      latency_ms: latencyMs,
-      error_code: code,
-      error_message: redactProbeErrorMessage(rawMessage, target.auth, input.secret).slice(0, 1000),
-      models_count: null,
-      tested_at: testedAt,
-    };
-  } finally {
-    clearTimeout(timer);
-  }
+export async function testChannelChat(
+  input: ChannelProbeInput,
+  model: string,
+): Promise<ChannelConnectionTestResult> {
+  const request = chatRequest(input, model);
+  return testResult(request && (await sendProbe(input, request)), {
+    code: "unsupported_probe_provider",
+    message: `Unknown provider preset: ${input.providerPreset}`,
+  });
 }
 
 export async function discoverChannelModels(
   input: ChannelProbeInput,
 ): Promise<DiscoveredChannelModel[]> {
-  const target = buildChannelProbeContext(input);
-  if (!target) {
+  const target = modelListRequest(input);
+  if (!target)
     throw new GatewayError(
       400,
       "unsupported_discovery_provider",
       `Provider preset ${input.providerPreset} does not support model discovery`,
     );
-  }
-
-  const timeoutMs = input.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error("discovery_timeout")), timeoutMs);
-  timer.unref?.();
-  const send = input.fetchImpl;
-
-  try {
-    const response = await safeFetch(
-      target.url,
-      {
-        method: "GET",
-        headers: target.headers,
-        signal: controller.signal,
-      },
-      input.allowPrivateUpstream ?? false,
-      input.privateUpstreamCidrs ?? [],
-      send ? (url, init) => send(url, init) : fetch,
-    );
-    const bytes = await readBounded(response.body, MAX_PROBE_BODY_BYTES, controller.signal);
-    const text = bytes.byteLength > 0 ? utf8Decoder.decode(bytes) : "";
-    if (response.status < 200 || response.status >= 300) {
-      let parsedErr: unknown;
-      try {
-        parsedErr = text.trim() ? JSON.parse(text) : null;
-      } catch {
-        parsedErr = null;
-      }
-      const rawErrorMessage =
-        extractUpstreamErrorMessage(parsedErr, text) ??
-        `Upstream model discovery failed with HTTP ${response.status}`;
-      throw new GatewayError(
-        502,
-        "upstream_discovery_failed",
-        redactProbeErrorMessage(rawErrorMessage, target.auth, input.secret),
-      );
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      throw new GatewayError(
-        502,
-        "upstream_discovery_invalid_json",
-        "Upstream model list response was not valid JSON",
-      );
-    }
-    return parseDiscoveredModelsPayload(parsed, target.providerFamily);
-  } catch (error) {
-    if (error instanceof UpstreamPreDispatchError && error.code === "unsafe_upstream") {
-      throw error;
-    }
-    if (error instanceof GatewayError) throw error;
-    const rawMessage = error instanceof Error ? error.message : String(error);
+  const { payload, error } = await sendProbe(input, target.request);
+  if (error) throw new GatewayError(502, "upstream_discovery_failed", error.message);
+  if (payload === undefined)
     throw new GatewayError(
       502,
-      "upstream_discovery_failed",
-      redactProbeErrorMessage(rawMessage, target.auth, input.secret),
+      "upstream_discovery_invalid_json",
+      "Upstream model list response was not valid JSON",
     );
-  } finally {
-    clearTimeout(timer);
-  }
+  return parseDiscoveredModelsPayload(payload, target.providerFamily);
 }

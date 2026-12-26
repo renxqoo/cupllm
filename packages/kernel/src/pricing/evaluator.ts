@@ -1,21 +1,14 @@
 import { DomainError } from "../errors.ts";
 import { validateUsage } from "../validation.ts";
-import { dimensions, type AttrValue, type Dimension, type Usage } from "@gateway/ai/values";
+import { dimensions, type AttrValue, type Usage } from "@gateway/ai/values";
 import { compileSnapshot, type CompiledSnapshot } from "./compile-snapshot.ts";
 import {
-  checkCacheWriteCompleteness,
   computeCliffDriverSum,
   evaluateStructuredSnapshot,
-  hasCliffDriverEvidence,
-  hasRatedDimensionUsage,
   hasRequiredSnapshotTokenUsage,
-  missingSnapshotUsageDimensions,
-  selectCliffTierIndex,
-  withTtlCliffEvidence,
 } from "./eval-structured.ts";
 import { evaluateCompiledFormula, scaleMajorRationalToAtoms } from "./formula-eval.ts";
 import { scaleAtomsToMajorRational } from "./formula-guardrails.ts";
-import { partitionMediaUsage } from "./media-partition.ts";
 import { ceilRational, multiplyRational, ZERO_RATIONAL } from "./rational.ts";
 import type {
   CostBreakdown,
@@ -29,7 +22,6 @@ export {
   computeCliffDriverSum,
   dimensions,
   hasRequiredSnapshotTokenUsage,
-  missingSnapshotUsageDimensions,
   type CompiledSnapshot,
 };
 
@@ -226,87 +218,14 @@ export function evaluateCompiledSnapshotInternal(
   return evaluateStructuredSnapshot(compiled, rawUsage, options);
 }
 
-function normalizeEvalOptions(
-  inputCharactersOrOptions: string | EvaluateSnapshotOptions | undefined,
-): EvaluateSnapshotOptions {
-  if (typeof inputCharactersOrOptions === "string") {
-    return { inputCharacters: inputCharactersOrOptions };
-  }
-  return inputCharactersOrOptions ?? {};
-}
-
-export function evaluateCompiledSnapshotAtoms(
-  compiled: CompiledSnapshot,
-  usage: Usage,
-  inputCharactersOrOptions?: string | EvaluateSnapshotOptions,
-): bigint {
-  return evaluateCompiledSnapshotInternal(compiled, usage, {
-    requireRatedDimensions: true,
-    ...normalizeEvalOptions(inputCharactersOrOptions),
-    collectBreakdown: false,
-  }).total_atoms;
-}
-
 export function evaluateSnapshotAtoms(
   snapshot: PricingSnapshot,
   usage: Usage,
-  inputCharactersOrOptions?: string | EvaluateSnapshotOptions,
+  options?: EvaluateSnapshotOptions,
 ): bigint {
-  return evaluateCompiledSnapshotAtoms(compileSnapshot(snapshot), usage, inputCharactersOrOptions);
-}
-
-export function resolveSnapshotCliffTier(snapshot: PricingSnapshot, usage: Usage): number | null {
-  const { card } = compileSnapshot(snapshot);
-  return selectCliffTierIndex(card, withTtlCliffEvidence(usage, card));
-}
-
-export function hasCompleteSnapshotUsage(snapshot: PricingSnapshot, usage: Usage): boolean {
-  if (snapshot.basis === "REQUEST_COMPLETION") return true;
-  if (snapshot.basis === "INPUT_CHARACTERS") return usage.characters !== undefined;
-  let compiled: CompiledSnapshot;
-  try {
-    compiled = compileSnapshot(snapshot);
-    validateUsage(usage);
-    usage = withTtlCliffEvidence(usage, compiled.card);
-  } catch {
-    return false;
-  }
-  const { card } = compiled;
-  if (card.formula !== null) return true;
-  if (!hasCliffDriverEvidence(usage, card, true)) return false;
-  const cliffIndex = selectCliffTierIndex(card, usage);
-  const cliffTier = cliffIndex !== null && card.cliff ? card.cliff.tiers[cliffIndex]! : null;
-  const activeRates: Partial<Record<Dimension, ExactRational>> = cliffTier
-    ? { ...card.rates, ...cliffTier.rates }
-    : card.rates;
-  try {
-    const checked = checkCacheWriteCompleteness(
-      usage,
-      activeRates,
-      card.progressive,
-      cliffTier?.rates,
-    );
-    if (card.raw.media_pricing === "partitioned") {
-      partitionMediaUsage(
-        checked,
-        (dim) => activeRates[dim] !== undefined || card.progressive[dim] !== undefined,
-        (cliffTier?.reasoningRate ?? card.reasoningRate) !== null,
-      );
-    }
-    return hasRatedDimensionUsage(checked, card, activeRates, cliffTier, true);
-  } catch {
-    return false;
-  }
-}
-
-export function evaluateSnapshotBreakdown(
-  snapshot: PricingSnapshot,
-  usage: Usage,
-  inputCharactersOrOptions?: string | EvaluateSnapshotOptions,
-): CostBreakdown {
   return evaluateCompiledSnapshotInternal(compileSnapshot(snapshot), usage, {
     requireRatedDimensions: true,
-    ...normalizeEvalOptions(inputCharactersOrOptions),
-    collectBreakdown: true,
-  });
+    ...options,
+    collectBreakdown: false,
+  }).total_atoms;
 }

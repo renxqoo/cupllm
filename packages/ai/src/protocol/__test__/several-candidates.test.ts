@@ -1,0 +1,270 @@
+import { describe, expect, test } from "bun:test";
+import { decodeRequest, encodeRequest } from "../convert/request.ts";
+import { decodeResponse, encodeResponse } from "../convert/response.ts";
+import { StreamTranslator } from "../convert/stream.ts";
+
+type Json = ReturnType<typeof JSON.parse>;
+
+const messages = [{ role: "user", content: "hi" }];
+const contents = [{ role: "user", parts: [{ text: "hi" }] }];
+
+describe("requests for several candidates", () => {
+  test("n and candidateCount convert to each other", () => {
+    const gemini: Json = encodeRequest(decodeRequest({ messages, n: 3 }, "chat"), "gemini", "m");
+    expect(gemini.generationConfig.candidateCount).toBe(3);
+    const chat: Json = encodeRequest(
+      decodeRequest({ contents, generationConfig: { candidateCount: 2 } }, "gemini"),
+      "chat",
+      "m",
+    );
+    expect(chat.n).toBe(2);
+  });
+
+  test.each(["responses", "messages"] as const)(
+    "%s cannot return several candidates, so the route is skipped even in compat mode",
+    (target) => {
+      const convert = (n: number) =>
+        encodeRequest(decodeRequest({ messages, n }, "chat", { mode: "compat" }), target, "m", {
+          mode: "compat",
+          defaultMaxTokens: 16,
+        });
+      expect(() => convert(2)).toThrow("several candidates");
+      expect(() => convert(1)).not.toThrow();
+    },
+  );
+
+  test("more candidates than Gemini allows are refused", () => {
+    const convert = (n: number) =>
+      encodeRequest(decodeRequest({ messages, n }, "chat"), "gemini", "m");
+    expect(() => convert(9)).toThrow("n > 8");
+    expect(() => convert(8)).not.toThrow();
+  });
+});
+
+const chatAnswer = {
+  id: "c1",
+  choices: [
+    { index: 1, message: { role: "assistant", content: "two" }, finish_reason: "length" },
+    {
+      index: 0,
+      message: {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "t", type: "function", function: { name: "look", arguments: '{"a":1}' } },
+        ],
+      },
+      finish_reason: "tool_calls",
+    },
+  ],
+  usage: { prompt_tokens: 5, completion_tokens: 9, total_tokens: 14 },
+};
+
+const geminiAnswer = {
+  candidates: [
+    { content: { role: "model", parts: [{ text: "one" }] }, finishReason: "STOP" },
+    { index: 1, content: { role: "model", parts: [{ text: "two" }] }, finishReason: "MAX_TOKENS" },
+  ],
+  usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 9, totalTokenCount: 14 },
+};
+
+describe("answers with several candidates", () => {
+  test("a Chat answer keeps every candidate in index order for Gemini clients", () => {
+    const completion = decodeResponse(
+      chatAnswer,
+      "chat",
+      "openai",
+      undefined,
+      undefined,
+      undefined,
+      2,
+    );
+    const body: Json = encodeResponse(completion, "gemini", "m");
+    expect(body.candidates).toMatchObject([
+      { index: 0, content: { parts: [{ functionCall: { name: "look", args: { a: 1 } } }] } },
+      { index: 1, content: { parts: [{ text: "two" }] }, finishReason: "MAX_TOKENS" },
+    ]);
+    expect(body.usageMetadata).toMatchObject({ candidatesTokenCount: 9 });
+  });
+
+  test("a Gemini answer keeps every candidate for Chat clients", () => {
+    const completion = decodeResponse(
+      geminiAnswer,
+      "gemini",
+      "gemini",
+      undefined,
+      undefined,
+      undefined,
+      2,
+    );
+    const body: Json = encodeResponse(completion, "chat", "m");
+    expect(body.choices).toMatchObject([
+      { index: 0, message: { content: "one" }, finish_reason: "stop" },
+      { index: 1, message: { content: "two" }, finish_reason: "length" },
+    ]);
+  });
+
+  test("candidates nobody asked for are not dropped silently", () => {
+    expect(() => decodeResponse(geminiAnswer, "gemini", "gemini")).toThrow("one Gemini candidate");
+  });
+});
+
+type Source = "chat" | "gemini";
+
+function translate(source: Source, target: Source, frames: (Json | "[DONE]")[], candidates = 2) {
+  const translator = new StreamTranslator(
+    source,
+    target,
+    source === "chat" ? "openai" : "gemini",
+    "m",
+    { candidates, includeChatUsage: true },
+  );
+  const chunks = frames.flatMap((frame) => {
+    const data = frame === "[DONE]" ? frame : JSON.stringify(frame);
+    return translator.consume({ event: "message", id: "", data, wire: `data: ${data}\n\n` }).chunks;
+  });
+  translator.assertComplete();
+  const evidence = translator.settlementEvidence;
+  const text = Buffer.concat([...chunks, ...translator.finalize()]).toString();
+  const events = text
+    .split("\n\n")
+    .filter(Boolean)
+    .map((line) => line.slice(6));
+  const done = events.filter((event) => event === "[DONE]").length;
+  const bodies: Json[] = events.filter((event) => event !== "[DONE]").map((e) => JSON.parse(e));
+  return { bodies, done, evidence };
+}
+
+const delta = (index: number, content: string): Json => ({
+  id: "c",
+  choices: [{ index, delta: { content }, finish_reason: null }],
+});
+const finish = (index: number, reason = "stop"): Json => ({
+  id: "c",
+  choices: [{ index, delta: {}, finish_reason: reason }],
+});
+const chatUsage = {
+  id: "c",
+  choices: [],
+  usage: { prompt_tokens: 5, completion_tokens: 9, total_tokens: 14 },
+};
+const part = (index: number, text: string, finishReason?: string): Json => ({
+  candidates: [{ index, content: { role: "model", parts: [{ text }] }, finishReason }],
+});
+const usageMetadata = { promptTokenCount: 5, candidatesTokenCount: 9, totalTokenCount: 14 };
+
+const chatText = (bodies: Json[], index: number) =>
+  bodies
+    .flatMap((body) => body.choices)
+    .filter((choice) => choice.index === index)
+    .map((choice) => choice.delta.content ?? "")
+    .join("");
+const geminiText = (bodies: Json[], index: number) =>
+  bodies
+    .flatMap((body) => body.candidates)
+    .filter((candidate) => candidate.index === index)
+    .flatMap((candidate) => candidate.content.parts)
+    .map((entry) => entry.text)
+    .join("");
+
+describe("streams with several candidates", () => {
+  test("interleaved Chat choices reach a Gemini client without mixing", () => {
+    const { bodies, evidence } = translate("chat", "gemini", [
+      delta(0, "a"),
+      delta(1, "x"),
+      delta(0, "b"),
+      finish(0),
+      delta(1, "y"),
+      finish(1, "length"),
+      chatUsage,
+      "[DONE]",
+    ]);
+    expect(geminiText(bodies, 0)).toBe("ab");
+    expect(geminiText(bodies, 1)).toBe("xy");
+    const finishes = bodies
+      .flatMap((body) => body.candidates)
+      .filter((candidate) => candidate.finishReason)
+      .map((candidate) => [candidate.index, candidate.finishReason]);
+    expect(finishes).toEqual([
+      [0, "STOP"],
+      [1, "MAX_TOKENS"],
+    ]);
+    expect(bodies.filter((body) => body.usageMetadata)).toHaveLength(1);
+    expect(evidence).toMatchObject({ usage: { output_tokens: "9" }, finality: "explicit" });
+  });
+
+  test("Gemini candidates in one or several events reach a Chat client with one ending", () => {
+    const { bodies, done } = translate("gemini", "chat", [
+      { candidates: [part(0, "a").candidates[0], part(1, "x").candidates[0]] },
+      part(0, "b", "STOP"),
+      { ...part(1, "y", "STOP"), usageMetadata },
+    ]);
+    expect(chatText(bodies, 0)).toBe("ab");
+    expect(chatText(bodies, 1)).toBe("xy");
+    expect(done).toBe(1);
+    expect(bodies.filter((body) => body.usage)).toMatchObject([
+      { choices: [], usage: { completion_tokens: 9 } },
+    ]);
+  });
+
+  test("tool calls of different candidates stay apart", () => {
+    const call = (index: number, name: string): Json => ({
+      id: "c",
+      choices: [
+        {
+          index,
+          delta: {
+            tool_calls: [{ index: 0, id: `t${index}`, function: { name, arguments: "{}" } }],
+          },
+        },
+      ],
+    });
+    const { bodies } = translate("chat", "gemini", [
+      call(0, "first"),
+      call(1, "second"),
+      finish(0, "tool_calls"),
+      finish(1, "tool_calls"),
+      chatUsage,
+      "[DONE]",
+    ]);
+    const calls = bodies
+      .flatMap((body) => body.candidates)
+      .flatMap((candidate) =>
+        candidate.content.parts.map((entry: Json) => [candidate.index, entry.functionCall?.name]),
+      );
+    expect(calls).toEqual([
+      [0, "first"],
+      [1, "second"],
+    ]);
+  });
+
+  test.each([
+    ["chat", "gemini", [delta(0, "a"), finish(0), chatUsage, "[DONE]"]],
+    ["chat", "chat", [delta(0, "a"), finish(0), chatUsage, "[DONE]"]],
+    ["gemini", "chat", [{ ...part(0, "a", "STOP"), usageMetadata }]],
+    ["gemini", "gemini", [{ ...part(0, "a", "STOP"), usageMetadata }]],
+  ] as const)(
+    "%s to %s delivers the answer when the upstream returns fewer",
+    (source, target, frames) => {
+      const { evidence } = translate(source, target, [...frames]);
+      expect(evidence).toMatchObject({ usage: { output_tokens: "9" }, finality: "explicit" });
+    },
+  );
+
+  test("a candidate that never finishes makes the stream incomplete", () => {
+    expect(() =>
+      translate("chat", "gemini", [delta(0, "a"), finish(0), delta(1, "x"), "[DONE]"]),
+    ).toThrow("did not finish every requested choice");
+    expect(() => translate("gemini", "chat", [part(0, "a", "STOP"), part(1, "x")])).toThrow(
+      "incomplete stream",
+    );
+  });
+
+  test("output after a candidate finished and unknown candidates are refused", () => {
+    expect(() => translate("chat", "chat", [finish(0), delta(0, "late")])).toThrow(
+      "after completed output",
+    );
+    expect(() => translate("chat", "chat", [delta(2, "x")])).toThrow("exceeds requested count");
+    expect(() => translate("gemini", "chat", [part(2, "x")])).toThrow("exceeds requested count");
+  });
+});

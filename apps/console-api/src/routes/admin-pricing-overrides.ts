@@ -5,12 +5,11 @@ import {
   updateOrgPricingOverrideInputSchema,
   type OrgPricingOverrideView,
 } from "@gateway/contracts";
-import { fastUuidV7 } from "@gateway/db";
+import { fastUuidV7, extractPgCode } from "@gateway/db";
 import type { Hono } from "hono";
 import type { ConsoleDeps, ConsoleEnv } from "../deps.ts";
 import {
   createSqlUpdateBuilder,
-  extractPgCode,
   getClientIp,
   parseJsonBody,
   parseQuery,

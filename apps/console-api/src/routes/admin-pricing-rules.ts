@@ -1,13 +1,10 @@
+import { type PriceVersionRow } from "@gateway/db";
+import { hydrateRateCard, type PricingModelSpec } from "@gateway/kernel";
 import { GatewayError } from "@gateway/contracts";
 import type { RateCard } from "@gateway/kernel";
 import type { SQL } from "bun";
 import type { Hono } from "hono";
 import type { ConsoleDeps, ConsoleEnv } from "../deps.ts";
-import {
-  hydrateRateCardFromRow,
-  type PriceVersionDbRow,
-  type PricingModelRef,
-} from "../pricing-compiler.ts";
 import { registerAdminPricingModifierRoutes } from "./admin-pricing-modifiers.ts";
 import { registerAdminPricingOverrideRoutes } from "./admin-pricing-overrides.ts";
 
@@ -32,7 +29,7 @@ export async function loadAndClaimDedicatedRateCardInTx(
   validateBeforeClaim?: (ref: ReferencedRateCard) => void,
 ): Promise<ReferencedRateCard> {
   const [pvRow] = await tx<
-    (PriceVersionDbRow & {
+    (PriceVersionRow & {
       is_dedicated?: boolean | undefined;
       cancelled_at: string | null;
       is_expired: boolean;
@@ -57,7 +54,7 @@ export async function loadAndClaimDedicatedRateCardInTx(
     );
   }
 
-  const modelsById = new Map<string, PricingModelRef>();
+  const modelsById = new Map<string, PricingModelSpec>();
   if (pvRow.model_id) {
     const [m] = await tx<
       { id: string; public_id: string; context_window: number; max_output_tokens: number }[]
@@ -79,7 +76,7 @@ export async function loadAndClaimDedicatedRateCardInTx(
     await tx`SELECT pg_advisory_xact_lock(hashtextextended('pv:' || ${pvRow.operation} || ':' || ${pvRow.side} || ':' || ${pvRow.currency}, 0))`;
   }
 
-  const card = hydrateRateCardFromRow(pvRow, modelsById);
+  const card = hydrateRateCard(pvRow, modelsById);
   if (!card) {
     throw new GatewayError(404, "model_not_found", "Referenced price version model not found");
   }

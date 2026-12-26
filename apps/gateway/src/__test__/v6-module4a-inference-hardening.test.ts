@@ -91,7 +91,7 @@ describe("Module 4A stream and unary regressions", () => {
     const fxTrunc = makeGatewayUnitFixture({ upstreamBaseUrl: `http://127.0.0.1:${srv.port}/v1` });
     const baseSubmit1 = fxTrunc.deps.settlementBatcher.submit.bind(fxTrunc.deps.settlementBatcher);
     const trackingWriter1 = createRequestLogWriter({
-      db: {} as unknown as SQL,
+      db: (async () => []) as unknown as SQL,
       mode: "errors_only",
       metrics: fxTrunc.deps.metrics,
     });
@@ -105,7 +105,7 @@ describe("Module 4A stream and unary regressions", () => {
     });
     const baseSubmit2 = fxPii.deps.settlementBatcher.submit.bind(fxPii.deps.settlementBatcher);
     const trackingWriter2 = createRequestLogWriter({
-      db: {} as unknown as SQL,
+      db: (async () => []) as unknown as SQL,
       mode: "errors_only",
       metrics: fxPii.deps.metrics,
     });
@@ -316,7 +316,9 @@ describe("Module 4A stream and unary regressions", () => {
       if (sql.includes("INSERT INTO public.async_tasks")) {
         events.push("insert_async_task");
         if (failInsert) throw new Error("pg async_tasks write failed");
-        capturedPricingCtx = params[12];
+        capturedPricingCtx = params.find(
+          (value) => value !== null && typeof value === "object" && "attrs" in value,
+        );
         return [
           {
             id: params[0],

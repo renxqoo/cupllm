@@ -25,7 +25,7 @@ export type IntervalValue =
 
 export type IntervalEnv = {
   readonly dimIntervals: ReadonlyMap<string, NumInterval>;
-  readonly reqValues: ReadonlyMap<string, ExactRational>;
+  readonly reqValues: ReadonlyMap<string, NumInterval>;
   readonly customIntervals: ReadonlyMap<string, NumInterval>;
   readonly attrs?: Readonly<Record<string, AttrValue>> | undefined;
   readonly runtimeContext?: FormulaRuntimeContext | undefined;
@@ -108,7 +108,7 @@ export function evalIntervalExpr(
         };
       }
       if (expr.namespace === "req") {
-        return { kind: "num", range: pointInterval(env.reqValues.get(expr.key) ?? ZERO_RATIONAL) };
+        return { kind: "num", range: env.reqValues.get(expr.key) ?? pointInterval(ZERO_RATIONAL) };
       }
       if (expr.namespace === "custom") {
         return {

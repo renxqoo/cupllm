@@ -4,6 +4,7 @@ import {
   type AsyncTaskOperation,
   type AsyncTaskRefundEligibility,
   type AsyncTaskStatus,
+  readJsonObject,
 } from "@gateway/db";
 import type { SQL } from "bun";
 import { readOrgBalanceInTx } from "./hydration.ts";
@@ -77,24 +78,9 @@ export function parseAsyncTaskUuid(rawId: string): string | null {
 }
 
 function normalizeAsyncTaskRow(row: RawAsyncTaskRow): AsyncTaskRecord {
-  let resultJson: Record<string, unknown> | null = null;
-  if (row.result_json !== null && row.result_json !== undefined) {
-    if (typeof row.result_json === "string") {
-      try {
-        const parsed: unknown = JSON.parse(row.result_json);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          resultJson = parsed as Record<string, unknown>;
-        }
-      } catch {
-        resultJson = null;
-      }
-    } else if (typeof row.result_json === "object" && !Array.isArray(row.result_json)) {
-      resultJson = row.result_json;
-    }
-  }
   return {
     ...row,
-    result_json: resultJson,
+    result_json: readJsonObject(row.result_json),
   };
 }
 

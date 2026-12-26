@@ -1,3 +1,4 @@
+import { loadCompiledPricingPlan } from "@gateway/db";
 import type { Usage } from "@gateway/ai/values";
 import type { PreviewFormulaInput } from "@gateway/contracts";
 import {
@@ -25,7 +26,6 @@ import {
   type SnapshotReservationMeasurement,
 } from "@gateway/kernel";
 import type { SQL } from "bun";
-import { loadCompiledConsolePricing } from "./pricing-compiler.ts";
 import { inferProbeOperationFromDimensions } from "./pricing-simulator.ts";
 
 function collectFormulaDimensions(input: PreviewFormulaInput): Set<string> {
@@ -56,7 +56,7 @@ export async function previewFormulaPricing(
   const ratedAtIso = effectiveFromIso ?? new Date().toISOString();
   const parsedRatedAtMs = Date.parse(ratedAtIso);
   const ratedAtMs = Number.isFinite(parsedRatedAtMs) ? parsedRatedAtMs : Date.now();
-  const compiled = await loadCompiledConsolePricing(db, ratedAtIso);
+  const compiled = await loadCompiledPricingPlan(db, { ratedAtIso: ratedAtIso });
   const modelRef = input.model_id ? compiled.modelsById.get(input.model_id) : undefined;
   const probeOp = inferProbeOperationFromDimensions(
     input.operation,
@@ -119,12 +119,8 @@ export async function previewFormulaPricing(
             ? { numerator: b.total_atoms, denominator: 1n }
             : multiplyRational(supPre, supSnap.combinedMultiplier);
         const outCeilRaw = supSnap.card.raw.ceilings.output_tokens;
-        const clampedOutBound: number | "zero" =
-          outputBound === "zero"
-            ? "zero"
-            : outCeilRaw !== undefined
-              ? Math.min(outputBound, Number(outCeilRaw))
-              : outputBound;
+        const clampedOutBound =
+          outCeilRaw !== undefined ? Math.min(outputBound, Number(outCeilRaw)) : outputBound;
         const inCeilRaw = supSnap.card.raw.ceilings.input_tokens;
         const clampedMeasurement: SnapshotReservationMeasurement =
           measurement.estimatedInputTokens !== undefined && inCeilRaw !== undefined
@@ -230,7 +226,7 @@ export async function previewFormulaPricing(
       label: p.label,
       usage,
       measurement,
-      outputBound: rawOut <= 0 ? ("zero" as const) : rawOut,
+      outputBound: Math.max(0, rawOut),
       attrs: p.attrs,
       requestMetrics: p.request_metrics,
       customMetrics: p.custom_metrics,

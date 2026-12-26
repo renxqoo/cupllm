@@ -441,6 +441,7 @@ describe("Module 4A dispatch and admission regressions", () => {
         },
         estimatedInputTokens: 100,
         requestedOutputBound: 0,
+        candidates: 1,
         requiredOutputTokens: 0,
         reservationMeasurement: { estimatedInputTokens: 100 },
         startedAtMs: performance.now(),

@@ -175,25 +175,6 @@ export function hasRequiredSnapshotTokenUsage(snapshot: PricingSnapshot, usage: 
   return snapshotTokenGapMask(compiled.card, usage) === 0;
 }
 
-export function missingSnapshotUsageDimensions(
-  snapshot: PricingSnapshot,
-  usage: Usage,
-): Dimension[] {
-  const { card } = compileSnapshot(snapshot);
-  if (card.formula !== null) return [];
-  const mask = snapshotTokenGapMask(card, usage);
-  if (mask === undefined && card.cliff) {
-    const cliff = card.cliff;
-    return cliff.driver.filter(
-      (dim) => !hasCliffDimensionEvidence(usage, dim, false, cliff.hasAggregateCacheWrite),
-    );
-  }
-  const missing: Dimension[] = [];
-  if ((mask ?? 0) & 1) missing.push("input_tokens");
-  if ((mask ?? 0) & 2) missing.push("output_tokens");
-  return missing;
-}
-
 export function checkCacheWriteCompleteness(
   usage: Usage,
   activeRates: Partial<Record<Dimension, ExactRational>>,

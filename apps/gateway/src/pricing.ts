@@ -4,12 +4,11 @@ import {
   applyCostMultiplierBps,
   backfillCardCeilings,
   compileSnapshot,
-  convertAtomsWithFx,
+  convertAtomsToUsd,
   createOutputBudgetClamper,
-  currencyDecimals as resolveCurrencyDecimals,
   DomainError,
   evaluateCompiledSnapshotInternal,
-  findActiveFx,
+  extractCustomMetrics,
   normalizeUsageForSnapshot,
   quoteCompiledSnapshotReservation,
   resolveNativeSupplierCurrency,
@@ -23,6 +22,7 @@ import {
   type ExecutionMode,
   type Rational,
   type SettlementCurrency,
+  type ReservationOutputBound,
   type SnapshotReservationMeasurement,
 } from "@gateway/kernel";
 
@@ -68,25 +68,6 @@ export type BudgetClampDecision =
       readonly outputBound: number;
       readonly maxEstAtoms: bigint;
     };
-
-const priceDigestCache = new WeakMap<ModelPricingMeta, string>();
-
-export function getPriceDigest(meta: ModelPricingMeta): string {
-  let digest = priceDigestCache.get(meta);
-  if (!digest) {
-    digest = new Bun.CryptoHasher("sha256")
-      .update(
-        JSON.stringify({
-          modelId: meta.modelId,
-          rateCardIds: meta.rateCardIds,
-          sourceDigests: meta.sourceDigests,
-        }),
-      )
-      .digest("hex");
-    priceDigestCache.set(meta, digest);
-  }
-  return digest;
-}
 
 export function resolveCustomerPricingSnapshot(input: {
   readonly plan: CompiledRatingPlan;
@@ -287,52 +268,52 @@ export function evaluateSupplierCost(input: {
   );
   const supplierCostAtoms = applyCostMultiplierBps(rawAtoms, input.costMultiplierBps);
   const supplierCurrency = input.supplierSnapshot.snapshot.currency;
-  if (supplierCurrency === "USD") {
-    return {
-      supplierCurrency,
-      supplierCostAtoms,
-      supplierCostUsdAtoms: supplierCostAtoms,
-    };
-  }
-  const fx = findActiveFx(input.plan, supplierCurrency, "USD", input.ratedAtMs);
-  if (!fx) {
-    return {
-      supplierCurrency,
-      supplierCostAtoms,
-      supplierCostUsdAtoms: 0n,
-    };
-  }
-  const supplierCostUsdAtoms = convertAtomsWithFx({
+  const supplierCostUsdAtoms = convertAtomsToUsd(input.plan, {
     atoms: supplierCostAtoms,
-    rateNumerator: fx.rate.numerator,
-    rateDenominator: fx.rate.denominator,
-    baseDecimals: resolveCurrencyDecimals(supplierCurrency, input.currencyDecimals),
-    quoteDecimals: resolveCurrencyDecimals("USD", input.currencyDecimals),
-    rounding: "ceil",
+    currency: supplierCurrency,
+    ratedAtMs: input.ratedAtMs,
+    decimals: input.currencyDecimals,
   });
+  return { supplierCurrency, supplierCostAtoms, supplierCostUsdAtoms };
+}
+
+export type RequestMeasurement = SnapshotReservationMeasurement & {
+  readonly requestBody?: Record<string, unknown> | undefined;
+};
+
+export function readCustomMetrics(
+  { card }: CompiledSnapshot,
+  requestBody: Record<string, unknown> | undefined,
+  responseBody?: Record<string, unknown>,
+): Record<string, string> | undefined {
+  const extractors = card.formula?.customExtractors;
+  if (!extractors?.length) return undefined;
   return {
-    supplierCurrency,
-    supplierCostAtoms,
-    supplierCostUsdAtoms,
+    ...(requestBody ? extractCustomMetrics(requestBody, extractors, "request") : {}),
+    ...(responseBody ? extractCustomMetrics(responseBody, extractors, "response") : {}),
   };
 }
 
 export function quoteReservationAtoms(
   compiled: CompiledSnapshot,
-  measurement: SnapshotReservationMeasurement,
-  outputBound: number,
+  measurement: RequestMeasurement,
+  outputBound: ReservationOutputBound,
 ): bigint {
   const fast = tryQuoteFastLinearReservationAtoms(compiled, measurement, outputBound);
   if (fast !== null) return fast;
-  const normalizedOutputBound = outputBound <= 0 ? "zero" : outputBound;
-  const quote = quoteCompiledSnapshotReservation(compiled, measurement, normalizedOutputBound);
+  const customMetrics = readCustomMetrics(compiled, measurement.requestBody);
+  const quote = quoteCompiledSnapshotReservation(
+    compiled,
+    customMetrics ? { ...measurement, customMetrics } : measurement,
+    outputBound,
+  );
   return BigInt(quote.amount_atoms);
 }
 
 export function quoteMaxReservationAtoms(
   snapshots: readonly CompiledSnapshot[],
-  measurement: SnapshotReservationMeasurement,
-  outputBound: number,
+  measurement: RequestMeasurement,
+  outputBound: ReservationOutputBound,
 ): bigint {
   let maxAtoms = 0n;
   for (const snapshot of snapshots) {
@@ -344,7 +325,7 @@ export function quoteMaxReservationAtoms(
 
 export function clampOutputForSnapshots(input: {
   readonly snapshots: readonly CompiledSnapshot[];
-  readonly measurement: SnapshotReservationMeasurement;
+  readonly measurement: RequestMeasurement;
   readonly requestedOutputBound: number;
   readonly availableBudgetAtoms: bigint;
   readonly minClampedOutputTokens: number;

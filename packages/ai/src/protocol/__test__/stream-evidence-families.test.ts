@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
-import { encodeSSE, SSEParser } from "../sse.ts";
-import { StreamTranslator } from "../stream.ts";
-import { TokenizerOutputCapture } from "../plaintext.ts";
+import { encodeSSE, SSEParser } from "../wire/sse.ts";
+import { StreamTranslator } from "../convert/stream.ts";
 import { extractUsage } from "../../index.ts";
 
 function frame(translator: StreamTranslator, body: Record<string, unknown>) {
@@ -54,12 +53,10 @@ test("visible text after stop or length is rejected as trailing content and fail
   for (const finish of ["stop", "length"]) {
     for (const batches of [["x"], ["early", "雪", "🙂"]]) {
       const translator = new StreamTranslator("chat", "chat", "openai", "m");
-      const capture = new TokenizerOutputCapture("chat");
-      translator.observedOutput.capture = capture;
       for (const content of batches)
         frame(translator, { choices: [{ index: 0, delta: { content } }] });
       frame(translator, { choices: [{ index: 0, delta: {}, finish_reason: finish }] });
-      expect(capture.chatFinishReasons()).toEqual([{ index: 0, reason: finish }]);
+      expect(translator.failed).toBe(false);
       expect(() =>
         frame(translator, { choices: [{ index: 0, delta: { content: "late" } }] }),
       ).toThrow(expect.objectContaining({ status: 502, code: "unexpected_trailing_event" }));

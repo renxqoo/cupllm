@@ -1,7 +1,6 @@
 import {
   createProviderRelayStream,
   estimateTokensFromPlaintext,
-  formatProtocolError,
   isReviewedOperation,
   UpstreamStreamError,
   type PreparedUpstreamRequest,
@@ -12,9 +11,22 @@ import { GatewayError, type FastUpstreamResult } from "@gateway/contracts";
 import { buildRateLimitResponseHeaders } from "../../../rate-limit-headers.ts";
 import type { DispatchCandidate } from "../../../routing.ts";
 import type { RequestAccounting } from "../../accounting.ts";
-import type { AttemptResult, GatewayDeps, RequestContext } from "../../types.ts";
+import {
+  droppedFieldsHeader,
+  type AttemptResult,
+  type GatewayDeps,
+  type RequestContext,
+} from "../../types.ts";
 import { createStreamReadGuard } from "./stream-idle-wheel.ts";
 import { createStreamResponsePolicy, PolicyBlockError } from "./stream-policy.ts";
+
+import {
+  endInterruptedRequest,
+  endRequest,
+  errorResponse,
+  settleAnswer,
+  type AttemptScope,
+} from "../outcome.ts";
 
 export type HandleStreamInput = {
   readonly deps: GatewayDeps;
@@ -131,6 +143,7 @@ function mapStreamRetryReason(error: unknown): {
 export function baseStreamHeaders(
   ctx: RequestContext,
   candidate: DispatchCandidate,
+  droppedFields: readonly string[],
 ): Record<string, string> {
   return {
     "content-type": ctx.decoded.geminiStreamJsonArray
@@ -140,6 +153,7 @@ export function baseStreamHeaders(
     "x-content-type-options": "nosniff",
     "x-request-id": ctx.requestId,
     "x-gateway-channel": candidate.route.channel.name,
+    ...droppedFieldsHeader(droppedFields),
     ...buildRateLimitResponseHeaders(ctx.admitted.rateLimit, false),
   };
 }
@@ -156,52 +170,13 @@ function isTerminalClientError(error: unknown): boolean {
   );
 }
 
-export async function handlePreFirstByteError(input: {
-  error: unknown;
-  ctx: RequestContext;
-  accounting: RequestAccounting;
-  candidate: DispatchCandidate;
-  attemptStartedAtMs: number;
-  fallbackMessage: string;
-}): Promise<AttemptResult> {
-  const { error, ctx, accounting, candidate, attemptStartedAtMs, fallbackMessage } = input;
+export async function handlePreFirstByteError(
+  input: AttemptScope & { error: unknown; attemptStartedAtMs: number; fallbackMessage: string },
+): Promise<AttemptResult> {
+  const { error, accounting, attemptStartedAtMs, fallbackMessage } = input;
   if (accounting.isFinalized) throw error;
-  if (ctx.clientSignal.aborted) {
-    await accounting.releaseOnFailure({
-      candidate,
-      latencyMs: performance.now() - ctx.decoded.startedAtMs,
-      errorCode: "client_aborted",
-    });
-    return { kind: "response", response: new Response(null, { status: 499 }) };
-  }
-  if (ctx.drainSignal.aborted) {
-    await accounting.releaseOnFailure({
-      candidate,
-      latencyMs: performance.now() - ctx.decoded.startedAtMs,
-      errorCode: "gateway_draining",
-    });
-    return {
-      kind: "response",
-      response: new Response(
-        JSON.stringify(
-          formatProtocolError(
-            ctx.decoded.operation,
-            503,
-            "gateway_draining",
-            "Gateway is shutting down",
-            ctx.requestId,
-          ),
-        ),
-        {
-          status: 503,
-          headers: {
-            "content-type": "application/json",
-            "x-request-id": ctx.requestId,
-          },
-        },
-      ),
-    };
-  }
+  const interrupted = await endInterruptedRequest(input, attemptStartedAtMs);
+  if (interrupted) return { kind: "response", response: interrupted };
   if (isTerminalClientError(error)) {
     const status = error instanceof ModelError && error.status >= 400 ? error.status : 400;
     const code =
@@ -211,25 +186,9 @@ export async function handlePreFirstByteError(input: {
           ? error.code
           : "upstream_client_error";
     const message = error instanceof Error ? error.message : fallbackMessage;
-    await accounting.releaseOnFailure({
-      candidate,
-      latencyMs: performance.now() - attemptStartedAtMs,
-      errorCode: code,
-    });
     return {
       kind: "response",
-      response: new Response(
-        JSON.stringify(
-          formatProtocolError(ctx.decoded.operation, status, code, message, ctx.requestId),
-        ),
-        {
-          status,
-          headers: {
-            "content-type": "application/json",
-            "x-request-id": ctx.requestId,
-          },
-        },
-      ),
+      response: await endRequest(input, { status, code, message }, { attemptStartedAtMs }),
     };
   }
   const mapped = mapStreamRetryReason(error);
@@ -243,47 +202,17 @@ export async function handlePreFirstByteError(input: {
   };
 }
 
-export function buildBlockedPolicyResponse(
+export function blockedAnswer(
   ctx: RequestContext,
   candidate: DispatchCandidate,
   error: PolicyBlockError,
 ): AttemptResult {
-  return {
-    kind: "response",
-    response: new Response(
-      JSON.stringify(
-        formatProtocolError(
-          ctx.decoded.operation,
-          error.status,
-          error.code,
-          error.message,
-          ctx.requestId,
-        ),
-      ),
-      {
-        status: error.status,
-        headers: {
-          "content-type": "application/json",
-          "x-request-id": ctx.requestId,
-          "x-gateway-channel": candidate.route.channel.name,
-        },
-      },
-    ),
-  };
+  const headers = { "x-gateway-channel": candidate.route.channel.name };
+  return { kind: "response", response: errorResponse(ctx, error, headers) };
 }
 
 export async function handleRelayStream(input: HandleStreamInput): Promise<AttemptResult> {
-  const {
-    deps,
-    ctx,
-    accounting,
-    candidate,
-    primaryCandidate,
-    prepared,
-    fastResult,
-    upstreamStatus,
-    attemptStartedAtMs,
-  } = input;
+  const { deps, ctx, candidate, prepared, fastResult, upstreamStatus, attemptStartedAtMs } = input;
   const { decoded } = ctx;
   const decoder = prepared.streamFraming.createDecoder();
   const relay = createProviderRelayStream(
@@ -291,8 +220,9 @@ export async function handleRelayStream(input: HandleStreamInput): Promise<Attem
     prepared.usageDialect,
     prepared.mergedOverrides,
     upstreamStatus,
+    decoded.candidates,
   );
-  const headers = baseStreamHeaders(ctx, candidate);
+  const headers = baseStreamHeaders(ctx, candidate, prepared.droppedFields);
 
   try {
     let bytes: Uint8Array;
@@ -360,6 +290,7 @@ export async function handleRelayStream(input: HandleStreamInput): Promise<Attem
     ) {
       const policy = createStreamResponsePolicy({
         protocol: decoded.operation,
+        candidates: decoded.candidates,
         piiGuard: deps.piiGuard,
         piiMode: deps.config.piiGuardMode,
         moderationWebhook: deps.moderationWebhook,
@@ -412,39 +343,15 @@ export async function handleRelayStream(input: HandleStreamInput): Promise<Attem
         : {}),
     };
     const latencyMs = performance.now() - attemptStartedAtMs;
-    const settled = await accounting.settleSuccess({
-      candidate,
-      primaryCandidate,
+    await settleAnswer({
+      ...input,
       usage,
+      usageConflict: relay.media.usageConflict,
       latencyMs,
-      ttftMs: latencyMs,
-      ...(policyError ? { errorCode: policyError.code } : {}),
-    });
-    deps.router.recordKeySuccess(candidate.channelKey.id);
-    deps.router.recordChannelSuccess(candidate.route.channelId, latencyMs);
-    const finalStatus = policyError ? policyError.status : 200;
-    ctx.attempts?.push({
-      channel_id: candidate.route.channelId,
-      channel_key_hint: candidate.channelKey.secretHint,
-      upstream_model: candidate.route.upstreamModelId,
-      status: finalStatus,
-      latency_ms: Math.max(0, Math.trunc(latencyMs)),
-      ttft_ms: Math.max(0, Math.trunc(latencyMs)),
-      retry_kind: null,
-      error_code: policyError ? policyError.code : null,
-    });
-    ctx.recordRequestLog?.({
-      chargeId: settled.result.chargeId,
-      channelId: candidate.route.channelId,
-      modelPublicId: candidate.model.publicId,
-      httpStatus: finalStatus,
-      durationMs: performance.now() - decoded.startedAtMs,
-      ttftMs: latencyMs,
-      errorCode: policyError ? policyError.code : null,
-      errorMessage: policyError ? policyError.message : null,
+      failure: policyError ?? undefined,
     });
     if (policyError) {
-      return buildBlockedPolicyResponse(ctx, candidate, policyError);
+      return blockedAnswer(ctx, candidate, policyError);
     }
     return {
       kind: "response",
@@ -452,11 +359,8 @@ export async function handleRelayStream(input: HandleStreamInput): Promise<Attem
     };
   } catch (error) {
     return handlePreFirstByteError({
+      ...input,
       error,
-      ctx,
-      accounting,
-      candidate,
-      attemptStartedAtMs,
       fallbackMessage: "Upstream media stream error",
     });
   }

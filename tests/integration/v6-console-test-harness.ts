@@ -136,7 +136,7 @@ export async function startConsoleGatewayHarness(opts: {
   });
 
   const gateway = createGatewayApp({
-    db,
+    db: infra.gatewayDb,
     quotaGuard,
     config: loadGatewayConfig({
       DATABASE_URL: infra.databaseUrl,
@@ -162,7 +162,7 @@ export async function startConsoleGatewayHarness(opts: {
   const adminOrigin = `http://127.0.0.1:${adminPort}`;
 
   const consoleApps: ConsoleAppsInstance = createConsoleApps({
-    db,
+    db: infra.consoleDb,
     quotaGuard,
     config: loadConsoleConfig({
       DATABASE_URL: infra.databaseUrl,

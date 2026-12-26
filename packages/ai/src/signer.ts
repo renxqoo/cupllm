@@ -7,7 +7,7 @@ export type StaticAuthHeader = {
 };
 
 export type SignableRequest = {
-  method?: "GET" | "POST";
+  method?: "GET" | "POST" | "DELETE";
   url: URL;
   headers: Headers;
   body: Uint8Array;

@@ -18,7 +18,6 @@ import {
   prepareUsageChargesMonth,
   verifyUsageChargesArchive,
 } from "@gateway/db";
-import { convertPointsToUsdAtoms } from "@gateway/kernel";
 import type { SQL } from "bun";
 import { once } from "node:events";
 import { appendFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -321,7 +320,7 @@ describe("v6 dual-currency isolation, MVCC xid8 rollups, and O(1) cold-month arc
       const u = byCur.get("USD")!;
       const p = byCur.get("POINTS")!;
       const usdNet = BigInt(u.cost) - BigInt(u.ref);
-      const ptsNetUsd = convertPointsToUsdAtoms(BigInt(p.cost) - BigInt(p.ref), 1_000n);
+      const ptsNetUsd = BigInt(p.cost) - BigInt(p.ref);
       const supUsd = BigInt(u.sup) + BigInt(p.sup);
       return usdNet + ptsNetUsd - supUsd;
     };

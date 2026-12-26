@@ -1,6 +1,12 @@
 import { createHmac } from "node:crypto";
-import { fastUuidV7, NIL_UUID, type AlertRuleKind, type MailJobTemplate } from "@gateway/db";
-import { safeFetch, type EncryptionKeyring } from "@gateway/runtime";
+import {
+  fastUuidV7,
+  NIL_UUID,
+  type AlertRuleKind,
+  type MailJobTemplate,
+  readJsonObject,
+} from "@gateway/db";
+import { resolveAlertSigningSecret, safeFetch, type EncryptionKeyring } from "@gateway/runtime";
 import type { SQL } from "bun";
 import { loadSmtpConfig, sendViaSmtp, type MailMessage, type MailSender } from "./smtp-client.ts";
 
@@ -68,47 +74,12 @@ type PendingMailRow = {
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff";
 
-function deriveFallbackAlertSigningSecret(keyPepper: string): string {
-  return createHmac("sha256", keyPepper).update("alert-signing-v1").digest("hex");
-}
-
-function resolveAlertSigningSecret(explicit?: string): string {
-  const direct = explicit?.trim();
-  if (direct) return direct;
-  const envSecret = process.env.ALERT_SIGNING_SECRET?.trim();
-  if (envSecret) return envSecret;
-  const envPepper = process.env.KEY_PEPPER?.trim();
-  if (envPepper) return deriveFallbackAlertSigningSecret(envPepper);
-  if (process.env.NODE_ENV?.trim().toLowerCase() === "production") {
-    throw new Error("ALERT_SIGNING_SECRET or KEY_PEPPER is required in production");
-  }
-  return deriveFallbackAlertSigningSecret("stg-local-dev-alert-key");
-}
-
 export function signAlertPayload(rawBody: string, secret: string): string {
   return `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`;
 }
 
-function parseJsonObject(raw: Record<string, unknown> | string): Record<string, unknown> {
-  if (typeof raw === "string") {
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : {};
-    } catch {
-      return {};
-    }
-  }
-  return raw;
-}
-
 function parseRollupWatermark(raw: unknown): { lastCommitXid: string; lastId: string } {
-  const parsed = typeof raw === "string" ? parseJsonObject(raw) : raw;
-  const rec =
-    parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as { last_commit_xid?: unknown; last_id?: unknown })
-      : {};
+  const rec: { last_commit_xid?: unknown; last_id?: unknown } = readJsonObject(raw) ?? {};
   return {
     lastCommitXid:
       typeof rec.last_commit_xid === "string" && /^\d+$/.test(rec.last_commit_xid)
@@ -128,23 +99,9 @@ function formatAlertSubject(kind: AlertRuleKind, orgId: string): string {
 }
 
 function formatMailBody(template: MailJobTemplate, payload: Record<string, unknown>): string {
-  if (
-    template === "ACCOUNT_ACTIVATION" ||
-    (template === "PASSWORD_RESET" &&
-      (payload.purpose === "ACCOUNT_ACTIVATION" || payload.kind === "ACCOUNT_ACTIVATION"))
-  ) {
-    const activationUrl =
-      typeof payload.activation_url === "string"
-        ? payload.activation_url
-        : typeof payload.reset_url === "string"
-          ? payload.reset_url
-          : "";
-    const activationToken =
-      typeof payload.activation_token === "string"
-        ? payload.activation_token
-        : typeof payload.reset_token === "string"
-          ? payload.reset_token
-          : "";
+  if (template === "ACCOUNT_ACTIVATION") {
+    const activationUrl = typeof payload.reset_url === "string" ? payload.reset_url : "";
+    const activationToken = typeof payload.reset_token === "string" ? payload.reset_token : "";
     const expiresAt = typeof payload.expires_at === "string" ? payload.expires_at : "";
     const orgName = typeof payload.organization_name === "string" ? payload.organization_name : "";
     return [
@@ -179,7 +136,7 @@ function formatMailBody(template: MailJobTemplate, payload: Record<string, unkno
       ...(expiresAt ? [`Expires at (UTC): ${expiresAt}`] : []),
     ].join("\n\n");
   }
-  if (template === "EMAIL_VERIFY" || (template === "ALERT" && payload.kind === "EMAIL_VERIFY")) {
+  if (template === "EMAIL_VERIFY") {
     const verifyUrl = typeof payload.verify_url === "string" ? payload.verify_url : "";
     const verifyToken = typeof payload.verify_token === "string" ? payload.verify_token : "";
     const expiresAt = typeof payload.expires_at === "string" ? payload.expires_at : "";
@@ -329,7 +286,8 @@ export async function runAlertsAndMailJob(
   const maxAttempts = Math.max(1, Math.trunc(options?.maxAttempts ?? 5));
   const allowPrivateWebhooks = options?.allowPrivateWebhooks ?? false;
   const privateWebhookCidrs = options?.privateWebhookCidrs ?? [];
-  const signingSecret = resolveAlertSigningSecret(options?.webhookSigningSecret);
+  const signingSecret =
+    options?.webhookSigningSecret?.trim() || resolveAlertSigningSecret(process.env);
   const webhookTimeoutMs = Math.max(500, Math.trunc(options?.webhookTimeoutMs ?? 5_000));
 
   const rules = await db<CandidateRuleRow[]>`
@@ -491,7 +449,7 @@ export async function runAlertsAndMailJob(
         if (!allowPrivateWebhooks && parsedUrl.protocol !== "https:") {
           throw new Error("Alert webhook URL requires HTTPS");
         }
-        const bodyObj = parseJsonObject(delivery.payload);
+        const bodyObj = readJsonObject(delivery.payload) ?? {};
         const rawBody = JSON.stringify(bodyObj);
         const signature = signAlertPayload(rawBody, signingSecret);
         const send = options?.fetchImpl;
@@ -502,7 +460,6 @@ export async function runAlertsAndMailJob(
             headers: {
               "content-type": "application/json",
               "x-stg-alert-signature": signature,
-              "x-stg-signature": signature,
             },
             body: rawBody,
             signal: AbortSignal.timeout(webhookTimeoutMs),
@@ -594,7 +551,7 @@ export async function runAlertsAndMailJob(
     const defaultFrom = smtpCfg?.from ?? "noreply@supertokengateway.local";
     for (const job of pendingMails) {
       const nextAttempts = job.attempts + 1;
-      const payloadObj = parseJsonObject(job.payload);
+      const payloadObj = readJsonObject(job.payload) ?? {};
       const linkedDeliveryId =
         typeof payloadObj.alert_delivery_id === "string" &&
         UUID_RE.test(payloadObj.alert_delivery_id)
@@ -640,8 +597,6 @@ export async function runAlertsAndMailJob(
               - 'invite_url'
               - 'verify_token'
               - 'verify_url'
-              - 'activation_token'
-              - 'activation_url'
           WHERE id = ${job.id}::uuid
         `;
         if (linkedDeliveryId) {
@@ -666,8 +621,6 @@ export async function runAlertsAndMailJob(
               - 'invite_url'
               - 'verify_token'
               - 'verify_url'
-              - 'activation_token'
-              - 'activation_url'
           WHERE id = ${job.id}::uuid
         `;
         if (linkedDeliveryId) {

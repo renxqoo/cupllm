@@ -31,7 +31,7 @@ describe("V13 Enterprise Risk Control: IP extraction, allowlists, L0 guard, and 
 
     const mkGw = async (trusted: string) => {
       const gw = createGatewayApp({
-        db: h.db,
+        db: h.gatewayDb,
         quotaGuard: h.quotaGuard,
         config: loadGatewayConfig({
           DATABASE_URL: h.databaseUrl,
@@ -570,7 +570,7 @@ describe("V13 Enterprise Risk Control: IP extraction, allowlists, L0 guard, and 
     await insertBlocked(keyB.keyId, 10);
     await insertBlocked(keyC.keyId, 20);
 
-    const firstRun = await runUsageMonitorEvaluation(h.db, {
+    const firstRun = await runUsageMonitorEvaluation(h.workerDb, {
       nowMs,
       ipBlockBurstThreshold: 10,
       errorBurstThreshold: 10_000,
@@ -595,7 +595,7 @@ describe("V13 Enterprise Risk Control: IP extraction, allowlists, L0 guard, and 
     expect(fC?.severity).toBe("CRITICAL");
     expect(fC?.metrics.ip_block_count).toBe(20);
 
-    const replayRun = await runUsageMonitorEvaluation(h.db, {
+    const replayRun = await runUsageMonitorEvaluation(h.workerDb, {
       nowMs,
       ipBlockBurstThreshold: 10,
       errorBurstThreshold: 10_000,

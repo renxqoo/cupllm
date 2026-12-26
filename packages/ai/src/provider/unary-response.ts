@@ -1,21 +1,25 @@
-import { ModelError } from "../values/errors.ts";
-import { isConversationalOperation, type Operation, type Usage } from "../values/vocabulary.ts";
-import type { PreparedUpstreamRequest } from "../payload.ts";
-import { decodeProviderBinaryResponse } from "./binary-response.ts";
+import { type PreparedUpstreamRequest } from "../payload.ts";
+import { decodeResponse, encodeResponse } from "../protocol/convert/response.ts";
 import {
   assertSuccessfulResponse,
-  decodeResponse,
-  encodeResponse,
   normalizeSameProtocolUnaryResponse,
-} from "../protocol/response.ts";
-import { hasGeneratedResponseOutput, isReviewedOperation } from "../protocol/review-response.ts";
+} from "../protocol/native/unary.ts";
+import { hasGeneratedResponseOutput, isReviewedOperation } from "../protocol/review/response.ts";
+import { retainInputEvidence } from "../protocol/usage/input.ts";
+import {
+  attemptUsage,
+  isUsageConflict,
+  preferReliableUsage,
+  recoverUsage,
+} from "../protocol/usage/recover.ts";
 import {
   completeFinalTokenUsage,
   extractFinalUsage,
   providerUsageTotal,
   usageTotalConflict,
   usageTotalConflicts,
-} from "../protocol/usage.ts";
+} from "../protocol/usage/usage.ts";
+import { decodeProviderBinaryResponse } from "./binary-response.ts";
 import {
   applyResponseTransforms,
   classifyProviderResponseError,
@@ -23,6 +27,8 @@ import {
   mergeUsageWithAliases,
   type MatchedProviderError,
 } from "./declarative.ts";
+import { ModelError } from "../values/errors.ts";
+import { isConversationalOperation, type Operation, type Usage } from "../values/vocabulary.ts";
 
 type Inspection = { error: MatchedProviderError | null };
 
@@ -54,29 +60,56 @@ export function createProviderUnaryBody(
   const { upstreamProtocol, usageDialect, thinkingDisplay } = prepared;
   const adaptedBody =
     transforms.length === 0 ? rawBody : applyResponseTransforms(rawBody, transforms);
-  const assertUsageTotal = (usage: Usage | undefined) => {
-    if (usageTotalConflicts(usage, providerUsageTotal(adaptedBody, usageDialect)))
-      throw usageTotalConflict(usageDialect);
-  };
+  let usageConflict: ModelError | undefined;
+  function readReportedUsage(): Usage | undefined {
+    const usage =
+      usageDialect === "custom"
+        ? undefined
+        : extractFinalUsage(adaptedBody, usageDialect, cachePartition, aliases.length === 0);
+    if (aliases.length === 0) return usage;
+    const total = providerUsageTotal(adaptedBody, usageDialect);
+    const completed = completeFinalTokenUsage(
+      mergeUsageWithAliases(usage, adaptedBody, aliases),
+      total,
+      usageDialect,
+    );
+    if (usageTotalConflicts(completed, total)) throw usageTotalConflict(usageDialect);
+    return completed;
+  }
   return {
     adaptedBody,
-    get reportedTotal() {
-      return providerUsageTotal(adaptedBody, usageDialect);
+    get usageConflict(): ModelError | undefined {
+      return usageConflict;
     },
-    assertUsageTotal,
-    readUsage(): Usage | undefined {
-      let usage =
-        usageDialect === "custom"
-          ? undefined
-          : extractFinalUsage(adaptedBody, usageDialect, cachePartition, aliases.length === 0);
-      if (aliases.length > 0) {
-        usage = mergeUsageWithAliases(usage, adaptedBody, aliases);
-        usage = completeFinalTokenUsage(
-          usage,
-          providerUsageTotal(adaptedBody, usageDialect),
-          usageDialect,
+    readUsage(operation: Operation): Usage | undefined {
+      let usage: Usage | undefined;
+      try {
+        usage = readReportedUsage();
+      } catch (error) {
+        if (!isUsageConflict(error)) throw error;
+        usageConflict = error;
+        usage = preferReliableUsage(
+          attemptUsage(() => mergeUsageWithAliases(undefined, adaptedBody, aliases)),
+          recoverUsage(adaptedBody, usageDialect, undefined, cachePartition),
         );
-        assertUsageTotal(usage);
+      }
+      if (
+        usage?.output_tokens === "0" &&
+        isReviewedOperation(operation) &&
+        hasGeneratedResponseOutput(
+          adaptedBody,
+          upstreamProtocol ?? operation,
+          chatReasoningPath,
+          usage,
+        )
+      ) {
+        usageConflict ??= new ModelError(
+          502,
+          "usage_alias_conflict",
+          "Final zero usage conflicts with response content",
+        );
+        const { output_tokens: _output, ...reliable } = usage;
+        return retainInputEvidence(usage, reliable);
       }
       return usage;
     },
@@ -95,13 +128,20 @@ export function createProviderUnaryBody(
           usage ?? null,
           chatReasoningPath,
           thinkingDisplay,
+          prepared.candidates,
         );
+        if (prepared.toolNames)
+          for (const part of [completion, ...(completion.alternatives ?? [])].flatMap(
+            (candidate) => candidate.parts,
+          ))
+            if (part.type === "call") part.name = prepared.toolNames.get(part.name) ?? part.name;
         body = encodeResponse(
           completion,
           operation,
           model,
           undefined,
           prepared.responsesToolBindings,
+          prepared.audioFormat,
         );
         modified = true;
       } else {
@@ -115,21 +155,6 @@ export function createProviderUnaryBody(
           modified = true;
         }
       }
-      if (
-        usage?.output_tokens === "0" &&
-        isReviewedOperation(operation) &&
-        hasGeneratedResponseOutput(
-          adaptedBody,
-          upstreamProtocol ?? operation,
-          chatReasoningPath,
-          usage,
-        )
-      )
-        throw new ModelError(
-          502,
-          "usage_alias_conflict",
-          "Final zero usage conflicts with response content",
-        );
       const binaryResponse = decodeProviderBinaryResponse(
         prepared.mergedOverrides.binary_response,
         operation,

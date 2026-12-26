@@ -1,17 +1,12 @@
+import { UpstreamPreDispatchError } from "@gateway/contracts";
 import { assertSafeRelativePath, sanitizeProviderHeaders } from "@gateway/ai";
-import { readBounded, UpstreamPreDispatchError } from "@gateway/contracts";
-import { safeFetch } from "@gateway/runtime";
 import {
-  applyProbeAuth,
+  authenticatesWithKey,
   joinProviderUrl,
-  redactProbeErrorMessage,
+  sendProbe,
   type ChannelProbeInput,
-} from "./channel-probe.ts";
+} from "./probe-http.ts";
 import { resolveChannelProvider } from "./resolve.ts";
-
-const DEFAULT_BALANCE_TIMEOUT_MS = 10_000;
-const MAX_BALANCE_BODY_BYTES = 1024 * 1024;
-const utf8Decoder = new TextDecoder();
 
 export type UpstreamBalanceItem = {
   readonly currency: string;
@@ -266,131 +261,43 @@ function parseBalancePayload(
   return null;
 }
 
+function snapshot(status: UpstreamBalanceSnapshot["status"]): UpstreamBalanceSnapshot {
+  const checked_at = new Date().toISOString();
+  return { status, balances: [], currency: null, balance: null, checked_at };
+}
+
 export async function fetchProviderBalance(
   input: ChannelProbeInput,
 ): Promise<UpstreamBalanceSnapshot> {
-  const checkedAt = new Date().toISOString();
   const resolved = resolveChannelProvider(input.providerPreset, {
     base_url: input.baseUrl,
     routing_policy: input.routingPolicy,
   });
-  if (!resolved) {
-    return {
-      status: "unsupported",
-      balances: [],
-      currency: null,
-      balance: null,
-      checked_at: checkedAt,
-    };
-  }
-
+  if (!resolved) return snapshot("unsupported");
   const descriptor = resolveBalanceDescriptor(resolved.preset.key, input.routingPolicy);
-  if (!descriptor) {
-    return {
-      status: "unsupported",
-      balances: [],
-      currency: null,
-      balance: null,
-      checked_at: checkedAt,
-    };
-  }
-
-  const url = joinProviderUrl(resolved.baseUrl, descriptor.path, descriptor.originRelative);
-  const headers: Record<string, string> = {
-    accept: "application/json",
-    ...sanitizeProviderHeaders({
-      ...resolved.provider.config.extra_headers,
-      ...descriptor.extraHeaders,
-    }),
+  if (!descriptor) return snapshot("unsupported");
+  const { config } = resolved.provider;
+  if (!authenticatesWithKey(config.auth)) return snapshot("unsupported");
+  const { payload, error } = await sendProbe(input, {
+    url: joinProviderUrl(resolved.baseUrl, descriptor.path, descriptor.originRelative),
+    method: "GET",
+    headers: {
+      accept: "application/json",
+      ...sanitizeProviderHeaders({ ...config.extra_headers, ...descriptor.extraHeaders }),
+    },
+    auth: config.auth,
+  });
+  if (error) return { ...snapshot("error"), error_message: error.message.slice(0, 500) };
+  const balances = parseBalancePayload(descriptor.format, payload, descriptor.defaultCurrency);
+  if (!balances)
+    return { ...snapshot("error"), error_message: "Unable to parse upstream balance response" };
+  const primary = balances[0];
+  const detail = asRecord(payload);
+  return {
+    ...snapshot("ok"),
+    balances,
+    currency: primary?.currency ?? null,
+    balance: primary?.total ?? null,
+    ...(detail ? { raw_detail: detail } : {}),
   };
-  const auth = resolved.provider.config.auth;
-  if (!applyProbeAuth(url, headers, auth, input.secret)) {
-    return {
-      status: "unsupported",
-      balances: [],
-      currency: null,
-      balance: null,
-      checked_at: checkedAt,
-    };
-  }
-
-  const timeoutMs = input.timeoutMs ?? DEFAULT_BALANCE_TIMEOUT_MS;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error("balance_probe_timeout")), timeoutMs);
-  timer.unref?.();
-  const send = input.fetchImpl;
-
-  try {
-    const response = await safeFetch(
-      url,
-      {
-        method: "GET",
-        headers,
-        signal: controller.signal,
-      },
-      input.allowPrivateUpstream ?? false,
-      input.privateUpstreamCidrs ?? [],
-      send ? (u, init) => send(u, init) : fetch,
-    );
-    if (response.status < 200 || response.status >= 300) {
-      void response.body?.cancel().catch(() => undefined);
-      return {
-        status: "error",
-        balances: [],
-        currency: null,
-        balance: null,
-        checked_at: checkedAt,
-        error_message: redactProbeErrorMessage(
-          `Upstream balance probe returned HTTP ${response.status}`,
-          auth,
-          input.secret,
-        ),
-      };
-    }
-    const bytes = await readBounded(response.body, MAX_BALANCE_BODY_BYTES, controller.signal);
-    const text = bytes.byteLength > 0 ? utf8Decoder.decode(bytes) : "";
-    let parsed: unknown;
-    try {
-      parsed = text.trim() ? JSON.parse(text) : null;
-    } catch {
-      parsed = null;
-    }
-
-    const balances = parseBalancePayload(descriptor.format, parsed, descriptor.defaultCurrency);
-    if (!balances) {
-      return {
-        status: "error",
-        balances: [],
-        currency: null,
-        balance: null,
-        checked_at: checkedAt,
-        error_message: "Unable to parse upstream balance response",
-      };
-    }
-
-    const primary = balances[0];
-    return {
-      status: "ok",
-      balances,
-      currency: primary?.currency ?? null,
-      balance: primary?.total ?? null,
-      checked_at: checkedAt,
-      ...(asRecord(parsed) ? { raw_detail: asRecord(parsed)! } : {}),
-    };
-  } catch (error) {
-    if (error instanceof UpstreamPreDispatchError && error.code === "unsafe_upstream") {
-      throw error;
-    }
-    const rawMessage = error instanceof Error ? error.message : String(error);
-    return {
-      status: "error",
-      balances: [],
-      currency: null,
-      balance: null,
-      checked_at: checkedAt,
-      error_message: redactProbeErrorMessage(rawMessage, auth, input.secret).slice(0, 500),
-    };
-  } finally {
-    clearTimeout(timer);
-  }
 }

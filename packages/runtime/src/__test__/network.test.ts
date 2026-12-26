@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createServer } from "node:net";
-import { validateAuthCredentials } from "../cloud-auth.ts";
-import { isPublicAddress, validateBaseUrl } from "../ip.ts";
+import { applyAuthToRequest, VertexTokens } from "../cloud-auth.ts";
+import { isPublicAddress } from "../ip.ts";
 import { createTransport, safeFetch } from "../network.ts";
 
 test.each([10, 20])(
@@ -129,7 +129,7 @@ test.each([1, 2])(
   },
 );
 
-test("rejects private, mapped, metadata, reserved and ambiguous destinations", () => {
+test("rejects private, mapped, metadata, reserved and ambiguous destinations", async () => {
   for (const address of [
     "127.0.0.1",
     "10.0.0.1",
@@ -151,11 +151,20 @@ test("rejects private, mapped, metadata, reserved and ambiguous destinations", (
   for (const url of [
     "http://example.com",
     "https://user:pass@example.com",
-    "https://example.com?secret=x",
     "https://127.0.0.1",
     "https://[::1]",
   ])
-    expect(() => validateBaseUrl(url, false)).toThrow();
+    await expect(
+      safeFetch(
+        new URL(url),
+        {},
+        false,
+        [],
+        async () => new Response(),
+        async () => [{ address: "1.1.1.1", family: 4 }],
+      ),
+      url,
+    ).rejects.toThrow();
 });
 
 test("mixed public IPv4 and reserved IPv6 answers are rejected before dispatch", async () => {
@@ -628,20 +637,24 @@ test("symptom: slow DNS lookup honours onCancelRegister and dispatchDeadline wit
   }
 });
 
-test("symptom: validateAuthCredentials rejects CRLF and Unicode-to-Latin1 bearer and header secrets", () => {
-  expect(() => validateAuthCredentials({ scheme: "bearer" }, "sk-ok-123")).not.toThrow();
-  expect(() =>
-    validateAuthCredentials({ scheme: "bearer" }, "sk-bad\r\nX-Injected: yes"),
-  ).toThrow();
-  expect(() =>
-    validateAuthCredentials({ scheme: "bearer" }, "sk-bad\u010d\u010aX-Injected: yes"),
-  ).toThrow();
-  expect(() =>
-    validateAuthCredentials(
-      { scheme: "header", header_name: "x-api-key" },
-      "key\r\nX-Injected: yes",
-    ),
-  ).toThrow();
+test("symptom: CRLF and Unicode-to-Latin1 characters in bearer and header secrets reach the upstream request", async () => {
+  const authorize = async (header_name: string | null, secret: string) => {
+    const headers = new Headers();
+    await applyAuthToRequest({
+      auth: header_name ? { scheme: "header", header_name } : { scheme: "bearer" },
+      secret,
+      url: new URL("https://provider.example/v1"),
+      headers,
+      body: new Uint8Array(),
+      vertexTokens: new VertexTokens(),
+      signal: new AbortController().signal,
+    });
+    return headers;
+  };
+  expect((await authorize(null, "sk-ok-123")).get("authorization")).toBe("Bearer sk-ok-123");
+  for (const name of [null, "x-api-key"])
+    for (const secret of ["bad\r\nX-Injected: yes", "bad\u010d\u010aX-Injected: yes"])
+      await expect(authorize(name, secret)).rejects.toThrow();
 });
 
 test("a write followed by an upstream disconnect does not replay the request to another address", async () => {

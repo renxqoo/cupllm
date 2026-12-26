@@ -1,4 +1,4 @@
-import type { Pricing, ReservationQuote } from "../values.ts";
+import type { ReservationQuote } from "../values.ts";
 import type { AttrValue, Dimension, HostedToolDimension, Operation } from "@gateway/ai/values";
 
 export type Rational = {
@@ -29,19 +29,6 @@ type CliffTier = {
 export type CliffRule = {
   driver: readonly Dimension[];
   tiers: readonly CliffTier[];
-};
-
-export type TieredRates =
-  | {
-      kind: "context";
-      driver: readonly Dimension[];
-      tiers: { min_driver: string; rates: Pricing["rates"] }[];
-    }
-  | { kind: "image_size"; tiers: { size: "1K" | "2K" | "4K"; rates: Pricing["rates"] }[] };
-
-export type PointQuote = {
-  rates: Pricing["rates"];
-  tiered_rates?: TieredRates;
 };
 
 export type ProgressiveBand = {
@@ -274,9 +261,10 @@ export type CostBreakdown = {
 export type SnapshotReservationMeasurement = {
   inputCharacters?: string | undefined;
   estimatedInputTokens?: number | undefined;
+  candidates?: number | undefined;
   tokenizerBoundApplied?: boolean;
   visibleInputTokens?: number | undefined;
-  images?: unknown;
+  images?: number | undefined;
   pages?: number | undefined;
   searchUnits?: number | undefined;
   maxToolCalls?: Partial<Record<HostedToolDimension, number>> | undefined;

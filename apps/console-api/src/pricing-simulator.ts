@@ -1,3 +1,4 @@
+import { loadCompiledPricingPlan } from "@gateway/db";
 import type { Dimension, Operation, Usage } from "@gateway/ai/values";
 import {
   GatewayError,
@@ -30,7 +31,6 @@ import {
   type SnapshotReservationMeasurement,
 } from "@gateway/kernel";
 import type { SQL } from "bun";
-import { loadCompiledConsolePricing } from "./pricing-compiler.ts";
 
 export type SimulatedSupplierResult = SimulatePricingResponse["customer"] & {
   readonly cost_multiplier_bps?: number | undefined;
@@ -80,7 +80,7 @@ function buildSimulatedSideResult(input: {
   readonly modifierNamesById: ReadonlyMap<string, string>;
   readonly costMultiplierBps?: number | undefined;
   readonly reservationMeasurement?: SnapshotReservationMeasurement | undefined;
-  readonly reservationOutputBound?: number | "zero" | undefined;
+  readonly reservationOutputBound?: number | undefined;
 }): SimulatedSupplierResult {
   const normalizedUsage = normalizeUsageForSnapshot(input.compiled, input.usage);
   const breakdown = evaluateCompiledSnapshotInternal(input.compiled, normalizedUsage, {
@@ -89,7 +89,7 @@ function buildSimulatedSideResult(input: {
     customMetrics: input.customMetrics,
     attrs: input.attrs,
     estimatedInputTokens: input.reservationMeasurement?.estimatedInputTokens,
-    outputBound: input.reservationOutputBound === "zero" ? 0 : input.reservationOutputBound,
+    outputBound: input.reservationOutputBound,
     collectBreakdown: true,
     requireRatedDimensions: false,
   });
@@ -191,7 +191,7 @@ export async function simulatePricing(
   const ratedAtMs = Number.isFinite(parsedRatedAtMs) ? parsedRatedAtMs : Date.now();
 
   const [compiled, [orgRow], routeChannelRow] = await Promise.all([
-    loadCompiledConsolePricing(db, ratedAtIso),
+    loadCompiledPricingPlan(db, { ratedAtIso: ratedAtIso }),
     input.organization_id
       ? db<{ customer_group_id: string | null }[]>`
           SELECT customer_group_id
@@ -284,7 +284,7 @@ export async function simulatePricing(
   const rawOutBound =
     input.output_bound ??
     (input.usage.output_tokens !== undefined ? Number(input.usage.output_tokens) : 0);
-  const reservationOutputBound: number | "zero" = rawOutBound <= 0 ? "zero" : rawOutBound;
+  const reservationOutputBound = Math.max(0, rawOutBound);
 
   let customerResult: SimulatePricingResponse["customer"];
   try {
@@ -549,7 +549,7 @@ export async function evaluateCandidateCustomerMargin(
     readonly effectiveFromIso: string;
   },
 ): Promise<{ evaluation: MarginEvaluation; supplierUsdAtoms: bigint | null } | null> {
-  const compiled = await loadCompiledConsolePricing(db, input.effectiveFromIso);
+  const compiled = await loadCompiledPricingPlan(db, { ratedAtIso: input.effectiveFromIso });
   const parsedRatedAtMs = Date.parse(input.effectiveFromIso);
   const ratedAtMs = Number.isFinite(parsedRatedAtMs) ? parsedRatedAtMs : Date.now();
   const testOp = inferProbeOperation(input.candidateCard);

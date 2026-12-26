@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { hasSseText, SSEParser } from "../sse.ts";
-import { StreamTranslator } from "../stream.ts";
+import { SSEParser } from "../wire/sse.ts";
+import { StreamTranslator } from "../convert/stream.ts";
 
 function convertChatContent(
   target: "chat" | "messages" | "gemini" | "responses",
@@ -96,34 +96,6 @@ test("property: splitting Unicode text into Chat parts preserves the observed pl
           chunks: pieces.length,
         });
       }
-    }
-  }
-});
-
-test.each([
-  { name: "a text part", content: [textPart("first")], expected: true },
-  { name: "an empty text part", content: [textPart("")], expected: false },
-  { name: "a thinking part", content: [{ type: "thinking", thinking: [] }], expected: false },
-])("symptom: first text timing ignores Chat content sent as $name", ({ content, expected }) => {
-  const data = JSON.stringify({ choices: [{ index: 0, delta: { content } }] });
-  expect(hasSseText({ event: "message", id: "", wire: "", data }, "chat")).toBe(expected);
-});
-
-test("Chat first-text detection considers every choice and ignores metadata-only choices", () => {
-  for (const visible of [" ", "雪", "🌍"]) {
-    for (let mask = 0; mask < 8; mask++) {
-      const choices = Array.from({ length: 3 }, (_, index) => ({
-        index,
-        delta: {
-          reasoning_content: "plan",
-          content: (mask & (1 << index)) !== 0 ? [textPart(""), textPart(visible)] : [textPart("")],
-        },
-      }));
-      const data = JSON.stringify({ choices });
-      expect(
-        hasSseText({ event: "message", id: "", wire: "", data }, "chat"),
-        `${visible} / ${mask}`,
-      ).toBe(mask !== 0);
     }
   }
 });

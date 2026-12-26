@@ -1,11 +1,18 @@
-import { createHmac } from "node:crypto";
 import type {
   AlipayAdapterConfig,
   EpayAdapterConfig,
   StripeAdapterConfig,
   WechatAdapterConfig,
 } from "@gateway/payments";
-import { parseEncryptionKeyring, validateCidr, type EncryptionKeyring } from "@gateway/runtime";
+import {
+  parseBool,
+  parseCidrList,
+  parseCsvList,
+  parseEncryptionKeyring,
+  parseIntInRange,
+  resolveAlertSigningSecret,
+  type EncryptionKeyring,
+} from "@gateway/runtime";
 
 export type GitHubOAuthConfig = {
   readonly clientId: string;
@@ -56,7 +63,7 @@ export type ConsoleConfig = {
   readonly sessionTtlSec: number;
   readonly oauthStateTtlSec: number;
   readonly allowPrivateUpstream: boolean;
-  readonly allowPrivateAlertWebhooks: boolean;
+  readonly allowPrivateWebhooks: boolean;
   readonly privateUpstreamCidrs: readonly string[];
   readonly trustedProxyCidrs: readonly string[];
   readonly alertSigningSecret: string;
@@ -65,37 +72,6 @@ export type ConsoleConfig = {
   readonly oauth: ConsoleOAuthConfig;
   readonly payments: ConsolePaymentsConfig;
 };
-
-function parseIntInRange(
-  raw: string | undefined,
-  fallback: number,
-  min: number,
-  max: number,
-  name: string,
-): number {
-  if (raw === undefined || raw.trim() === "") return fallback;
-  const parsed = Number(raw);
-  if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
-    throw new RangeError(`${name} must be an integer between ${min} and ${max}`);
-  }
-  return parsed;
-}
-
-function parseBool(raw: string | undefined, fallback: boolean): boolean {
-  if (raw === undefined || raw.trim() === "") return fallback;
-  const normalized = raw.trim().toLowerCase();
-  if (normalized === "1" || normalized === "true" || normalized === "yes") return true;
-  if (normalized === "0" || normalized === "false" || normalized === "no") return false;
-  throw new TypeError(`Invalid boolean value: ${raw}`);
-}
-
-function parseCsvList(raw: string | undefined): string[] {
-  if (!raw || raw.trim() === "") return [];
-  return raw
-    .split(",")
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0);
-}
 
 export function normalizeOrigin(raw: string, name: string): string {
   const parsed = new URL(raw.trim());
@@ -246,8 +222,8 @@ export function loadConsoleConfig(
   if (!databaseUrl) throw new Error("DATABASE_URL is required");
   const keyPepper = env.KEY_PEPPER?.trim();
   if (!keyPepper) throw new Error("KEY_PEPPER is required");
-  const rawEncryptionKeys = env.ENCRYPTION_KEYS?.trim() || env.ENCRYPTION_KEY?.trim();
-  if (!rawEncryptionKeys) throw new Error("ENCRYPTION_KEYS or ENCRYPTION_KEY is required");
+  const rawEncryptionKeys = env.ENCRYPTION_KEYS?.trim();
+  if (!rawEncryptionKeys) throw new Error("ENCRYPTION_KEYS is required");
 
   const clientPort = parseIntInRange(
     env.CONSOLE_CLIENT_PORT ?? env.PORT,
@@ -259,17 +235,10 @@ export function loadConsoleConfig(
   const adminPort = parseIntInRange(env.CONSOLE_ADMIN_PORT, 8093, 0, 65535, "CONSOLE_ADMIN_PORT");
   const insecureLocalDev = parseBool(env.INSECURE_LOCAL_DEV, false);
   const allowPrivateUpstream = parseBool(env.ALLOW_PRIVATE_UPSTREAM, false);
-  const allowPrivateAlertWebhooks = parseBool(
-    env.ALLOW_PRIVATE_ALERT_WEBHOOKS ?? env.ALLOW_PRIVATE_WEBHOOKS,
-    false,
-  );
-  const privateUpstreamCidrs = parseCsvList(env.PRIVATE_UPSTREAM_CIDRS);
-  const trustedProxyCidrs = parseCsvList(env.TRUSTED_PROXY_CIDRS).map((entry) =>
-    validateCidr(entry),
-  );
-  const alertSigningSecret =
-    env.ALERT_SIGNING_SECRET?.trim() ||
-    createHmac("sha256", keyPepper).update("alert-signing-v1").digest("hex");
+  const allowPrivateWebhooks = parseBool(env.ALLOW_PRIVATE_WEBHOOKS, false);
+  const privateUpstreamCidrs = parseCidrList(env.PRIVATE_UPSTREAM_CIDRS);
+  const trustedProxyCidrs = parseCidrList(env.TRUSTED_PROXY_CIDRS);
+  const alertSigningSecret = resolveAlertSigningSecret(env);
   const host = env.CONSOLE_HOST?.trim() || env.HOST?.trim() || "0.0.0.0";
   const adminHost = env.CONSOLE_ADMIN_HOST?.trim() || host;
 
@@ -314,7 +283,7 @@ export function loadConsoleConfig(
       "OAUTH_STATE_TTL_SEC",
     ),
     allowPrivateUpstream,
-    allowPrivateAlertWebhooks,
+    allowPrivateWebhooks,
     privateUpstreamCidrs,
     trustedProxyCidrs,
     alertSigningSecret,

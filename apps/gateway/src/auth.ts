@@ -462,6 +462,16 @@ export function isRestrictedMemberKey(apiKey: AuthenticatedApiKey): boolean {
   return apiKey.memberUserId !== null && apiKey.memberRole === "MEMBER";
 }
 
+export function visibleToKey(db: SQL, apiKey: AuthenticatedApiKey): SQL.Query<unknown> {
+  if (!isRestrictedMemberKey(apiKey)) return db`true`;
+  return db`api_key_id IN (
+    SELECT k.id
+    FROM public.api_keys k
+    WHERE k.organization_id = ${apiKey.organizationId}::uuid
+      AND k.member_user_id = ${apiKey.memberUserId}::uuid
+  )`;
+}
+
 export function assertModelAllowed(apiKey: AuthenticatedApiKey, publicModelId: string): void {
   if (apiKey.allowedModels !== null && !apiKey.allowedModels.includes(publicModelId)) {
     throw new GatewayError(

@@ -1,13 +1,11 @@
-import { isConversationalOperation } from "./values/vocabulary.ts";
-import type { ThinkingDisplay } from "./protocol/request-policy.ts";
-import type { ResponsesToolBindings } from "./protocol/responses-tools.ts";
-import type { Operation, Protocol, UsageDialect } from "./values/vocabulary.ts";
-import type { DeclarativeProviderConfig } from "./provider/config.ts";
-import type { ResolvedProvider } from "./provider/resolved.ts";
+import { type InputMeasurement } from "./input-measurement.ts";
+import { type ThinkingDisplay, type ToolNames } from "./protocol/ir/request.ts";
+import { type ResponsesToolBindings } from "./protocol/ir/request.ts";
 import { type MergedProviderOverrides } from "./provider/request-config.ts";
-import type { ProviderStreamFraming } from "./provider/stream-framing.ts";
-import type { InputMeasurement } from "./input-measurement.ts";
-import type { ProviderTokenCountPlan } from "./provider/token-count.ts";
+import { type DeclarativeProvider } from "./provider/resolved.ts";
+import { type ProviderStreamFraming } from "./provider/stream-framing.ts";
+import { type ProviderTokenCountPlan } from "./provider/token-count.ts";
+import { type Operation, type Protocol, type UsageDialect } from "./values/vocabulary.ts";
 
 export const multipartPaths = {
   transcription: "/v1/audio/transcriptions",
@@ -22,53 +20,36 @@ export function isMultipartOperation(
   return Object.hasOwn(multipartPaths, operation);
 }
 
-export function declaresProviderOperation(
-  config: DeclarativeProviderConfig,
-  operation: Operation,
-  pathOverride?: MergedProviderOverrides["path_override"] | null,
-): boolean {
-  return Boolean(
-    config.endpoints[operation] ||
-    pathOverride ||
-    (isConversationalOperation(operation) && config.endpoints.default),
-  );
-}
-
 export type PreparedUpstreamRequest = {
   url: URL;
   headers: Headers | Record<string, string>;
   headersValidated?: boolean;
   body: string | Uint8Array;
   outputLimit?: string | undefined;
+  candidates?: number | undefined;
   inputMeasurement?: InputMeasurement;
   tokenCount?: ProviderTokenCountPlan;
   upstreamProtocol: Protocol | null;
   usageDialect: UsageDialect;
   streamFraming: ProviderStreamFraming;
-  resolvedProvider: ResolvedProvider;
+  resolvedProvider: DeclarativeProvider;
   mergedOverrides: MergedProviderOverrides;
   droppedFields: string[];
   parameterAliases?: { source: string; target: string }[];
   eagerInputTools?: ReadonlySet<string>;
   responsesToolBindings?: ResponsesToolBindings;
+  toolNames?: ToolNames;
   thinkingDisplay?: ThinkingDisplay;
+  audioFormat?: string;
 };
 
-export async function encodeMultipartWithModel(
+export async function encodeMultipart(
   sourceEntries: readonly [string, string | File][],
-  upstreamModel: string,
+  upstreamModel: string | undefined,
 ): Promise<{ contentType: string; bytes: Uint8Array }> {
   const form = new FormData();
-  let replaced = false;
-  for (const [k, v] of sourceEntries) {
-    if (k === "model") {
-      form.append("model", upstreamModel);
-      replaced = true;
-    } else {
-      form.append(k, v);
-    }
-  }
-  if (!replaced) form.append("model", upstreamModel);
+  if (upstreamModel !== undefined) form.append("model", upstreamModel);
+  for (const [key, value] of sourceEntries) if (key !== "model") form.append(key, value);
   const tmp = new Response(form);
   const contentType = tmp.headers.get("content-type") ?? "multipart/form-data";
   const bytes = new Uint8Array(await tmp.arrayBuffer());

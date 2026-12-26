@@ -230,6 +230,52 @@ describe("Worker hardening regressions", () => {
     expect(backoffCalls[1]?.values[2]).toBe(badKeyId);
   });
 
+  test("symptom: one channel with a blocked address stops the probes of every later key", async () => {
+    const channelId = "01960000-0000-7000-8000-000000000930";
+    const blocked = "01960000-0000-7000-8000-000000000931";
+    const healthy = "01960000-0000-7000-8000-000000000932";
+    const row = (keyId: string, baseUrl: string) => ({
+      key_id: keyId,
+      channel_id: channelId,
+      encrypted_secret: encryptWithKeyring(
+        "sk-live",
+        TEST_KEYRING,
+        `channel_key:${channelId}:${keyId}`,
+      ),
+      consecutive_failures: 0,
+      cooldown_until: new Date(Date.now() - 5_000).toISOString(),
+      provider_preset: "openai",
+      base_url: baseUrl,
+      routing_policy: {},
+    });
+    const recovered: unknown[] = [];
+    const backedOff: unknown[] = [];
+    const db = Object.assign(
+      async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const query = strings.join("?").replace(/\s+/g, " ").trim();
+        if (query.startsWith("SELECT k.id AS key_id"))
+          return [row(blocked, "http://127.0.0.1:9"), row(healthy, "https://93.184.216.34")];
+        if (query.includes("SET cooldown_until = NULL")) {
+          recovered.push(values[0]);
+          return [{ id: values[0] }];
+        }
+        if (query.startsWith("UPDATE public.channel_keys")) backedOff.push(values[2]);
+        return [];
+      },
+      { json: (value: unknown) => value },
+    ) as unknown as SQL;
+    const result = await probeCooledDownKeys(db, {
+      keyring: TEST_KEYRING,
+      quotaGuard: null,
+      fetchImpl: Object.assign(async () => Response.json({ data: [] }), {
+        preconnect: () => undefined,
+      }),
+    });
+    expect(result).toEqual({ keysProbed: 2, keysRecovered: 1 });
+    expect(recovered).toEqual([healthy]);
+    expect(backedOff).toEqual([blocked]);
+  });
+
   test("refreshChannelBalances persists error snapshot with checked_at on decrypt and SSRF errors", async () => {
     const chDecryptErr = "01960000-0000-7000-8000-000000000921";
     const chSsrfErr = "01960000-0000-7000-8000-000000000922";
@@ -410,7 +456,7 @@ describe("Worker hardening regressions", () => {
     }
 
     const queries: string[] = [];
-    const webhookHeaders: { alertSig: string | null; sig: string | null; body: string }[] = [];
+    const webhookHeaders: { alertSig: string | null; body: string }[] = [];
     const mailFailUpdates: string[] = [];
 
     const queryFn = async (strings: TemplateStringsArray) => {
@@ -436,8 +482,6 @@ describe("Worker hardening regressions", () => {
             template: "ACCOUNT_ACTIVATION",
             subject: "Activate",
             payload: {
-              activation_token: "secret-act",
-              activation_url: "https://app.example.test/activate?token=secret-act",
               reset_token: "secret-rst",
               reset_url: "https://app.example.test/reset?token=secret-rst",
               invite_token: "secret-inv",
@@ -469,7 +513,6 @@ describe("Worker hardening regressions", () => {
           const h = new Headers(init?.headers);
           webhookHeaders.push({
             alertSig: h.get("x-stg-alert-signature"),
-            sig: h.get("x-stg-signature"),
             body: String(init?.body ?? ""),
           });
           return new Response("ok", { status: 200 });
@@ -491,7 +534,6 @@ describe("Worker hardening regressions", () => {
     expect(webhookHeaders).toHaveLength(1);
     const expectedSig = signAlertPayload(webhookHeaders[0]!.body, "test-alert-secret");
     expect(webhookHeaders[0]?.alertSig).toBe(expectedSig);
-    expect(webhookHeaders[0]?.sig).toBe(expectedSig);
 
     expect(mailFailUpdates).toHaveLength(1);
     for (const tokenKey of [
@@ -501,8 +543,6 @@ describe("Worker hardening regressions", () => {
       "invite_url",
       "verify_token",
       "verify_url",
-      "activation_token",
-      "activation_url",
     ]) {
       expect(mailFailUpdates[0]).toContain(`'${tokenKey}'`);
     }

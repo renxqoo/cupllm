@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import type { Usage } from "../../values/vocabulary.ts";
 import { extractUsage, parseProviderJson } from "../../index.ts";
-import { extractStreamUsage } from "../usage.ts";
+import { extractStreamUsage } from "../usage/usage.ts";
+import { createRandom } from "../../../../../tests/support/random.ts";
 
 const SEED = 20261130;
 type Rng = () => number;
@@ -28,14 +29,6 @@ const native: Record<Dialect, { prompt: string; output: string; cached: string }
     cached: "cachedContentTokenCount",
   },
 };
-
-function makeRng(seed: number): Rng {
-  let state = seed >>> 0;
-  return () => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    return state / 0x100000000;
-  };
-}
 
 const int = (rng: Rng, low: number, high: number) => low + Math.floor(rng() * (high - low + 1));
 
@@ -163,7 +156,7 @@ const show = (frames: Fields[]) => JSON.stringify(frames.map((frame) => Object.f
 test.each(["openai", "anthropic", "gemini"] as const)(
   "property: %s usage split across cumulative snapshots meters the same exact quantities (seed 20261130)",
   (dialect) => {
-    const rng = makeRng(SEED);
+    const rng = createRandom(SEED);
     let split = 0;
     for (let i = 0; i < 3000; i++) {
       const { frames, expected } = scenario(dialect, rng);

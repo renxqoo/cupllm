@@ -1,8 +1,7 @@
-import { extractCustomMetrics } from "@gateway/ai";
-import { isConversationalOperation } from "@gateway/ai/values";
+import { channelRegion } from "../routing-policy.ts";
 import { admitWithHydration, QuotaUnavailableError, type ReserveRequest } from "@gateway/billing";
 import { GatewayError } from "@gateway/contracts";
-import type { CompiledSnapshot } from "@gateway/kernel";
+import type { CompiledSnapshot, ReservationOutputBound } from "@gateway/kernel";
 import type { AuthenticatedApiKey } from "../auth.ts";
 import {
   quoteMaxReservationAtoms,
@@ -28,14 +27,6 @@ import {
   type DecodedInferenceRequest,
   type GatewayDeps,
 } from "./types.ts";
-
-export { registerSharedHoldRenewal } from "./hold-renewer.ts";
-
-function resolveChannelRegion(routingPolicy: { region?: unknown }): string | undefined {
-  return typeof routingPolicy.region === "string" && routingPolicy.region.length > 0
-    ? routingPolicy.region
-    : undefined;
-}
 
 export async function admitInferenceRequest(input: {
   deps: GatewayDeps;
@@ -106,7 +97,7 @@ export async function admitInferenceRequest(input: {
       channelId: cand.route.channelId,
       executionMode,
       serviceTier: decoded.serviceTier,
-      region: resolveChannelRegion(cand.route.channel.routingPolicy),
+      region: channelRegion(cand.route.channel),
       upstreamAccountId: cand.channelKey.id,
       attrs: decoded.pricingAttrs,
     });
@@ -206,16 +197,6 @@ export async function admitInferenceRequest(input: {
     effectiveCandidateSnapshots.push(extraSnap);
   }
   const allPricedSnapshots = effectiveCandidateSnapshots;
-  const requestCustomMetrics: Record<string, string> = {};
-  for (const snap of allPricedSnapshots) {
-    const exts = snap.card.formula?.customExtractors;
-    if (!exts || exts.length === 0) continue;
-    Object.assign(requestCustomMetrics, extractCustomMetrics(decoded.clientBody, exts, "request"));
-  }
-  const hasRequestCustomMetrics = Object.keys(requestCustomMetrics).length > 0;
-  if (hasRequestCustomMetrics) {
-    decoded.reservationMeasurement.customMetrics = requestCustomMetrics;
-  }
 
   const globalMin = resolveGlobalMinBalanceAtoms(
     snapshot,
@@ -235,7 +216,7 @@ export async function admitInferenceRequest(input: {
 
   const effectiveLimits = resolveEffectiveRateLimits(apiKey, model, snapshot);
 
-  const buildReserveReq = (estAtoms: bigint, outBound: number): ReserveRequest => ({
+  const buildReserveReq = (estAtoms: bigint, outBound: ReservationOutputBound): ReserveRequest => ({
     organizationId: apiKey.organizationId,
     requestId: decoded.requestId,
     apiKeyId: apiKey.id,
@@ -248,7 +229,9 @@ export async function admitInferenceRequest(input: {
     keyMaxConcurrency: apiKey.maxConcurrency,
     rpmLimit: apiKey.rpmLimit,
     tpmLimit: apiKey.tpmLimit,
-    estTokens: BigInt(decoded.estimatedInputTokens + outBound),
+    estTokens: BigInt(
+      decoded.estimatedInputTokens + (outBound === "ceiling" ? 0 : outBound * decoded.candidates),
+    ),
     spendLimitAtoms: apiKey.spendLimitAtoms,
     spendLimitWindow: apiKey.spendLimitWindow,
     memberUserId: apiKey.memberUserId,
@@ -270,9 +253,7 @@ export async function admitInferenceRequest(input: {
   });
 
   const canClampOutput =
-    allPricedSnapshots.length > 0 &&
-    effectiveOutputBound > 0 &&
-    (isConversationalOperation(decoded.operation) || decoded.operation === "completions");
+    allPricedSnapshots.length > 0 && effectiveOutputBound !== "ceiling" && effectiveOutputBound > 0;
 
   let result;
   try {
@@ -302,7 +283,6 @@ export async function admitInferenceRequest(input: {
         deps,
         decoded,
         availableBudgetAtoms,
-        canClampOutput,
         effectiveOutputBound,
         allPricedSnapshots,
         distinctModels,
@@ -393,7 +373,6 @@ export async function admitInferenceRequest(input: {
     minBalanceAtoms,
     customerSnapshotsByModelId,
     customerSnapshotsByRouteKey,
-    ...(hasRequestCustomMetrics ? { requestCustomMetrics } : {}),
     admittedModelIds,
     ...(result.rateLimit ? { rateLimit: result.rateLimit } : {}),
     stopRenew,

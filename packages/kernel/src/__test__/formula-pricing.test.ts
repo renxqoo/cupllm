@@ -175,7 +175,7 @@ describe("V11 Formula & Multi-Resource Pricing Kernel (V11-1..V11-6, V11-10)", (
         images: 1,
         requestMetrics: { n: "1", width: "1024", height: "2048", megapixels: "2", steps: "25" },
       },
-      "zero",
+      0,
     );
     expect(BigInt(imgReserve.amount_atoms)).toBe(50_000_000n);
 
@@ -194,7 +194,7 @@ describe("V11 Formula & Multi-Resource Pricing Kernel (V11-1..V11-6, V11-10)", (
     const vidReserve = quoteCompiledSnapshotReservation(
       vidSnap,
       { durationSeconds: { video_seconds: "7" }, attrs: { resolution: "1080p", has_audio: true } },
-      "zero",
+      0,
     );
     expect(BigInt(vidReserve.amount_atoms)).toBe(1_200_000_000n);
 
@@ -562,7 +562,7 @@ describe("V11 Formula & Multi-Resource Pricing Kernel (V11-1..V11-6, V11-10)", (
     const stepReserve = quoteCompiledSnapshotReservation(
       stepSnap,
       { estimatedInputTokens: 1_000 },
-      "zero",
+      0,
     );
     expect(BigInt(stepReserve.amount_atoms)).toBeGreaterThanOrEqual(stepActual);
     expect(BigInt(stepReserve.amount_atoms)).toBe(6_000_000_000n);
@@ -578,7 +578,7 @@ describe("V11 Formula & Multi-Resource Pricing Kernel (V11-1..V11-6, V11-10)", (
     const nonMonotoneReserve = quoteCompiledSnapshotReservation(
       nonMonotoneSnap,
       { estimatedInputTokens: 1_000 },
-      "zero",
+      0,
     );
     expect(BigInt(nonMonotoneReserve.amount_atoms)).toBeGreaterThanOrEqual(nonMonotoneActual);
     expect(BigInt(nonMonotoneReserve.amount_atoms)).toBe(5_000_000_000n);
@@ -591,7 +591,7 @@ describe("V11 Formula & Multi-Resource Pricing Kernel (V11-1..V11-6, V11-10)", (
     const concaveReserve = quoteCompiledSnapshotReservation(
       concaveSnap,
       { estimatedInputTokens: 1_000 },
-      "zero",
+      0,
     );
     expect(BigInt(concaveReserve.amount_atoms)).toBeGreaterThanOrEqual(concaveActual);
 
@@ -606,12 +606,12 @@ describe("V11 Formula & Multi-Resource Pricing Kernel (V11-1..V11-6, V11-10)", (
     const overlapReserve = quoteCompiledSnapshotReservation(
       overlapCacheSnap,
       { estimatedInputTokens: 1_000 },
-      "zero",
+      0,
     );
     expect(BigInt(overlapReserve.amount_atoms)).toBeGreaterThanOrEqual(overlapActual);
   });
 
-  test("symptom: formula reservation treats numeric outputBound 0 as zero instead of falling back to output ceiling and skips input/output ceiling validation", () => {
+  test("symptom: formula reservation treats numeric outputBound 0 as zero and an unmeasured output as the ceiling and skips input/output ceiling validation", () => {
     const card: RateCard = {
       id: "rc-formula-ceilings",
       side: "CUSTOMER",
@@ -641,19 +641,15 @@ describe("V11 Formula & Multi-Resource Pricing Kernel (V11-1..V11-6, V11-10)", (
       }),
     );
 
-    const zeroExplicit = quoteCompiledSnapshotReservation(
-      snap,
-      { estimatedInputTokens: 100 },
-      "zero",
-    );
+    const zeroExplicit = quoteCompiledSnapshotReservation(snap, { estimatedInputTokens: 100 }, 0);
     expect(BigInt(zeroExplicit.amount_atoms)).toBe(100_000n);
 
-    const numericZeroFallback = quoteCompiledSnapshotReservation(
+    const unmeasured = quoteCompiledSnapshotReservation(
       snap,
       { estimatedInputTokens: 100 },
-      0,
+      "ceiling",
     );
-    expect(BigInt(numericZeroFallback.amount_atoms)).toBe(100_000n + 500n * 10_000n);
+    expect(BigInt(unmeasured.amount_atoms)).toBe(100_000n + 500n * 10_000n);
 
     expect(() =>
       quoteCompiledSnapshotReservation(

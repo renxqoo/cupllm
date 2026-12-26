@@ -17,10 +17,25 @@ function createRecordingSql(
   handler?: (sql: string, params: readonly unknown[]) => Promise<unknown[]> | unknown[],
 ) {
   const queries: RecordedQuery[] = [];
-  const fn = async (strings: TemplateStringsArray, ...params: unknown[]) => {
-    const sql = strings.join("?");
-    queries.push({ sql, params });
-    return handler ? await handler(sql, params) : [];
+  const fragments = new WeakMap<object, RecordedQuery>();
+  const flatten = (strings: readonly string[], values: readonly unknown[]): RecordedQuery => {
+    const params: unknown[] = [];
+    let sql = strings[0] ?? "";
+    for (const [index, value] of values.entries()) {
+      const fragment = value !== null && typeof value === "object" && fragments.get(value);
+      const recorded = fragment ? queries.indexOf(fragment) : -1;
+      if (recorded >= 0) queries.splice(recorded, 1);
+      sql += (fragment ? fragment.sql : "?") + strings[index + 1];
+      params.push(...(fragment ? fragment.params : [value]));
+    }
+    return { sql, params };
+  };
+  const fn = (strings: TemplateStringsArray, ...values: unknown[]) => {
+    const query = flatten(strings, values);
+    queries.push(query);
+    const rows = Promise.resolve(handler ? handler(query.sql, query.params) : []);
+    fragments.set(rows, query);
+    return rows;
   };
   const dbWithHelpers = Object.assign(fn, {
     array(values: unknown[], type?: string) {
@@ -497,6 +512,7 @@ describe("v6 deep-review gateway isolation and async calibration regressions", (
             refund_eligibility: "NOT_APPLICABLE",
             refund_tx_id: null,
             result_json: calibrationState.resultJson ?? { seconds: 10 },
+            request_pricing_context: { attrs: {}, requestMetrics: { seconds: "10" } },
             created_at: "2026-06-01T12:00:00.000000Z",
             updated_at: "2026-06-01T12:05:00.000000Z",
             completed_at: "2026-06-01T12:05:00.000000Z",

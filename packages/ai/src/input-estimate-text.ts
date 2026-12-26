@@ -1,7 +1,3 @@
-import { isPlainObject } from "./values/errors.ts";
-import { hasInlineMessageFields } from "./message-input.ts";
-import { requestFields } from "./protocol/request-policy.ts";
-import type { TextInputControls } from "./provider/config.ts";
 import {
   countGeminiImage,
   countMessageImage,
@@ -9,6 +5,10 @@ import {
   isTextBlock,
   type InlineImages,
 } from "./input-estimate-media.ts";
+import { hasInlineMessageFields } from "./message-input.ts";
+import { requestFields } from "./protocol/policy/fields.ts";
+import { type TextInputControls } from "./provider/config.ts";
+import { isPlainObject } from "./values/errors.ts";
 
 const textMessagesTopFields = new Set([
   ...requestFields.messages,

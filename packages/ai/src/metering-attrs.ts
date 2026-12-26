@@ -10,7 +10,7 @@ import {
   isClientToolSearch,
   isResponsesNamespace,
   responsesToolLists,
-} from "./protocol/responses-tools.ts";
+} from "./protocol/responses/tools.ts";
 import { hasValue } from "./metering-bounds.ts";
 
 const clientMessageTools = /^(?:custom|(?:bash|text_editor|computer|memory)_\d{8})$/;
@@ -176,7 +176,11 @@ export function inspectMeteredRequestSignals(
 
   const hostedTools = new Set<HostedToolDimension>();
   const toolsDisabled =
-    body.tool_choice === "none" || optionalObject(body.tool_choice).type === "none";
+    operation === "gemini"
+      ? false
+      : operation === "messages"
+        ? optionalObject(body.tool_choice).type === "none"
+        : body.tool_choice === "none";
   let webSearchLimit: number | undefined;
   let uncappedWebSearch = false;
   let hasUnknownServerTool = false;

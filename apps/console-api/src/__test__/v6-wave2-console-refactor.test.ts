@@ -1,14 +1,14 @@
+import { type FxRateRow } from "@gateway/db";
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_CURRENCY_DECIMALS } from "@gateway/kernel";
+import {
+  DEFAULT_CURRENCY_DECIMALS,
+  convertDisplayRatesToPriceVersionPayload,
+  convertSignedAtomsByActiveFx,
+  extractDisplayRatesFromPriceVersion,
+} from "@gateway/kernel";
 import { mapAllocationRow, withAllocationOverspent } from "../allocations.ts";
 import { createSqlUpdateBuilder } from "../http.ts";
 import { createOrgWithWalletInTx } from "../org-provisioning.ts";
-import {
-  convertLegacyRatesToPriceVersionPayload,
-  convertSignedAtomsByActiveFx,
-  extractLegacyRatesFromPriceVersion,
-  type ActiveFxRow,
-} from "../pricing-compiler.ts";
 import {
   createMockSql,
   createTestConsoleApps,
@@ -121,8 +121,8 @@ describe("console-api SQL update builder, shared allocations, and kernel FX dele
     });
   });
 
-  test("pricing-compiler delegates signed FX conversion and legacy rate round-trip to @gateway/kernel", () => {
-    const activeFxRows: ActiveFxRow[] = [
+  test("signed FX conversion pivots through USD and display rates survive a round trip", () => {
+    const activeFxRows: FxRateRow[] = [
       {
         id: "fx-usd-cny",
         base_currency: "USD",
@@ -149,8 +149,8 @@ describe("console-api SQL update builder, shared allocations, and kernel FX dele
         atoms: -7_250_000_000n,
         fromCurrency: "CNY",
         toCurrency: "EUR",
-        activeFxRows,
-        currencyDecimals: decimals,
+        fxRows: activeFxRows,
+        decimalsMap: decimals,
         pointsPerUsdFallback: 1000n,
       }),
     ).toBe(-900_000_000n);
@@ -160,8 +160,8 @@ describe("console-api SQL update builder, shared allocations, and kernel FX dele
         atoms: 2_000_000_000n,
         fromCurrency: "USD",
         toCurrency: "POINTS",
-        activeFxRows: [],
-        currencyDecimals: decimals,
+        fxRows: [],
+        decimalsMap: decimals,
         pointsPerUsdFallback: 1500n,
       }),
     ).toBe(3_000_000_000n);
@@ -171,19 +171,19 @@ describe("console-api SQL update builder, shared allocations, and kernel FX dele
         atoms: 1_000_000_000n,
         fromCurrency: "CNY",
         toCurrency: "GBP",
-        activeFxRows,
-        currencyDecimals: { ...decimals, GBP: 9 },
+        fxRows: activeFxRows,
+        decimalsMap: { ...decimals, GBP: 9 },
         pointsPerUsdFallback: 1000n,
       }),
     ).toBeNull();
 
-    const converted = convertLegacyRatesToPriceVersionPayload(
+    const converted = convertDisplayRatesToPriceVersionPayload(
       { input: "1.25", output: "5.5", image: "0.04", reasoning: "2.5" },
       "USD",
       decimals,
     );
     expect(
-      extractLegacyRatesFromPriceVersion(converted.rates, converted.pricingSpec, "USD", decimals),
+      extractDisplayRatesFromPriceVersion(converted.rates, converted.pricingSpec, "USD", decimals),
     ).toEqual({
       input: "1.25",
       output: "5.5",

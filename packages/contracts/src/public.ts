@@ -3,8 +3,6 @@ import { validateUsage } from "@gateway/kernel";
 import { protocols, usageAliasTargets, type RequestPolicy } from "@gateway/ai/values";
 import { quantityStringSchema } from "./billing.ts";
 
-export const ADMIN_PLAYGROUND_SCOPE = "admin";
-
 const parameterPath = z
   .string()
   .regex(/^[A-Za-z_][A-Za-z0-9_]*(?:\.(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|\*))*$/)

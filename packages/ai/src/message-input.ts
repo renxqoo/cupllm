@@ -1,11 +1,11 @@
-import { numberLiteral } from "./protocol/json.ts";
 import {
   isKnownRequestParameter,
   isMessageExtension,
   messageEnvelopeFields,
-} from "./protocol/request-policy.ts";
-import type { Protocol } from "./values/vocabulary.ts";
+} from "./protocol/policy/fields.ts";
+import { numberLiteral } from "./protocol/wire/json.ts";
 import { isPlainObject } from "./values/errors.ts";
+import { type Protocol } from "./values/vocabulary.ts";
 
 const resourceField =
   /(?:^|_)(?:context|file|memory|prompt|conversation|session|container|attachment|document|image|video|audio|media|asset|resource|thread|store|response|item|cache|cached_content|source|data|reference)s?$/;

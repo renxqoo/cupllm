@@ -1,5 +1,3 @@
-export const BUILTIN_CURRENCIES = ["USD", "CNY", "POINTS"] as const;
-export const SETTLEMENT_CURRENCIES = BUILTIN_CURRENCIES;
 export type CurrencyCode = string;
 export type SettlementCurrency = CurrencyCode;
 export type CurrencyDecimalsMap = Readonly<Record<string, number>>;
@@ -14,15 +12,11 @@ export const DEFAULT_CURRENCY_DECIMALS: CurrencyDecimalsMap & {
   POINTS: 6,
 };
 
-export const CURRENCY_DECIMALS = DEFAULT_CURRENCY_DECIMALS;
-
 export const SERVICE_POINTS: SettlementCurrency = "POINTS";
 export const MAX_LUA_SAFE_ATOMS = (1n << 52n) - 1n;
 
 const CURRENCY_CODE_PATTERN = /^[A-Z]{3,8}$/;
 const MAX_ATOMS = 10n ** 38n - 1n;
-const USD_TO_POINTS_SCALE_DIVISOR =
-  10n ** BigInt(DEFAULT_CURRENCY_DECIMALS.USD - DEFAULT_CURRENCY_DECIMALS.POINTS);
 
 export function gcdBigInt(a: bigint, b: bigint): bigint {
   let x = a < 0n ? -a : a;
@@ -133,50 +127,6 @@ export function convertAtomsWithFx(input: {
     return scaled / effective.denominator;
   }
   return (scaled + effective.denominator - 1n) / effective.denominator;
-}
-
-export function convertUsdToPointsAtoms(
-  usdAtoms: bigint,
-  pointsPerUsd: bigint,
-  rounding: "ceil" | "floor" = "ceil",
-): bigint {
-  if (usdAtoms < 0n) {
-    throw new RangeError("usdAtoms must be nonnegative");
-  }
-  if (pointsPerUsd <= 0n) {
-    throw new RangeError("pointsPerUsd must be positive");
-  }
-  if (rounding !== "ceil" && rounding !== "floor") {
-    throw new TypeError(`Unsupported rounding mode: ${String(rounding)}`);
-  }
-  if (usdAtoms === 0n) return 0n;
-  const scaled = usdAtoms * pointsPerUsd;
-  if (rounding === "floor") {
-    return scaled / USD_TO_POINTS_SCALE_DIVISOR;
-  }
-  return (scaled + USD_TO_POINTS_SCALE_DIVISOR - 1n) / USD_TO_POINTS_SCALE_DIVISOR;
-}
-
-export function convertPointsToUsdAtoms(
-  pointsAtoms: bigint,
-  pointsPerUsd: bigint,
-  rounding: "ceil" | "floor" = "floor",
-): bigint {
-  if (pointsAtoms < 0n) {
-    throw new RangeError("pointsAtoms must be nonnegative");
-  }
-  if (pointsPerUsd <= 0n) {
-    throw new RangeError("pointsPerUsd must be positive");
-  }
-  if (rounding !== "ceil" && rounding !== "floor") {
-    throw new TypeError(`Unsupported rounding mode: ${String(rounding)}`);
-  }
-  if (pointsAtoms === 0n) return 0n;
-  const scaled = pointsAtoms * USD_TO_POINTS_SCALE_DIVISOR;
-  if (rounding === "ceil") {
-    return (scaled + pointsPerUsd - 1n) / pointsPerUsd;
-  }
-  return scaled / pointsPerUsd;
 }
 
 export function applyCostMultiplierBps(atoms: bigint, costMultiplierBps: number): bigint {

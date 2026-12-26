@@ -7,10 +7,10 @@ import { validateProviderPayload } from "./provider/request-validation.ts";
 import { filterAnthropicBetaHeader, sanitizeProviderHeaders } from "./provider/guards.ts";
 import { selectEndpointPath } from "./provider/declarative.ts";
 import { planProviderTokenCount } from "./provider/token-count.ts";
-import type { ResolvedProvider } from "./provider/resolved.ts";
-import { stringifyExact } from "./protocol/json.ts";
-import { measureRequestInputTokens } from "./protocol/characters.ts";
-import { validateRequestPolicy } from "./protocol/policy.ts";
+
+import { stringifyExact } from "./protocol/wire/json.ts";
+import { measureRequestInputTokens } from "./protocol/usage/characters.ts";
+import { validateRequestPolicy } from "./protocol/policy/parameters.ts";
 import {
   assertProviderDestination,
   plannedProtocol,
@@ -22,14 +22,11 @@ import { measureOutboundInput } from "./input-measurement.ts";
 import {
   observedOutputLimit,
   validateMeteredRequest,
+  validatePricedOptions,
   type MeteredValidationOptions,
 } from "./metering.ts";
 import { annotateProviderParameterError } from "./parameter-diagnostics.ts";
-import {
-  encodeMultipartWithModel,
-  isMultipartOperation,
-  type PreparedUpstreamRequest,
-} from "./payload.ts";
+import { encodeMultipart, isMultipartOperation, type PreparedUpstreamRequest } from "./payload.ts";
 import type { RequestSigner } from "./signer.ts";
 
 const encoder = new TextEncoder();
@@ -69,7 +66,7 @@ type ProviderPayloadInput = Pick<
 >;
 
 function draftProviderPayload(
-  binding: ProviderBinding<ResolvedProvider>,
+  binding: ProviderBinding,
   input: ProviderPayloadInput,
   upstreamProtocol: Protocol | null,
 ) {
@@ -104,7 +101,7 @@ function draftProviderPayload(
       error,
       input.operation,
       upstreamProtocol,
-      binding.resolved.plugin_id ?? `builtin:${binding.resolved.name}`,
+      `builtin:${binding.resolved.name}`,
       "request_prepare",
       rejectedField,
       extraKnownFields,
@@ -114,7 +111,7 @@ function draftProviderPayload(
 
 function validateProviderDraft(
   payload: Record<string, unknown>,
-  binding: ProviderBinding<ResolvedProvider>,
+  binding: ProviderBinding,
   upstreamProtocol: Protocol | null,
   operation: Operation,
   skipMetering: boolean,
@@ -134,13 +131,12 @@ function validateProviderDraft(
       error,
       operation,
       upstreamProtocol,
-      binding.resolved.plugin_id ?? `builtin:${binding.resolved.name}`,
+      `builtin:${binding.resolved.name}`,
       "outbound_validation",
     );
   }
-  if (!skipMetering) {
-    validateMeteredRequest(payload, upstreamProtocol ?? operation, meteredValidation);
-  }
+  const validate = skipMetering ? validatePricedOptions : validateMeteredRequest;
+  validate(payload, upstreamProtocol ?? operation, meteredValidation);
 }
 
 function prepareJsonPayload(
@@ -327,7 +323,9 @@ export function planDeclarativeRequest(
     aliases,
     eagerInputTools,
     responsesToolBindings,
+    toolNames,
     thinkingDisplay,
+    audioFormat,
     preservation,
     ruleHeaders,
   } = prepareJsonPayload(options, plan, upstreamProtocol);
@@ -374,6 +372,7 @@ export function planDeclarativeRequest(
       secretValid,
     body,
     outputLimit: observedOutputLimit(payload, upstreamProtocol ?? options.operation),
+    candidates: options.meteredValidation?.candidates,
     ...(inputMeasurement && { inputMeasurement }),
     ...(tokenCount && { tokenCount }),
     upstreamProtocol,
@@ -385,7 +384,9 @@ export function planDeclarativeRequest(
     ...(aliases && { parameterAliases: aliases }),
     ...(eagerInputTools && { eagerInputTools }),
     ...(responsesToolBindings && { responsesToolBindings }),
+    ...(toolNames && { toolNames }),
     ...(thinkingDisplay && { thinkingDisplay }),
+    ...(audioFormat && { audioFormat }),
   };
   if (auth.scheme === "none" || auth.scheme === "bearer" || auth.scheme === "header")
     return request;
@@ -463,7 +464,10 @@ export async function prepareUpstreamRequest(
   if (multipartEntries && isMultipartOperation(operation)) {
     const url = renderMultipartEndpoint(plan, operation, isStream);
     assertProviderDestination(plan.baseUrl, url);
-    const encoded = await encodeMultipartWithModel(multipartEntries, plan.upstreamModel);
+    const encoded = await encodeMultipart(
+      multipartEntries,
+      operation === "files" ? undefined : plan.upstreamModel,
+    );
     headers.set("content-type", encoded.contentType);
     await signer.sign(resolved.config.auth, { url, headers, body: encoded.bytes }, signal);
     return {

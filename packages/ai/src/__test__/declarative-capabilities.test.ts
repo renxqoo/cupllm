@@ -1,16 +1,7 @@
 import { expect, test } from "bun:test";
-import { compileProviderBinding } from "../binding.ts";
-import {
-  evaluateProbeResponse,
-  planChannelProbe,
-  planInferenceProbe,
-  providerValidationSample,
-} from "../probe.ts";
-import { compactConversationMiddle } from "../protocol/conversation-text.ts";
-import { parseClientJson, stringifyExact } from "../protocol/json.ts";
+import { parseClientJson, stringifyExact } from "../protocol/wire/json.ts";
 import {
   buildPlaygroundCurl,
-  playgroundExampleBody,
   playgroundProtocolHeaders,
   preparePlaygroundForwardBody,
 } from "../protocol/playground.ts";
@@ -27,10 +18,6 @@ import {
 } from "../provider/request-rules.ts";
 import { prepareProviderPayload } from "../provider/request.ts";
 import type { DeclarativeProvider } from "../provider/resolved.ts";
-import {
-  observeProviderResponse,
-  providerTaskQueryError,
-} from "../provider/response-observation.ts";
 
 const binaryConfig: BinaryResponseConfig = {
   operation: "speech",
@@ -154,11 +141,8 @@ test("decodeProviderBinaryResponse validates hex, base64, and reported_format_pa
 
 test("prepareProviderPayload preserves original clientBody when request_transforms drop fields needed by binary_response", () => {
   const provider: DeclarativeProvider = {
-    source: "builtin",
-    plugin_id: null,
     name: "binary-echo",
     version: "1.0.0",
-    kind: "DECLARATIVE",
     config: {
       base_dialect: "openai_chat",
       usage_dialect: "openai",
@@ -205,47 +189,6 @@ test("prepareProviderPayload preserves original clientBody when request_transfor
       audio_format: "wav",
     }),
   ).toEqual({ bytes: Buffer.from("RIFF"), contentType: "audio/wav" });
-});
-
-test("planInferenceProbe confirmsService handles binary_response match and falls back to hasProbeResult on non-match", async () => {
-  const speechProvider: DeclarativeProvider = {
-    source: "builtin",
-    plugin_id: null,
-    name: "binary-speech",
-    version: "1.0.0",
-    kind: "DECLARATIVE",
-    config: {
-      base_dialect: "openai_chat",
-      usage_dialect: "openai",
-      auth: { scheme: "bearer" },
-      endpoints: { speech: { path: "/v1/speech" } },
-      binary_response: binaryConfig,
-    },
-  };
-  const binding = compileProviderBinding(speechProvider, {
-    baseUrl: "https://provider.example",
-    upstreamModel: "speech-1",
-    channelAdapterConfig: undefined,
-    routeAdapterOverrides: undefined,
-    requestPolicy: undefined,
-  });
-
-  const binaryProbe = await planInferenceProbe(binding, "speech", new AbortController().signal, {
-    sample: { input: "ping", response_format: "mp3" },
-  });
-  expect(
-    await binaryProbe.confirmsService({
-      data: { audio: "49443303" },
-      extra_info: { audio_format: "mp3" },
-    }),
-  ).toBe(true);
-  expect(await binaryProbe.confirmsService({ data: { audio: "not-hex!" } })).toBe(false);
-
-  const nativeProbe = await planInferenceProbe(binding, "speech", new AbortController().signal, {
-    sample: { text: "native ping" },
-  });
-  expect(await nativeProbe.confirmsService({ text: "ok" })).toBe(true);
-  expect(await nativeProbe.confirmsService({ text: "" })).toBe(false);
 });
 
 test("applyBodyTransforms covers map_value, coerce_integer, build_array, and clamp edge cases", () => {
@@ -429,161 +372,6 @@ test("applyProviderRequestRules evaluates present, string_fields, absent (null/u
   ).toEqual({ prompt: 123, meta: null, items: [{ kind: "text" }, { kind: "image" }] });
 });
 
-test("providerTaskQueryError and observeProviderResponse honor ok_values without shadowing task failures", () => {
-  const diagnostics = { code_path: "meta.status", ok_values: [0, "OK"] };
-  expect(providerTaskQueryError({ meta: { status: 0 } }, "task.err", diagnostics)).toBeUndefined();
-  expect(
-    providerTaskQueryError({ meta: { status: "OK" } }, "task.err", diagnostics),
-  ).toBeUndefined();
-  expect(providerTaskQueryError({ meta: { status: 42 } }, "task.err", diagnostics)).toEqual({
-    code: "42",
-  });
-  expect(
-    providerTaskQueryError({ meta: { status: 42 } }, "meta.status", diagnostics),
-  ).toBeUndefined();
-
-  expect(
-    observeProviderResponse(
-      "videos",
-      { meta: { status: 0 }, task: { err: "E_GPU" } },
-      undefined,
-      {
-        code_path: "task.err",
-      },
-      undefined,
-      true,
-    ).provider_error,
-  ).toEqual({ code: "E_GPU", source: "body" });
-  expect(
-    observeProviderResponse(
-      "chat",
-      { meta: { status: 0 } },
-      undefined,
-      diagnostics,
-      undefined,
-      false,
-    ).provider_error,
-  ).toBeUndefined();
-});
-
-test("planChannelProbe and evaluateProbeResponse handle declarative model_list_probe and binary stream suppression", async () => {
-  const provider: DeclarativeProvider = {
-    source: "builtin",
-    plugin_id: null,
-    name: "custom-messages",
-    version: "1.0.0",
-    kind: "DECLARATIVE",
-    config: {
-      base_dialect: "anthropic_messages",
-      usage_dialect: "anthropic",
-      auth: { scheme: "header", header_name: "x-api-key" },
-      endpoints: { messages: { path: "/v1/messages" } },
-    },
-  };
-  const probe = await planChannelProbe(
-    {
-      base_url: "https://provider.example/compat/",
-      adapter_config: {
-        model_list_probe: {
-          path: "/models",
-          origin_relative: true,
-          auth: { scheme: "bearer" },
-        },
-      },
-    },
-    provider,
-    undefined,
-    undefined,
-  );
-  expect(probe.url.href).toBe("https://provider.example/models");
-  expect(probe.auth).toEqual({ scheme: "bearer" });
-
-  const okEval = await evaluateProbeResponse(probe, {
-    status: 200,
-    ok: true,
-    contentType: "application/json",
-    headers: new Headers(),
-    bytes: new TextEncoder().encode(JSON.stringify({ data: [{ id: "m1" }] })),
-    complete: true,
-    verifyConnection: true,
-  });
-  expect(okEval.recoverable).toBe(true);
-  expect(okEval.invalidEvidence).toBe(false);
-
-  const binaryEval = await evaluateProbeResponse(probe, {
-    status: 500,
-    ok: false,
-    contentType: "application/vnd.amazon.eventstream",
-    headers: new Headers(),
-    bytes: new Uint8Array([0, 1, 2, 3]),
-    complete: true,
-  });
-  expect(binaryEval.recoverable).toBe(false);
-  expect(binaryEval.responseExcerpt).toBeUndefined();
-
-  for (const escapePath of ["/\t/evil.example/x", "/\\evil.example/x"]) {
-    await expect(
-      planChannelProbe(
-        {
-          base_url: "https://provider.example/compat/",
-          adapter_config: {
-            model_list_probe: { path: escapePath, origin_relative: true },
-          },
-        },
-        provider,
-        undefined,
-        undefined,
-      ),
-    ).rejects.toThrow("Unsafe provider relative path");
-  }
-});
-
-test("compactConversationMiddle trims middle turns while preserving system prefix, first user turn, and tool_result boundaries", () => {
-  const body = {
-    model: "m1",
-    messages: [
-      { role: "system", content: "sys" },
-      { role: "user", content: "first-user" },
-      { role: "assistant", content: "x".repeat(400) },
-      { role: "user", content: [{ type: "tool_result", content: "y".repeat(400) }] },
-      { role: "user", content: "latest-user" },
-      { role: "assistant", content: "latest-answer" },
-    ],
-  };
-  const compacted = compactConversationMiddle("messages", body, 220);
-  expect(compacted.messages).toEqual([
-    { role: "system", content: "sys" },
-    { role: "user", content: "first-user" },
-    { role: "user", content: "latest-user" },
-    { role: "assistant", content: "latest-answer" },
-  ]);
-  expect(compactConversationMiddle("responses", body, 10)).toBe(body);
-});
-
-test("providerValidationSample produces valid protocol samples for conversational and non-conversational operations", () => {
-  expect(providerValidationSample("responses")).toEqual({ input: "plugin validation" });
-  expect(providerValidationSample("gemini")).toEqual({
-    contents: [{ role: "user", parts: [{ text: "plugin validation" }] }],
-  });
-  expect(providerValidationSample("messages")).toEqual({
-    messages: [{ role: "user", content: "plugin validation" }],
-    max_tokens: 16,
-  });
-  expect(providerValidationSample("messages", 1024)).toEqual({
-    messages: [{ role: "user", content: "plugin validation" }],
-  });
-  expect(providerValidationSample("speech")).toEqual({
-    input: "plugin validation",
-  });
-  expect(providerValidationSample("images")).toEqual({ prompt: "plugin validation" });
-  expect(providerValidationSample("embeddings")).toEqual({ input: "ping" });
-  expect(providerValidationSample("rerank")).toEqual({
-    query: "ping",
-    documents: ["ping"],
-    top_n: 1,
-  });
-});
-
 test("playground helpers build protocol-accurate headers, forwarding bodies, example bodies, and cURL commands", () => {
   expect(playgroundProtocolHeaders("messages")).toEqual({ "anthropic-version": "2023-06-01" });
   expect(playgroundProtocolHeaders("chat")).toEqual({});
@@ -604,9 +392,6 @@ test("playground helpers build protocol-accurate headers, forwarding bodies, exa
       false,
     ),
   ).toEqual({ model: "m1", stream: false, messages: [{ role: "user", content: "hi" }] });
-
-  expect(playgroundExampleBody("videos")).toMatchObject({ ratio: "16:9" });
-  expect(playgroundExampleBody("rerank")).toMatchObject({ query: "Hello" });
 
   const messagesCurl = buildPlaygroundCurl({
     url: "https://gw.example/v1/messages",

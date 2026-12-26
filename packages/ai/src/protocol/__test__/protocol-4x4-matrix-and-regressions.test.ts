@@ -1,11 +1,11 @@
-import { describe, expect, test } from "bun:test";
-import { decodeResponse, encodeResponse } from "../response.ts";
-import type { Protocol, UsageDialect } from "../../values/vocabulary.ts";
-import { SSEParser } from "../sse.ts";
-import { StreamTranslator } from "../stream.ts";
 import { formatProtocolSseError } from "../../index.ts";
-import { decodeRequest, encodeRequest } from "../request.ts";
-import { publicUsage } from "../response.ts";
+import { decodeRequest, encodeRequest } from "../convert/request.ts";
+import { decodeResponse, encodeResponse } from "../convert/response.ts";
+import { StreamTranslator } from "../convert/stream.ts";
+import { publicUsage } from "../usage/public.ts";
+import { SSEParser } from "../wire/sse.ts";
+import { type Protocol, type UsageDialect } from "../../values/vocabulary.ts";
+import { describe, expect, test } from "bun:test";
 
 const PROTOCOLS: readonly Protocol[] = ["chat", "responses", "messages", "gemini"];
 
@@ -401,7 +401,10 @@ describe("Stage 1A protocol bug regressions", () => {
       "anthropic",
     );
     expect(decoded.finish).toBe("stop");
-    expect(decoded.parts).toEqual([{ type: "text", text: "Answer" }]);
+    expect(decoded.parts).toEqual([
+      { type: "reasoning", text: "", redacted: "opaque_blob" },
+      { type: "text", text: "Answer" },
+    ]);
 
     const translator = new StreamTranslator("messages", "chat", "anthropic", "m1");
     const frames = [
@@ -590,7 +593,7 @@ describe("Stage 1A protocol bug regressions", () => {
     expect(geminiWire).toContain('"status":"INTERNAL"');
   });
 
-  test("symptom: chat -> gemini tool result falls back to message.name when prior tool call turn is absent", () => {
+  test("symptom: chat -> gemini tool result whose call was trimmed from the history is sent as an unmatched functionResponse", () => {
     const decoded = decodeRequest(
       {
         model: "m1",
@@ -605,8 +608,12 @@ describe("Stage 1A protocol bug regressions", () => {
       },
       "chat",
     );
-    const encoded = encodeRequest(decoded, "gemini", "gemini-model");
-    expect(JSON.stringify(encoded)).toContain('"name":"get_weather"');
+    expect(encodeRequest(decoded, "gemini", "gemini-model", { mode: "compat" }).contents).toEqual([
+      {
+        role: "user",
+        parts: [{ text: '[Result of an earlier tool call to get_weather]\n{"temp":22}' }],
+      },
+    ]);
   });
 
   test("symptom: same-protocol chat -> chat suppresses injected usage-only SSE chunk when includeChatUsage is false", () => {

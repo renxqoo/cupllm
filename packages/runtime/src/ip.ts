@@ -82,24 +82,27 @@ export function normalizeCidrList(values: readonly string[], maxEntries = 128): 
   }
   return out;
 }
-const matchers = new Map<string, BlockList>();
+type AddressFamily = "ipv4" | "ipv6";
+const familyOf = (address: string): AddressFamily => (isIP(address) === 4 ? "ipv4" : "ipv6");
+const matchers = new Map<string, Record<AddressFamily, BlockList>>();
 export function inCidrs(address: string, ranges: readonly string[]): boolean {
   if (ranges.length === 0) return false;
   address = normalizeAddress(address);
-  const family = isIP(address);
-  if (!family) return false;
+  if (!isIP(address)) return false;
   const key = ranges.join(",");
   let matcher = matchers.get(key);
   if (!matcher) {
-    matcher = new BlockList();
+    matcher = { ipv4: new BlockList(), ipv6: new BlockList() };
     for (const range of ranges) {
       const [base, prefix] = validateCidr(range).split("/");
-      matcher.addSubnet(base!, Number(prefix), isIP(base!) === 4 ? "ipv4" : "ipv6");
+      const family = familyOf(base!);
+      matcher[family].addSubnet(base!, Number(prefix), family);
     }
     if (matchers.size > 10000) matchers.clear();
     matchers.set(key, matcher);
   }
-  return matcher.check(address, family === 4 ? "ipv4" : "ipv6");
+  const family = familyOf(address);
+  return matcher[family].check(address, family);
 }
 export function clientAddress(
   peer: string | undefined,
@@ -237,33 +240,4 @@ export function isPublicAddress(address: string): boolean {
   return (
     isIP(address) === 6 && globalV6.check(address, "ipv6") && !blockedV6.check(address, "ipv6")
   );
-}
-
-export function validateBaseUrl(
-  value: string,
-  allowPrivate: boolean,
-  privateCidrs: readonly string[] = [],
-): URL {
-  const url = new URL(value);
-  if (
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash ||
-    !["https:", "http:"].includes(url.protocol)
-  ) {
-    throw new GatewayError(400, "unsafe_upstream", "Invalid upstream URL");
-  }
-  const host = normalizeHostnameForSsrf(url.hostname);
-  const permittedPrivate = isIP(host) !== 0 && inCidrs(host, privateCidrs);
-  if (!allowPrivate && !permittedPrivate && url.protocol !== "https:")
-    throw new GatewayError(400, "unsafe_upstream", "Upstream requires HTTPS");
-  if (
-    !allowPrivate &&
-    !permittedPrivate &&
-    (isForbiddenPrivateHostname(host) || (isIP(host) !== 0 && !isPublicAddress(host)))
-  ) {
-    throw new GatewayError(400, "unsafe_upstream", "Private upstream addresses are forbidden");
-  }
-  return url;
 }

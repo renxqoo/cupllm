@@ -4,10 +4,6 @@ import {
   compileRatingPlan,
   evaluateMargin,
   evaluateSnapshotAtoms,
-  evaluateSnapshotBreakdown,
-  hasCompleteSnapshotUsage,
-  missingSnapshotUsageDimensions,
-  quoteSnapshotReservation,
   resolvePricingSnapshot,
   validatePriceModifier,
   validateRateCard,
@@ -15,6 +11,10 @@ import {
   type PriceModifier,
   type RateCard,
 } from "../index.ts";
+import {
+  evaluateSnapshotBreakdown,
+  quoteSnapshotReservation,
+} from "../../../../tests/support/snapshot-pricing.ts";
 
 const R = (numerator: string, denominator = "1") => ({ numerator, denominator });
 
@@ -47,9 +47,6 @@ test.each(["input_tokens", "web_search_calls"] as const)(
       for (const output of [0, 1, 10]) {
         for (const evidence of combined ? [{ images: "0" }, { [driver]: "100" }] : [{}]) {
           const partial = { output_tokens: String(output), ...evidence };
-          expect(missingSnapshotUsageDimensions(snapshot, partial)).toEqual([
-            Object.hasOwn(evidence, driver) ? "images" : driver,
-          ]);
           for (const evaluate of [evaluateSnapshotAtoms, evaluateSnapshotBreakdown])
             expect(() => evaluate(snapshot, partial)).toThrow(
               expect.objectContaining({ code: "invalid_upstream_usage" }),
@@ -63,7 +60,6 @@ test.each(["input_tokens", "web_search_calls"] as const)(
               ...(combined ? { images: String(images) } : {}),
             };
             const tier = first + images >= 100 ? 1 : 0;
-            expect(missingSnapshotUsageDimensions(snapshot, usage)).toEqual([]);
             const expected = BigInt(output) * (tier === 1 ? 10n : 1n);
             expect(evaluateSnapshotAtoms(snapshot, usage)).toBe(expected);
             expect(evaluateSnapshotBreakdown(snapshot, usage)).toMatchObject({
@@ -565,7 +561,7 @@ test("symptom: progressive-only token/cache omissions, negative margin rounding,
   expect(freeZeroMargin.reason).toBe("margin_below_min_bps");
 });
 
-test("symptom: effective_card strips matrix, partial cache-write TTL ceilings fail closed, EXACT_RATE_CARD rejects BEST_FOR_CUSTOMER, and hasCompleteSnapshotUsage guards non-token & reasoning dimensions", () => {
+test("symptom: effective_card strips matrix, partial cache-write TTL ceilings fail closed, EXACT_RATE_CARD rejects BEST_FOR_CUSTOMER, and evaluation refuses missing non-token & reasoning dimensions", () => {
   const matrixCard: RateCard = {
     id: "matrix-strip",
     side: "CUSTOMER",
@@ -669,16 +665,16 @@ test("symptom: effective_card strips matrix, partial cache-write TTL ceilings fa
     }),
   ).toThrow("BEST_FOR_CUSTOMER");
 
-  expect(hasCompleteSnapshotUsage(matchedSnap, { input_tokens: "10", output_tokens: "5" })).toBe(
-    false,
-  );
+  expect(() =>
+    evaluateSnapshotAtoms(matchedSnap, { input_tokens: "10", output_tokens: "5" }),
+  ).toThrow(expect.objectContaining({ code: "invalid_upstream_usage" }));
   expect(
-    hasCompleteSnapshotUsage(matchedSnap, {
+    evaluateSnapshotAtoms(matchedSnap, {
       input_tokens: "10",
       output_tokens: "5",
       web_search_calls: "0",
     }),
-  ).toBe(true);
+  ).toBeGreaterThan(0n);
 
   const reasonCard: RateCard = {
     id: "reason-complete",
@@ -698,16 +694,16 @@ test("symptom: effective_card strips matrix, partial cache-write TTL ceilings fa
     currency: "USD",
     rated_at: "2026-06-15T12:00:00Z",
   });
-  expect(hasCompleteSnapshotUsage(reasonSnap, { input_tokens: "10", output_tokens: "5" })).toBe(
-    false,
-  );
+  expect(() =>
+    evaluateSnapshotAtoms(reasonSnap, { input_tokens: "10", output_tokens: "5" }),
+  ).toThrow(expect.objectContaining({ code: "invalid_upstream_usage" }));
   expect(
-    hasCompleteSnapshotUsage(reasonSnap, {
+    evaluateSnapshotAtoms(reasonSnap, {
       input_tokens: "10",
       output_tokens: "5",
       reasoning_tokens: "0",
     }),
-  ).toBe(true);
+  ).toBeGreaterThan(0n);
 
   const cliffDriverCard: RateCard = {
     id: "cliff-driver-complete",
@@ -739,16 +735,16 @@ test("symptom: effective_card strips matrix, partial cache-write TTL ceilings fa
       rated_at: "2026-06-15T12:00:00Z",
     },
   );
+  expect(evaluateSnapshotAtoms(cliffDriverSnap, { input_tokens: "100", output_tokens: "10" })).toBe(
+    240n,
+  );
   expect(
-    hasCompleteSnapshotUsage(cliffDriverSnap, { input_tokens: "100", output_tokens: "10" }),
-  ).toBe(false);
-  expect(
-    hasCompleteSnapshotUsage(cliffDriverSnap, {
+    evaluateSnapshotAtoms(cliffDriverSnap, {
       input_tokens: "100",
       output_tokens: "10",
       cached_input_tokens: "0",
     }),
-  ).toBe(true);
+  ).toBeGreaterThan(0n);
 });
 
 test("symptom: an aggregate cache cliff accepts a single TTL or uses only one of both TTLs", () => {

@@ -34,7 +34,7 @@ export type FormulaProbeCase = {
   readonly label: string;
   readonly usage: Usage;
   readonly measurement: SnapshotReservationMeasurement;
-  readonly outputBound: number | "zero";
+  readonly outputBound: number;
   readonly attrs?: Readonly<Record<string, AttrValue>> | undefined;
   readonly requestMetrics?: Readonly<Record<string, string>> | undefined;
   readonly customMetrics?: Readonly<Record<string, string>> | undefined;
@@ -43,7 +43,7 @@ export type FormulaProbeCase = {
 export type EvaluateBaselineSupplierFn = (input: {
   readonly usage: Usage;
   readonly measurement: SnapshotReservationMeasurement;
-  readonly outputBound: number | "zero";
+  readonly outputBound: number;
   readonly attrs?: Readonly<Record<string, AttrValue>> | undefined;
 }) => {
   readonly actualMajor: ExactRational;
@@ -83,7 +83,7 @@ function buildDefaultProbes(input: {
           customMetrics: baseCustom,
           attrs: { size: "1024x1024", quality: "standard" },
         },
-        outputBound: "zero",
+        outputBound: 0,
         attrs: { size: "1024x1024", quality: "standard" },
         requestMetrics: { n: "1", width: "1024", height: "1024", megapixels: "1", steps: "20" },
         customMetrics: baseCustom,
@@ -97,7 +97,7 @@ function buildDefaultProbes(input: {
           customMetrics: maxCustom,
           attrs: { size: "2048x1024", quality: "hd" },
         },
-        outputBound: "zero",
+        outputBound: 0,
         attrs: { size: "2048x1024", quality: "hd" },
         requestMetrics: { n: "2", width: "2048", height: "1024", megapixels: "2", steps: "50" },
         customMetrics: maxCustom,
@@ -115,7 +115,7 @@ function buildDefaultProbes(input: {
           customMetrics: baseCustom,
           attrs: { resolution: "720p", has_audio: false },
         },
-        outputBound: "zero",
+        outputBound: 0,
         attrs: { resolution: "720p", has_audio: false },
         requestMetrics: { n: "1", seconds: "5", fps: "24" },
         customMetrics: baseCustom,
@@ -129,7 +129,7 @@ function buildDefaultProbes(input: {
           customMetrics: maxCustom,
           attrs: { resolution: "1080p", has_audio: true },
         },
-        outputBound: "zero",
+        outputBound: 0,
         attrs: { resolution: "1080p", has_audio: true },
         requestMetrics: { n: "1", seconds: "10", fps: "30" },
         customMetrics: maxCustom,
@@ -152,7 +152,7 @@ function buildDefaultProbes(input: {
           durationMs: { music_ms: 30_000 },
           customMetrics: baseCustom,
         },
-        outputBound: "zero",
+        outputBound: 0,
         customMetrics: baseCustom,
       },
       {
@@ -164,7 +164,7 @@ function buildDefaultProbes(input: {
           durationMs: { music_ms: 120_000 },
           customMetrics: maxCustom,
         },
-        outputBound: "zero",
+        outputBound: 0,
         customMetrics: maxCustom,
       },
     ];
@@ -255,7 +255,7 @@ export function deriveFormulaDisplayRates(input: {
       ? input.evaluateBaselineSupplier?.({
           usage,
           measurement: { estimatedInputTokens: 1 },
-          outputBound: "zero",
+          outputBound: 0,
         })
       : null;
     if (input.formula.usesSupplierCost && !sup) return null;
@@ -386,7 +386,7 @@ export function previewAndValidateFormula(input: {
           runtimeContext: probeCtx,
           supplierCostMajor: sup?.actualMajor,
           estimatedInputTokens: probe.measurement.estimatedInputTokens,
-          outputBound: probe.outputBound === "zero" ? 0 : probe.outputBound,
+          outputBound: probe.outputBound,
         },
         true,
       );
@@ -476,12 +476,11 @@ export function previewAndValidateFormula(input: {
     let prevRes = ZERO_RATIONAL;
     for (let i = 0; i < outPoints.length; i++) {
       const bound = outPoints[i]!;
-      const ob = bound === 0 ? ("zero" as const) : bound;
       const sup = compiled.usesSupplierCost
         ? input.evaluateBaselineSupplier?.({
             usage: { input_tokens: "1000", output_tokens: String(bound) },
             measurement: { estimatedInputTokens: 1000 },
-            outputBound: ob,
+            outputBound: bound,
           })
         : null;
       try {
@@ -489,7 +488,7 @@ export function previewAndValidateFormula(input: {
           formula: compiled,
           ceilings,
           measurement: { estimatedInputTokens: 1000 },
-          outputBound: ob,
+          outputBound: bound,
           runtimeContext,
           supplierReserveMajor: sup?.reserveMajor,
         });

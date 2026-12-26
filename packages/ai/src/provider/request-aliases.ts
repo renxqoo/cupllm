@@ -1,33 +1,14 @@
+import { compareExactNumber } from "../protocol/policy/parameters.ts";
+import {
+  copyExact,
+  numberLiteral,
+  setExactProperty,
+  trackExactChild,
+} from "../protocol/wire/json.ts";
+import { type RequestParameterAlias } from "./config.ts";
 import { ModelError } from "../values/errors.ts";
-import type { RequestParameterAlias } from "./config.ts";
-import { compareExactNumber } from "../protocol/policy.ts";
-import { copyExact, numberLiteral, setExactProperty, trackExactChild } from "../protocol/json.ts";
-import { isKnownRequestParameter } from "../protocol/request-policy.ts";
 import { normalizedNumber } from "../values/numbers.ts";
-import type { Protocol } from "../values/vocabulary.ts";
-
-const targets: Record<Protocol, readonly string[]> = {
-  chat: ["temperature", "top_p", "parallel_tool_calls", "reasoning_effort"],
-  responses: ["temperature", "top_p", "parallel_tool_calls", "reasoning.effort"],
-  messages: ["temperature", "top_p", "top_k", "output_config.effort"],
-  gemini: ["generationConfig.temperature", "generationConfig.topP", "generationConfig.topK"],
-};
-
-const reservedSources = new Set([
-  "best_of",
-  "cachedContent",
-  "cached_content",
-  "constructor",
-  "container",
-  "conversation",
-  "maxOutputTokens",
-  "max_output_tokens",
-  "previous_response_id",
-  "prompt",
-  "prototype",
-  "service_tier",
-  "serviceTier",
-]);
+import { type Protocol } from "../values/vocabulary.ts";
 
 function acceptsValue(target: string, value: unknown): value is string | number | boolean | null {
   if (value === null) return true;
@@ -44,25 +25,6 @@ function acceptsValue(target: string, value: unknown): value is string | number 
     Number.isFinite(value) &&
     (!["top_k", "generationConfig.topK"].includes(target) ||
       (Number.isSafeInteger(value) && value > 0))
-  );
-}
-
-export function validRequestParameterAlias(
-  protocol: Protocol,
-  rule: RequestParameterAlias,
-): boolean {
-  if (!targets[protocol].includes(rule.target)) return false;
-  if (rule.source === "thinking" && protocol === "chat") {
-    return (
-      rule.target === "reasoning_effort" &&
-      rule.value === "none" &&
-      matches(rule.when, { type: "disabled" })
-    );
-  }
-  return (
-    !reservedSources.has(rule.source) &&
-    !isKnownRequestParameter(rule.source) &&
-    (rule.when === undefined || acceptsValue(rule.target, rule.value))
   );
 }
 

@@ -1,4 +1,9 @@
-import { type ApiKeySpendWindow, NIL_UUID, type SubscriptionStatus } from "@gateway/db";
+import {
+  type ApiKeySpendWindow,
+  NIL_UUID,
+  type SubscriptionStatus,
+  extractPgCode,
+} from "@gateway/db";
 import type { SettlementCurrency } from "@gateway/kernel";
 import type { SQL } from "bun";
 import { readOrgBalanceInTx, readOrgBalancesInTx } from "./hydration.ts";
@@ -19,7 +24,6 @@ import {
   assertLuaSafeAtoms,
   assertNonNegAtoms,
   computeSpendWindowKey,
-  extractPgCode,
   minBig,
   sha256Hex,
   toBigInt,
@@ -221,20 +225,6 @@ export async function switchOrganizationCurrencyInTx(
     snapshot,
   };
   return { result, syncSnapshot: snapshot };
-}
-
-export async function switchOrganizationCurrency(
-  db: SQL,
-  quotaGuard: QuotaGuard | null,
-  input: SwitchOrganizationCurrencyInput,
-): Promise<SwitchOrganizationCurrencyResult> {
-  if (!input.newCurrency.trim()) failBilling("INVALID_ARGUMENT", "newCurrency is required", 400);
-  const out = await db.begin("isolation level read committed", (tx) =>
-    switchOrganizationCurrencyInTx(tx, input),
-  );
-  if (quotaGuard) await quotaGuard.syncBalance(out.syncSnapshot);
-  if (quotaGuard && out.result.changed) await quotaGuard.publishConfigEpoch();
-  return out.result;
 }
 
 export async function expireDueGrants(db: SQL, quotaGuard: QuotaGuard | null, nowMs = Date.now()) {

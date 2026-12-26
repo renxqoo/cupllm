@@ -1,3 +1,9 @@
+import {
+  attemptUsage,
+  isUsageConflict,
+  preferReliableUsage,
+  recoverUsage,
+} from "../protocol/usage/recover.ts";
 import { ModelError, optionalObject } from "../values/errors.ts";
 import {
   isAudioResponse,
@@ -5,9 +11,9 @@ import {
   type Usage,
   type UsageDialect,
 } from "../values/vocabulary.ts";
-import { createOpenAIStreamTotals } from "../protocol/stream-openai-totals.ts";
-import { extractStreamUsage, openAIStreamUsageTotal } from "../protocol/usage.ts";
-import type { SSEEvent } from "../protocol/sse.ts";
+import { createOpenAIStreamTotals } from "../protocol/usage/openai-totals.ts";
+import { extractStreamUsage, openAIStreamUsageTotal } from "../protocol/usage/usage.ts";
+import type { SSEEvent } from "../protocol/wire/sse.ts";
 import { getAtPath, matchesMediaStreamTerminal, mergeUsageWithAliases } from "./declarative.ts";
 import type { MergedProviderOverrides } from "./request-config.ts";
 
@@ -153,6 +159,57 @@ export function createProviderMediaStream(
       ? createOpenAIStreamTotals()
       : undefined;
   let usage: Usage | undefined;
+  let usageConflict: ModelError | undefined;
+  function readStrictUsage(body: Record<string, unknown>): void {
+    const priorOutput = usage?.output_tokens;
+    if (usageDialect !== "custom")
+      usage =
+        extractStreamUsage(body, operation, usageDialect, usage, usage_cache_partition).usage ??
+        usage;
+    usage = mergeUsageWithAliases(usage, body, overrides.usage_aliases);
+    if (totals) {
+      const fresh = extractStreamUsage(
+        body,
+        operation,
+        usageDialect,
+        undefined,
+        usage_cache_partition,
+      ).usage;
+      const aliases = mergeUsageWithAliases(undefined, body, overrides.usage_aliases);
+      totals.observe(
+        usage ?? {},
+        openAIStreamUsageTotal(body, operation),
+        true,
+        false,
+        fresh,
+        aliases,
+      );
+    } else if (
+      priorOutput !== undefined &&
+      usage?.output_tokens !== undefined &&
+      BigInt(usage.output_tokens) < BigInt(priorOutput)
+    )
+      throw new ModelError(
+        502,
+        "usage_alias_conflict",
+        "Provider cumulative output usage regressed",
+      );
+  }
+  function observeUsage(body: Record<string, unknown>): void {
+    if (!usageConflict) {
+      try {
+        readStrictUsage(body);
+        return;
+      } catch (error) {
+        if (!isUsageConflict(error)) throw error;
+        usageConflict = error;
+      }
+    }
+    usage = preferReliableUsage(
+      attemptUsage(() => mergeUsageWithAliases(undefined, body, overrides.usage_aliases)),
+      recoverUsage(body, usageDialect, usage, usage_cache_partition),
+    );
+  }
   return {
     observe(event: SSEEvent, body: Record<string, unknown> | undefined) {
       let businessOutput = false;
@@ -163,39 +220,7 @@ export function createProviderMediaStream(
         ? matchesMediaStreamTerminal(terminal, event.event, body)
         : terminalByType(event.event) || terminalByType(body?.type);
       if (body) {
-        const priorOutput = usage?.output_tokens;
-        if (usageDialect !== "custom")
-          usage =
-            extractStreamUsage(body, operation, usageDialect, usage, usage_cache_partition).usage ??
-            usage;
-        usage = mergeUsageWithAliases(usage, body, overrides.usage_aliases);
-        if (totals) {
-          const fresh = extractStreamUsage(
-            body,
-            operation,
-            usageDialect,
-            undefined,
-            usage_cache_partition,
-          ).usage;
-          const aliases = mergeUsageWithAliases(undefined, body, overrides.usage_aliases);
-          totals.observe(
-            usage ?? {},
-            openAIStreamUsageTotal(body, operation),
-            true,
-            false,
-            fresh,
-            aliases,
-          );
-        } else if (
-          priorOutput !== undefined &&
-          usage?.output_tokens !== undefined &&
-          BigInt(usage.output_tokens) < BigInt(priorOutput)
-        )
-          throw new ModelError(
-            502,
-            "usage_alias_conflict",
-            "Provider cumulative output usage regressed",
-          );
+        observeUsage(body);
         if (operation === "speech" || operation === "music")
           businessOutput = hasProviderResult(operation, body);
         if (transcription)
@@ -215,6 +240,13 @@ export function createProviderMediaStream(
     },
     get usage() {
       return usage;
+    },
+    get usageConflict() {
+      return usageConflict;
+    },
+    discardOutputUsage(error: ModelError): void {
+      usageConflict ??= error;
+      if (usage) delete usage.output_tokens;
     },
     get missingOutput() {
       return (

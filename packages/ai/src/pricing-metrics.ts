@@ -1,13 +1,5 @@
 import type { Operation } from "./values/vocabulary.ts";
-import { isForbiddenPathSegment } from "./provider/guards.ts";
-
-export type CustomMetricExtractorSpec = {
-  readonly name: string;
-  readonly source: "request" | "response";
-  readonly path: string;
-  readonly default_value?: string | undefined;
-  readonly ceiling?: string | undefined;
-};
+import { ModelError } from "./values/errors.ts";
 
 export type RequestPricingMetrics = {
   readonly n: string;
@@ -29,8 +21,7 @@ const MEGAPIXEL_DIVISOR = 1n << 20n;
 function toNonNegDecimalString(raw: unknown): string | undefined {
   if (typeof raw === "number") {
     if (!Number.isFinite(raw) || raw < 0) return undefined;
-    if (Number.isInteger(raw)) return String(raw);
-    const fixed = raw.toFixed(12).replace(/\.?0+$/, "");
+    const fixed = Number.isInteger(raw) ? String(raw) : raw.toFixed(12).replace(/\.?0+$/, "");
     return NON_NEG_DECIMAL_RE.test(fixed) ? fixed : undefined;
   }
   if (typeof raw === "string") {
@@ -38,6 +29,22 @@ function toNonNegDecimalString(raw: unknown): string | undefined {
     if (NON_NEG_DECIMAL_RE.test(trimmed)) return trimmed;
   }
   return undefined;
+}
+
+export function positiveSeconds(raw: unknown): string | undefined {
+  const seconds = toNonNegDecimalString(raw);
+  return seconds !== undefined && Number(seconds) > 0 ? seconds : undefined;
+}
+
+export function requestedSeconds(body: Record<string, unknown>): string | undefined {
+  const raw = body.seconds ?? body.duration;
+  const seconds = positiveSeconds(raw);
+  const numeric =
+    typeof raw === "number" ||
+    (typeof raw === "string" && raw.trim() !== "" && !isNaN(Number(raw)));
+  if (seconds === undefined && numeric)
+    throw new ModelError(400, "invalid_request", "Duration must be a positive decimal in seconds");
+  return seconds;
 }
 
 function toPosIntBigInt(raw: unknown, max: bigint): bigint | null {
@@ -85,7 +92,10 @@ export function extractRequestPricingMetrics(
   const documents =
     operation === "rerank" && Array.isArray(body.documents) ? String(body.documents.length) : "0";
   const fps = toPosIntBigInt(body.fps, 240n)?.toString() ?? "0";
-  const seconds = toNonNegDecimalString(body.seconds ?? body.duration) ?? "0";
+  const seconds =
+    (operation === "videos"
+      ? requestedSeconds(body)
+      : positiveSeconds(body.seconds ?? body.duration)) ?? "0";
 
   return {
     n: rawN.toString(),
@@ -97,34 +107,4 @@ export function extractRequestPricingMetrics(
     fps,
     seconds,
   };
-}
-
-function readSafeDotPath(payload: unknown, path: string): unknown {
-  const segments = path.split(".");
-  if (segments.length === 0 || segments.length > 6) return undefined;
-  let cur: unknown = payload;
-  for (const seg of segments) {
-    if (!seg || isForbiddenPathSegment(seg)) return undefined;
-    if (cur === null || typeof cur !== "object" || Array.isArray(cur)) return undefined;
-    const rec = cur as Record<string, unknown>;
-    if (!Object.hasOwn(rec, seg)) return undefined;
-    cur = rec[seg];
-  }
-  return cur;
-}
-
-export function extractCustomMetrics(
-  payload: unknown,
-  extractors: readonly CustomMetricExtractorSpec[] | undefined,
-  source: "request" | "response",
-): Record<string, string> {
-  if (!extractors || extractors.length === 0) return {};
-  const out: Record<string, string> = {};
-  for (const ext of extractors) {
-    if (ext.source !== source) continue;
-    const raw = readSafeDotPath(payload, ext.path);
-    const parsed = toNonNegDecimalString(raw);
-    out[ext.name] = parsed ?? ext.default_value ?? "0";
-  }
-  return out;
 }

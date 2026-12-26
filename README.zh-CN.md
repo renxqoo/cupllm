@@ -19,7 +19,7 @@
   - `api.<domain>` → `gateway:8080`（公开推理面 `/v1/*`、`/v1beta/models/*`）
   - `app.<domain>` → `front-client` + `console-api:8092`（开发者门户 `/api/v1/*`）
   - `admin.<domain>` → `front-admin` + `console-api:8093`（平台管理后台 `/admin/v1/*`）
-- **28 个内置纯 TS Provider 预设与智能路由**：多 Key 号池独立 429 冷却隔离、4 种路由策略（`priority`、`cost`、`latency`、`throughput`）、OpenRouter 兼容扩展（`models[]`、`:floor`、`:nitro`、`:thinking`、`provider.order`、`provider.only`、`provider.ignore`、`provider.zdr`、`provider.data_collection`）、首字前无损切换、纯 TS PII 脱敏防护，以及一键社区模型价格目录同步（`openrouter` / `litellm`）。
+- **29 个内置纯 TS Provider 预设与智能路由**：多 Key 号池独立 429 冷却隔离、4 种路由策略（`priority`、`cost`、`latency`、`throughput`）、OpenRouter 兼容扩展（`models[]`、`:floor`、`:nitro`、`:thinking`、`provider.order`、`provider.only`、`provider.ignore`、`provider.zdr`、`provider.data_collection`）、首字前无损切换、纯 TS PII 脱敏防护，以及一键社区模型价格目录同步（`openrouter` / `litellm`）。
 - **主流客户端与 Agent 零报错兼容（`56/56` 兼容矩阵）**：覆盖 **Claude Code**（`/v1/messages`、5m & 1h Prompt Caching、Extended Thinking 与 `signature` 保真、流式 Tool Use、`count_tokens`、`anthropic-beta` 透传过滤）、**Codex**（`/v1/responses` 完整 SSE 生命周期、Reasoning item、流式 `function_call`、Strict Structured Outputs、`input_tokens`）、**Cursor / Cline / OpenAI Chat**、**Gemini / 多模态** 与 **OpenRouter 生态及异步视频任务**，支持跨协议无损转换与上游 400/422 错误原样保真。
 - **可证明的资金扣款一致性（`I1–I6 === 0`）**：Redis Lua ZSET+HASH 零静默过期预占（30s 可续租 + 网关 5s 心跳）、单调 `balance_version` 防乱序覆盖、自适应同步 PG 微批结算、低余额/限额 Key 上游 `max_tokens` 预算钳制、客户端流末断连防白嫖，以及 O(1) 校验式冷月分区归档卸载。
 - **开箱即用的完整商业化闭环**：组织级多币种结算（`USD` 9 位小数、`POINTS` 6 位小数，支持自定义币种与版本化汇率）、**GitHub & Google OAuth 2.0** 登录（PKCE + 防预注册账号劫持 + `__Host-` 独立域名 Cookie 与全非安全方法 `Origin`/`Sec-Fetch-Site` CSRF 防护）、统一 Payment SPI（**Stripe**、**支付宝 RSA2**、**微信支付 v3**、**易支付**主动核单）、订阅套餐、三层扣减（套餐 → 最早过期赠金 → 现金）、订单退款与拒付跨组织回冲、发票、兑换码、企业成员子额度与跨币种推广返佣。
@@ -110,10 +110,10 @@ flowchart LR
 - `packages/kernel` — 纯函数精确有理数费率与多币种原子计量库
 - `packages/contracts` — 统一 Zod HTTP 契约、错误码与公开推理路径定义
 - `packages/runtime` — HTTP/1.1 连接池、SSRF 防护、版本化 AES-256-GCM 密钥环、AWS SigV4 / GCP Vertex 鉴权与生命周期管理
-- `packages/db` — 单库 PG 17 迁移（11 个校验迁移、49 张表）、Drizzle Schema、按月分区与校验式归档卸载
+- `packages/db` — 单库 PG 17 迁移（13 个校验迁移、53 张表）、Drizzle Schema、按月分区与校验式归档卸载
 - `packages/billing` — Redis Lua ZSET+HASH `QuotaGuard`、自适应微批结算、钱包变更与 `auditBillingConservation`
 - `packages/payments` — 统一 Payment SPI（`stripe`、`alipay`、`wechat`、`epay`）、发票与返佣编排
-- `packages/providers` — 28 个内置纯 TS Provider 预设、纯 TS PII 脱敏、可选审核 Webhook 客户端与社区价格解析器
+- `packages/providers` — 29 个内置纯 TS Provider 预设、纯 TS PII 脱敏、可选审核 Webhook 客户端与社区价格解析器
 - `packages/console-ui` — 双前端共享的基础组件、表单、表格与错误映射库
 
 ---
@@ -157,7 +157,7 @@ bun run bench:prod
 | [部署指南（Deployment）](./docs/deployment.md)                             | Docker Compose HTTPS、Caddy 三子域名 TLS、systemd、PG 17 角色与 Redis |
 | [配置参考（Configuration）](./docs/configuration.md)                       | 全服务环境变量、OAuth 2.0 与 4 种支付渠道配置明细                     |
 | [客户端与 Agent 接入（Client Integration）](./docs/client-integration.md)  | Claude Code、Codex、Cursor、Cline 与官方 SDK 接入示例                 |
-| [供应商与智能路由（Providers & Routing）](./docs/providers-and-routing.md) | 28 个内置预设、路由策略、OpenRouter 扩展、PII 防护与价格同步          |
+| [供应商与智能路由（Providers & Routing）](./docs/providers-and-routing.md) | 29 个内置预设、路由策略、OpenRouter 扩展、PII 防护与价格同步          |
 | [API 参考（API Reference）](./docs/api-reference.md)                       | 推理面、开发者面与管理面路由、请求头、错误码与 OpenAPI 校验           |
 | [架构总览（Architecture）](./docs/architecture.md)                         | 系统拓扑、推理结算时序、工作区包依赖 DAG 与架构守卫                   |
 | [账务与数据库设计（Billing & Database）](./docs/billing-and-database.md)   | 单库 PG 17 模型、多币种定价、QuotaGuard 与 I1–I6 资金守恒             |

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { perMillionRateToAtomRational } from "@gateway/kernel";
 import { VertexTokens } from "@gateway/runtime";
-import { runMinimalChatProbe } from "../lib/channel-probe.ts";
+import { testChannelChat } from "@gateway/providers";
 import { queryChannelHealthTimeseries } from "../routes/admin-channel-health-metrics.ts";
 import { queryChannelHealthSummary } from "../routes/admin-channel-health-sla.ts";
 import {
@@ -69,81 +69,87 @@ const makeModRow = (
 });
 
 describe("Module 5B-1: channel probe auth/redaction, unified SLA CTE, timeseries, and marketplace", () => {
-  test("runMinimalChatProbe signs AWS SigV4 / GCP Vertex and redacts query secrets from error messages", async () => {
+  test("testChannelChat signs AWS SigV4 / GCP Vertex and redacts query secrets from error messages", async () => {
     const vertexTokens = new VertexTokens();
     let awsAuthHeader = "";
-    const awsRes = await runMinimalChatProbe({
-      providerPreset: "bedrock",
-      baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
-      routingPolicy: {},
-      secret: JSON.stringify({
-        accessKeyId: "AKIAIOSFODNN7EXAMPLE",
-        secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-        region: "us-east-1",
-      }),
-      upstreamModel: "anthropic.claude-3-5-sonnet",
-      vertexTokens,
-      allowPrivateUpstream: true,
-      privateUpstreamCidrs: [],
-      fetchImpl: Object.assign(
-        async (_url: string | URL | Request, init?: RequestInit) => {
-          awsAuthHeader = new Headers(init?.headers).get("authorization") ?? "";
-          return new Response(JSON.stringify({ id: "ok" }), { status: 200 });
-        },
-        { preconnect: fetch.preconnect },
-      ),
-    });
+    const awsRes = await testChannelChat(
+      {
+        providerPreset: "bedrock",
+        baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
+        routingPolicy: {},
+        secret: JSON.stringify({
+          accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+          secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+          region: "us-east-1",
+        }),
+        vertexTokens,
+        allowPrivateUpstream: true,
+        privateUpstreamCidrs: [],
+        fetchImpl: Object.assign(
+          async (_url: string | URL | Request, init?: RequestInit) => {
+            awsAuthHeader = new Headers(init?.headers).get("authorization") ?? "";
+            return new Response(JSON.stringify({ id: "ok" }), { status: 200 });
+          },
+          { preconnect: fetch.preconnect },
+        ),
+      },
+      "anthropic.claude-3-5-sonnet",
+    );
     expect(awsRes.ok).toBe(true);
     expect(awsAuthHeader).toContain("AWS4-HMAC-SHA256");
 
     let vertexAuthHeader = "";
-    const vertexRes = await runMinimalChatProbe({
-      providerPreset: "vertex",
-      baseUrl:
-        "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google",
-      routingPolicy: {},
-      secret: JSON.stringify({
-        access_token: "ya29.test-vertex-token",
-        expires_at: "2099-01-01T00:00:00.000Z",
-      }),
-      upstreamModel: "gemini-2.5-flash",
-      vertexTokens,
-      allowPrivateUpstream: true,
-      privateUpstreamCidrs: [],
-      fetchImpl: Object.assign(
-        async (_url: string | URL | Request, init?: RequestInit) => {
-          vertexAuthHeader = new Headers(init?.headers).get("authorization") ?? "";
-          return new Response(JSON.stringify({ candidates: [] }), { status: 200 });
-        },
-        { preconnect: fetch.preconnect },
-      ),
-    });
+    const vertexRes = await testChannelChat(
+      {
+        providerPreset: "vertex",
+        baseUrl:
+          "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google",
+        routingPolicy: {},
+        secret: JSON.stringify({
+          access_token: "ya29.test-vertex-token",
+          expires_at: "2099-01-01T00:00:00.000Z",
+        }),
+        vertexTokens,
+        allowPrivateUpstream: true,
+        privateUpstreamCidrs: [],
+        fetchImpl: Object.assign(
+          async (_url: string | URL | Request, init?: RequestInit) => {
+            vertexAuthHeader = new Headers(init?.headers).get("authorization") ?? "";
+            return new Response(JSON.stringify({ candidates: [] }), { status: 200 });
+          },
+          { preconnect: fetch.preconnect },
+        ),
+      },
+      "gemini-2.5-flash",
+    );
     expect(vertexRes.ok).toBe(true);
     expect(vertexAuthHeader).toBe("Bearer ya29.test-vertex-token");
 
     const secretKey = "AIzaSySuperSecretGeminiKey999";
-    const geminiFail = await runMinimalChatProbe({
-      providerPreset: "gemini",
-      baseUrl: "https://generativelanguage.googleapis.com",
-      routingPolicy: {},
-      secret: secretKey,
-      upstreamModel: "gemini-2.5-flash",
-      vertexTokens,
-      allowPrivateUpstream: true,
-      privateUpstreamCidrs: [],
-      fetchImpl: Object.assign(
-        async (url: string | URL | Request) =>
-          new Response(
-            JSON.stringify({
-              error: {
-                message: `Request to ${String(url)}?key=${secretKey} failed for ${secretKey}`,
-              },
-            }),
-            { status: 403, headers: { "content-type": "application/json" } },
-          ),
-        { preconnect: fetch.preconnect },
-      ),
-    });
+    const geminiFail = await testChannelChat(
+      {
+        providerPreset: "gemini",
+        baseUrl: "https://generativelanguage.googleapis.com",
+        routingPolicy: {},
+        secret: secretKey,
+        vertexTokens,
+        allowPrivateUpstream: true,
+        privateUpstreamCidrs: [],
+        fetchImpl: Object.assign(
+          async (url: string | URL | Request) =>
+            new Response(
+              JSON.stringify({
+                error: {
+                  message: `Request to ${String(url)}?key=${secretKey} failed for ${secretKey}`,
+                },
+              }),
+              { status: 403, headers: { "content-type": "application/json" } },
+            ),
+          { preconnect: fetch.preconnect },
+        ),
+      },
+      "gemini-2.5-flash",
+    );
     expect(geminiFail.ok).toBe(false);
     expect(geminiFail.error_message).not.toContain(secretKey);
     expect(geminiFail.error_message).toContain("key=[REDACTED]");

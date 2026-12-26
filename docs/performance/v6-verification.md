@@ -1,6 +1,6 @@
 # Super Token Gateway v6 — Full-Durability Verification & Business Parity Acceptance Report
 
-This report records the measured verification evidence for **Super Token Gateway v6 (Phase 1–8 Business Parity Complete)** across all seven quantitative acceptance dimensions (**A1–A4**, **B1–B7**, **C1–C6**, **D1–D5**, **E1–E4**, **F1–F6**, and **G1–G8 / V1–V9**) defined in [docs/v6-architecture-and-plan.md](../v6-architecture-and-plan.md) and [docs/v6/06-golden-verification-matrix.md](../v6/06-golden-verification-matrix.md). The machine-readable V9 acceptance artifact is stored in [v6-acceptance-report.json](./v6-acceptance-report.json).
+This report records the measured verification evidence for **Super Token Gateway v6 (Phase 1–8 Business Parity Complete)** across all seven quantitative acceptance dimensions (**A1–A4**, **B1–B7**, **C1–C6**, **D1–D5**, **E1–E4**, **F1–F6**, and **G1–G8 / V1–V9**) defined in [docs/v6-architecture-and-plan.md](../v6-architecture-and-plan.md) and [docs/v6/06-deterministic-verification-vectors.md](../v6/06-deterministic-verification-vectors.md). The machine-readable V9 acceptance artifact is stored in [v6-acceptance-report.json](./v6-acceptance-report.json).
 
 ## 1. Reference Environment & Uniform Durability Preconditions
 

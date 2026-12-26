@@ -73,7 +73,6 @@ export const ipCidrStringSchema = z
 export const ipCidrListSchema = z.array(ipCidrStringSchema).max(128);
 
 export const rateLimitOverrideScopeSchema = z.enum(["ORG", "API_KEY"]);
-export type RateLimitOverrideScopeContract = z.infer<typeof rateLimitOverrideScopeSchema>;
 
 export const orgOptionalRpmLimitSchema = z.number().int().min(0).max(1_000_000).nullable();
 export const orgOptionalTpmLimitSchema = z

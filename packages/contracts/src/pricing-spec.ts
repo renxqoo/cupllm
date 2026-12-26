@@ -26,13 +26,6 @@ export const pricingRationalSchema = z
   })
   .strict();
 
-export const positivePricingRationalSchema = z
-  .object({
-    numerator: positiveRationalPartSchema,
-    denominator: positiveRationalPartSchema,
-  })
-  .strict();
-
 export const pricingSideSchema = z.enum(["CUSTOMER", "SUPPLIER"]);
 export const pricingBasisSchema = z.enum([
   "PROVIDER_USAGE",
@@ -240,8 +233,6 @@ export const formulaSpecSchema = z
     async_calibrate: z.boolean().optional(),
   })
   .strict();
-
-export type FormulaSpecContract = z.infer<typeof formulaSpecSchema>;
 
 export const pricingSpecSchema = z
   .object({

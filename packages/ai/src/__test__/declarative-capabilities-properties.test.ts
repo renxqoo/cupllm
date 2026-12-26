@@ -1,8 +1,7 @@
 import { expect, test } from "bun:test";
 import { compileProviderBinding } from "../binding.ts";
 import { planDeclarativeRequest } from "../plan.ts";
-import { providerValidationSample } from "../probe.ts";
-import { parseClientJson, stringifyExact } from "../protocol/json.ts";
+import { parseClientJson, stringifyExact } from "../protocol/wire/json.ts";
 import { buildPlaygroundCurl } from "../protocol/playground.ts";
 import {
   decodeProviderBinaryResponse,
@@ -23,17 +22,8 @@ import {
 import { prepareProviderPayload } from "../provider/request.ts";
 import type { DeclarativeProvider } from "../provider/resolved.ts";
 import { ModelError } from "../values/errors.ts";
-import { type AuthSchemeConfig, operations } from "../values/vocabulary.ts";
-
-function mulberry32(seed: number) {
-  let state = seed >>> 0;
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(state ^ (state >>> 15), 1 | state);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 0x100000000;
-  };
-}
+import { type AuthSchemeConfig } from "../values/vocabulary.ts";
+import { createRandom } from "../../../../tests/support/random.ts";
 
 function pick<T>(rng: () => number, items: readonly T[]): T {
   return items[Math.floor(rng() * items.length)]!;
@@ -44,7 +34,7 @@ function randomizeCase(rng: () => number, text: string): string {
 }
 
 test("property: binary_response request preparation and response decoding agree under arbitrary request_transforms and casing (seed 20261214)", () => {
-  const rng = mulberry32(20261214);
+  const rng = createRandom(20261214);
   const formats: Record<string, string> = {
     mp3: "audio/mpeg",
     wav: "audio/wav",
@@ -80,11 +70,8 @@ test("property: binary_response request preparation and response decoding agree 
     };
 
     const provider: DeclarativeProvider = {
-      source: "builtin",
-      plugin_id: null,
       name: "bin-prop",
       version: "1.0.0",
-      kind: "DECLARATIVE",
       config: {
         base_dialect: "openai_chat",
         usage_dialect: "openai",
@@ -167,7 +154,7 @@ test("property: binary_response request preparation and response decoding agree 
 });
 
 test("property: binary_response disables payloadPreservesMetering so metered validation is never bypassed (seed 20261214)", () => {
-  const rng = mulberry32(20261214);
+  const rng = createRandom(20261214);
   for (let i = 0; i < 30; i++) {
     const operation = pick(rng, ["speech", "music"] as const);
     const placement = pick(rng, ["provider", "channel", "route"] as const);
@@ -181,11 +168,8 @@ test("property: binary_response disables payloadPreservesMetering so metered val
       formats: { mp3: "audio/mpeg" },
     };
     const provider: DeclarativeProvider = {
-      source: "builtin",
-      plugin_id: null,
       name: "bin-meter",
       version: "1.0.0",
-      kind: "DECLARATIVE",
       config: {
         base_dialect: "openai_chat",
         usage_dialect: "openai",
@@ -227,11 +211,8 @@ test("property: binary_response disables payloadPreservesMetering so metered val
     formats: { mp3: "audio/mpeg" },
   };
   const provider: DeclarativeProvider = {
-    source: "builtin",
-    plugin_id: null,
     name: "bin-conflict",
     version: "1.0.0",
-    kind: "DECLARATIVE",
     config: {
       base_dialect: "openai_chat",
       usage_dialect: "openai",
@@ -261,15 +242,12 @@ test("property: binary_response disables payloadPreservesMetering so metered val
 });
 
 test("property: prepareProviderPayload preserves clientBody under canMutateClientBody when applicable request_rules transform body (seed 20261214)", () => {
-  const rng = mulberry32(20261214);
+  const rng = createRandom(20261214);
   for (let i = 0; i < 40; i++) {
     const useThinkingDisable = rng() < 0.5;
     const provider: DeclarativeProvider = {
-      source: "builtin",
-      plugin_id: null,
       name: "rule-preserve",
       version: "1.0.0",
-      kind: "DECLARATIVE",
       config: {
         base_dialect: "openai_chat",
         usage_dialect: "openai",
@@ -369,7 +347,7 @@ test("property: compileProviderRequestRules throws 502 provider_adapter_failed f
 });
 
 test("property: map_value with case_insensitive matches mixed-case map keys and inputs deterministically (seed 20261214)", () => {
-  const rng = mulberry32(20261214);
+  const rng = createRandom(20261214);
   const canonicalKeys = ["alloy", "nova", "shimmer", "1280x720", "1920x1080"];
   for (let i = 0; i < 80; i++) {
     const map: Record<string, string> = {};
@@ -393,7 +371,7 @@ test("property: map_value with case_insensitive matches mixed-case map keys and 
 });
 
 test("property: array_all requires a non-empty array whose every object matches with exact numeric equality (seed 20261214)", () => {
-  const rng = mulberry32(20261214);
+  const rng = createRandom(20261214);
   const rule = compileProviderRequestRules(
     [
       {
@@ -456,7 +434,7 @@ test("property: array_all requires a non-empty array whose every object matches 
 });
 
 test("property: coerce_integer accepts only strict decimal numbers, emits safe non-negative-zero integers in bounds (seed 20261214)", () => {
-  const rng = mulberry32(20261214);
+  const rng = createRandom(20261214);
   const rejectedInputs: unknown[] = [
     "0x10",
     "0b101",
@@ -521,7 +499,7 @@ test("property: coerce_integer accepts only strict decimal numbers, emits safe n
 });
 
 test("property: clamp always outputs values within [min, max] including defaults and in-place overwrite=false (seed 20261214)", () => {
-  const rng = mulberry32(20261214);
+  const rng = createRandom(20261214);
   for (let i = 0; i < 80; i++) {
     const min = Number(((rng() - 0.5) * 10).toFixed(2));
     const max = Number((min + rng() * 10).toFixed(2));
@@ -552,7 +530,7 @@ test("property: clamp always outputs values within [min, max] including defaults
 });
 
 test("property: move_to and rename conserve data across disjoint and overlapping ancestor/descendant paths (seed 20261214)", () => {
-  const rng = mulberry32(20261214);
+  const rng = createRandom(20261214);
   const pathPairs: [string, string][] = [
     ["a", "a.nested"],
     ["a", "a.b.c"],
@@ -658,7 +636,7 @@ test("property: assertSafeRelativePath rejects all raw or encoded traversal, bac
 });
 
 test("property: buildPlaygroundCurl escapes shell metacharacters in header names and non-placeholder values (seed 20261214)", () => {
-  const rng = mulberry32(20261214);
+  const rng = createRandom(20261214);
   const payloads = [
     "$HOME",
     "Bearer $AWS_SECRET_ACCESS_KEY ok",
@@ -698,30 +676,5 @@ test("property: buildPlaygroundCurl escapes shell metacharacters in header names
         expect(renderedVal, line).not.toMatch(/(?<!\\)\$/);
       }
     }
-  }
-});
-
-test("property: providerValidationSample returns a non-empty operation-appropriate payload for every non-multipart non-batch operation", () => {
-  const expectedKey: Partial<Record<(typeof operations)[number], string>> = {
-    chat: "messages",
-    messages: "messages",
-    responses: "input",
-    gemini: "contents",
-    completions: "prompt",
-    embeddings: "input",
-    moderations: "input",
-    rerank: "query",
-    images: "prompt",
-    image_edits: "prompt",
-    videos: "prompt",
-    speech: "input",
-    music: "prompt",
-  };
-  for (const op of operations) {
-    const sample = providerValidationSample(op);
-    expect(typeof sample).toBe("object");
-    expect(sample).not.toBeNull();
-    const key = expectedKey[op];
-    if (key) expect(sample[key], op).toBeDefined();
   }
 });

@@ -1,9 +1,9 @@
 import { fastUuidV7, type ChannelHealthEventKind, type ChannelRoutingPolicy } from "@gateway/db";
 import { parseJsonField } from "@gateway/kernel";
 import {
-  buildChannelProbeSpec,
   fetchProviderBalance,
   testChannelConnection,
+  type ChannelConnectionTestResult,
 } from "@gateway/providers";
 import { decryptWithKeyring } from "@gateway/runtime";
 import type { SQL } from "bun";
@@ -127,50 +127,46 @@ export async function probeCooledDownKeys(
       }
       if (!decryptFailed && secret !== null) {
         const policy = parsePolicy(row.routing_policy);
-        const target = buildChannelProbeSpec({
-          providerPreset: row.provider_preset,
-          baseUrl: row.base_url,
-          routingPolicy: policy,
-          secret,
-        });
-        if (target) {
+        let result: Pick<
+          ChannelConnectionTestResult,
+          "ok" | "http_status" | "latency_ms" | "error_code" | "error_message"
+        >;
+        try {
+          result = await testChannelConnection({
+            providerPreset: row.provider_preset,
+            baseUrl: row.base_url,
+            routingPolicy: policy,
+            secret,
+            allowPrivateUpstream: options.allowPrivateUpstream ?? false,
+            privateUpstreamCidrs: options.privateUpstreamCidrs ?? [],
+            timeoutMs,
+            fetchImpl: options.fetchImpl,
+          });
+        } catch (error) {
+          result = {
+            ok: false,
+            http_status: null,
+            latency_ms: 0,
+            error_code: "probe_blocked",
+            error_message: error instanceof Error ? error.message : String(error),
+          };
+        }
+        if (result.error_code === "unsupported_probe_auth") {
+          recovered = expired;
+        } else {
           probeAttempted = true;
           keysProbed += 1;
-          let httpStatus: number | null = null;
-          let latencyMs: number | null = null;
-          let errorMessage: string | null = null;
-          try {
-            const probeResult = await testChannelConnection({
-              providerPreset: row.provider_preset,
-              baseUrl: row.base_url,
-              routingPolicy: policy,
-              secret,
-              allowPrivateUpstream: options.allowPrivateUpstream ?? false,
-              privateUpstreamCidrs: options.privateUpstreamCidrs ?? [],
-              timeoutMs,
-              fetchImpl: options.fetchImpl,
-            });
-            recovered = probeResult.ok;
-            httpStatus = probeResult.http_status;
-            latencyMs = probeResult.latency_ms;
-            failureCode = probeResult.ok ? null : (probeResult.error_code ?? "probe_failed");
-            errorMessage = probeResult.error_message;
-          } catch (error) {
-            recovered = false;
-            failureCode = "probe_blocked";
-            errorMessage = error instanceof Error ? error.message : String(error);
-          }
+          recovered = result.ok;
+          failureCode = result.error_code;
           await insertChannelHealthEvent(db, {
             channelId: row.channel_id,
             channelKeyId: row.key_id,
             eventType: recovered ? "PROBE_OK" : "PROBE_FAIL",
-            httpStatus,
-            latencyMs,
+            httpStatus: result.http_status,
+            latencyMs: result.latency_ms,
             errorCode: failureCode,
-            detail: { source: "worker_probe", recovered, error_message: errorMessage },
+            detail: { source: "worker_probe", recovered, error_message: result.error_message },
           });
-        } else {
-          recovered = expired;
         }
       }
     } else {

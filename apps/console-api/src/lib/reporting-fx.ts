@@ -1,13 +1,13 @@
-import { loadCurrencyDecimalsMap } from "@gateway/db";
+import { convertSignedAtomsByActiveFx } from "@gateway/kernel";
+import { loadCurrencyDecimalsMap, type FxRateRow } from "@gateway/db";
 import type { CurrencyDecimalsMap, SettlementCurrency } from "@gateway/kernel";
 import type { SQL } from "bun";
 import { parsePlatformSettingValue, parsePositiveBigInt } from "../http.ts";
-import { convertSignedAtomsByActiveFx, type ActiveFxRow } from "../pricing-compiler.ts";
 
 export type ReportingFxContext = {
   readonly currencyDecimals: CurrencyDecimalsMap;
   readonly currencyCodes: readonly string[];
-  readonly activeFxRows: readonly ActiveFxRow[];
+  readonly activeFxRows: readonly FxRateRow[];
   readonly pointsPerUsd: bigint;
   readonly reportingBaseCurrency: string;
   convertToReporting(atoms: bigint, fromCurrency: string): bigint | null;
@@ -116,7 +116,7 @@ function groupIdentity(row: ReportingRollupRow, groupBy: ReportingGroupBy) {
 export async function loadReportingFxContext(db: SQL): Promise<ReportingFxContext> {
   const [currencyDecimals, activeFxRows, settingRows] = await Promise.all([
     loadCurrencyDecimalsMap(db),
-    db<ActiveFxRow[]>`
+    db<FxRateRow[]>`
       SELECT
         id, base_currency, quote_currency,
         rate_numerator::text, rate_denominator::text,
@@ -155,8 +155,8 @@ export async function loadReportingFxContext(db: SQL): Promise<ReportingFxContex
       atoms,
       fromCurrency,
       toCurrency,
-      activeFxRows,
-      currencyDecimals,
+      fxRows: activeFxRows,
+      decimalsMap: currencyDecimals,
       pointsPerUsdFallback: pointsPerUsd,
     });
 

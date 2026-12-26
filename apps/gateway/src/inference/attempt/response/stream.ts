@@ -8,12 +8,13 @@ import {
 } from "@gateway/ai";
 import { isConversationalOperation, ModelError, type Protocol } from "@gateway/ai/values";
 import type { AttemptResult } from "../../types.ts";
+import { settleAnswer } from "../outcome.ts";
 import { createStreamReadGuard } from "./stream-idle-wheel.ts";
 import { createStreamResponsePolicy, PolicyBlockError } from "./stream-policy.ts";
 import { createConversationReadableStream } from "./stream-readable.ts";
 import {
   baseStreamHeaders,
-  buildBlockedPolicyResponse,
+  blockedAnswer,
   concatChunks,
   EMPTY_BYTES,
   extractStreamResponseId,
@@ -34,9 +35,11 @@ function openConversationProviderStream(input: {
   upstreamStatus: number;
   eagerInputTools: PreparedUpstreamRequest["eagerInputTools"];
   responsesToolBindings: PreparedUpstreamRequest["responsesToolBindings"];
+  toolNames: PreparedUpstreamRequest["toolNames"];
   thinkingDisplay: PreparedUpstreamRequest["thinkingDisplay"];
   includeChatUsage: boolean;
   estimatedInputTokens: number;
+  candidates: number;
 }): {
   providerStream: ProviderStream;
   responseId: { value: string | null };
@@ -51,9 +54,11 @@ function openConversationProviderStream(input: {
     upstreamStatus: input.upstreamStatus,
     eagerInputTools: input.eagerInputTools,
     responsesToolBindings: input.responsesToolBindings,
+    toolNames: input.toolNames,
     thinkingDisplay: input.thinkingDisplay,
     includeChatUsage: input.includeChatUsage,
     estimatedInputTokens: input.estimatedInputTokens,
+    candidates: input.candidates,
     observeResponse: (body) => {
       if (responseId.value === null) {
         const extracted = extractStreamResponseId(body);
@@ -88,7 +93,6 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
     ctx,
     accounting,
     candidate,
-    primaryCandidate,
     prepared,
     fastResult,
     upstreamStatus,
@@ -100,7 +104,6 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
   const sourceProtocol = prepared.upstreamProtocol ?? targetProtocol;
   const includeChatUsage = readIncludeChatUsage(targetProtocol, decoded.clientBody);
   const estimatedInputTokens = decoded.estimatedInputTokens;
-  const requestStartedAtMs = decoded.startedAtMs;
 
   const decoder = prepared.streamFraming.createDecoder();
   const { providerStream, responseId } = openConversationProviderStream({
@@ -112,12 +115,15 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
     upstreamStatus,
     eagerInputTools: prepared.eagerInputTools,
     responsesToolBindings: prepared.responsesToolBindings,
+    toolNames: prepared.toolNames,
     thinkingDisplay: prepared.thinkingDisplay,
     includeChatUsage,
     estimatedInputTokens,
+    candidates: decoded.candidates,
   });
   const policy = createStreamResponsePolicy({
     protocol: targetProtocol,
+    candidates: decoded.candidates,
     piiGuard: deps.piiGuard,
     piiMode: deps.config.piiGuardMode,
     moderationWebhook: deps.moderationWebhook,
@@ -128,7 +134,7 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
     maxBufferBytes: deps.config.maxBodyBytes,
   });
   const policyActive = policy.active;
-  const headers = baseStreamHeaders(ctx, candidate);
+  const headers = baseStreamHeaders(ctx, candidate, prepared.droppedFields);
 
   if (fastResult.fast) {
     try {
@@ -195,45 +201,17 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
       }
 
       const latencyMs = performance.now() - attemptStartedAtMs;
-      const settled = await accounting.settleSuccess({
-        candidate,
-        primaryCandidate,
+      await settleAnswer({
+        ...input,
         usage,
+        usageConflict: providerStream.usageConflict,
         latencyMs,
-        ttftMs: latencyMs,
         responseId: responseId.value,
-        ...(policyError ? { errorCode: policyError.code } : {}),
-      });
-      const outTokens = Number(usage.output_tokens ?? 0);
-      deps.router.recordKeySuccess(candidate.channelKey.id);
-      deps.router.recordChannelSuccess(candidate.route.channelId, latencyMs, outTokens, latencyMs);
-      deps.metrics.recordTtft(latencyMs);
-
-      const finalStatus = policyError ? policyError.status : 200;
-      ctx.attempts?.push({
-        channel_id: candidate.route.channelId,
-        channel_key_hint: candidate.channelKey.secretHint,
-        upstream_model: candidate.route.upstreamModelId,
-        status: finalStatus,
-        latency_ms: Math.max(0, Math.trunc(latencyMs)),
-        ttft_ms: Math.max(0, Math.trunc(latencyMs)),
-        retry_kind: null,
-        error_code: policyError ? policyError.code : null,
-      });
-      ctx.recordRequestLog?.({
-        chargeId: settled.result.chargeId,
-        channelId: candidate.route.channelId,
-        modelPublicId: candidate.model.publicId,
-        httpStatus: finalStatus,
-        durationMs: performance.now() - requestStartedAtMs,
-        ttftMs: latencyMs,
-        errorCode: policyError ? policyError.code : null,
-        errorMessage: policyError ? policyError.message : null,
-        responseId: responseId.value,
+        failure: policyError ?? undefined,
       });
 
       if (policyError) {
-        return buildBlockedPolicyResponse(ctx, candidate, policyError);
+        return blockedAnswer(ctx, candidate, policyError);
       }
       const fastBody = decoded.geminiStreamJsonArray
         ? encodeGeminiJsonArrayStream(outChunks)
@@ -244,11 +222,8 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
       };
     } catch (error) {
       return handlePreFirstByteError({
+        ...input,
         error,
-        ctx,
-        accounting,
-        candidate,
-        attemptStartedAtMs,
         fallbackMessage: "Upstream stream error",
       });
     }
@@ -394,51 +369,18 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
       reader.releaseLock();
 
       const latencyMs = performance.now() - attemptStartedAtMs;
-      const effectiveTtft = ttftMs > 0 ? ttftMs : latencyMs;
-      const settled = await accounting.settleSuccess({
-        candidate,
-        primaryCandidate,
+      await settleAnswer({
+        ...input,
         usage,
+        usageConflict: providerStream.usageConflict,
         latencyMs,
-        ttftMs: effectiveTtft,
+        ttftMs: ttftMs > 0 ? ttftMs : latencyMs,
         responseId: responseId.value,
-        ...(policyError ? { errorCode: policyError.code } : {}),
-      });
-      const outTokens = Number(usage.output_tokens ?? 0);
-      deps.router.recordKeySuccess(candidate.channelKey.id);
-      deps.router.recordChannelSuccess(
-        candidate.route.channelId,
-        effectiveTtft,
-        outTokens,
-        latencyMs,
-      );
-      deps.metrics.recordTtft(effectiveTtft);
-
-      const finalStatus = policyError ? policyError.status : 200;
-      ctx.attempts?.push({
-        channel_id: candidate.route.channelId,
-        channel_key_hint: candidate.channelKey.secretHint,
-        upstream_model: candidate.route.upstreamModelId,
-        status: finalStatus,
-        latency_ms: Math.max(0, Math.trunc(latencyMs)),
-        ttft_ms: Math.max(0, Math.trunc(effectiveTtft)),
-        retry_kind: null,
-        error_code: policyError ? policyError.code : null,
-      });
-      ctx.recordRequestLog?.({
-        chargeId: settled.result.chargeId,
-        channelId: candidate.route.channelId,
-        modelPublicId: candidate.model.publicId,
-        httpStatus: finalStatus,
-        durationMs: performance.now() - requestStartedAtMs,
-        ttftMs: effectiveTtft,
-        errorCode: policyError ? policyError.code : null,
-        errorMessage: policyError ? policyError.message : null,
-        responseId: responseId.value,
+        failure: policyError ?? undefined,
       });
 
       if (policyError) {
-        return buildBlockedPolicyResponse(ctx, candidate, policyError);
+        return blockedAnswer(ctx, candidate, policyError);
       }
       const doneBody = decoded.geminiStreamJsonArray
         ? encodeGeminiJsonArrayStream(initialOutChunks)
@@ -468,45 +410,20 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
         completedCleanly: false,
         deliveredAnyContent: true,
       });
-      const settled = await accounting.settleSuccess({
-        candidate,
-        primaryCandidate,
+      await settleAnswer({
+        ...input,
         usage,
+        usageConflict: providerStream.usageConflict,
         latencyMs,
         ttftMs: ttftMs > 0 ? ttftMs : latencyMs,
         responseId: responseId.value,
-        errorCode: error.code,
+        failure: error,
       });
-      deps.router.recordKeySuccess(candidate.channelKey.id);
-      ctx.attempts?.push({
-        channel_id: candidate.route.channelId,
-        channel_key_hint: candidate.channelKey.secretHint,
-        upstream_model: candidate.route.upstreamModelId,
-        status: error.status,
-        latency_ms: Math.max(0, Math.trunc(latencyMs)),
-        ttft_ms: Math.max(0, Math.trunc(ttftMs > 0 ? ttftMs : latencyMs)),
-        retry_kind: null,
-        error_code: error.code,
-      });
-      ctx.recordRequestLog?.({
-        chargeId: settled.result.chargeId,
-        channelId: candidate.route.channelId,
-        modelPublicId: candidate.model.publicId,
-        httpStatus: error.status,
-        durationMs: performance.now() - requestStartedAtMs,
-        ttftMs: ttftMs > 0 ? ttftMs : latencyMs,
-        errorCode: error.code,
-        errorMessage: error.message,
-        responseId: responseId.value,
-      });
-      return buildBlockedPolicyResponse(ctx, candidate, error);
+      return blockedAnswer(ctx, candidate, error);
     }
     return handlePreFirstByteError({
+      ...input,
       error,
-      ctx,
-      accounting,
-      candidate,
-      attemptStartedAtMs,
       fallbackMessage: "Upstream stream failed before first byte",
     });
   }
@@ -516,22 +433,8 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
   return {
     kind: "response",
     response: createConversationReadableStream({
-      deps,
-      accounting,
-      candidate,
-      primaryCandidate,
-      requestId: ctx.requestId,
-      organizationId: ctx.apiKey.organizationId,
-      operation: targetProtocol,
-      estimatedInputTokens,
-      requestStartedAtMs,
-      attemptStartedAtMs,
+      ...input,
       ttftMs,
-      clientSignal: ctx.clientSignal,
-      drainSignal: ctx.drainSignal,
-      handoffStreamLifecycle: ctx.handoffStreamLifecycle,
-      attempts: ctx.attempts,
-      recordRequestLog: ctx.recordRequestLog,
       reader,
       readGuard,
       decoder,
@@ -541,7 +444,6 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
       terminalChunks,
       responseId,
       headers,
-      geminiStreamJsonArray: decoded.geminiStreamJsonArray === true,
     }),
   };
 }

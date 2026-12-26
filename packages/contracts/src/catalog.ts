@@ -12,9 +12,7 @@ import { channelRoutingPolicySchema, routeRetryPolicySchema } from "./routing-he
 import { boundedHttpUrlSchema, providerNameSchema } from "./url.ts";
 
 export const channelSoftBudgetWindowSchema = z.enum(["DAILY", "MONTHLY"]);
-export const pricingSourceSchema = z.enum(["MANUAL", "SYNC"]);
 export const pricingSyncProviderSchema = z.enum(["openrouter", "litellm"]);
-export const routingStrategySchema = z.enum(["cost", "latency", "throughput", "priority"]);
 
 export const ratePerMillionStringSchema = z
   .string()
@@ -367,22 +365,3 @@ export const quickstartBootstrapInputSchema = z
   .strict();
 
 export type QuickstartBootstrapInput = z.infer<typeof quickstartBootstrapInputSchema>;
-
-export const quickstartBootstrapResponseSchema = z
-  .object({
-    channel: channelSchema,
-    channel_key: channelKeySchema,
-    models: z.array(modelSchema),
-    routes: z.array(modelRouteSchema),
-    demo_api_key: z
-      .object({
-        id: z.uuid(),
-        key_prefix: z.string().min(1).max(32),
-        secret_key: z.string().min(1),
-      })
-      .strict()
-      .nullable(),
-  })
-  .strict();
-
-export type QuickstartBootstrapResponse = z.infer<typeof quickstartBootstrapResponseSchema>;

@@ -284,7 +284,31 @@ end
 if redis.call('HLEN', hmk) == 0 then redis.call('SREM', aok, oid); redis.call('DEL', hek); next_cur = '0'; ex_more = 0 end
 return {swept, next_cur, (next_cur ~= '0' or ex_more == 1) and 1 or 0}`;
 
+const COUNT_REQUEST_SCRIPT = `${LUA_COMMON}
+local p, oid, kid = ARGV[1], ARGV[2], ARGV[3]
+local now = now_ms()
+local b, elapsed = math.floor(now / 60000), now % 60000
+local checks = {
+  {tonumber(ARGV[4]), p .. ':rl:rpm:org:' .. oid, 'org'},
+  {tonumber(ARGV[5]), p .. ':rl:rpm:' .. kid, 'api_key'},
+}
+local counted, rej_s, rej_l, rej_rt = {}, '', 0, 0
+for c = 1, 2 do
+  local lim, kp, sc = checks[c][1], checks[c][2], checks[c][3]
+  if lim > 0 then
+    local prev = tonumber(redis.call('GET', kp .. ':' .. fmt(b - 1)) or '0')
+    local cur = tonumber(redis.call('GET', kp .. ':' .. fmt(b)) or '0')
+    local pass, _, rst = rl_eval(prev, cur, 1, lim, elapsed)
+    if pass then counted[#counted + 1] = kp .. ':' .. fmt(b)
+    elseif rej_s == '' or rst > rej_rt then rej_s, rej_l, rej_rt = sc, lim, rst end
+  end
+end
+if rej_s ~= '' then return {rej_s, fmt(rej_l), fmt(rej_rt)} end
+for c = 1, #counted do redis.call('INCR', counted[c]); redis.call('EXPIRE', counted[c], 125) end
+return {}`;
+
 export type BillingLuaScriptName =
+  | "COUNT_REQUEST"
   | "RESERVE"
   | "RESERVE_BATCH"
   | "ACQUIRE_ESCROW_LEASE"
@@ -311,6 +335,7 @@ const mk = (name: BillingLuaScriptName, src: string): BillingLuaScriptDef => {
   return { name, source, sha1: new Bun.CryptoHasher("sha1").update(source).digest("hex") };
 };
 export const BILLING_LUA_SCRIPTS: Record<BillingLuaScriptName, BillingLuaScriptDef> = {
+  COUNT_REQUEST: mk("COUNT_REQUEST", COUNT_REQUEST_SCRIPT),
   RESERVE: mk("RESERVE", RESERVE_SCRIPT),
   RESERVE_BATCH: mk("RESERVE_BATCH", RESERVE_BATCH_SCRIPT),
   ACQUIRE_ESCROW_LEASE: mk("ACQUIRE_ESCROW_LEASE", ACQUIRE_ESCROW_LEASE_SCRIPT),

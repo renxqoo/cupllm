@@ -4,7 +4,7 @@ import {
   creditTopup,
   type QuotaGuard,
 } from "@gateway/billing";
-import { createDbPool, fastUuidV7 } from "@gateway/db";
+import { fastUuidV7 } from "@gateway/db";
 import { encryptWithKeyring, parseEncryptionKeyring, verifier } from "@gateway/runtime";
 import { RedisClient, type SQL } from "bun";
 import {
@@ -37,7 +37,7 @@ export async function createR4SecurityFixture() {
     dbName: "stg_v6_r4sec",
   });
   const db: SQL = infra.db;
-  const workerDb: SQL = createDbPool(infra.databaseUrl, "worker");
+  const workerDb: SQL = infra.workerDb;
   const rawRedis = new RedisClient(infra.redisUrl);
   const quotaGuard: QuotaGuard = createRedisQuotaGuard(infra.redisUrl, {
     keyPrefix: R4_REDIS_PREFIX,
@@ -106,7 +106,7 @@ export async function createR4SecurityFixture() {
   const upBase = `http://127.0.0.1:${upstreamServer.port}`;
 
   const gateway = createGatewayApp({
-    db,
+    db: infra.gatewayDb,
     quotaGuard,
     config: loadGatewayConfig({
       DATABASE_URL: infra.databaseUrl,
@@ -132,7 +132,7 @@ export async function createR4SecurityFixture() {
   const adminOrigin = `http://127.0.0.1:${adminPort}`;
 
   const consoleApps: ConsoleAppsInstance = createConsoleApps({
-    db,
+    db: infra.consoleDb,
     quotaGuard,
     config: loadConsoleConfig({
       DATABASE_URL: infra.databaseUrl,
@@ -142,7 +142,7 @@ export async function createR4SecurityFixture() {
       KEY_PEPPER: R4_KEY_PEPPER,
       INSECURE_LOCAL_DEV: "1",
       ALLOW_PRIVATE_UPSTREAM: "1",
-      ALLOW_PRIVATE_ALERT_WEBHOOKS: "0",
+      ALLOW_PRIVATE_WEBHOOKS: "0",
       PRIVATE_UPSTREAM_CIDRS: "10.99.0.0/24",
       CLIENT_ORIGIN: clientOrigin,
       ADMIN_ORIGIN: adminOrigin,
@@ -434,7 +434,6 @@ export async function createR4SecurityFixture() {
       await gateway.close().catch(() => undefined);
       await quotaGuard.close().catch(() => undefined);
       rawRedis.close();
-      await workerDb.close().catch(() => undefined);
       await infra.stop().catch(() => undefined);
     },
   };

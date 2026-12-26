@@ -55,7 +55,7 @@
 
 | 验收项                                | 硬性数值指标                                                                                                                                                                                                         |
 | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **E1. 内置 Provider 与号池路由**      | 内置纯 TS 预设 **`28` 个（含 `openai_compatible` 通用预设）**；4 策略（`cost`/`latency`/`throughput`/`priority`）全通过；单 Key 429 冷却期同渠道健康 Key 成功率 **`100%`**；价格同步兼容写入 `price_versions` 全通过 |
+| **E1. 内置 Provider 与号池路由**      | 内置纯 TS 预设 **`29` 个（含 `openai_compatible` 通用预设）**；4 策略（`cost`/`latency`/`throughput`/`priority`）全通过；单 Key 429 冷却期同渠道健康 Key 成功率 **`100%`**；价格同步兼容写入 `price_versions` 全通过 |
 | **E2. OAuth 与账号安全闭环**          | GitHub + Google OAuth 2.0：PKCE、`state` 单次重放拒绝 `100%`、恶意 `return_to` 拒绝 `100%`、防预注册劫持吊销率 `100%`；修改密码后旧密码登录拒绝 `100%`、踢出活跃会话立即返回 `401`（`100%`）                         |
 | **E3. 支付 SPI + 多币种商业化全链路** | Stripe + 支付宝 + 微信支付 v3 + 易支付 4 种适配器验签与幂等 `100% PASS`；跨币种充值（如 `CNY` 付充 `USD`/`POINTS`）按冻结 `fx_rate_version` 误差 **`=== 0` atoms**；三层扣减顺序、发票、兑换码、返佣全通             |
 | **E4. 双前端门禁**                    | `apps/front-client` 与 `apps/front-admin` 各自 `typecheck`、`eslint`、`vitest`、`vite build` **0 错误、0 警告**                                                                                                      |
@@ -91,7 +91,7 @@
 
 ### 2.1 已完成基线（Phase 1–5 · PR #19）
 
-- **Phase 1（T1.1–T1.3）**：Bun 1.5.0 + Hono v5 升级、移除 `native/` / `apps/ops-cli/` / `packages/ledger/` / `packages/plugin-engine/`、落地单库 `0001_v6_baseline.sql` 与 28 个纯 TS Provider 预设（含 `openai_compatible` 通用预设）。
+- **Phase 1（T1.1–T1.3）**：Bun 1.5.0 + Hono v5 升级、移除 `native/` / `apps/ops-cli/` / `packages/ledger/` / `packages/plugin-engine/`、落地单库 `0001_v6_baseline.sql` 与 29 个纯 TS Provider 预设（含 `openai_compatible` 通用预设）。
 - **Phase 2（T2.1–T2.3 + R1）**：落地 Redis Lua ZSET+HASH `QuotaGuard`、同步微批结算、I1–I6 守恒校验与网关/Worker 基础重构，R1 签发 `VERDICT: CLEAN`。
 - **Phase 3（T3.1）**：落地 Claude Code / Codex / Cursor / Gemini 兼容测试套件（D1–D4）。
 - **Phase 4（T4.1–T4.4 + R2）**：落地 Payment SPI（4 渠道）、OAuth 2.0 + CSRF、Quickstart、基础双前端，R2 签发 `VERDICT: CLEAN`。

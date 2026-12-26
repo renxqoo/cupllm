@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { nestChatPath } from "../conversation-text.ts";
-import { extractResponseText, replaceResponseText } from "../review-response.ts";
-import { createStreamTextReview } from "../review-stream.ts";
+import { nestChatPath } from "../wire/conversation-text.ts";
+import { extractResponseText, replaceResponseText } from "../review/response.ts";
+import { createStreamTextReview } from "../review/stream.ts";
 
 const pathCases: readonly [readonly string[]][] = [
   [["thought"]],
@@ -27,12 +27,20 @@ test.each(pathCases)(
         },
       ],
     };
-    const source = extractResponseText(body, "chat", path);
-    expect(source).toContain("alice@example.test");
-    expect(source).toContain("Public hello");
+    const source = extractResponseText(body, "chat", "reasoning", path);
+    expect(source).toBe("Secret alice@example.test");
+    expect(extractResponseText(body, "chat", "answer", path)).toBe("Public hello");
 
     const approved = source.replaceAll("alice@example.test", "[REDACTED]");
-    const updated = replaceResponseText(body, "chat", source, approved, "req-nested", path);
+    const updated = replaceResponseText(
+      body,
+      "chat",
+      "reasoning",
+      source,
+      approved,
+      "req-nested",
+      path,
+    );
     const msg = (updated.choices as Record<string, unknown>[])[0]!.message as Record<
       string,
       unknown

@@ -45,8 +45,6 @@ export const updateOrganizationInputSchema = z
   })
   .strict();
 
-export type UpdateOrganizationInput = z.infer<typeof updateOrganizationInputSchema>;
-
 export const adminCreateOrganizationInputSchema = z
   .object({
     name: z.string().trim().min(1).max(120),
@@ -83,8 +81,6 @@ export const adminCreateOrganizationInputSchema = z
         "Creating a new owner account requires owner_email and cannot be combined with owner_user_id",
     },
   );
-
-export type AdminCreateOrganizationInput = z.infer<typeof adminCreateOrganizationInputSchema>;
 
 export const organizationSchema = z
   .object({
@@ -142,8 +138,6 @@ export const updateOrgMemberInputSchema = z
     message: "At least one of role or suspended must be provided",
   });
 
-export type UpdateOrgMemberInput = z.infer<typeof updateOrgMemberInputSchema>;
-
 export const createOrgInvitationInputSchema = z
   .object({
     email: normalizedEmailSchema,
@@ -151,15 +145,11 @@ export const createOrgInvitationInputSchema = z
   })
   .strict();
 
-export type CreateOrgInvitationInput = z.infer<typeof createOrgInvitationInputSchema>;
-
 export const batchOrgInvitationsInputSchema = z
   .object({
     items: z.array(createOrgInvitationInputSchema).min(1).max(50),
   })
   .strict();
-
-export type BatchOrgInvitationsInput = z.infer<typeof batchOrgInvitationsInputSchema>;
 
 export const acceptOrgInvitationInputSchema = z
   .object({

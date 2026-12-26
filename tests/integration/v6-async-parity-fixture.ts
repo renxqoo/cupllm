@@ -7,7 +7,7 @@ import {
   grantCredit,
   type QuotaGuard,
 } from "@gateway/billing";
-import { createDbPool, fastUuidV7 } from "@gateway/db";
+import { fastUuidV7 } from "@gateway/db";
 import { encryptWithKeyring, parseEncryptionKeyring, verifier } from "@gateway/runtime";
 import type { SQL } from "bun";
 import {
@@ -31,6 +31,7 @@ export type UpstreamVideoState = {
   error_code?: string;
   error?: { code?: string; message?: string };
   video_url?: string;
+  usage?: Record<string, unknown>;
 };
 
 export async function createAsyncParityFixture() {
@@ -40,7 +41,7 @@ export async function createAsyncParityFixture() {
     dbName: "stg_v6_t71",
   });
   const db: SQL = infra.db;
-  const workerDb: SQL = createDbPool(infra.databaseUrl, "worker");
+  const workerDb: SQL = infra.workerDb;
   const quotaGuard: QuotaGuard = createRedisQuotaGuard(infra.redisUrl, {
     keyPrefix: REDIS_PREFIX,
     defaultGwId: "gw-t71",
@@ -336,7 +337,7 @@ export async function createAsyncParityFixture() {
     GATEWAY_INSTANCE_ID: "gw-t71",
   });
   const gateway: GatewayInstance = createGatewayApp({
-    db,
+    db: infra.gatewayDb,
     config: gwConfig,
     quotaGuard,
     nowMs: () => clockMs,
@@ -470,7 +471,6 @@ export async function createAsyncParityFixture() {
     gatewayServer.stop(true);
     await gateway.close().catch(() => undefined);
     upstreamServer.stop(true);
-    await workerDb.close({ timeout: 2 }).catch(() => undefined);
     await quotaGuard.close().catch(() => undefined);
     await infra.stop();
   }

@@ -4,6 +4,7 @@ import {
   loadCurrencyDecimalsMap,
   type UsageMonitorRuleCode,
   type UsageMonitorSeverity,
+  readJsonScalar,
 } from "@gateway/db";
 import {
   convertAtomsByActiveFx,
@@ -67,30 +68,14 @@ type UsageMonitorResolvedConfig = {
   readonly ipBlockBurstThreshold: number;
 };
 
-function parseSettingScalar(raw: unknown): unknown {
-  if (typeof raw !== "string") return raw;
-  const trimmed = raw.trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("{") && trimmed.endsWith("}"))
-  ) {
-    try {
-      return JSON.parse(trimmed) as unknown;
-    } catch {
-      return raw;
-    }
-  }
-  return raw;
-}
-
 function readNumSetting(raw: unknown, fallback: number, min: number): number {
-  const val = parseSettingScalar(raw);
+  const val = readJsonScalar(raw);
   const parsed = typeof val === "number" ? val : typeof val === "string" ? Number(val.trim()) : NaN;
   return Number.isFinite(parsed) && parsed >= min ? parsed : fallback;
 }
 
 function readBigIntSetting(raw: unknown, fallback: bigint, min: bigint): bigint {
-  const val = parseSettingScalar(raw);
+  const val = readJsonScalar(raw);
   if (typeof val === "bigint") return val >= min ? val : fallback;
   if (typeof val === "number" && Number.isInteger(val)) {
     const b = BigInt(val);
@@ -173,7 +158,7 @@ async function loadUsageMonitorConfig(
   ]);
   const settingsMap = new Map(settingRows.map((row) => [row.key, row.value]));
 
-  const rawDefaultCur = parseSettingScalar(settingsMap.get("default_settlement_currency"));
+  const rawDefaultCur = readJsonScalar(settingsMap.get("default_settlement_currency"));
   const candidateCur =
     typeof rawDefaultCur === "string" ? rawDefaultCur.trim().toUpperCase() : "USD";
   const defaultSettlementCurrency =

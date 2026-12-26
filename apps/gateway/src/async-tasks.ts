@@ -11,8 +11,8 @@ import {
 } from "./async-tasks-queries.ts";
 import { formatPublicAsyncTask } from "./async-tasks-store.ts";
 import {
+  calibrateTask,
   createAsyncTaskPoller,
-  maybeCalibrateSucceededAsyncTask,
   sendBestEffortUpstreamCancel,
 } from "./async-tasks-upstream.ts";
 import type { GatewayDeps } from "./inference/types.ts";
@@ -112,21 +112,7 @@ export function registerAsyncTaskRoutes(app: Hono<GatewayHonoEnv>, deps: Gateway
         typeof task.result_json === "object" &&
         !("billing_calibration" in task.result_json)
       ) {
-        const nowIso = new Date(deps.nowMs()).toISOString();
-        await maybeCalibrateSucceededAsyncTask(deps, task, task.result_json, nowIso).catch(
-          (error) => {
-            console.error(
-              JSON.stringify({
-                service: "gateway",
-                event: "async_task_calibration_failed",
-                task_id: task.id,
-                error: error instanceof Error ? error.message : String(error),
-              }),
-            );
-          },
-        );
-        const refreshed = await loadAsyncTaskById(db, task.id);
-        return c.json(formatPublicAsyncTask(refreshed ?? task));
+        return c.json(formatPublicAsyncTask(await calibrateTask(deps, task)));
       }
       return c.json(formatPublicAsyncTask(task));
     } catch (error) {
@@ -167,7 +153,7 @@ export function registerAsyncTaskRoutes(app: Hono<GatewayHonoEnv>, deps: Gateway
           nowIso,
         );
         if (cancelled) {
-          await sendBestEffortUpstreamCancel(deps, cancelled, c.req.raw.signal);
+          await sendBestEffortUpstreamCancel(deps, cancelled);
           return c.json(formatPublicAsyncTask(cancelled));
         }
         const latest = await loadAsyncTaskById(db, existing.id);

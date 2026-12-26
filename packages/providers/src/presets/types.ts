@@ -48,6 +48,94 @@ export const MAX_COMPLETION_TO_MAX_TOKENS_TRANSFORMS: BodyTransformRule[] = [
   { op: "drop", path: "max_completion_tokens" },
 ];
 
+type DocumentSources = NonNullable<
+  NonNullable<ProviderModelProfile["input_documents"]>["messages"]
+>;
+
+const claude46: ProviderModelProfile = {
+  reasoning: { kind: "effort", adaptive: true, values: ["none", "low", "medium", "high", "max"] },
+};
+
+const claudeEfforts = ["low", "medium", "high", "xhigh", "max"];
+const claudeFixedSampling = {
+  blocked_parameters: ["top_k"],
+  parameter_ranges: {
+    temperature: { minimum: 1, maximum: 1 },
+    top_p: { minimum: 0.99, maximum: 0.99 },
+  },
+};
+const claudeAdaptive: ProviderModelProfile = {
+  reasoning: { kind: "effort", adaptive: true, values: ["none", ...claudeEfforts] },
+  parameters: { messages: claudeFixedSampling },
+};
+const claudeAlwaysThinking: ProviderModelProfile = {
+  reasoning: { kind: "effort", adaptive: true, values: claudeEfforts },
+  parameters: { messages: claudeFixedSampling },
+};
+const claudeAutoToolsOnly: ProviderModelProfile = {
+  ...claudeAlwaysThinking,
+  parameters: {
+    messages: {
+      ...claudeFixedSampling,
+      parameter_values: { "tool_choice.type": ["auto", "none"] },
+    },
+  },
+};
+const claudeOpus45: ProviderModelProfile = {
+  reasoning: { kind: "effort", adaptive: false, values: ["none", "low", "medium", "high"] },
+};
+const claudeHaiku45: ProviderModelProfile = {
+  reasoning: {
+    kind: "budget",
+    minimum: 1024,
+    can_disable: true,
+    budgets: { low: 1024, medium: 2048, high: 4096 },
+  },
+};
+
+const claudeProfiles: Record<string, ProviderModelProfile> = {
+  "claude-haiku-4-5": claudeHaiku45,
+  "claude-haiku-4-5-20251001": claudeHaiku45,
+  "claude-haiku-4-5@20251001": claudeHaiku45,
+  "claude-opus-4-5": claudeOpus45,
+  "claude-opus-4-5-20251101": claudeOpus45,
+  "claude-opus-4-5@20251101": claudeOpus45,
+  "claude-opus-4-7": claudeAdaptive,
+  "claude-opus-4-8": claudeAdaptive,
+  "claude-opus-5": claudeAdaptive,
+  "claude-sonnet-5": claudeAdaptive,
+  "claude-haiku-5-5": claudeAdaptive,
+  "claude-fable-5": claudeAlwaysThinking,
+  "claude-mythos-5": claudeAlwaysThinking,
+  "claude-fable-5-1": claudeAutoToolsOnly,
+  "claude-mythos-5-1": claudeAutoToolsOnly,
+  "claude-fable-5-2": claudeAutoToolsOnly,
+  "claude-mythos-5-2": claudeAutoToolsOnly,
+  "claude-sonnet-5-5": claudeAutoToolsOnly,
+  "claude-sonnet-5-6": claudeAutoToolsOnly,
+  "claude-opus-5-6": claudeAutoToolsOnly,
+};
+
+export function anthropicModelProfiles(
+  documents: DocumentSources,
+): Record<string, ProviderModelProfile> {
+  return {
+    "*": { input_documents: { messages: documents } },
+    ...claudeProfiles,
+    "claude-sonnet-4-6": claude46,
+    "claude-opus-4-6": claude46,
+    "claude-opus-5-5": {
+      reasoning: { kind: "effort", values: ["low", "medium", "high", "xhigh", "max"] },
+      parameters: {
+        messages: {
+          blocked_parameters: ["temperature", "top_p", "top_k"],
+          parameter_values: { "tool_choice.type": ["auto", "none"], "thinking.type": ["adaptive"] },
+        },
+      },
+    },
+  };
+}
+
 const level = (values: string[]): ReasoningProfile => ({ kind: "level", values });
 const standardLevels = level(["low", "medium", "high"]);
 const minimalLevels = level(["minimal", "low", "medium", "high"]);
@@ -108,12 +196,19 @@ function geminiModelProfile(name: string, reasoning: ReasoningProfile): Provider
   return { reasoning, ...(parameters ? { parameters } : {}) };
 }
 
-export const geminiModelProfiles: Record<string, ProviderModelProfile> = Object.fromEntries(
-  [...geminiReasoning].flatMap(([name, reasoning]) => {
-    const profile = geminiModelProfile(name, reasoning);
-    return [
-      [name, profile],
-      [`models/${name}`, profile],
-    ];
-  }),
-);
+export const geminiModelProfiles: Record<string, ProviderModelProfile> = {
+  "*": {
+    input_documents: { gemini: ["data", "url"] },
+    input_audio_formats: { gemini: ["wav", "mp3"] },
+    input_videos: { gemini: ["data", "url"] },
+  },
+  ...Object.fromEntries(
+    [...geminiReasoning].flatMap(([name, reasoning]) => {
+      const profile = geminiModelProfile(name, reasoning);
+      return [
+        [name, profile],
+        [`models/${name}`, profile],
+      ];
+    }),
+  ),
+};

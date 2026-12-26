@@ -15,10 +15,7 @@ import type { ConsoleEnv } from "../deps.ts";
 import { handleConsoleError, RateLimitExceededError } from "../http.ts";
 import { createOAuthStateStore } from "../oauth.ts";
 import { assertSafeAlertWebhookUrl } from "../routes/client-alerts.ts";
-import {
-  isAllowedPlaygroundPath,
-  normalizeAllowedPlaygroundPath,
-} from "../routes/client-playground.ts";
+import { normalizeAllowedPlaygroundPath } from "../routes/client-playground.ts";
 import {
   clearHostOnlyCookie,
   createAuthRateLimiter,
@@ -205,13 +202,15 @@ describe("console-api security primitives", () => {
   });
 
   test("playground path guard permits only public inference paths and key hash matches gateway verifier", () => {
-    expect(isAllowedPlaygroundPath(publicInferencePaths.chat)).toBe(true);
-    expect(isAllowedPlaygroundPath(publicInferencePaths.messages)).toBe(true);
-    expect(isAllowedPlaygroundPath("/v1beta/models/gemini-2.5:generateContent")).toBe(true);
-    expect(isAllowedPlaygroundPath("/admin/v1/users")).toBe(false);
-    expect(isAllowedPlaygroundPath("/api/v1/auth/me")).toBe(false);
-    expect(isAllowedPlaygroundPath("//evil.com/v1/chat/completions")).toBe(false);
-    expect(isAllowedPlaygroundPath("/v1/chat/completions/../../admin/v1/users")).toBe(false);
+    expect(normalizeAllowedPlaygroundPath(publicInferencePaths.chat)).not.toBeNull();
+    expect(normalizeAllowedPlaygroundPath(publicInferencePaths.messages)).not.toBeNull();
+    expect(
+      normalizeAllowedPlaygroundPath("/v1beta/models/gemini-2.5:generateContent"),
+    ).not.toBeNull();
+    expect(normalizeAllowedPlaygroundPath("/admin/v1/users")).toBeNull();
+    expect(normalizeAllowedPlaygroundPath("/api/v1/auth/me")).toBeNull();
+    expect(normalizeAllowedPlaygroundPath("//evil.com/v1/chat/completions")).toBeNull();
+    expect(normalizeAllowedPlaygroundPath("/v1/chat/completions/../../admin/v1/users")).toBeNull();
 
     const { secretKey, keyPrefix } = generateApiKey();
     expect(secretKey.startsWith("sk_live_")).toBe(true);
@@ -226,14 +225,16 @@ describe("console-api security primitives", () => {
       expect(safeReturnToSchema.safeParse(badReturn).success, badReturn).toBe(false);
     }
 
-    expect(isAllowedPlaygroundPath("/v1beta/models/%2e%2e/%2e%2e/metrics")).toBe(false);
+    expect(normalizeAllowedPlaygroundPath("/v1beta/models/%2e%2e/%2e%2e/metrics")).toBeNull();
     expect(
-      isAllowedPlaygroundPath("/v1beta/models/gemini-2.5%2f..%2fmetrics:generateContent"),
-    ).toBe(false);
-    expect(isAllowedPlaygroundPath("/v1beta/models/gemini-2.5%5c..:generateContent")).toBe(false);
-    expect(isAllowedPlaygroundPath("/v1beta/models/gemini-2.5%253Afloor:generateContent")).toBe(
-      false,
-    );
+      normalizeAllowedPlaygroundPath("/v1beta/models/gemini-2.5%2f..%2fmetrics:generateContent"),
+    ).toBeNull();
+    expect(
+      normalizeAllowedPlaygroundPath("/v1beta/models/gemini-2.5%5c..:generateContent"),
+    ).toBeNull();
+    expect(
+      normalizeAllowedPlaygroundPath("/v1beta/models/gemini-2.5%253Afloor:generateContent"),
+    ).toBeNull();
     expect(
       normalizeAllowedPlaygroundPath(publicInferencePath("gemini", "gemini-2.5-pro:floor", false)),
     ).toBe("/v1beta/models/gemini-2.5-pro%3Afloor:generateContent");
@@ -251,15 +252,17 @@ describe("console-api security primitives", () => {
     expect(
       normalizeAllowedPlaygroundPath("/v1beta/models/gemini-2.5-pro%3afloor:generateContent"),
     ).toBe("/v1beta/models/gemini-2.5-pro%3afloor:generateContent");
-    expect(isAllowedPlaygroundPath("/v1beta/models/gemini-2.5:generateContent?alt=sse")).toBe(true);
+    expect(
+      normalizeAllowedPlaygroundPath("/v1beta/models/gemini-2.5:generateContent?alt=sse"),
+    ).not.toBeNull();
     expect(
       normalizeAllowedPlaygroundPath("/v1beta/models/gemini-2.5:streamGenerateContent?alt=sse"),
     ).toBe("/v1beta/models/gemini-2.5:streamGenerateContent?alt=sse");
     expect(
-      isAllowedPlaygroundPath("/v1beta/models/gemini-2.5:generateContent?alt=sse&key=leak"),
-    ).toBe(false);
-    expect(isAllowedPlaygroundPath("/v1/chat/completions?foo=bar")).toBe(false);
-    expect(isAllowedPlaygroundPath("/v1beta/models/gemini-2.5:unknownAction")).toBe(false);
+      normalizeAllowedPlaygroundPath("/v1beta/models/gemini-2.5:generateContent?alt=sse&key=leak"),
+    ).toBeNull();
+    expect(normalizeAllowedPlaygroundPath("/v1/chat/completions?foo=bar")).toBeNull();
+    expect(normalizeAllowedPlaygroundPath("/v1beta/models/gemini-2.5:unknownAction")).toBeNull();
 
     const allowedOrigins = new Set(["https://admin.example.com"]);
     expect(

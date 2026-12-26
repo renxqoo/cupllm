@@ -89,8 +89,6 @@ export const upstreamBalanceItemSchema = z
   })
   .strict();
 
-export type UpstreamBalanceItemContract = z.infer<typeof upstreamBalanceItemSchema>;
-
 export const upstreamBalanceSnapshotSchema = z
   .object({
     status: z.enum(["ok", "unsupported", "error"]),
@@ -102,8 +100,6 @@ export const upstreamBalanceSnapshotSchema = z
     raw_detail: z.record(z.string(), z.unknown()).optional(),
   })
   .strict();
-
-export type UpstreamBalanceSnapshotContract = z.infer<typeof upstreamBalanceSnapshotSchema>;
 
 export const fallbackSubsidyPolicySchema = z
   .object({

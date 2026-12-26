@@ -1,7 +1,7 @@
 import type { Protocol, UsageCachePartition } from "../values/vocabulary.ts";
-import { compareExactNumber } from "../protocol/policy.ts";
+import { compareExactNumber } from "../protocol/policy/parameters.ts";
 import { coerceInteger } from "../values/numbers.ts";
-import { copyExact } from "../protocol/json.ts";
+import { copyExact } from "../protocol/wire/json.ts";
 import type {
   BinaryResponseConfig,
   BodyTransformRule,
@@ -39,7 +39,6 @@ export {
 } from "./declarative-paths.ts";
 export {
   classifyProviderResponseError,
-  describeProviderError,
   evaluateErrorRules,
   extractUsageAliases,
   mergeErrorDiagnostics,
@@ -71,6 +70,7 @@ export function mergeAdapterOverrides(
   media_stream_image?: { event: string; parts?: string[] };
   backfill_missing_reasoning_on_tool_turns?: boolean;
   strip_custom_tool_type?: boolean;
+  requires_signed_thinking?: boolean;
   messages_compat?: MessagesCompatConfig;
   binary_response?: BinaryResponseConfig;
 } {
@@ -139,6 +139,10 @@ export function mergeAdapterOverrides(
     routeOverrides?.strip_custom_tool_type ??
     channelConfig?.strip_custom_tool_type ??
     base.strip_custom_tool_type;
+  const requiresSignedThinking =
+    routeOverrides?.requires_signed_thinking ??
+    channelConfig?.requires_signed_thinking ??
+    base.requires_signed_thinking;
   const messagesCompat =
     routeOverrides?.messages_compat ?? channelConfig?.messages_compat ?? base.messages_compat;
   const binaryResponse =
@@ -189,6 +193,7 @@ export function mergeAdapterOverrides(
       : {}),
     ...(backfillMissingReasoning ? { backfill_missing_reasoning_on_tool_turns: true } : {}),
     ...(stripCustomTool ? { strip_custom_tool_type: true } : {}),
+    ...(requiresSignedThinking ? { requires_signed_thinking: true } : {}),
     ...(messagesCompat ? { messages_compat: messagesCompat } : {}),
     ...(binaryResponse ? { binary_response: binaryResponse } : {}),
   };

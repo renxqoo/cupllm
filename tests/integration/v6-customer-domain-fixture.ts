@@ -49,6 +49,7 @@ export async function expectErrCode(res: Response, status: number, code: string)
 
 export interface V14Harness {
   db: SQL;
+  workerDb: SQL;
   databaseUrl: string;
   redisUrl: string;
   quotaGuard: QuotaGuard;
@@ -188,7 +189,7 @@ export async function startV14Harness(tag: string): Promise<V14Harness> {
   });
 
   const gateway = createGatewayApp({
-    db,
+    db: infra.gatewayDb,
     quotaGuard,
     config: loadGatewayConfig({
       DATABASE_URL: infra.databaseUrl,
@@ -210,7 +211,7 @@ export async function startV14Harness(tag: string): Promise<V14Harness> {
   const adminOrigin = `http://127.0.0.1:${adminPort}`;
 
   const consoleApps: ConsoleAppsInstance = createConsoleApps({
-    db,
+    db: infra.consoleDb,
     quotaGuard,
     config: loadConsoleConfig({
       DATABASE_URL: infra.databaseUrl,
@@ -277,6 +278,7 @@ export async function startV14Harness(tag: string): Promise<V14Harness> {
 
   return {
     db,
+    workerDb: infra.workerDb,
     databaseUrl: infra.databaseUrl,
     redisUrl: infra.redisUrl,
     quotaGuard,

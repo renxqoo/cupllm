@@ -16,7 +16,6 @@ import type {
 export { loadGatewaySnapshot } from "./snapshot-loader.ts";
 export {
   getRouteMetadata,
-  getRouteProfile,
   type CatalogChannel,
   type CatalogChannelKey,
   type CatalogModel,
@@ -62,6 +61,7 @@ export function createSnapshotStore(options: SnapshotStoreOptions): SnapshotStor
     pricingMetaByModelId: new Map(),
   };
   let inflightReload: Promise<GatewaySnapshot> | null = null;
+  let queuedReload: Promise<GatewaySnapshot> | null = null;
   let queuedReason: SnapshotReloadReason | null = null;
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
   const pricingTransitionTimer = createBoundaryTimer();
@@ -93,18 +93,25 @@ export function createSnapshotStore(options: SnapshotStoreOptions): SnapshotStor
     return next;
   }
 
+  function queueReload(running: Promise<GatewaySnapshot>): Promise<GatewaySnapshot> {
+    return running
+      .catch(() => undefined)
+      .then(() => {
+        const nextReason = queuedReason ?? "timer";
+        queuedReason = null;
+        queuedReload = null;
+        return closed ? current : reloadWithReason(nextReason);
+      });
+  }
+
   function reloadWithReason(reason: SnapshotReloadReason): Promise<GatewaySnapshot> {
     if (inflightReload) {
       queuedReason = mergeReason(queuedReason, reason);
-      return inflightReload;
+      queuedReload ??= queueReload(inflightReload);
+      return queuedReload;
     }
     inflightReload = performReload(reason).finally(() => {
       inflightReload = null;
-      if (queuedReason !== null && !closed) {
-        const nextReason = queuedReason;
-        queuedReason = null;
-        void reloadWithReason(nextReason).catch(() => undefined);
-      }
     });
     return inflightReload;
   }

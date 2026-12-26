@@ -1,7 +1,7 @@
+import { StreamTranslator } from "../convert/stream.ts";
+import { publicUsage } from "../usage/public.ts";
+import { SSEParser } from "../wire/sse.ts";
 import { expect, test } from "bun:test";
-import { SSEParser } from "../sse.ts";
-import { StreamTranslator } from "../stream.ts";
-import { publicUsage } from "../response.ts";
 
 test("property: Gemini usage adds prompt, completion and thought counts across partial usage", () => {
   for (const input of [0, 17, 1000]) {

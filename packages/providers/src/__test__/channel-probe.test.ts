@@ -1,13 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { UpstreamPreDispatchError } from "@gateway/contracts";
 import { fetchProviderBalance } from "../balance-probe.ts";
-import {
-  buildChannelProbeSpec,
-  discoverChannelModels,
-  joinProviderUrl,
-  redactProbeErrorMessage,
-  testChannelConnection,
-} from "../channel-probe.ts";
+import { discoverChannelModels, testChannelConnection } from "../channel-probe.ts";
+import { joinProviderUrl } from "../probe-http.ts";
 
 function mockFetch(
   fn: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
@@ -394,43 +389,52 @@ describe("channel probe, model discovery, and balance probe", () => {
     }
   });
 
-  test("symptom: redactProbeErrorMessage strips query-param secrets from error messages", () => {
-    const secret = "sk-query+secret/123 key";
-    const encoded = new URLSearchParams([["api_key", secret]]).toString();
-    const rawMsg = `Fetch failed for https://api.example.com/v1/models?foo=1&${encoded}&bar=2 (key ${secret})`;
-    const redacted = redactProbeErrorMessage(
-      rawMsg,
-      { scheme: "query", param_name: "api_key" },
+  test.each([
+    ["query", "gemini", "sk-query+secret/123 key"],
+    ["bearer", "openai", "sk-bearer-secret-123"],
+    ["header", "anthropic", "sk-header-secret-123"],
+  ])("symptom: a %s secret echoed by the upstream was shown", async (_scheme, preset, secret) => {
+    const spellings = [secret, encodeURIComponent(secret)];
+    const result = await testChannelConnection({
+      providerPreset: preset,
+      baseUrl: "https://api.example.com",
       secret,
-    );
-    expect(redacted).not.toContain(secret);
-    expect(redacted).not.toContain(encodeURIComponent(secret));
-    expect(redacted).toContain("api_key=[REDACTED]");
-    expect(redacted).toContain("foo=1");
-    expect(redacted).toContain("bar=2");
-
-    expect(redactProbeErrorMessage(rawMsg, { scheme: "bearer" }, secret)).toBe(rawMsg);
+      allowPrivateUpstream: true,
+      fetchImpl: mockFetch(async (url) =>
+        Response.json(
+          { error: { message: `denied ${String(url)} foo=1 ${spellings.join(" ")}` } },
+          { status: 401 },
+        ),
+      ),
+    });
+    expect(result.error_code).toBe("upstream_http_401");
+    expect(result.error_message).toContain("foo=1");
+    for (const spelling of spellings) expect(result.error_message).not.toContain(spelling);
   });
 
-  test("symptom: Azure buildChannelProbeSpec derives /openai/models instead of literal template path", () => {
-    const spec = buildChannelProbeSpec({
-      providerPreset: "azure",
-      baseUrl: "https://my-resource.openai.azure.com",
-      secret: "az-secret-key",
+  test("symptom: an Azure model list probe used the literal template path", async () => {
+    const seen: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const { pathname, search } = new URL(request.url);
+        seen.push(`${request.headers.get("api-key")} ${pathname}${search}`);
+        return Response.json({ data: [] });
+      },
     });
-    expect(spec).not.toBeNull();
-    expect(spec!.url.origin).toBe("https://my-resource.openai.azure.com");
-    expect(spec!.url.pathname).toBe("/openai/models");
-    expect(spec!.url.searchParams.get("api-version")).toBe("2024-10-21");
-    expect(spec!.url.href).not.toContain("${");
-    expect(spec!.headers["api-key"]).toBe("az-secret-key");
-
-    const dedupSpec = buildChannelProbeSpec({
-      providerPreset: "azure",
-      baseUrl: "https://my-resource.openai.azure.com/openai",
-      secret: "az-secret-key",
-    });
-    expect(dedupSpec!.url.pathname).toBe("/openai/models");
+    try {
+      for (const baseUrl of [server.url.origin, `${server.url.origin}/openai`])
+        await testChannelConnection({
+          providerPreset: "azure",
+          baseUrl,
+          secret: "az-secret-key",
+          allowPrivateUpstream: true,
+        });
+      expect(seen).toEqual(Array(2).fill("az-secret-key /openai/models?api-version=2024-10-21"));
+    } finally {
+      server.stop(true);
+    }
   });
 
   test("symptom: testChannelConnection and fetchProviderBalance fail on truncated 2xx response streams", async () => {

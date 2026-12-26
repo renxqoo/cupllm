@@ -1,3 +1,4 @@
+import { extractPgCode } from "@gateway/db";
 import {
   emailLoginInputSchema,
   emailRegisterInputSchema,
@@ -8,7 +9,6 @@ import type { OAuthProvider } from "@gateway/db";
 import type { Hono } from "hono";
 import type { ConsoleDeps, ConsoleEnv } from "../deps.ts";
 import {
-  extractPgCode,
   getClientIp,
   parseJsonBody,
   RateLimitExceededError,

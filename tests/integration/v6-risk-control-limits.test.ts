@@ -622,7 +622,7 @@ describe("V13 Enterprise Risk Control: multi-dimensional rate limits, TPM refund
 
     const swept = await waitFor(async () => {
       await h.redis.send("DEL", [`${h.redisPrefix}:gw:hb:${child1.instanceId}`]);
-      const res = await runOrphanHoldsSweep(h.db, h.quotaGuard);
+      const res = await runOrphanHoldsSweep(h.workerDb, h.quotaGuard);
       return res.holdsSwept >= 4 ? res : null;
     }, 8_000);
     expect(swept.holdsSwept).toBe(4);

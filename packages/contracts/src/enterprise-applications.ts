@@ -1,16 +1,10 @@
 import { z } from "zod";
 import { normalizedEmailSchema } from "./auth.ts";
-import {
-  atomsSchema,
-  positiveAtomsSchema,
-  settlementCurrencySchema,
-  signedAtomsSchema,
-} from "./billing.ts";
+import { positiveAtomsSchema, settlementCurrencySchema, signedAtomsSchema } from "./billing.ts";
 import { organizationSlugSchema } from "./organizations.ts";
 import { orgOptionalRpmLimitSchema, orgOptionalTpmLimitSchema } from "./risk-control.ts";
 
 export const enterpriseOnboardingModeSchema = z.enum(["APPROVAL", "AUTO", "ADMIN_ONLY"]);
-export type EnterpriseOnboardingModeContract = z.infer<typeof enterpriseOnboardingModeSchema>;
 
 export const enterpriseApplicationStatusSchema = z.enum([
   "PENDING",
@@ -18,7 +12,6 @@ export const enterpriseApplicationStatusSchema = z.enum([
   "REJECTED",
   "CANCELLED",
 ]);
-export type EnterpriseApplicationStatusContract = z.infer<typeof enterpriseApplicationStatusSchema>;
 
 export const createEnterpriseApplicationInputSchema = z
   .object({
@@ -33,10 +26,6 @@ export const createEnterpriseApplicationInputSchema = z
     expected_monthly_spend_note: z.string().trim().max(500).nullable().optional(),
   })
   .strict();
-
-export type CreateEnterpriseApplicationInput = z.infer<
-  typeof createEnterpriseApplicationInputSchema
->;
 
 export const approveEnterpriseApplicationInputSchema = z
   .object({
@@ -61,10 +50,6 @@ export const rejectEnterpriseApplicationInputSchema = z
     review_note: z.string().trim().min(1).max(500),
   })
   .strict();
-
-export type RejectEnterpriseApplicationInput = z.infer<
-  typeof rejectEnterpriseApplicationInputSchema
->;
 
 export const enterpriseApplicationViewSchema = z
   .object({
@@ -104,16 +89,3 @@ export const createPlatformAdminInputSchema = z
   .strict();
 
 export type CreatePlatformAdminInput = z.infer<typeof createPlatformAdminInputSchema>;
-
-export const memberAllocationSummarySchema = z
-  .object({
-    id: z.uuid(),
-    currency: settlementCurrencySchema,
-    allocated_atoms: atomsSchema,
-    spent_atoms: atomsSchema,
-    remaining_atoms: atomsSchema,
-    expires_at: z.iso.datetime({ offset: true }).nullable(),
-  })
-  .strict();
-
-export type MemberAllocationSummaryView = z.infer<typeof memberAllocationSummarySchema>;

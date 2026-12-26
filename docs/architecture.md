@@ -91,7 +91,7 @@ flowchart TD
   db["@gateway/db (PG 17 migrations, Drizzle, partitions, archive)"]
   billing["@gateway/billing (QuotaGuard Lua, micro-batch settlement, I1–I6)"]
   payments["@gateway/payments (Stripe, Alipay, WeChat, EPay, invoices)"]
-  providers["@gateway/providers (28 presets, PII guard, probes, price sync)"]
+  providers["@gateway/providers (29 presets, PII guard, probes, price sync)"]
   ui["@gateway/console-ui (shared React UI primitives & form/table kit)"]
 
   kernel --> ai
@@ -122,13 +122,14 @@ flowchart TD
 ### Package Boundaries
 
 - **`packages/ai`**: Pure protocol translation (Chat, Responses, Messages, Gemini), SSE parsers, tool/thinking bridge, declarative provider execution engine, and `@gateway/ai/playground`. Zero `@gateway/*` dependencies; no vendor names, model names, upstream URLs, or money math. Exposes only `.`, `./values`, and `./playground`.
+  - `src/protocol/` has one directory per wire protocol (`chat/`, `responses/`, `messages/`, `gemini/`). They never import each other. Each one converts to and from the neutral model in `ir/`, and declares its limits as data. `convert/` runs the conversion through codec tables without comparing protocol names, `shared/` holds rules several protocols use, and `native/` relays same-protocol traffic. Adding a protocol means adding one directory and registering its codecs. See [Protocol Compatibility](./protocol-compatibility.md).
 - **`packages/kernel`**: Pure exact rational pricing engine (`CompiledRatingPlan`) and `USD`/`POINTS`/custom-currency integer atom math. Zero I/O (`node:`, `bun`, `fetch`, timers, `process` are forbidden).
 - **`packages/contracts`**: Shared Zod schemas, `GatewayError`, public inference path registry (`publicInferencePaths`), and console DTO types.
 - **`packages/runtime`**: HTTP/1.1 connection transport, SSRF IP/CIDR guard, versioned AES-256-GCM encryption keyring, AWS SigV4 and GCP Vertex OAuth signing, `applyApiSecurityHeaders`, and graceful shutdown `Lifecycle`.
-- **`packages/db`**: Single PostgreSQL 17 schema (11 checksummed migrations embedded in the binary), Drizzle definitions, pool presets, monthly partition runway helpers, and verified cold-month archival/drop.
+- **`packages/db`**: Single PostgreSQL 17 schema (13 checksummed migrations embedded in the binary), Drizzle definitions, pool presets, monthly partition runway helpers, and verified cold-month archival/drop.
 - **`packages/billing`**: Redis Lua ZSET+HASH `QuotaGuard` (with in-memory fallback for unit tests), adaptive synchronous micro-batch settlement, tiered wallet mutations, and `auditBillingConservation` (I1–I6).
 - **`packages/payments`**: Unified Payment SPI (`stripe`, `alipay`, `wechat`, `epay`), invoice generation, redeem codes, and cross-currency referral rewards.
-- **`packages/providers`**: 28 built-in pure-TS provider presets, pure-TS PII guard, moderation webhook client, channel/balance probes, async task polling, and OpenRouter/LiteLLM pricing catalog parsers.
+- **`packages/providers`**: 29 built-in pure-TS provider presets, pure-TS PII guard, moderation webhook client, channel/balance probes, async task polling, and OpenRouter/LiteLLM pricing catalog parsers.
 - **`packages/console-ui`**: Shared UI components, forms, tables, and HTTP/error helpers used by both `front-client` and `front-admin`.
 
 ---

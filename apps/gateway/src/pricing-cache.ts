@@ -5,6 +5,7 @@ import {
   type CompiledSnapshot,
   type CurrencyDecimalsMap,
   type RateCard,
+  type ReservationOutputBound,
   type SnapshotReservationMeasurement,
 } from "@gateway/kernel";
 
@@ -478,7 +479,7 @@ export function tryEvaluateFastLinearAtoms(
 export function tryQuoteFastLinearReservationAtoms(
   compiled: CompiledSnapshot,
   measurement: SnapshotReservationMeasurement,
-  outputBound: number,
+  outputBound: ReservationOutputBound,
 ): bigint | null {
   const plan = getFastLinearPlan(compiled);
   if (!plan || !plan.hasAnyTextInput) return null;
@@ -495,7 +496,8 @@ export function tryQuoteFastLinearReservationAtoms(
   }
   const estInRaw = measurement.estimatedInputTokens;
   if (estInRaw === undefined || !Number.isSafeInteger(estInRaw) || estInRaw <= 0) return null;
-  if (!Number.isSafeInteger(outputBound) || outputBound < 0) return null;
+  if (outputBound === "ceiling" || !Number.isSafeInteger(outputBound) || outputBound < 0)
+    return null;
   if (
     measurement.visibleInputTokens !== undefined &&
     plan.hasInput &&
@@ -517,6 +519,7 @@ export function tryQuoteFastLinearReservationAtoms(
   ) {
     return null;
   }
-  const num = estIn * plan.maxTextInputRate + out * plan.outRate;
+  const totalOut = out * BigInt(measurement.candidates ?? 1);
+  const num = estIn * plan.maxTextInputRate + totalOut * plan.outRate;
   return clampLinearAtoms(num, plan);
 }

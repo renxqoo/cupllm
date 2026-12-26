@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { encodeSSE } from "../sse.ts";
+import { encodeSSE } from "../wire/sse.ts";
 import {
   buildPlaygroundRequest,
   playgroundImageUrls,

@@ -7,7 +7,6 @@ import {
   isForbiddenPrivateHostname,
   normalizeAddress,
   normalizeCidrList,
-  validateBaseUrl,
   validateCidr,
 } from "../ip.ts";
 
@@ -91,10 +90,8 @@ describe("V13-1 real client IP extraction and CIDR validation", () => {
       "router.home.arpa",
     ]) {
       expect(isForbiddenPrivateHostname(blocked)).toBe(true);
-      expect(() => validateBaseUrl(`https://${blocked}/v1`, false)).toThrow();
     }
     expect(isForbiddenPrivateHostname("api.example.com")).toBe(false);
-    expect(validateBaseUrl("https://api.example.com/v1", false).hostname).toBe("api.example.com");
   });
 
   test("symptom: uppercase, expanded, and hex IPv4-mapped IPv6 addresses bypass IPv4 normalization and CIDR checks", () => {
@@ -139,4 +136,11 @@ describe("V13-1 real client IP extraction and CIDR validation", () => {
     expect(normalizeAddress("1::ffff:127.0.0.1")).toBe("1::ffff:127.0.0.1");
     expect(normalizeAddress("2001:db8::1")).toBe("2001:db8::1");
   });
+});
+
+test("symptom: an IPv6-only allowlist admits IPv4 clients", () => {
+  expect(inCidrs("203.0.113.10", ["::/0"])).toBe(false);
+  expect(inCidrs("::ffff:203.0.113.10", ["::/0"])).toBe(false);
+  expect(inCidrs("2606:4700::1", ["::/0"])).toBe(true);
+  expect(inCidrs("203.0.113.10", ["::/0", "0.0.0.0/0"])).toBe(true);
 });

@@ -129,15 +129,16 @@ export function resolveGatewayClientIp(
   );
 }
 
+export function resolveOrgRpmLimit(apiKey: AuthenticatedApiKey, snapshot: GatewaySnapshot): number {
+  return apiKey.orgRpmLimit ?? snapshot.settings.defaultOrgRpm ?? 0;
+}
+
 export function resolveEffectiveRateLimits(
   apiKey: AuthenticatedApiKey,
   model: CatalogModel,
   snapshot: GatewaySnapshot,
 ): EffectiveRateLimits {
-  const orgRpmLimit =
-    apiKey.orgRpmLimit !== undefined && apiKey.orgRpmLimit !== null
-      ? apiKey.orgRpmLimit
-      : (snapshot.settings.defaultOrgRpm ?? 0);
+  const orgRpmLimit = resolveOrgRpmLimit(apiKey, snapshot);
   const orgTpmLimit =
     apiKey.orgTpmLimit !== undefined && apiKey.orgTpmLimit !== null
       ? apiKey.orgTpmLimit

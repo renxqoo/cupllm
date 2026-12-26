@@ -1,66 +1,6 @@
-import { operations } from "@gateway/ai/values";
 import { z } from "zod";
 import { normalizedEmailSchema } from "./auth.ts";
-import { atomsSchema, currencySchema, positiveAtomsSchema } from "./billing.ts";
-
-export const discoveredUpstreamModelSchema = z
-  .object({
-    upstream_model_id: z.string().min(1).max(200),
-    suggested_public_id: z.string().min(1).max(150),
-    display_name: z.string().min(1).max(150),
-    provider_family: z.string().min(1).max(64),
-    context_window: z.number().int().min(1).max(100_000_000),
-    max_output_tokens: z.number().int().min(1).max(10_000_000),
-    capabilities: z.array(z.string().min(1).max(64)).max(32),
-    already_exists: z.boolean(),
-  })
-  .strict();
-
-export const modelOnboardingPreviewInputSchema = z
-  .object({
-    channel_id: z.uuid(),
-    upstream_model_ids: z.array(z.string().trim().min(1).max(200)).max(500).optional(),
-  })
-  .strict();
-
-export const modelOnboardingPreviewResponseSchema = z
-  .object({
-    channel_id: z.uuid(),
-    existing: z.number().int().min(0),
-    to_create: z.number().int().min(0),
-    items: z.array(discoveredUpstreamModelSchema),
-  })
-  .strict();
-
-export const modelOnboardingApplyItemSchema = z
-  .object({
-    upstream_model_id: z.string().trim().min(1).max(200),
-    public_id: z.string().trim().min(1).max(150),
-    display_name: z.string().trim().min(1).max(150),
-    provider_family: z.string().trim().min(1).max(64),
-    capabilities: z.array(z.string().trim().min(1).max(64)).max(32).default([]),
-    allowed_operations: z.array(z.enum(operations)).max(32).default([]),
-    context_window: z.number().int().min(1).max(100_000_000).default(128_000),
-    max_output_tokens: z.number().int().min(1).max(10_000_000).default(8_192),
-    priority: z.number().int().min(0).max(100_000).default(100),
-    weight: z.number().int().min(0).max(100_000).default(100),
-  })
-  .strict();
-
-export const modelOnboardingApplyInputSchema = z
-  .object({
-    channel_id: z.uuid(),
-    items: z.array(modelOnboardingApplyItemSchema).min(1).max(500),
-  })
-  .strict();
-
-export const modelOnboardingApplyResponseSchema = z
-  .object({
-    created_models: z.number().int().min(0),
-    created_routes: z.number().int().min(0),
-    skipped_existing: z.number().int().min(0),
-  })
-  .strict();
+import { positiveAtomsSchema } from "./billing.ts";
 
 export const orgProviderSortSchema = z.enum(["default", "price", "latency", "throughput"]);
 
@@ -140,23 +80,3 @@ export const batchMemberAllocationsInputSchema = z
     items: z.array(createMemberAllocationInputSchema).min(1).max(200),
   })
   .strict();
-
-export const memberAllocationViewSchema = z
-  .object({
-    id: z.uuid(),
-    organization_id: z.uuid(),
-    user_id: z.uuid(),
-    currency: currencySchema,
-    allocated_atoms: positiveAtomsSchema,
-    spent_atoms: atomsSchema,
-    remaining_atoms: atomsSchema,
-    expires_at: z.iso.datetime({ offset: true }).nullable(),
-    revoked_at: z.iso.datetime({ offset: true }).nullable(),
-    revoked_by_user_id: z.uuid().nullable(),
-    reason: z.string().nullable(),
-    allocation_version: atomsSchema,
-    created_at: z.iso.datetime({ offset: true }),
-  })
-  .strict();
-
-export type MemberAllocationView = z.infer<typeof memberAllocationViewSchema>;

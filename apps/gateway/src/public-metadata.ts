@@ -1,3 +1,4 @@
+import { readJsonObject } from "@gateway/db";
 import { normalizeModelCapabilities } from "@gateway/ai/values";
 import { computeSpendWindowKey } from "@gateway/billing";
 import { GatewayError } from "@gateway/contracts";
@@ -67,27 +68,10 @@ type GenerationRow = {
   created_at: string;
 };
 
-function parsePricingSnapshot(
-  raw: PricingSnapshotSummary | string | null,
-): PricingSnapshotSummary | null {
-  if (raw === null || raw === undefined) return null;
-  if (typeof raw === "string") {
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? (parsed as PricingSnapshotSummary)
-        : null;
-    } catch {
-      return null;
-    }
-  }
-  return typeof raw === "object" && !Array.isArray(raw) ? raw : null;
-}
-
 function sanitizeCustomerPricingSnapshot(
   raw: PricingSnapshotSummary | string | null,
 ): Omit<PricingSnapshotSummary, "sc"> | null {
-  const parsed = parsePricingSnapshot(raw);
+  const parsed = readJsonObject(raw) as PricingSnapshotSummary | null;
   if (!parsed) return null;
   const { sc: _supplierRateCardId, ...customerFields } = parsed;
   return customerFields;
@@ -568,132 +552,41 @@ export function registerPublicMetadataRoutes(app: Hono<GatewayHonoEnv>, deps: Ga
         lookupId.startsWith("gen_") && UUID_RE.test(lookupId.slice(4)) ? lookupId.slice(4) : null;
       const lookupUuid = UUID_RE.test(lookupId) ? lookupId : strippedGenUuid;
 
-      const restrictedMemberUserId = isRestrictedMemberKey(apiKey) ? apiKey.memberUserId : null;
-      const rows = lookupUuid
-        ? restrictedMemberUserId !== null
-          ? await db<GenerationRow[]>`
-              SELECT
-                uc.id,
-                uc.request_id,
-                uc.response_id,
-                COALESCE(m.public_id, uc.model_id::text) AS model_public_id,
-                uc.operation,
-                ch.name AS channel_name,
-                uc.input_tokens::text,
-                uc.output_tokens::text,
-                uc.cache_read_tokens::text,
-                uc.reasoning_tokens::text,
-                uc.media_units::text,
-                uc.customer_cost_atoms::text,
-                uc.customer_currency,
-                uc.latency_ms,
-                uc.ttft_ms,
-                COALESCE(ps.snapshot, uc.pricing_snapshot) AS pricing_snapshot,
-                to_char(uc.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at
-              FROM public.usage_charges uc
-              LEFT JOIN public.models m ON m.id = uc.model_id
-              LEFT JOIN public.channels ch ON ch.id = uc.channel_id
-              LEFT JOIN public.pricing_snapshots ps ON ps.id = uc.pricing_snapshot_id
-              WHERE uc.organization_id = ${apiKey.organizationId}::uuid
-                AND uc.member_user_id = ${restrictedMemberUserId}::uuid
-                AND (
-                  uc.request_id = ${lookupUuid}::uuid
-                  OR uc.id = ${lookupUuid}::uuid
-                  OR uc.response_id = ${lookupId}
-                )
-              ORDER BY uc.created_at DESC
-              LIMIT 1
-            `
-          : await db<GenerationRow[]>`
-              SELECT
-                uc.id,
-                uc.request_id,
-                uc.response_id,
-                COALESCE(m.public_id, uc.model_id::text) AS model_public_id,
-                uc.operation,
-                ch.name AS channel_name,
-                uc.input_tokens::text,
-                uc.output_tokens::text,
-                uc.cache_read_tokens::text,
-                uc.reasoning_tokens::text,
-                uc.media_units::text,
-                uc.customer_cost_atoms::text,
-                uc.customer_currency,
-                uc.latency_ms,
-                uc.ttft_ms,
-                COALESCE(ps.snapshot, uc.pricing_snapshot) AS pricing_snapshot,
-                to_char(uc.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at
-              FROM public.usage_charges uc
-              LEFT JOIN public.models m ON m.id = uc.model_id
-              LEFT JOIN public.channels ch ON ch.id = uc.channel_id
-              LEFT JOIN public.pricing_snapshots ps ON ps.id = uc.pricing_snapshot_id
-              WHERE uc.organization_id = ${apiKey.organizationId}::uuid
-                AND (
-                  uc.request_id = ${lookupUuid}::uuid
-                  OR uc.id = ${lookupUuid}::uuid
-                  OR uc.response_id = ${lookupId}
-                )
-              ORDER BY uc.created_at DESC
-              LIMIT 1
-            `
-        : restrictedMemberUserId !== null
-          ? await db<GenerationRow[]>`
-              SELECT
-                uc.id,
-                uc.request_id,
-                uc.response_id,
-                COALESCE(m.public_id, uc.model_id::text) AS model_public_id,
-                uc.operation,
-                ch.name AS channel_name,
-                uc.input_tokens::text,
-                uc.output_tokens::text,
-                uc.cache_read_tokens::text,
-                uc.reasoning_tokens::text,
-                uc.media_units::text,
-                uc.customer_cost_atoms::text,
-                uc.customer_currency,
-                uc.latency_ms,
-                uc.ttft_ms,
-                COALESCE(ps.snapshot, uc.pricing_snapshot) AS pricing_snapshot,
-                to_char(uc.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at
-              FROM public.usage_charges uc
-              LEFT JOIN public.models m ON m.id = uc.model_id
-              LEFT JOIN public.channels ch ON ch.id = uc.channel_id
-              LEFT JOIN public.pricing_snapshots ps ON ps.id = uc.pricing_snapshot_id
-              WHERE uc.organization_id = ${apiKey.organizationId}::uuid
-                AND uc.member_user_id = ${restrictedMemberUserId}::uuid
-                AND uc.response_id = ${lookupId}
-              ORDER BY uc.created_at DESC
-              LIMIT 1
-            `
-          : await db<GenerationRow[]>`
-              SELECT
-                uc.id,
-                uc.request_id,
-                uc.response_id,
-                COALESCE(m.public_id, uc.model_id::text) AS model_public_id,
-                uc.operation,
-                ch.name AS channel_name,
-                uc.input_tokens::text,
-                uc.output_tokens::text,
-                uc.cache_read_tokens::text,
-                uc.reasoning_tokens::text,
-                uc.media_units::text,
-                uc.customer_cost_atoms::text,
-                uc.customer_currency,
-                uc.latency_ms,
-                uc.ttft_ms,
-                COALESCE(ps.snapshot, uc.pricing_snapshot) AS pricing_snapshot,
-                to_char(uc.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at
-              FROM public.usage_charges uc
-              LEFT JOIN public.models m ON m.id = uc.model_id
-              LEFT JOIN public.channels ch ON ch.id = uc.channel_id
-              LEFT JOIN public.pricing_snapshots ps ON ps.id = uc.pricing_snapshot_id
-              WHERE uc.organization_id = ${apiKey.organizationId}::uuid
-                AND uc.response_id = ${lookupId}
-              ORDER BY uc.created_at DESC
-              LIMIT 1
-            `;
+      const member = isRestrictedMemberKey(apiKey)
+        ? db`AND uc.member_user_id = ${apiKey.memberUserId}::uuid`
+        : db``;
+      const byUuid = lookupUuid
+        ? db`uc.request_id = ${lookupUuid}::uuid OR uc.id = ${lookupUuid}::uuid OR`
+        : db``;
+      const rows = await db<GenerationRow[]>`
+        SELECT
+          uc.id,
+          uc.request_id,
+          uc.response_id,
+          COALESCE(m.public_id, uc.model_id::text) AS model_public_id,
+          uc.operation,
+          ch.name AS channel_name,
+          uc.input_tokens::text,
+          uc.output_tokens::text,
+          uc.cache_read_tokens::text,
+          uc.reasoning_tokens::text,
+          uc.media_units::text,
+          uc.customer_cost_atoms::text,
+          uc.customer_currency,
+          uc.latency_ms,
+          uc.ttft_ms,
+          COALESCE(ps.snapshot, uc.pricing_snapshot) AS pricing_snapshot,
+          to_char(uc.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at
+        FROM public.usage_charges uc
+        LEFT JOIN public.models m ON m.id = uc.model_id
+        LEFT JOIN public.channels ch ON ch.id = uc.channel_id
+        LEFT JOIN public.pricing_snapshots ps ON ps.id = uc.pricing_snapshot_id
+        WHERE uc.organization_id = ${apiKey.organizationId}::uuid
+          ${member}
+          AND (${byUuid} uc.response_id = ${lookupId})
+        ORDER BY uc.created_at DESC
+        LIMIT 1
+      `;
 
       const row = rows[0];
       if (!row) {

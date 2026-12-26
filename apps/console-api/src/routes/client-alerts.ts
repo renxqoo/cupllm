@@ -167,7 +167,7 @@ export function registerClientAlertRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDe
     await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const input = await parseJsonBody(c, createAlertRuleInputSchema);
     if (input.webhook_url) {
-      assertSafeAlertWebhookUrl(input.webhook_url, deps.config.allowPrivateAlertWebhooks, []);
+      assertSafeAlertWebhookUrl(input.webhook_url, deps.config.allowPrivateWebhooks, []);
     }
     const ip = getClientIp(c);
     const alertRule = await deps.db.begin("isolation level read committed", async (tx) => {
@@ -241,7 +241,7 @@ export function registerClientAlertRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDe
     await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const input = await parseJsonBody(c, updateAlertRuleInputSchema);
     if (input.webhook_url) {
-      assertSafeAlertWebhookUrl(input.webhook_url, deps.config.allowPrivateAlertWebhooks, []);
+      assertSafeAlertWebhookUrl(input.webhook_url, deps.config.allowPrivateWebhooks, []);
     }
     const ip = getClientIp(c);
     const alertRule = await deps.db.begin("isolation level read committed", async (tx) => {
@@ -391,7 +391,7 @@ export function registerClientAlertRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDe
 
     const parsedUrl = assertSafeAlertWebhookUrl(
       rule.webhook_url,
-      deps.config.allowPrivateAlertWebhooks,
+      deps.config.allowPrivateWebhooks,
       [],
     );
     const nowIso = new Date().toISOString();
@@ -422,7 +422,7 @@ export function registerClientAlertRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDe
           body: rawBody,
           signal: AbortSignal.timeout(5_000),
         },
-        deps.config.allowPrivateAlertWebhooks,
+        deps.config.allowPrivateWebhooks,
         [],
         send ? (u, init) => send(u, init) : fetch,
       );

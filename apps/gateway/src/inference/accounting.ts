@@ -1,4 +1,4 @@
-import type { Usage } from "@gateway/ai/values";
+import type { ModelError, Usage } from "@gateway/ai/values";
 import { BillingError, type SettlementItem, type SettlementItemResult } from "@gateway/billing";
 import type { CompiledSnapshot } from "@gateway/kernel";
 import {
@@ -7,11 +7,15 @@ import {
   evaluateSnapshotCost,
   evaluateSupplierCost,
   formatFxNumericSnapshot,
+  readCustomMetrics,
   resolveCustomerPricingSnapshot,
   resolveSupplierPricingSnapshot,
+  type SnapshotEvalExtras,
 } from "../pricing.ts";
 import { getPlanResolutionCache } from "../pricing-cache.ts";
 import type { DispatchCandidate } from "../routing.ts";
+import { channelRegion } from "../routing-policy.ts";
+import { publicResponseId } from "../stored-responses.ts";
 import { resolveActiveFallbackSubsidy, type SubsidyReservationToken } from "../subsidy.ts";
 import {
   candidateRouteKey,
@@ -79,18 +83,14 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
     serviceTier,
     pricingAttrs,
     requestMetrics,
-    estimatedInputTokens,
     inputCharacters,
+    candidates,
+    clientBody,
   } = ctx.decoded;
   let finalized = false;
   let activeSubsidyToken: SubsidyReservationToken | null = null;
   const executionMode = operation === "batches" ? "BATCH" : "SYNC";
   const planCache = getPlanResolutionCache(snapshot.pricingPlan);
-
-  const resolveCandidateRegion = (candidate: DispatchCandidate): string | undefined => {
-    const raw = candidate.route.channel.routingPolicy.region;
-    return typeof raw === "string" && raw.length > 0 ? raw : undefined;
-  };
 
   const getCustomerSnapshot = (candidate: DispatchCandidate): CompiledSnapshot | null => {
     if (planCache.targetedUpstreamAccountIds.size === 0) {
@@ -114,24 +114,46 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
       channelId: candidate.route.channelId,
       executionMode,
       serviceTier,
-      region: resolveCandidateRegion(candidate),
+      region: channelRegion(candidate.route.channel),
       upstreamAccountId: candidate.channelKey.id,
       attrs: pricingAttrs,
     });
   };
 
-  const buildEvalExtras = (customMetrics?: Readonly<Record<string, string>>) => ({
+  const reportUsageConflict = (candidate: DispatchCandidate, conflict: ModelError) => {
+    deps.metrics.recordUsageConflict(candidate.route.channelId);
+    console.warn(
+      JSON.stringify({
+        service: "gateway",
+        event: "upstream_usage_conflict",
+        requestId,
+        channelId: candidate.route.channelId,
+        upstreamModel: candidate.route.upstreamModelId,
+        reason: conflict.message,
+      }),
+    );
+  };
+  const buildEvalExtras = (
+    compiled: CompiledSnapshot,
+    responseBody?: Record<string, unknown>,
+  ): SnapshotEvalExtras => ({
     requestMetrics,
-    customMetrics: customMetrics ?? admitted.requestCustomMetrics,
+    customMetrics: readCustomMetrics(compiled, clientBody, responseBody),
     attrs: pricingAttrs,
-    estimatedInputTokens,
-    outputBound: admitted.effectiveOutputBound,
+    ...(admitted.effectiveOutputBound === "ceiling"
+      ? {}
+      : { outputBound: admitted.effectiveOutputBound * candidates }),
   });
 
   const resolveCustomerCost = (candidate: DispatchCandidate, usage: Usage): bigint => {
     const customerSnap = getCustomerSnapshot(candidate);
     if (!customerSnap) return 0n;
-    return evaluateSnapshotAtoms(customerSnap, usage, inputCharacters, buildEvalExtras());
+    return evaluateSnapshotAtoms(
+      customerSnap,
+      usage,
+      inputCharacters,
+      buildEvalExtras(customerSnap),
+    );
   };
 
   return {
@@ -175,6 +197,7 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
         };
       }
       finalized = true;
+      if (input.usageConflict) reportUsageConflict(input.candidate, input.usageConflict);
       const reservedToken = activeSubsidyToken;
       activeSubsidyToken = null;
       let subsidySettled = false;
@@ -182,10 +205,10 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
       let metricRecorded = false;
       try {
         const customerSnap = getCustomerSnapshot(input.candidate);
-        const evalExtras = buildEvalExtras(input.customMetrics);
         let customerBreakdown = null;
         let actualCustomerCostAtoms = 0n;
         if (customerSnap) {
+          const evalExtras = buildEvalExtras(customerSnap, input.responseBody);
           if (customerSnap.card.cliff !== null) {
             customerBreakdown = evaluateSnapshotCost(
               customerSnap,
@@ -222,7 +245,7 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
                 primarySnap,
                 input.usage,
                 inputCharacters,
-                evalExtras,
+                buildEvalExtras(primarySnap, input.responseBody),
               );
               const diff =
                 actualCustomerCostAtoms > primaryCostAtoms
@@ -263,7 +286,7 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
           channelId: input.candidate.route.channelId,
           executionMode,
           serviceTier,
-          region: resolveCandidateRegion(input.candidate),
+          region: channelRegion(input.candidate.route.channel),
           upstreamAccountId: input.candidate.channelKey.id,
           attrs: pricingAttrs,
         });
@@ -276,7 +299,7 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
               ratedAtMs: admitted.admittedAtMs,
               currencyDecimals: snapshot.currencyDecimals,
               inputCharacters,
-              evalExtras,
+              evalExtras: buildEvalExtras(supplierSnap, input.responseBody),
             })
           : { supplierCurrency: "USD", supplierCostAtoms: 0n, supplierCostUsdAtoms: 0n };
 
@@ -322,7 +345,9 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
           subsidyAtoms,
           fxRateSnapshot,
           pricingSnapshot,
-          responseId: input.responseId ?? null,
+          responseId: ctx.decoded.storedTurn
+            ? publicResponseId(ctx.decoded.storedTurn.id)
+            : (input.responseId ?? null),
           latencyMs: Math.max(0, Math.trunc(input.latencyMs)),
           ttftMs:
             input.ttftMs !== undefined && input.ttftMs !== null

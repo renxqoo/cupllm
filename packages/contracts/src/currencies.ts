@@ -2,7 +2,6 @@ import { z } from "zod";
 import { currencySchema, positiveRationalPartSchema, queryBooleanSchema } from "./billing.ts";
 
 export const currencyKindSchema = z.enum(["FIAT", "VIRTUAL"]);
-export type CurrencyKindContract = z.infer<typeof currencyKindSchema>;
 
 export const createCurrencyInputSchema = z
   .object({
@@ -128,8 +127,6 @@ export const cancelFxRateVersionInputSchema = z
     reason: z.string().trim().min(1).max(500).optional(),
   })
   .strict();
-
-export type CancelFxRateVersionInput = z.infer<typeof cancelFxRateVersionInputSchema>;
 
 export const fxRateVersionViewSchema = z
   .object({

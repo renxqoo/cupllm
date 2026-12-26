@@ -85,7 +85,7 @@ docker compose up -d --build
 
 1. Navigate to `https://admin.example.com`.
 2. Complete the first-boot wizard to create the initial `SUPER_ADMIN` account (enter `ADMIN_BOOTSTRAP_TOKEN` if configured).
-3. Add your first upstream provider channel (choose from 28 built-in presets), bind models, and configure pricing or trigger community price sync (`openrouter` / `litellm`).
+3. Add your first upstream provider channel (choose from 29 built-in presets), bind models, and configure pricing or trigger community price sync (`openrouter` / `litellm`).
 4. Issue an API key from the Developer Portal (`https://app.example.com`) and verify inference against `https://api.example.com/v1/models`.
 
 ---
@@ -140,7 +140,9 @@ sudo useradd --system --no-create-home --shell /usr/sbin/nologin llm-worker
 3. Apply least-privilege runtime capability roles (`stg_gateway`, `stg_worker`, `stg_console`) from [`infra/postgres/roles.sql`](../infra/postgres/roles.sql), then grant each role to its respective login user:
    ```sh
    psql "$OWNER_DATABASE_URL" -f infra/postgres/roles.sql
+   psql "$OWNER_DATABASE_URL" -c 'GRANT stg_gateway TO <gateway_login>; GRANT stg_worker TO <worker_login>; GRANT stg_console TO <console_login>'
    ```
+   Apply `roles.sql` again after every upgrade that adds migrations. It replaces the earlier privileges in one transaction.
 
 ### Redis 7/8 Setup
 

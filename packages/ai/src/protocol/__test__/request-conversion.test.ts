@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { stringifyExact } from "../../index.ts";
-import { decodeRequest, encodeRequest } from "../request.ts";
+import { decodeRequest, encodeRequest } from "../convert/request.ts";
 
 test("symptom: cross-protocol chat conversion rejects store: false instead of preserving stateless execution", () => {
   for (const storeValue of [false, null]) {

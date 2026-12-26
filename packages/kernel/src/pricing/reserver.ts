@@ -8,7 +8,6 @@ import { DomainError } from "../errors.ts";
 import { flatPartitionedOutputUpperBound } from "./media-partition.ts";
 import { hostedToolDimensions, type Dimension, type Usage } from "@gateway/ai/values";
 import {
-  compileSnapshot,
   computeCliffDriverSum,
   evaluateCompiledSnapshotInternal,
   type CompiledSnapshot,
@@ -26,11 +25,7 @@ import {
 import { scaleMajorRationalToAtoms } from "./formula-eval.ts";
 import { evaluateFormulaReservationMajor } from "./formula-interval.ts";
 import { scaleAtomsToMajorRational } from "./formula-guardrails.ts";
-import type {
-  PricingSnapshot,
-  SnapshotReservationMeasurement,
-  SnapshotReservationQuote,
-} from "./types.ts";
+import type { SnapshotReservationMeasurement, SnapshotReservationQuote } from "./types.ts";
 
 const textInputDimensions = [
   "input_tokens",
@@ -125,14 +120,16 @@ function buildBaseUpperUsage(
   }
   const pricesOutput = card.activeDimensions.includes("output_tokens");
   const usesOutput = pricesOutput || card.cliff?.driver.includes("output_tokens");
-  if (outputBound === "zero") {
-    if (usesOutput) usage.output_tokens = "0";
-  } else if (usesOutput && outputBound > 0) {
+  const outputs = BigInt(measurement.candidates ?? measurement.images ?? 1);
+  if (outputBound === "ceiling") {
+    if (usage.output_tokens !== undefined)
+      usage.output_tokens = String(BigInt(usage.output_tokens) * outputs);
+  } else if (usesOutput) {
     const ceiling = usage.output_tokens;
     if (ceiling === undefined ? pricesOutput : BigInt(outputBound) > BigInt(ceiling)) {
       throw new DomainError("billing_ceiling", "Output bound exceeds reservation ceiling");
     }
-    usage.output_tokens = String(outputBound);
+    usage.output_tokens = String(BigInt(outputBound) * outputs);
   }
   if (card.activeDimensions.includes("images") && measurement.images !== undefined) {
     tightenIntDim(usage, "images", measurement.images, false);
@@ -235,9 +232,16 @@ export function quoteCompiledSnapshotReservation(
   outputBound: ReservationOutputBound,
 ): SnapshotReservationQuote {
   const { card, snapshot } = compiled;
-  if (outputBound !== "zero" && (!Number.isSafeInteger(outputBound) || outputBound < 0)) {
+  if (outputBound !== "ceiling" && (!Number.isSafeInteger(outputBound) || outputBound < 0)) {
     throw new DomainError("billing_ceiling", "outputBound must be a nonnegative safe integer");
   }
+  const { candidates = 1 } = measurement;
+  if (
+    !Number.isSafeInteger(candidates) ||
+    candidates < 1 ||
+    (outputBound !== "ceiling" && !Number.isSafeInteger(outputBound * candidates))
+  )
+    throw new DomainError("billing_ceiling", "candidates must be a positive safe integer");
   if (
     snapshot.basis === "PROVIDER_USAGE" &&
     (card.formula !== null ||
@@ -252,8 +256,7 @@ export function quoteCompiledSnapshotReservation(
   }
   if (
     snapshot.basis === "PROVIDER_USAGE" &&
-    outputBound !== "zero" &&
-    outputBound > 0 &&
+    outputBound !== "ceiling" &&
     (card.formula !== null ||
       card.activeDimensions.includes("output_tokens") ||
       (card.cliff?.driver.includes("output_tokens") ?? false)) &&
@@ -493,12 +496,4 @@ export function quoteCompiledSnapshotReservation(
           : "ceiling",
       }),
   };
-}
-
-export function quoteSnapshotReservation(
-  snapshot: PricingSnapshot,
-  measurement: SnapshotReservationMeasurement,
-  outputBound: ReservationOutputBound,
-): SnapshotReservationQuote {
-  return quoteCompiledSnapshotReservation(compileSnapshot(snapshot), measurement, outputBound);
 }

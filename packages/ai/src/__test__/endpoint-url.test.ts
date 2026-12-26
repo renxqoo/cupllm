@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { joinBase, sanitizeProviderHeaders } from "../index.ts";
-import { measureReservationInput } from "../metering.ts";
-import { pricingAttributeKeys } from "../values/index.ts";
+import { pricingAttributeKeys } from "../values/vocabulary.ts";
 
 describe("joinBase origin-locked prefix-deduplicating URL joiner", () => {
   test("deduplicates longest trailing-base / leading-path segment overlap across common API prefixes", () => {
@@ -94,30 +93,6 @@ describe("provider guards, metering strictness, and pricing attribute vocabulary
       Authorization: "Bearer leaked",
     });
     expect(sanitized).toEqual({ "X-Valid": "ok-value" });
-  });
-
-  test("symptom: measureReservationInput coerces booleans and strings for body.n", () => {
-    expect(measureReservationInput("images", {}, undefined)).toEqual({
-      inputCharacters: undefined,
-      images: 1,
-    });
-    expect(measureReservationInput("images", { n: 3 }, 10)).toEqual({
-      inputCharacters: "10",
-      images: 3,
-    });
-    expect(measureReservationInput("image_edits", { n: null }, undefined)).toEqual({
-      inputCharacters: undefined,
-      images: 1,
-    });
-    expect(measureReservationInput("chat", { n: "ignored" }, 5)).toEqual({
-      inputCharacters: "5",
-      images: undefined,
-    });
-    for (const badN of [true, false, "2", "", 0, -1, 1.5, Number.NaN, Infinity]) {
-      expect(() => measureReservationInput("images", { n: badN }, undefined), String(badN)).toThrow(
-        expect.objectContaining({ status: 400, code: "invalid_request" }),
-      );
-    }
   });
 
   test("pricingAttributeKeys includes conversational and Messages pricing attributes", () => {

@@ -1,6 +1,6 @@
 import { BillingError } from "@gateway/billing";
 import { GatewayError } from "@gateway/contracts";
-import { fastUuidV7 } from "@gateway/db";
+import { fastUuidV7, extractPgCode } from "@gateway/db";
 import { DomainError } from "@gateway/kernel";
 import { PaymentError } from "@gateway/payments";
 import type { SQL } from "bun";
@@ -43,10 +43,6 @@ export class RateLimitExceededError extends GatewayError {
   }
 }
 
-export function tsIsoExpr(column: string, alias?: string): string {
-  return `to_char(${column} AT TIME ZONE 'UTC', '${TS_ISO_FMT}') AS ${alias ?? column}`;
-}
-
 export type SqlUpdateBuilder = {
   readonly params: unknown[];
   set(column: string, value: unknown, cast?: string): SqlUpdateBuilder;
@@ -85,33 +81,6 @@ export function createSqlUpdateBuilder(): SqlUpdateBuilder {
   };
 
   return builder;
-}
-
-export function extractPgCode(error: unknown): string | undefined {
-  for (
-    let cur: unknown = error;
-    cur && typeof cur === "object";
-    cur = (cur as { cause?: unknown }).cause
-  ) {
-    const rec = cur as Record<string, unknown>;
-    const errno = rec.errno;
-    if (typeof errno === "string" && /^[0-9A-Z]{5}$/.test(errno)) return errno;
-    const code = rec.code;
-    if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return code;
-  }
-  return undefined;
-}
-
-export function extractPgConstraint(error: unknown): string | undefined {
-  for (
-    let cur: unknown = error;
-    cur && typeof cur === "object";
-    cur = (cur as { cause?: unknown }).cause
-  ) {
-    const constraint = (cur as Record<string, unknown>).constraint;
-    if (typeof constraint === "string" && constraint.length > 0) return constraint;
-  }
-  return undefined;
 }
 
 export function toStatusCode(status: number): ContentfulStatusCode {

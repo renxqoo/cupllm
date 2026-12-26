@@ -1,9 +1,8 @@
 import { expect, test } from "bun:test";
 import type { Protocol, UsageDialect } from "../values/vocabulary.ts";
-import { hasMessagePricingMismatch } from "../metering.ts";
 import { mergeAdapterOverrides } from "../provider/declarative.ts";
-import { observedMessagePricingAttributes } from "../provider/response-observation.ts";
-import { SSEParser } from "../protocol/sse.ts";
+import { getProviderStreamFraming } from "../provider/stream-framing.ts";
+import { SSEParser } from "../protocol/wire/sse.ts";
 import {
   createProviderStream,
   type DeclarativeProviderConfig,
@@ -108,9 +107,14 @@ test("property: separately reported modality counts cannot exceed the reconciled
           stream.assertComplete();
           return stream.billingEvidence();
         }
-        if (audio > 20)
-          expect(meter).toThrow(expect.objectContaining({ code: "usage_alias_conflict" }));
-        else expect(meter().usage?.audio_input_tokens).toBe(String(audio));
+        const { usage } = meter();
+        if (audio > 20) {
+          expect(stream.usageConflict?.code).toBe("usage_alias_conflict");
+          expect(usage).toMatchObject({ input_tokens: "20", output_tokens: "8" });
+        } else {
+          expect(stream.usageConflict).toBeUndefined();
+          expect(usage?.audio_input_tokens).toBe(String(audio));
+        }
       }
     }
   }
@@ -143,12 +147,12 @@ test("property: separate aggregate and TTL cache reports settle in either order,
     });
     for (const snapshot of details) send({ choices: [], usage: { details: snapshot } });
     stream.consume(sse("[DONE]"), false);
-    if (details.length === 1)
-      expect(() => stream.billingEvidence()).toThrow(
-        expect.objectContaining({ code: "usage_alias_conflict" }),
-      );
-    else
-      expect(stream.billingEvidence().usage).toEqual({
+    const { usage } = stream.billingEvidence();
+    if (details.length === 1) {
+      expect(stream.usageConflict?.code).toBe("usage_alias_conflict");
+      expect(usage?.output_tokens).toBe("10");
+    } else
+      expect(usage).toEqual({
         input_tokens: "50",
         cached_input_tokens: "20",
         cache_write_tokens: "30",
@@ -176,12 +180,12 @@ test("property: independently reported Gemini modality partitions are validated 
       ),
       true,
     );
-    expect(() => {
-      for (const usageMetadata of totalFirst ? [totals, details] : [details, totals])
-        stream.consume(sse(JSON.stringify({ usageMetadata })), true);
-      stream.assertComplete();
-      stream.billingEvidence();
-    }).toThrow(expect.objectContaining({ code: "usage_alias_conflict" }));
+    for (const usageMetadata of totalFirst ? [totals, details] : [details, totals])
+      stream.consume(sse(JSON.stringify({ usageMetadata })), true);
+    stream.assertComplete();
+    const { usage } = stream.billingEvidence();
+    expect(stream.usageConflict?.code).toBe("usage_alias_conflict");
+    expect(usage).toMatchObject({ input_tokens: "20", output_tokens: "8" });
   }
 });
 
@@ -238,9 +242,10 @@ test("property: later terminal samples cannot lower billable cache or modality c
         stream.assertComplete();
         return stream.billingEvidence().usage;
       }
-      if (next < 30)
-        expect(finish, metering).toThrow(expect.objectContaining({ code: "usage_alias_conflict" }));
-      else expect(finish()?.output_tokens, metering).toBe("8");
+      expect(finish()?.output_tokens, metering).toBe("8");
+      expect(stream.usageConflict?.code, metering).toBe(
+        next < 30 ? "usage_alias_conflict" : undefined,
+      );
     }
   }
 });
@@ -465,10 +470,13 @@ test("property: Chat cache tails without an initial hit count must admit a cumul
           return stream.billingEvidence().usage;
         };
         const label = JSON.stringify({ first, last, hit });
-        if (!possible)
-          expect(observe, label).toThrow(expect.objectContaining({ code: "usage_alias_conflict" }));
+        const usage = observe();
+        expect(stream.usageConflict?.code, label).toBe(
+          possible ? undefined : "usage_alias_conflict",
+        );
+        if (!possible) expect(usage?.output_tokens, label).toBe("2");
         else
-          expect(observe(), label).toMatchObject({
+          expect(usage, label).toMatchObject({
             input_tokens: String(last.witnesses.find((value) => value.hit === (hit ?? 0))!.input),
             output_tokens: "2",
             cache_write_tokens: String(last.write),
@@ -479,38 +487,15 @@ test("property: Chat cache tails without an initial hit count must admit a cumul
   }
 });
 
-test.each([
-  { key: "speed", normal: "standard", premium: "fast" },
-  { key: "inference_geo", normal: "global", premium: "us" },
-])(
-  "property: Messages $key quote compatibility is preserved under reordering, splitting and replay",
-  ({ key, normal, premium }) => {
-    const values = [undefined, "not_available", normal, premium.toUpperCase()];
-    const event = (inner?: string, outer?: string) => ({
-      message: { usage: { [key]: inner } },
-      usage: { [key]: outer },
-    });
-    for (const a of values)
-      for (const b of values)
-        for (const c of values) {
-          const samples = [a, b, c].filter((value) => value && value !== "not_available");
-          for (const expected of [normal, premium]) {
-            const conflict = samples.some((value) => value?.toLowerCase() !== expected);
-            for (const events of [
-              [event(a, b), event(c)],
-              [event(c), event(b), event(a), event(b, c)],
-              [event(undefined, a), event(undefined, b), event(undefined, c)],
-            ]) {
-              let observed: Record<string, string> | undefined;
-              for (const frame of events)
-                observed = observedMessagePricingAttributes(frame, observed);
-              const authorized = expected === normal ? undefined : { [key]: expected };
-              expect(
-                hasMessagePricingMismatch(observed, authorized),
-                JSON.stringify({ events, expected }),
-              ).toBe(conflict);
-            }
-          }
-        }
-  },
-);
+test("a stream event larger than 1 MB, such as a Gemini image, is read instead of failing", () => {
+  const data = "A".repeat(3 * 1024 * 1024);
+  const body = JSON.stringify({
+    candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data } }] } }],
+  });
+  const wire = new TextEncoder().encode(`data: ${body}\n\n`);
+  const parser = getProviderStreamFraming("sse").createDecoder();
+  const events = [];
+  for (let start = 0; start < wire.length; start += 65_536)
+    events.push(...parser.feed(wire.subarray(start, start + 65_536)));
+  expect(events.map((event) => event.data.length)).toEqual([body.length]);
+});

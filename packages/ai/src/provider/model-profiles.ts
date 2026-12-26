@@ -1,8 +1,8 @@
 import type { ProviderModelProfile, ProviderAdapterOverrides } from "./config.ts";
-import type { ResolvedProvider } from "./resolved.ts";
+import type { DeclarativeProvider } from "./resolved.ts";
 
 export function resolveModelProfile(
-  provider: ResolvedProvider,
+  provider: DeclarativeProvider,
   model: string,
   channel?: ProviderAdapterOverrides,
   route?: ProviderAdapterOverrides,
@@ -22,6 +22,8 @@ export function resolveModelProfile(
   const profiles = [fallback, exact, channelProfile, routeProfile];
   const imageTokens = profiles.flatMap((profile) => profile?.input_image_tokens ?? []);
   const audioFormats = profiles.flatMap((profile) => profile?.input_audio_formats ?? []);
+  const documents = profiles.flatMap((profile) => profile?.input_documents ?? []);
+  const videos = profiles.flatMap((profile) => profile?.input_videos ?? []);
   const parameters = profiles
     .map((profile) => profile?.parameters)
     .filter((policy) => policy !== undefined);
@@ -41,6 +43,8 @@ export function resolveModelProfile(
     !aliases.length &&
     !imageTokens.length &&
     !audioFormats.length &&
+    !documents.length &&
+    !videos.length &&
     !parameters.length &&
     !conditional.length
   )
@@ -50,6 +54,8 @@ export function resolveModelProfile(
     ...(reasoningByProtocol && { reasoning_by_protocol: reasoningByProtocol }),
     ...(imageTokens.length ? { input_image_tokens: Object.assign({}, ...imageTokens) } : {}),
     ...(audioFormats.length ? { input_audio_formats: Object.assign({}, ...audioFormats) } : {}),
+    ...(documents.length ? { input_documents: Object.assign({}, ...documents) } : {}),
+    ...(videos.length ? { input_videos: Object.assign({}, ...videos) } : {}),
     ...(aliases.length ? { request_aliases: Object.assign({}, ...aliases) } : {}),
     ...(parameters.length ? { parameters: Object.assign({}, ...parameters) } : {}),
     ...(conditional.length ? { conditional_parameters: Object.assign({}, ...conditional) } : {}),

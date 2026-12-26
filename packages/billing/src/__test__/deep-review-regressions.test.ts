@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import { RedisClient, type SQL } from "bun";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -44,8 +44,8 @@ async function findFreePort(): Promise<number> {
 }
 
 async function waitFor<T>(fn: () => Promise<T | null>, timeoutMs = 4_000): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
     const val = await fn();
     if (val !== null) return val;
     await Bun.sleep(20);
@@ -155,7 +155,12 @@ afterAll(async () => {
 });
 
 describe("Deep review defect regressions", () => {
+  afterEach(() => {
+    setSystemTime();
+  });
+
   test("symptom: N concurrent escrow leases with orgMaxConcurrency=200 bypass concurrency limit when Redis inflight increments by 1", async () => {
+    setSystemTime(new Date());
     const prefix = "stg_rev_conc";
     const instanceCount = 6;
     const guards = Array.from({ length: instanceCount }, (_, idx) =>
@@ -221,34 +226,38 @@ describe("Deep review defect regressions", () => {
       expect([end?.holdsCount, end?.inflight, end?.reservedAtoms]).toEqual([0, 0, 0n]);
 
       const singleGuard = guards[0]!;
+      const singleOrgId = nextOrgId();
+      await singleGuard.hydrateOrg(makeOrgSnap(singleOrgId, 100_000_000n, 1n));
+      await warmUpOrg(singleGuard, singleOrgId, 24, 100_000_000n, 1n, "single");
+      await singleGuard.releaseAllEscrowLeases?.();
       const leaseInit = await singleGuard.reserve({
-        organizationId: orgId,
+        organizationId: singleOrgId,
         requestId: "topup-ex-0",
         maxEstAtoms: 100n,
         orgMaxConcurrency: 200,
       });
       expect(leaseInit.status).toBe("OK");
-      const beforeLeaseTopUp = await singleGuard.inspectOrgState(orgId);
+      const beforeLeaseTopUp = await singleGuard.inspectOrgState(singleOrgId);
       expect(beforeLeaseTopUp?.holdsCount).toBe(1);
       expect(beforeLeaseTopUp?.inflight).toBe(100);
       expect(beforeLeaseTopUp?.reservedAtoms).toBe(51_200n);
 
       const leaseTopUp = await singleGuard.reserve({
-        organizationId: orgId,
+        organizationId: singleOrgId,
         requestId: "topup-ex-1",
         maxEstAtoms: 60_000n,
         orgMaxConcurrency: 200,
       });
       expect(leaseTopUp.status).toBe("OK");
-      const afterLeaseTopUp = await singleGuard.inspectOrgState(orgId);
+      const afterLeaseTopUp = await singleGuard.inspectOrgState(singleOrgId);
       expect(afterLeaseTopUp?.holdsCount).toBe(1);
       expect(afterLeaseTopUp?.inflight).toBe(100);
       expect(afterLeaseTopUp!.reservedAtoms).toBeGreaterThan(51_200n);
 
-      await singleGuard.releaseHold(orgId, "topup-ex-0");
-      await singleGuard.releaseHold(orgId, "topup-ex-1");
+      await singleGuard.releaseHold(singleOrgId, "topup-ex-0");
+      await singleGuard.releaseHold(singleOrgId, "topup-ex-1");
       await singleGuard.releaseAllEscrowLeases?.();
-      const afterTopUpEnd = await singleGuard.inspectOrgState(orgId);
+      const afterTopUpEnd = await singleGuard.inspectOrgState(singleOrgId);
       expect([
         afterTopUpEnd?.holdsCount,
         afterTopUpEnd?.inflight,
@@ -260,6 +269,7 @@ describe("Deep review defect regressions", () => {
   });
 
   test("symptom: dead-gateway sweep and invalidated lease settlement conserve inflight weight and do not pin unused atoms", async () => {
+    setSystemTime(new Date());
     const prefix = "stg_rev_pin";
     const gw = createRedisQuotaGuard(redisUrl, {
       keyPrefix: prefix,

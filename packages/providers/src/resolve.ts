@@ -3,7 +3,7 @@ import {
   type DeclarativeProvider,
   type DeclarativeProviderConfig,
 } from "@gateway/ai";
-import { getProviderPresetReadonly } from "./presets/index.ts";
+import { getProviderPreset } from "./presets/index.ts";
 import type { ProviderPreset } from "./presets/types.ts";
 
 export type ChannelProviderConfig = {
@@ -42,28 +42,11 @@ function mergeExtraHeaders(
   };
 }
 
-export function resolveProvider(
-  presetKey: string,
-  channelConfig?: ChannelProviderConfig,
-): DeclarativeProvider | null {
-  const preset = getProviderPresetReadonly(presetKey);
-  if (!preset) return null;
-  const config = mergeExtraHeaders(preset.config, channelConfig);
-  return {
-    name: preset.key,
-    version: preset.version,
-    source: "builtin",
-    plugin_id: null,
-    kind: "DECLARATIVE",
-    config,
-  };
-}
-
 export function resolveChannelProvider(
   presetKey: string,
   channelConfig?: ChannelProviderConfig,
 ): ResolvedChannelProvider | null {
-  const preset = getProviderPresetReadonly(presetKey);
+  const preset = getProviderPreset(presetKey);
   if (!preset) return null;
   const config = mergeExtraHeaders(preset.config, channelConfig);
   const baseUrl = channelConfig?.base_url?.trim() || preset.default_base_url;
@@ -73,9 +56,6 @@ export function resolveChannelProvider(
     provider: {
       name: preset.key,
       version: preset.version,
-      source: "builtin",
-      plugin_id: null,
-      kind: "DECLARATIVE",
       config,
     },
   };

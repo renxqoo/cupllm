@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
-import { SSEParser } from "../sse.ts";
-import { StreamTranslator } from "../stream.ts";
-import { TokenizerOutputCapture } from "../plaintext.ts";
+import { SSEParser } from "../wire/sse.ts";
+import { StreamTranslator } from "../convert/stream.ts";
 
 function consume(translator: StreamTranslator, frame: Record<string, unknown>) {
   const data = JSON.stringify(frame);
@@ -63,29 +62,6 @@ test.each(targets)(
           expect.objectContaining({ status: 502, code: "conversion_loss" }),
         );
       }
-    }
-  },
-);
-
-test.each([...targets, "responses"] as const)(
-  "symptom: redacted Anthropic reasoning leaves an apparently complete tokenizer capture for %s",
-  (target) => {
-    for (const index of [0, 1, 3]) {
-      const translator = new StreamTranslator("messages", target, "anthropic", "m");
-      const capture = new TokenizerOutputCapture("messages");
-      translator.observedOutput.capture = capture;
-      consume(translator, {
-        type: "content_block_start",
-        index: index + 1,
-        content_block: { type: "text", text: "visible" },
-      });
-      expect(capture.output()?.map(({ text }) => text)).toEqual(["visible"]);
-      consume(translator, {
-        type: "content_block_start",
-        index,
-        content_block: { type: "redacted_thinking", data: "opaque" },
-      });
-      expect(capture.output()).toBeUndefined();
     }
   },
 );
@@ -218,7 +194,7 @@ test.each(["messages", "gemini"] as const)(
   "property: Responses content state is bounded for %s despite reusing one output index",
   (target) => {
     const translator = new StreamTranslator("responses", target, "openai", "m");
-    for (let i = 0; i < 128; i++) {
+    for (let i = 0; i < 4096; i++) {
       consume(translator, {
         type: "response.output_text.delta",
         output_index: 0,
@@ -238,7 +214,7 @@ test.each(["messages", "gemini"] as const)(
       consume(translator, {
         type: "response.output_text.delta",
         output_index: 0,
-        content_index: 256,
+        content_index: 8192,
         delta: "overflow",
       }),
     ).toThrow(expect.objectContaining({ status: 502, code: "conversion_limit" }));

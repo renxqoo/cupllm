@@ -1,18 +1,14 @@
-import { formatProtocolError } from "@gateway/ai";
 import { ModelError, type Operation } from "@gateway/ai/values";
 import { BillingError } from "@gateway/billing";
 import { GatewayError } from "@gateway/contracts";
 import { fastUuidV7, type InferenceLogAttempt } from "@gateway/db";
 import { DomainError } from "@gateway/kernel";
-import {
-  assertIpAllowed,
-  assertModelAllowed,
-  authenticateRequest,
-  type AuthenticatedApiKey,
-} from "./auth.ts";
+import { assertIpAllowed, authenticateRequest, type AuthenticatedApiKey } from "./auth.ts";
+import { protocolErrorResponse, type RequestFailure } from "./error-response.ts";
 import { createRequestAccounting } from "./inference/accounting.ts";
 import { admitInferenceRequest } from "./inference/admission.ts";
 import { dispatchCountTokens } from "./inference/count-tokens.ts";
+import { candidatesForModel, selectDispatchCandidates } from "./inference/candidates.ts";
 import { dispatchInference } from "./inference/dispatch.ts";
 import { decodeCountTokensRequest, decodeInferenceRequest } from "./inference/request.ts";
 import type { GatewayDeps, RecordRequestLogInput, RequestContext } from "./inference/types.ts";
@@ -21,7 +17,10 @@ import {
   GatewayAccessError,
   resolveGatewayClientIp,
 } from "./rate-limit-headers.ts";
-import { parseRoutingExtensions, resolveModelSuffix, type DispatchCandidate } from "./routing.ts";
+import type { DispatchCandidate } from "./routing.ts";
+import { attachStoredTurn, publicResponseId } from "./stored-responses.ts";
+import { registerResponseFiles, registerUploadedFile } from "./provider-files.ts";
+import { startBackgroundResponse } from "./background-responses.ts";
 import { resolveActiveFallbackSubsidy } from "./subsidy.ts";
 
 function parseRequestTags(headers: Headers, apiKeyTags: readonly string[]): string[] {
@@ -113,50 +112,28 @@ function isClientCeilingDomainError(error: unknown): error is DomainError {
   );
 }
 
+function describeError(error: unknown): RequestFailure {
+  if (error instanceof ModelError) return error;
+  if (error instanceof BillingError)
+    return { status: error.httpStatus, code: error.code, message: error.message };
+  if (isClientCeilingDomainError(error))
+    return { status: 400, code: error.code, message: error.message };
+  return { status: 500, code: "internal_error", message: "Internal gateway error" };
+}
+
 export function formatErrorResponse(
   operation: Operation,
   error: unknown,
   requestId: string,
 ): Response {
-  const status =
-    error instanceof ModelError
-      ? error.status
-      : error instanceof BillingError
-        ? error.httpStatus
-        : isClientCeilingDomainError(error)
-          ? 400
-          : 500;
-  const code =
-    error instanceof ModelError ||
-    error instanceof BillingError ||
-    isClientCeilingDomainError(error)
-      ? error.code
-      : "internal_error";
-  const message =
-    error instanceof ModelError ||
-    error instanceof BillingError ||
-    isClientCeilingDomainError(error)
-      ? error.message
-      : "Internal gateway error";
-  const extra = error instanceof GatewayAccessError ? error.extra : undefined;
-  const headers: Record<string, string> = {
-    "content-type": "application/json",
-    "x-request-id": requestId,
-    ...(error instanceof GatewayAccessError && error.headers ? error.headers : {}),
-  };
-  return new Response(
-    JSON.stringify(
-      formatProtocolError(
-        operation,
-        status,
-        code,
-        message,
-        requestId,
-        extra ? { ...extra } : undefined,
-      ),
-    ),
-    { status, headers },
-  );
+  const access = error instanceof GatewayAccessError ? error : undefined;
+  return protocolErrorResponse({
+    operation,
+    requestId,
+    failure: describeError(error),
+    headers: access?.headers,
+    extra: access?.extra ? { ...access.extra } : undefined,
+  });
 }
 
 export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise<Response> {
@@ -169,7 +146,10 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
   });
   let streamHandoff = false;
   const handoffStreamLifecycle = (done: Promise<void>) => {
-    if (streamHandoff) return;
+    if (streamHandoff) {
+      deps.lifecycle.track(done);
+      return;
+    }
     streamHandoff = true;
     const tracked = done.finally(() => {
       slot.release();
@@ -182,6 +162,7 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
   let resolvedModelPublicId = modelFromPath ?? "unknown";
   const attempts: InferenceLogAttempt[] = [];
   let logEmitted = false;
+  let storedResponseId: string | undefined;
   const recordRequestLog = (entry: RecordRequestLogInput) => {
     if (logEmitted) return;
     const logMode = deps.requestLogWriter.mode;
@@ -204,12 +185,28 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
           : null,
       error_code: entry.errorCode ?? null,
       error_message: entry.errorMessage ?? null,
-      response_id: entry.responseId ?? null,
+      response_id:
+        (storedResponseId && entry.httpStatus === 200 ? storedResponseId : entry.responseId) ??
+        null,
       app_referer: request.headers.get("http-referer") ?? request.headers.get("referer"),
       app_title: request.headers.get("x-title"),
       tags: parseRequestTags(request.headers, authedKey?.tags ?? []),
       attempts,
     });
+  };
+
+  const fail = (error: unknown): Response => {
+    const response = formatErrorResponse(operation, error, requestId);
+    const { code, message } = describeError(error);
+    statusForMetrics = response.status;
+    recordRequestLog({
+      channelId: attempts.at(-1)?.channel_id ?? null,
+      httpStatus: response.status,
+      durationMs: performance.now() - startedAtMs,
+      errorCode: code,
+      errorMessage: message,
+    });
+    return response;
   };
 
   try {
@@ -233,89 +230,21 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
       streamFromPath,
     });
     requestId = decoded.requestId;
+    if (decoded.storedTurn) storedResponseId = publicResponseId(decoded.storedTurn.id);
     resolvedModelPublicId = decoded.routing.primaryModel || decoded.rawModel;
 
-    const primaryModel = snapshot.modelsByPublicId.get(decoded.routing.primaryModel);
-    if (!primaryModel) {
-      throw new GatewayError(404, "model_not_found", `Unknown model: ${decoded.rawModel}`);
-    }
+    const primaryModel = snapshot.modelsByPublicId.get(decoded.routing.primaryModel)!;
     resolvedModelPublicId = primaryModel.publicId;
-    assertModelAllowed(apiKey, primaryModel.publicId);
-    if (
-      primaryModel.allowedOperations.length > 0 &&
-      !primaryModel.allowedOperations.includes(operation)
-    ) {
-      throw new GatewayError(
-        400,
-        "operation_not_supported",
-        `Model ${primaryModel.publicId} does not support operation ${operation}`,
-      );
-    }
-
-    const candidates: DispatchCandidate[] = [];
-    const modelQueue = [decoded.routing.primaryModel, ...decoded.routing.fallbackModels];
-    for (const rawCandidateModel of modelQueue) {
-      const resolved = resolveModelSuffix(rawCandidateModel, snapshot.modelsByPublicId);
-      const model = snapshot.modelsByPublicId.get(resolved.modelName);
-      if (!model) continue;
-      if (apiKey.allowedModels !== null && !apiKey.allowedModels.includes(model.publicId)) {
-        continue;
-      }
-      if (model.allowedOperations.length > 0 && !model.allowedOperations.includes(operation)) {
-        continue;
-      }
-      const routes = snapshot.routesByModelId.get(model.id) ?? [];
-      const selected = deps.router.selectCandidatesForModel({
-        model,
-        routes,
-        pricingPlan: snapshot.pricingPlan,
-        currencyDecimals: snapshot.currencyDecimals,
-        operation,
-        strategy: decoded.routing.strategy,
-        providerPrefs: decoded.routing.providerPrefs,
-      });
-      for (const cand of selected) candidates.push(cand);
-    }
-
-    if (candidates.length === 0) {
-      if (decoded.routing.hasRequestProviderPrefs === true) {
-        let hasHealthyIgnoringPrefs = false;
-        for (const rawCandidateModel of modelQueue) {
-          const resolved = resolveModelSuffix(rawCandidateModel, snapshot.modelsByPublicId);
-          const model = snapshot.modelsByPublicId.get(resolved.modelName);
-          if (!model) continue;
-          if (apiKey.allowedModels !== null && !apiKey.allowedModels.includes(model.publicId)) {
-            continue;
-          }
-          const routes = snapshot.routesByModelId.get(model.id) ?? [];
-          const unfiltered = deps.router.selectCandidatesForModel({
-            model,
-            routes,
-            pricingPlan: snapshot.pricingPlan,
-            currencyDecimals: snapshot.currencyDecimals,
-            operation,
-            strategy: decoded.routing.strategy,
-            providerPrefs: undefined,
-          });
-          if (unfiltered.length > 0) {
-            hasHealthyIgnoringPrefs = true;
-            break;
-          }
-        }
-        if (hasHealthyIgnoringPrefs) {
-          throw new GatewayError(
-            404,
-            "no_matching_provider",
-            `No available provider matches the requested routing policy for model ${primaryModel.publicId}`,
-          );
-        }
-      }
-      throw new GatewayError(
-        503,
-        "no_healthy_channel",
-        `No healthy channel available for model ${primaryModel.publicId}`,
-      );
-    }
+    const candidates = selectDispatchCandidates({
+      router: deps.router,
+      snapshot,
+      apiKey,
+      primaryModel,
+      operation,
+      isStream: decoded.isStream,
+      routing: decoded.routing,
+      filePin: decoded.filePin,
+    });
 
     const candidateModels =
       candidates.length === 1
@@ -331,11 +260,13 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
             pricingPlan: snapshot.pricingPlan,
             currencyDecimals: snapshot.currencyDecimals,
             operation,
+            isStream: decoded.isStream,
             strategy: decoded.routing.strategy,
             providerPrefs: decoded.routing.providerPrefs,
           });
     const primaryCandidateRef =
       nominalPrimary &&
+      !decoded.filePin &&
       nominalPrimary.route.id !== candidates[0]!.route.id &&
       !deps.router.hasHealthyKey(nominalPrimary.route.channel)
         ? nominalPrimary
@@ -370,6 +301,7 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
       throw new GatewayError(402, "insufficient_balance", "Insufficient organization balance");
     }
 
+    const background = decoded.storedTurn?.background ? new AbortController() : undefined;
     const ctx: RequestContext = {
       requestId: decoded.requestId,
       apiKey,
@@ -377,7 +309,7 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
       decoded,
       primaryModel,
       admitted,
-      clientSignal: request.signal,
+      clientSignal: background?.signal ?? request.signal,
       drainSignal: drainController.signal,
       handoffStreamLifecycle,
       attempts,
@@ -385,49 +317,72 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
     };
     const accounting = createRequestAccounting(deps, ctx);
 
+    const release = async (error: unknown): Promise<void> => {
+      if (accounting.isFinalized) return;
+      await accounting
+        .releaseOnFailure({
+          candidate: admittedCandidates[0],
+          latencyMs: performance.now() - startedAtMs,
+          errorCode: error instanceof ModelError ? error.code : "dispatch_error",
+        })
+        .catch(() => undefined);
+    };
+    const dispatch = async (): Promise<Response> => {
+      try {
+        const uploads = operation === "files";
+        const writesFiles =
+          uploads || Boolean(decoded.reservationMeasurement.authorizedHostedTools?.size);
+        let served: DispatchCandidate | undefined;
+        const upstreamResponse = await dispatchInference({
+          deps,
+          ctx,
+          accounting,
+          candidates: admittedCandidates,
+          primaryCandidate: primaryCandidateRef,
+          ...(writesFiles ? { onAttempt: (candidate) => (served = candidate) } : {}),
+        });
+        statusForMetrics = upstreamResponse.status;
+        const owner = served && { deps, apiKey, candidate: served, response: upstreamResponse };
+        if (owner && uploads)
+          return await registerUploadedFile({
+            ...owner,
+            entries: decoded.multipartEntries ?? [],
+          });
+        const response = owner ? await registerResponseFiles(owner) : upstreamResponse;
+        if (!decoded.storedTurn) return response;
+        return await attachStoredTurn({
+          deps,
+          apiKey,
+          plan: decoded.storedTurn,
+          requestInput: decoded.clientBody.input,
+          response,
+        });
+      } catch (error) {
+        await release(error);
+        throw error;
+      }
+    };
+    if (!background || !decoded.storedTurn) return await dispatch();
     try {
-      const response = await dispatchInference({
+      const response = await startBackgroundResponse({
         deps,
-        ctx,
-        accounting,
-        candidates: admittedCandidates,
-        primaryCandidate: primaryCandidateRef,
+        apiKey,
+        plan: decoded.storedTurn,
+        request: decoded.clientBody,
+        model: primaryModel.publicId,
+        isStream: decoded.isStream,
+        controller: background,
+        track: handoffStreamLifecycle,
+        dispatch: () => dispatch().catch(fail),
       });
-      statusForMetrics = response.status;
+      statusForMetrics = 200;
       return response;
     } catch (error) {
-      if (!accounting.isFinalized) {
-        await accounting
-          .releaseOnFailure({
-            candidate: admittedCandidates[0],
-            latencyMs: performance.now() - startedAtMs,
-            errorCode: error instanceof ModelError ? error.code : "dispatch_error",
-          })
-          .catch(() => undefined);
-      }
+      await release(error);
       throw error;
     }
   } catch (error) {
-    const response = formatErrorResponse(operation, error, requestId);
-    statusForMetrics = response.status;
-    recordRequestLog({
-      channelId: attempts.at(-1)?.channel_id ?? null,
-      httpStatus: response.status,
-      durationMs: performance.now() - startedAtMs,
-      errorCode:
-        error instanceof ModelError ||
-        error instanceof BillingError ||
-        isClientCeilingDomainError(error)
-          ? error.code
-          : "internal_error",
-      errorMessage:
-        error instanceof ModelError ||
-        error instanceof BillingError ||
-        isClientCeilingDomainError(error)
-          ? error.message
-          : "Internal gateway error",
-    });
-    return response;
+    return fail(error);
   } finally {
     if (!streamHandoff) {
       slot.release();
@@ -454,34 +409,24 @@ export async function proxyCountTokensRequest(input: {
       peerIp,
       checkRevocationNow: true,
     });
+    const snapshot = deps.snapshotStore.get();
     const decoded = await decodeCountTokensRequest({
+      deps,
+      apiKey,
+      snapshot,
       request,
+      requestId,
       operation: protocol,
-      maxBodyBytes: deps.config.maxBodyBytes,
       modelFromPath,
     });
-    const snapshot = deps.snapshotStore.get();
-    const routing = parseRoutingExtensions(
-      decoded.model,
-      decoded.clientBody,
-      snapshot.modelsByPublicId,
-      deps.config.defaultRoutingStrategy,
-      snapshot.routingPrefsByOrgId.get(apiKey.organizationId),
-    );
-    const model = snapshot.modelsByPublicId.get(routing.primaryModel);
-    if (!model) {
-      throw new GatewayError(404, "model_not_found", `Unknown model: ${decoded.model}`);
-    }
-    assertModelAllowed(apiKey, model.publicId);
-    const routes = snapshot.routesByModelId.get(model.id) ?? [];
-    const candidates = deps.router.selectCandidatesForModel({
-      model,
-      routes,
-      pricingPlan: snapshot.pricingPlan,
-      currencyDecimals: snapshot.currencyDecimals,
+    const candidates = candidatesForModel({
+      router: deps.router,
+      snapshot,
+      model: decoded.model,
       operation: protocol,
-      strategy: routing.strategy,
-      providerPrefs: routing.providerPrefs,
+      isStream: false,
+      routing: decoded.routing,
+      filePin: decoded.filePin,
     });
     const response = await dispatchCountTokens({
       deps,

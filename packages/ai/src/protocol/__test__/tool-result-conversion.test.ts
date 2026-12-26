@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { decodeRequest, encodeRequest } from "../request.ts";
+import { decodeRequest, encodeRequest } from "../convert/request.ts";
 
 type Json = Record<string, unknown>;
 type Target = "chat" | "messages" | "responses" | "gemini";

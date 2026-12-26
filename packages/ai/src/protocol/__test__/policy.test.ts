@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { object } from "../../values/errors.ts";
 import { parseClientJson } from "../../index.ts";
-import { validateRequestPolicy } from "../policy.ts";
+import { validateRequestPolicy } from "../policy/parameters.ts";
 
 test("route policy rejects blocked and unlisted native parameters and accepts unconfigured extensions", () => {
   const body = { model: "alias", messages: [], temperature: 0, custom_extension: { value: false } };

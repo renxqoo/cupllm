@@ -1,6 +1,6 @@
 import { isPlainObject } from "./values/errors.ts";
-import { isValidToolResultImageUrl } from "./protocol/request-openai-content.ts";
-import { isUrlCitation } from "./protocol/response-citations.ts";
+import { isValidToolResultImageUrl } from "./protocol/shared/openai-content.ts";
+import { isUrlCitation } from "./protocol/shared/citations.ts";
 import type { TextInputControls } from "./provider/config.ts";
 
 export type InlineImages = { count: number; encodedBytes: number };

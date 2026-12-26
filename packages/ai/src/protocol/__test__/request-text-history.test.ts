@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { decodeRequest, encodeRequest } from "../request.ts";
+import { decodeRequest, encodeRequest } from "../convert/request.ts";
 
 const examples = [
   { source: "chat", target: "responses", field: "messages", type: "text" },
@@ -21,7 +21,9 @@ test.each(examples)(
       [{ type: "file_citation", file_id: "file_1", filename: "places.txt" }],
     ]) {
       const normalized = decodeRequest(body(annotations), source, mode);
-      expect(normalized.droppedFields).toEqual(["content.annotations"]);
+      expect(normalized.droppedFields).toEqual(
+        annotations?.length ? ["content.annotations"] : undefined,
+      );
       expect(encodeRequest(normalized, target, "m", mode)).toEqual(expected);
     }
   },

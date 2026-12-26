@@ -2,12 +2,10 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createSign, generateKeyPairSync } from "node:crypto";
 import {
   auditBillingConservation,
-  BillingError,
   createRedisQuotaGuard,
   creditTopup,
   drainUsageDailyRollups,
   grantCredit,
-  switchOrganizationCurrency,
   type QuotaGuard,
 } from "@gateway/billing";
 import { fastUuidV7, type PricingSnapshotSummary } from "@gateway/db";
@@ -288,7 +286,7 @@ beforeAll(async () => {
   await db`INSERT INTO public.fx_rate_versions (base_currency, quote_currency, rate_numerator, rate_denominator, effective_from, source_digest) VALUES ('CNY', 'EUR', 128, 1000, '2026-01-01T00:00:00Z'::timestamptz, ${sha256("seed:CNY:EUR:128:1000")})`;
 
   gateway = createGatewayApp({
-    db,
+    db: infra.gatewayDb,
     quotaGuard,
     nowMs: () => clockMs,
     config: loadGatewayConfig({
@@ -321,7 +319,7 @@ describe("T6.2 Golden Verification Vectors V1, V2, V3 + B7 multi-currency conser
     const ptsTopupOrg = await seedOrgWithKey("v1-topup-pts", "POINTS", 0n);
     const wechatKey = generateKeyPairSync("rsa", { modulusLength: 2048 });
     const payments = createPaymentsService({
-      db,
+      db: infra!.consoleDb,
       quotaGuard,
       adapters: {
         alipay: createAlipayAdapter({
@@ -433,42 +431,15 @@ describe("T6.2 Golden Verification Vectors V1, V2, V3 + B7 multi-currency conser
     expect(rEur.res.headers.get("x-gateway-cost-decimal")).toBe("0.039940096");
 
     const switchOrg = await seedOrgWithKey("v1-switch", "USD", 0n);
-    const switched = await switchOrganizationCurrency(db, quotaGuard, {
-      organizationId: switchOrg.orgId,
-      newCurrency: "CNY",
-    });
-    expect(switched.changed).toBe(true);
-    expect(switched.previousCurrency).toBe("USD");
-    expect(switched.newCurrency).toBe("CNY");
-    expect(switched.snapshot.currency).toBe("CNY");
-    const [orgAfterSwitch] = await db<
-      { settlement_currency: string; wallet_currency: string }[]
-    >`SELECT o.settlement_currency, w.currency AS wallet_currency FROM public.organizations o JOIN public.wallets w ON w.organization_id = o.id WHERE o.id = ${switchOrg.orgId}::uuid`;
-    expect(orgAfterSwitch).toEqual({ settlement_currency: "CNY", wallet_currency: "CNY" });
-
     await grantCredit(db, quotaGuard, {
       organizationId: switchOrg.orgId,
       source: "ADMIN_GRANT",
       amountAtoms: 1n,
       idempotencyKey: `v18-lock-${switchOrg.orgId}`,
     });
-    for (let i = 0; i < 10; i++) {
-      let caught: unknown;
-      try {
-        await switchOrganizationCurrency(db, quotaGuard, {
-          organizationId: switchOrg.orgId,
-          newCurrency: "USD",
-        });
-      } catch (err) {
-        caught = err;
-      }
-      expect(caught).toBeInstanceOf(BillingError);
-      expect((caught as BillingError).code).toBe("CURRENCY_LOCKED");
-      expect((caught as BillingError).httpStatus).toBe(409);
-    }
     let rawSqlRejected = false;
     try {
-      await db`UPDATE public.organizations SET settlement_currency = 'USD' WHERE id = ${switchOrg.orgId}::uuid`;
+      await db`UPDATE public.organizations SET settlement_currency = 'CNY' WHERE id = ${switchOrg.orgId}::uuid`;
     } catch {
       rawSqlRejected = true;
     }

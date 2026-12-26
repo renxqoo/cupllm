@@ -49,10 +49,7 @@ async function claimUnverifiedAccountTx(
         || ${tx.json({ used_at: nowIso, superseded: true })},
       status = CASE WHEN status = 'PENDING' THEN 'FAILED' ELSE status END,
       last_error = CASE WHEN status = 'PENDING' THEN 'superseded_by_oauth_claim' ELSE last_error END
-    WHERE (
-      template IN ('PASSWORD_RESET', 'ACCOUNT_ACTIVATION', 'EMAIL_VERIFY')
-      OR (template = 'ALERT' AND payload->>'kind' = 'EMAIL_VERIFY')
-    )
+    WHERE template IN ('PASSWORD_RESET', 'ACCOUNT_ACTIVATION', 'EMAIL_VERIFY')
       AND recipient_email = ${byEmail.email}
       AND payload->>'used_at' IS NULL
   `;

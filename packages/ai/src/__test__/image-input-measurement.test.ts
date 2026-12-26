@@ -1,19 +1,13 @@
 import { expect, test } from "bun:test";
 import { planDeclarativeRequest } from "../plan.ts";
-import {
-  compileProviderBinding,
-  type ProviderAdapterOverrides,
-  type DeclarativeProvider,
-} from "../index.ts";
+import { compileProviderBinding, type DeclarativeProvider } from "../index.ts";
+import type { ProviderAdapterOverrides } from "../provider/config.ts";
 
 const baseUrl = "https://vision.example.test";
 const upstreamModel = "example-vision";
 const provider: DeclarativeProvider = {
   name: "fixture",
   version: "1.0.0",
-  source: "builtin",
-  plugin_id: null,
-  kind: "DECLARATIVE",
   config: {
     base_dialect: "openai_chat",
     usage_dialect: "openai",

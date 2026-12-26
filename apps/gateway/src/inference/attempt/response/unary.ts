@@ -2,40 +2,47 @@ import {
   countImageArtifacts,
   createProviderUnaryBody,
   estimateTokensFromPlaintext,
-  extractCustomMetrics,
   extractResponseText,
-  formatProtocolError,
   inspectProviderUnaryResponse,
   isProviderFailureResponse,
   isReviewedOperation,
+  joinCandidates,
   observeUnaryPlaintext,
   parseProviderJson,
+  positiveSeconds,
   replaceResponseText,
+  reviewedSections,
+  splitCandidates,
   stringifyExact,
   type PlaintextStats,
   type PreparedUpstreamRequest,
+  type ReviewedOperation,
 } from "@gateway/ai";
 import { isImageOperation, ModelError, object, type Usage } from "@gateway/ai/values";
 import { GatewayError, readBounded, type FastUpstreamResult } from "@gateway/contracts";
 import { fastUuidV7 } from "@gateway/db";
 import { formatAtomsToDecimal } from "@gateway/kernel";
-import { extractUpstreamAsyncTaskId, normalizeInitialAsyncTaskStatus } from "@gateway/providers";
+import { classifyAsyncTaskPollResponse, extractUpstreamAsyncTaskId } from "@gateway/providers";
 import {
   formatPublicAsyncTask,
   persistVideoAsyncTask,
   updateAsyncTaskChargeId,
-  type AsyncTaskRequestPricingContext,
   type GatewayAsyncTaskRecord,
 } from "../../../async-tasks-store.ts";
+import { readCustomMetrics } from "../../../pricing.ts";
 import { buildRateLimitResponseHeaders } from "../../../rate-limit-headers.ts";
+import type { RequestFailure } from "../../../error-response.ts";
 import type { DispatchCandidate } from "../../../routing.ts";
 import type { RequestAccounting } from "../../accounting.ts";
 import {
+  droppedFieldsHeader,
   sanitizeUpstreamContentType,
   type AttemptResult,
   type GatewayDeps,
   type RequestContext,
 } from "../../types.ts";
+
+import { endInterruptedRequest, endRequest, errorResponse, settleAnswer } from "../outcome.ts";
 
 const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -65,15 +72,6 @@ function mapRetryKind(retryKind: string): "rate_limit" | "auth_error" | "upstrea
   return "upstream_5xx";
 }
 
-function parseVideoSeconds(raw: unknown): string | undefined {
-  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return String(raw);
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (/^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/.test(trimmed) && Number(trimmed) > 0) return trimmed;
-  }
-  return undefined;
-}
-
 function videoDurationFields(
   rawUsage: Usage | undefined,
   rawJson: Record<string, unknown>,
@@ -81,7 +79,7 @@ function videoDurationFields(
   isVideo: boolean,
 ): Partial<Usage> {
   if (!isVideo || rawUsage?.video_seconds !== undefined) return {};
-  const sec = parseVideoSeconds(rawJson.seconds ?? clientBody.seconds ?? clientBody.duration);
+  const sec = positiveSeconds(rawJson.seconds ?? clientBody.seconds ?? clientBody.duration);
   if (sec === undefined) return {};
   const ms = Math.round(Number(sec) * 1000);
   return {
@@ -100,8 +98,10 @@ function buildFallbackUsage(
   isVideo: boolean,
 ): Usage {
   const videoFields = videoDurationFields(rawUsage, rawJson, clientBody, isVideo);
+  const protocol = prepared.upstreamProtocol;
   if (
     rawUsage &&
+    (!protocol || (rawUsage.input_tokens !== undefined && rawUsage.output_tokens !== undefined)) &&
     (rawUsage.input_tokens !== undefined ||
       rawUsage.output_tokens !== undefined ||
       rawUsage.video_seconds !== undefined ||
@@ -122,13 +122,15 @@ function buildFallbackUsage(
       ...videoFields,
     };
   }
-  const protocol = prepared.upstreamProtocol;
-  let estimatedOut = 0;
+  let estimatedOut = Number(rawUsage?.reasoning_tokens ?? 0);
   if (protocol) {
     const stats: PlaintextStats = { asciiChars: 0, nonAsciiChars: 0, chunks: 0 };
     observeUnaryPlaintext(stats, protocol, rawJson, prepared.mergedOverrides.chatReasoningPath);
     if (stats.chunks > 0) {
-      estimatedOut = estimateTokensFromPlaintext(stats.asciiChars, stats.nonAsciiChars);
+      estimatedOut = Math.max(
+        estimatedOut,
+        estimateTokensFromPlaintext(stats.asciiChars, stats.nonAsciiChars),
+      );
     }
   }
   return {
@@ -141,13 +143,80 @@ function buildFallbackUsage(
   };
 }
 
+type SectionReview = { approved: string; block?: RequestFailure };
+
+async function reviewText(
+  { deps, ctx, candidate }: HandleUnaryInput,
+  operation: ReviewedOperation,
+  text: string,
+  signal: AbortSignal,
+): Promise<SectionReview> {
+  const checked = deps.piiGuard.inspect(text);
+  if (checked.action === "blocked") {
+    const message = `Response blocked by PII guard policy (${checked.findings[0]?.rule ?? "pii_detected"})`;
+    return { approved: text, block: { status: 400, code: "content_blocked", message } };
+  }
+  const approved = checked.text;
+  if (!deps.moderationWebhook || !approved) return { approved };
+  const decision = await deps.moderationWebhook.check(
+    {
+      request_id: ctx.requestId,
+      stage: "response",
+      model: candidate.model.publicId,
+      operation,
+      organization_id: ctx.apiKey.organizationId,
+      text: approved,
+    },
+    signal,
+  );
+  if (decision.action === "block") {
+    const { http_status: status, rule_code: code, message } = decision;
+    return { approved, block: { status, code, message } };
+  }
+  return { approved: decision.action === "redact" ? decision.text : approved };
+}
+
+async function reviewAnswer(
+  input: HandleUnaryInput,
+  operation: ReviewedOperation,
+  answer: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<{ body: Record<string, unknown>; modified: boolean; block?: RequestFailure }> {
+  const reasoningPath = input.prepared.mergedOverrides.chatReasoningPath;
+  const sections = reviewedSections
+    .map((section) => ({
+      section,
+      text: extractResponseText(answer, operation, section, reasoningPath),
+    }))
+    .filter(({ text }) => text.length > 0);
+  const reviews = await Promise.all(
+    sections.map(({ text }) => reviewText(input, operation, text, signal)),
+  );
+  const block = reviews.find((review) => review.block)?.block;
+  if (block) return { body: answer, modified: false, block };
+  let body = answer;
+  for (const [index, { section, text }] of sections.entries()) {
+    const { approved } = reviews[index]!;
+    if (approved !== text)
+      body = replaceResponseText(
+        body,
+        operation,
+        section,
+        text,
+        approved,
+        input.ctx.requestId,
+        reasoningPath,
+      );
+  }
+  return { body, modified: body !== answer };
+}
+
 export async function handleUnaryResponse(input: HandleUnaryInput): Promise<AttemptResult> {
   const {
     deps,
     ctx,
     accounting,
     candidate,
-    primaryCandidate,
     prepared,
     fastResult,
     upstreamStatus,
@@ -177,42 +246,8 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
       );
     }
   } catch (error) {
-    if (ctx.clientSignal.aborted) {
-      await accounting.releaseOnFailure({
-        candidate,
-        latencyMs: performance.now() - decoded.startedAtMs,
-        errorCode: "client_aborted",
-      });
-      return { kind: "response", response: new Response(null, { status: 499 }) };
-    }
-    if (ctx.drainSignal.aborted) {
-      await accounting.releaseOnFailure({
-        candidate,
-        latencyMs: performance.now() - decoded.startedAtMs,
-        errorCode: "gateway_draining",
-      });
-      return {
-        kind: "response",
-        response: new Response(
-          JSON.stringify(
-            formatProtocolError(
-              decoded.operation,
-              503,
-              "gateway_draining",
-              "Gateway is shutting down",
-              ctx.requestId,
-            ),
-          ),
-          {
-            status: 503,
-            headers: {
-              "content-type": "application/json",
-              "x-request-id": ctx.requestId,
-            },
-          },
-        ),
-      };
-    }
+    const interrupted = await endInterruptedRequest(input, attemptStartedAtMs);
+    if (interrupted) return { kind: "response", response: interrupted };
     return {
       kind: "retry",
       status: 502,
@@ -232,35 +267,7 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
       output_tokens: "0",
       ...(decoded.inputCharacters !== undefined ? { characters: decoded.inputCharacters } : {}),
     };
-    const settled = await accounting.settleSuccess({
-      candidate,
-      primaryCandidate,
-      usage,
-      latencyMs,
-      ttftMs: latencyMs,
-    });
-    deps.router.recordKeySuccess(candidate.channelKey.id);
-    deps.router.recordChannelSuccess(candidate.route.channelId, latencyMs);
-    if (deps.requestLogWriter.mode === "full") {
-      ctx.attempts?.push({
-        channel_id: candidate.route.channelId,
-        channel_key_hint: candidate.channelKey.secretHint,
-        upstream_model: candidate.route.upstreamModelId,
-        status: successStatus,
-        latency_ms: Math.max(0, Math.trunc(latencyMs)),
-        ttft_ms: Math.max(0, Math.trunc(latencyMs)),
-        retry_kind: null,
-        error_code: null,
-      });
-      ctx.recordRequestLog?.({
-        chargeId: settled.result.chargeId,
-        channelId: candidate.route.channelId,
-        modelPublicId: candidate.model.publicId,
-        httpStatus: successStatus,
-        durationMs: performance.now() - decoded.startedAtMs,
-        ttftMs: latencyMs,
-      });
-    }
+    const settled = await settleAnswer({ ...input, usage, latencyMs, status: successStatus });
     const headers: Record<string, string> = {
       "content-type": sanitizeUpstreamContentType(
         upstreamContentType,
@@ -269,6 +276,7 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
       ),
       "x-request-id": ctx.requestId,
       "x-gateway-channel": candidate.route.channel.name,
+      ...droppedFieldsHeader(prepared.droppedFields),
       "x-gateway-cost-decimal": formatAtomsToDecimal(settled.customerCostAtoms, {
         currency: apiKey.orgSettlementCurrency,
         decimalsMap: ctx.snapshot.currencyDecimals,
@@ -305,20 +313,19 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
   });
   if (inspected.error) {
     if (inspected.error.retry_kind === "client_error") {
-      await accounting.releaseOnFailure({
-        candidate,
-        latencyMs,
-        errorCode: "upstream_client_error",
+      const status = upstreamStatus >= 400 ? upstreamStatus : 400;
+      const failure = {
+        status,
+        code: "upstream_client_error",
+        message: "Upstream rejected the request",
+      };
+      const response = new Response(respBytes as BodyInit, {
+        status,
+        headers: { "content-type": "application/json", "x-request-id": ctx.requestId },
       });
       return {
         kind: "response",
-        response: new Response(respBytes as BodyInit, {
-          status: upstreamStatus >= 400 ? upstreamStatus : 400,
-          headers: {
-            "content-type": "application/json",
-            "x-request-id": ctx.requestId,
-          },
-        }),
+        response: await endRequest(input, failure, { attemptStartedAtMs, response }),
       };
     }
     return {
@@ -351,7 +358,7 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
   >["binaryResponse"];
   try {
     unary = createProviderUnaryBody(prepared, rawJson, decoded.clientBody);
-    rawUsage = unary.readUsage();
+    rawUsage = unary.readUsage(decoded.operation);
     const rendered = unary.render(decoded.operation, candidate.model.publicId, rawUsage);
     clientJson = rendered.body;
     responseModified = rendered.modified;
@@ -390,68 +397,30 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
     decoded.operation === "videos",
   );
 
-  let blockedStatus = 400;
-  let blockedCode = "content_blocked";
-  let blockedMessage: string | undefined;
+  let blocked: RequestFailure | undefined;
   if (
     !binaryResponse &&
     isReviewedOperation(decoded.operation) &&
     (deps.config.piiGuardMode !== "off" || deps.moderationWebhook !== null)
   ) {
-    let respText = extractResponseText(
-      clientJson,
-      decoded.operation,
-      prepared.mergedOverrides.chatReasoningPath,
+    const { operation } = decoded;
+    const parts = splitCandidates(clientJson, operation).map(({ body }) => body);
+    const several = parts.length > 1;
+    const reviews = await Promise.all(
+      (several ? parts : [clientJson]).map((body) =>
+        reviewAnswer(input, operation, body, attemptSignal),
+      ),
     );
-    if (respText.length > 0 && deps.config.piiGuardMode !== "off") {
-      const checked = deps.piiGuard.inspect(respText);
-      if (checked.action === "blocked") {
-        blockedMessage = `Response blocked by PII guard policy (${checked.findings[0]?.rule ?? "pii_detected"})`;
-      } else if (checked.action === "redacted" && checked.text !== respText) {
-        clientJson = replaceResponseText(
-          clientJson,
-          decoded.operation,
-          respText,
-          checked.text,
-          ctx.requestId,
-          prepared.mergedOverrides.chatReasoningPath,
-        );
-        respText = checked.text;
-        responseModified = true;
-      }
-    }
-    if (!blockedMessage && respText.length > 0 && deps.moderationWebhook) {
-      const decision = await deps.moderationWebhook.check(
-        {
-          request_id: ctx.requestId,
-          stage: "response",
-          model: candidate.model.publicId,
-          operation: decoded.operation,
-          organization_id: apiKey.organizationId,
-          text: respText,
-        },
-        attemptSignal,
-      );
-      if (decision.action === "block") {
-        blockedStatus = decision.http_status;
-        blockedCode = decision.rule_code;
-        blockedMessage = decision.message;
-      } else if (decision.action === "redact" && decision.text !== respText) {
-        clientJson = replaceResponseText(
-          clientJson,
-          decoded.operation,
-          respText,
-          decision.text,
-          ctx.requestId,
-          prepared.mergedOverrides.chatReasoningPath,
-        );
-        responseModified = true;
-      }
+    blocked = reviews.find((review) => review.block)?.block;
+    if (!blocked && reviews.some((review) => review.modified)) {
+      const bodies = reviews.map((review) => review.body);
+      clientJson = several ? joinCandidates(clientJson, operation, bodies) : bodies[0]!;
+      responseModified = true;
     }
   }
 
   const upstreamVideoTaskId =
-    decoded.operation === "videos" && !blockedMessage && !binaryResponse
+    decoded.operation === "videos" && !blocked && !binaryResponse
       ? extractUpstreamAsyncTaskId(rawJson, prepared.resolvedProvider.config)
       : null;
   const videoTaskUuid = upstreamVideoTaskId !== null ? fastUuidV7() : null;
@@ -465,33 +434,10 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
           : typeof rawJson.response_id === "string"
             ? rawJson.response_id
             : null;
-  const activeCustomerSnap = accounting.getCustomerSnapshot(candidate);
-  const responseExtractors = activeCustomerSnap?.card.formula?.customExtractors;
-  const responseCustomMetrics =
-    responseExtractors && responseExtractors.length > 0
-      ? extractCustomMetrics(rawJson, responseExtractors, "response")
-      : undefined;
-  const mergedCustomMetrics =
-    ctx.admitted.requestCustomMetrics || responseCustomMetrics
-      ? {
-          ...ctx.admitted.requestCustomMetrics,
-          ...responseCustomMetrics,
-        }
-      : undefined;
-
   const plannedChargeId = videoTaskUuid !== null ? fastUuidV7() : undefined;
   let persistedTask: GatewayAsyncTaskRecord | null = null;
   if (videoTaskUuid !== null && upstreamVideoTaskId !== null) {
-    const requestPricingContext: AsyncTaskRequestPricingContext | null =
-      decoded.pricingAttrs || decoded.requestMetrics || ctx.admitted.requestCustomMetrics
-        ? {
-            ...(decoded.pricingAttrs ? { attrs: decoded.pricingAttrs } : {}),
-            ...(decoded.requestMetrics ? { requestMetrics: decoded.requestMetrics } : {}),
-            ...(ctx.admitted.requestCustomMetrics
-              ? { requestCustomMetrics: ctx.admitted.requestCustomMetrics }
-              : {}),
-          }
-        : null;
+    const customerSnapshot = accounting.getCustomerSnapshot(candidate);
     try {
       persistedTask = await persistVideoAsyncTask(deps.db, {
         taskUuid: videoTaskUuid,
@@ -503,9 +449,17 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
         channelKeyId: candidate.channelKey.id,
         modelPublicId: candidate.model.publicId,
         upstreamTaskId: upstreamVideoTaskId,
-        status: normalizeInitialAsyncTaskStatus(rawJson, prepared.resolvedProvider.config),
+        outcome: classifyAsyncTaskPollResponse(rawJson, prepared.resolvedProvider.config) ?? {
+          status: "QUEUED",
+        },
         resultJson: rawJson,
-        requestPricingContext,
+        requestPricingContext: {
+          attrs: decoded.pricingAttrs,
+          requestMetrics: decoded.requestMetrics,
+          requestCustomMetrics: customerSnapshot
+            ? readCustomMetrics(customerSnapshot, decoded.clientBody)
+            : undefined,
+        },
         nowIso: new Date(deps.nowMs()).toISOString(),
       });
     } catch {
@@ -518,21 +472,17 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
     }
   }
 
-  const settled = await accounting.settleSuccess({
-    ...(plannedChargeId ? { chargeId: plannedChargeId } : {}),
-    candidate,
-    primaryCandidate,
+  const settled = await settleAnswer({
+    ...input,
+    chargeId: plannedChargeId,
     usage,
-    ...(mergedCustomMetrics ? { customMetrics: mergedCustomMetrics } : {}),
+    usageConflict: unary.usageConflict,
+    responseBody: rawJson,
     latencyMs,
-    ttftMs: latencyMs,
     responseId,
-    ...(blockedMessage ? { errorCode: blockedCode } : {}),
+    status: successStatus,
+    failure: blocked,
   });
-  const outTokens = Number(usage.output_tokens ?? 0);
-  deps.router.recordKeySuccess(candidate.channelKey.id);
-  deps.router.recordChannelSuccess(candidate.route.channelId, latencyMs, outTokens, latencyMs);
-  deps.metrics.recordTtft(latencyMs);
 
   if (persistedTask !== null) {
     if (settled.result.chargeId && settled.result.chargeId !== persistedTask.charge_id) {
@@ -545,34 +495,6 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
     responseModified = true;
   }
 
-  const finalStatus = blockedMessage ? blockedStatus : successStatus;
-  if (
-    deps.requestLogWriter.mode === "full" ||
-    (deps.requestLogWriter.mode === "errors_only" && finalStatus >= 400)
-  ) {
-    ctx.attempts?.push({
-      channel_id: candidate.route.channelId,
-      channel_key_hint: candidate.channelKey.secretHint,
-      upstream_model: candidate.route.upstreamModelId,
-      status: finalStatus,
-      latency_ms: Math.max(0, Math.trunc(latencyMs)),
-      ttft_ms: Math.max(0, Math.trunc(latencyMs)),
-      retry_kind: null,
-      error_code: blockedMessage ? blockedCode : null,
-    });
-    ctx.recordRequestLog?.({
-      chargeId: settled.result.chargeId,
-      channelId: candidate.route.channelId,
-      modelPublicId: candidate.model.publicId,
-      httpStatus: finalStatus,
-      durationMs: performance.now() - decoded.startedAtMs,
-      ttftMs: latencyMs,
-      errorCode: blockedMessage ? blockedCode : null,
-      errorMessage: blockedMessage ?? null,
-      responseId,
-    });
-  }
-
   const headers: Record<string, string> = {
     "content-type": binaryResponse
       ? sanitizeUpstreamContentType(
@@ -583,6 +505,7 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
       : "application/json",
     "x-request-id": ctx.requestId,
     "x-gateway-channel": candidate.route.channel.name,
+    ...droppedFieldsHeader(prepared.droppedFields),
     "x-gateway-cost-decimal": formatAtomsToDecimal(settled.customerCostAtoms, {
       currency: apiKey.orgSettlementCurrency,
       decimalsMap: ctx.snapshot.currencyDecimals,
@@ -591,23 +514,7 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
     ...buildRateLimitResponseHeaders(ctx.admitted.rateLimit, false),
   };
 
-  if (blockedMessage) {
-    return {
-      kind: "response",
-      response: new Response(
-        JSON.stringify(
-          formatProtocolError(
-            decoded.operation,
-            blockedStatus,
-            blockedCode,
-            blockedMessage,
-            ctx.requestId,
-          ),
-        ),
-        { status: blockedStatus, headers: { ...headers, "content-type": "application/json" } },
-      ),
-    };
-  }
+  if (blocked) return { kind: "response", response: errorResponse(ctx, blocked, headers) };
 
   if (binaryResponse) {
     return {

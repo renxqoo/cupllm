@@ -1,11 +1,11 @@
-import { compareExactNumber } from "../protocol/policy.ts";
+import { compareExactNumber } from "../protocol/policy/parameters.ts";
 import {
   clearExactProperty,
   copyExact,
   numberLiteral,
   setExactProperty,
   trackExactChild,
-} from "../protocol/json.ts";
+} from "../protocol/wire/json.ts";
 import type {
   DeclarativeProviderConfig,
   EndpointTemplate,

@@ -1,3 +1,4 @@
+import { extractPgCode, extractPgConstraint } from "@gateway/db";
 import type { SQL } from "bun";
 import { hydrateKeySpend, hydrateMemberAllocation, hydrateOrgBalance } from "./hydration.ts";
 import {
@@ -30,7 +31,7 @@ async function resolveSingleError(
     new Map<string, B.HydratedKeySpend>(),
     new Map<string, B.HydratedMemberAllocation>(),
   ];
-  const [pgCode, pgCon] = [B.extractPgCode(error), B.extractPgProp(error, "constraint")];
+  const [pgCode, pgCon] = [extractPgCode(error), extractPgConstraint(error)];
   const orgSnap = await hydrateOrgBalance(db, item.organizationId).catch(() => null);
   if (orgSnap) orgSnapshots.set(orgSnap.organizationId, orgSnap);
   if (
@@ -87,7 +88,7 @@ async function settleRecursive(
   try {
     return await settleChunkInTx(db, chunk);
   } catch (error) {
-    if (B.extractPgCode(error) === "40001" && retries < 3)
+    if (extractPgCode(error) === "40001" && retries < 3)
       return settleRecursive(db, chunk, retries + 1);
     if (chunk.length === 1) return resolveSingleError(db, chunk[0]!, error);
     const mid = Math.floor(chunk.length / 2);

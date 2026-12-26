@@ -1,10 +1,10 @@
 # Providers & Smart Routing
 
-CupLLM ships with **28 built-in pure-TypeScript provider presets**, multi-key channel pools with isolated 429 cooldowns, 4 routing strategies, 4-layer organization routing preferences, OpenRouter-compatible per-request routing extensions, pre-first-byte lossless failover, PII guard, moderation webhooks, and community price catalog synchronization.
+CupLLM ships with **29 built-in pure-TypeScript provider presets**, multi-key channel pools with isolated 429 cooldowns, 4 routing strategies, 4-layer organization routing preferences, OpenRouter-compatible per-request routing extensions, pre-first-byte lossless failover, PII guard, moderation webhooks, and community price catalog synchronization.
 
 ---
 
-## 28 Built-In Provider Presets
+## 29 Built-In Provider Presets
 
 Defined declaratively in `packages/providers/src/presets/` with zero hardcoded vendor `switch` statements in `@gateway/ai`:
 
@@ -20,11 +20,16 @@ Defined declaratively in `packages/providers/src/presets/` with zero hardcoded v
 
 ### Cloud Enterprise
 
-| Preset Key | Display Name     | Auth Scheme        | Default Base URL                                  |
-| ---------- | ---------------- | ------------------ | ------------------------------------------------- |
-| `azure`    | Azure OpenAI     | `azure_key`        | `https://resource.openai.azure.com`               |
-| `bedrock`  | AWS Bedrock      | `aws_sigv4`        | `https://bedrock-runtime.us-east-1.amazonaws.com` |
-| `vertex`   | Google Vertex AI | `gcp_vertex_oauth` | `https://us-central1-aiplatform.googleapis.com`   |
+| Preset Key         | Display Name           | Auth Scheme        | Default Base URL                                  |
+| ------------------ | ---------------------- | ------------------ | ------------------------------------------------- |
+| `azure`            | Azure OpenAI           | `azure_key`        | `https://resource.openai.azure.com`               |
+| `bedrock`          | AWS Bedrock            | `aws_sigv4`        | `https://bedrock-runtime.us-east-1.amazonaws.com` |
+| `vertex`           | Google Vertex AI       | `gcp_vertex_oauth` | `https://us-central1-aiplatform.googleapis.com`   |
+| `vertex_anthropic` | Anthropic on Vertex AI | `gcp_vertex_oauth` | `https://aiplatform.googleapis.com`               |
+
+- **`azure`**: Chat, completions, and embeddings use deployment paths. Responses, images, and audio use the `/openai/v1` paths with `api-version=preview`, and the upstream model name must be the deployment name.
+- **`bedrock`**: Claude models only.
+- **`vertex_anthropic`**: set the base URL to `https://aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/anthropic`, using the regional host for a regional location.
 
 ### China Frontier
 
@@ -63,6 +68,20 @@ Defined declaratively in `packages/providers/src/presets/` with zero hardcoded v
 
 > **Private / Local Upstreams**: To connect to self-hosted Ollama or vLLM on a private network without disabling global SSRF protection, add the upstream's subnet to `PRIVATE_UPSTREAM_CIDRS` instead of setting `ALLOW_PRIVATE_UPSTREAM=true`.
 
+> **Gemini embeddings**: The `gemini` preset covers text generation. For `/v1/embeddings`, add an `openai_compatible` channel and set the embeddings path to Google's OpenAI-compatible endpoint (`/v1beta/openai/embeddings`).
+
+### PDF Input
+
+PDFs are converted to another protocol only when the model profile declares support in `input_documents`, for example `{ "chat": ["data"], "responses": ["data", "url"] }`. `data` means inline base64 and `url` means a link the provider fetches itself. The `openai`, `anthropic`, `gemini`, `azure` (Responses), `bedrock`, `vertex`, and `vertex_anthropic` presets declare it. For other providers, or to turn it off for one model with an empty list, set `model_profile.input_documents` on the channel or route.
+
+### Video Input
+
+Videos are converted between Chat and Gemini only when the model profile declares support in `input_videos`, for example `{ "gemini": ["data", "url"] }`. The Gemini model profiles declare it. For a Chat upstream that accepts `video_url`, set `model_profile.input_videos` to `{ "chat": ["data", "url"] }` on the channel or route.
+
+### Audio Input
+
+Chat `input_audio` is converted only when the model profile lists the format in `input_audio_formats`. The `gemini` and `vertex` presets declare `wav` and `mp3`. For other targets, set `model_profile.input_audio_formats` on the channel or route.
+
 ---
 
 ## Multi-Key Channel Pools & Cooldowns
@@ -81,7 +100,7 @@ Configured globally via `DEFAULT_ROUTING_STRATEGY`, at the organization level vi
 
 | Strategy     | Behavior                                                                                                        |
 | ------------ | --------------------------------------------------------------------------------------------------------------- |
-| `priority`   | Highest effective channel priority first, then weighted selection among equal-priority routes (default)         |
+| `priority`   | Highest effective priority first, then routes that natively speak the client protocol, then weight (default)    |
 | `cost`       | Lowest real-time supplier cost in USD atoms (computed via `CompiledRatingPlan` × channel `cost_multiplier_bps`) |
 | `latency`    | Lowest observed EWMA Time-To-First-Token (`ewmaTtftMs`)                                                         |
 | `throughput` | Highest observed EWMA tokens-per-second (`ewmaTps`)                                                             |
@@ -123,6 +142,8 @@ Implemented in `apps/gateway/src/routing-policy.ts` and stripped from outbound p
 ## Lossless Failover & Fallback Subsidy
 
 - **Pre-First-Byte Failover**: On network errors, timeouts, `429`, or `5xx` **before any response byte has been sent to the client**, CupLLM switches to the next eligible key or channel seamlessly without returning an error or double-charging.
+- **Protocol Fit**: Among routes that tie on the chosen strategy and on priority, a route that speaks the client's protocol natively is ranked ahead of one that needs conversion, regardless of weight. Raise a converting route's priority to override this.
+- **Conversion Fallback**: When a request cannot be prepared for a route (`conversion_loss`, `unsupported_capability`, `unmetered_*`, and similar local 4xx checks), CupLLM skips all keys of that route without contacting the upstream or affecting its health, and tries the next route. The attempt is logged with `retry_kind: "incompatible"`. If no route fits, the client receives the first route's original error; if a compatible route was tried and failed upstream, the upstream failure is reported instead. A configured fallback subsidy applies to this kind of fallback too.
 - **Post-First-Byte Integrity**: Once SSE bytes have been sent to the client, CupLLM does not switch providers mid-stream (preventing corrupted responses); if the stream terminates early or the client disconnects, settlement accounts accurately for delivered output.
 - **Fallback Subsidy**: When a failover route is more expensive than the originally selected route, optional platform subsidy caps absorb the difference cleanly while tracking `subsidy_atoms` in billing conservation.
 
@@ -135,6 +156,9 @@ Implemented in `apps/gateway/src/routing-policy.ts` and stripped from outbound p
 Implemented in `packages/providers/src/pii-guard.ts` with zero external runtime dependencies:
 
 - **Modes**: `off` (default), `redact` (replaces detected tokens before sending upstream), `block` (rejects the request before upstream dispatch)
+- **Request coverage**: system instructions, message text, tool results, text documents (also when sent as base64), search results, unsigned reasoning, and the prompts of image, audio, embedding, and rerank requests. Token counting and stored conversations are covered too. Images, audio, PDFs, tool definitions, and tool call arguments are not inspected.
+- **Answer coverage**: answer text and reasoning text (Chat reasoning, Claude thinking, Gemini thoughts, and Responses reasoning), streamed or not. Reasoning and answer are reviewed separately, so a moderation webhook is called once for each. Edited Claude thinking and Gemini thoughts lose their signature. Encrypted reasoning, redacted thinking, and tool call arguments are not inspected.
+- **Token ID input** is refused with `400` while a guard is on, because it cannot be inspected.
 - **Built-in rules**: `private_key` (PEM blocks), `api_key` (`sk-...`, AWS `AKIA...`, GitHub `ghp_`/`github_pat_`, Bearer tokens), `credit_card`, `ssn`, `email`, and `phone` (CN/US/E.164)
 
 ### Moderation Webhook

@@ -1,7 +1,6 @@
-import { expect, test } from "bun:test";
 import { parseClientJson, stringifyExact } from "../../index.ts";
-import { requestsExplicitReasoning } from "../request-reasoning.ts";
-import { decodeRequest, encodeRequest } from "../request.ts";
+import { decodeRequest, encodeRequest } from "../convert/request.ts";
+import { expect, test } from "bun:test";
 
 const conversation = { messages: [{ role: "user", content: "Solve it" }] };
 const geminiConversation = { contents: [{ role: "user", parts: [{ text: "Solve it" }] }] };
@@ -133,7 +132,7 @@ test("Messages thinking.display is invalid when thinking is disabled", () => {
   ).toThrow("thinking.display");
 });
 
-test("Gemini zero budget maps to none and compat reports dropping an exact positive budget", () => {
+test("Gemini zero budget maps to none and compat reports replacing an exact positive budget with an effort", () => {
   const decode = (thinkingBudget: number) =>
     decodeRequest(
       {
@@ -147,7 +146,7 @@ test("Gemini zero budget maps to none and compat reports dropping an exact posit
   const droppedFields: string[] = [];
   expect(
     encodeRequest(decode(1800), "chat", "gpt", { mode: "compat", droppedFields }).reasoning_effort,
-  ).toBeUndefined();
+  ).toBe("low");
   expect(droppedFields).toEqual(["generationConfig.thinkingConfig.thinkingBudget"]);
 });
 
@@ -208,8 +207,11 @@ test.each([false, true])("Responses explicit strict=%s is preserved in Chat", (s
   expect(encodeRequest(request, "chat", "gpt").tools).toMatchObject([
     { type: "function", function: { name: "forecast", strict } },
   ]);
+  const droppedFields: string[] = [];
+  encodeRequest(request, "gemini", "gemini-3.8-flash", { mode: "compat", droppedFields });
+  expect(droppedFields).toEqual(strict ? ["strict_tool_validation"] : []);
   if (strict)
-    expect(() => encodeRequest(request, "gemini", "gemini-3.8-flash", { mode: "compat" })).toThrow(
+    expect(() => encodeRequest(request, "gemini", "gemini-3.8-flash", { mode: "strict" })).toThrow(
       loss,
     );
 });
@@ -222,9 +224,13 @@ test("strict function schema numbers retain their exact values in the wire body"
   expect(stringifyExact(payload)).toContain('"minimum":9007199254740993');
 });
 
-test.each(["gemini", "messages", "responses"] as const)(
+test.each([
+  ["gemini", "strict"],
+  ["messages", "compat"],
+  ["responses", "strict"],
+] as const)(
   "symptom: converted %s output schema rounds exact numerical constraints",
-  (target) => {
+  (target, mode) => {
     for (const keyword of ["minimum", "maximum", "multipleOf"]) {
       for (const literal of [
         "9007199254740993",
@@ -241,8 +247,8 @@ test.each(["gemini", "messages", "responses"] as const)(
         }).replace('"REPLACE_INTEGER"', literal);
         const body = parseClientJson(json) as Record<string, unknown>;
         expect(
-          stringifyExact(encodeRequest(decodeRequest(body, "chat"), target, "fixture")),
-        ).toContain(`"${keyword}":${literal}`);
+          stringifyExact(encodeRequest(decodeRequest(body, "chat"), target, "fixture", { mode })),
+        ).toContain(target === "messages" ? `(${keyword}: ${literal})` : `"${keyword}":${literal}`);
       }
     }
   },
@@ -303,22 +309,3 @@ test.each(["gemini", "messages"] as const)(
     }
   },
 );
-
-test.each([
-  ["chat", { reasoning_effort: "low" }, true],
-  ["chat", { reasoning_effort: "none" }, false],
-  ["chat", { reasoning_effort: "" }, false],
-  ["chat", {}, false],
-  ["responses", { reasoning: { effort: "high" } }, true],
-  ["responses", { reasoning: { effort: "none", summary: "auto" } }, false],
-  ["messages", { output_config: { effort: "medium" } }, true],
-  ["messages", { thinking: { type: "enabled", budget_tokens: 2048 } }, true],
-  ["messages", { thinking: { type: "adaptive" } }, false],
-  ["messages", { thinking: { type: "disabled" } }, false],
-  ["gemini", { generationConfig: { thinkingConfig: { thinkingLevel: "LOW" } } }, true],
-  ["gemini", { generation_config: { thinking_config: { thinking_budget: 512 } } }, true],
-  ["gemini", { generationConfig: { thinkingConfig: { thinkingBudget: 0 } } }, false],
-  ["gemini", { generationConfig: { thinkingConfig: { includeThoughts: true } } }, false],
-] as const)("a %s request %j explicitly asks for reasoning: %p", (protocol, body, expected) => {
-  expect(requestsExplicitReasoning(protocol, body)).toBe(expected);
-});

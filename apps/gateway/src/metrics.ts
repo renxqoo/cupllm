@@ -5,6 +5,7 @@ export type GatewayMetrics = {
   decrementActiveStreams(): void;
   recordFailover(reason: string): void;
   recordSettlementBatch(succeeded: boolean): void;
+  recordUsageConflict(channelId: string): void;
   recordIpAllowlistBlocked(scope: "org" | "api_key"): void;
   recordEdgeIpBlocked(reason: "auth_fail" | "ip_rpm"): void;
   recordRateLimitRejected(scope: string, kind: string): void;
@@ -58,6 +59,7 @@ function escapeLabel(value: string): string {
 export function createGatewayMetrics(): GatewayMetrics {
   const requests = new Map<string, number>();
   const failovers = new Map<string, number>();
+  const usageConflicts = new Map<string, number>();
   const ipAllowlistBlocked = new Map<string, number>();
   const edgeIpBlocked = new Map<string, number>();
   const rateLimitRejected = new Map<string, number>();
@@ -89,6 +91,9 @@ export function createGatewayMetrics(): GatewayMetrics {
     recordSettlementBatch(succeeded) {
       settlementBatches += 1;
       if (!succeeded) settlementErrors += 1;
+    },
+    recordUsageConflict(channelId) {
+      usageConflicts.set(channelId, (usageConflicts.get(channelId) ?? 0) + 1);
     },
     recordIpAllowlistBlocked(scope) {
       ipAllowlistBlocked.set(scope, (ipAllowlistBlocked.get(scope) ?? 0) + 1);
@@ -125,6 +130,11 @@ export function createGatewayMetrics(): GatewayMetrics {
       lines.push(`stg_gateway_settlement_batches_total ${settlementBatches}`);
       lines.push(`stg_gateway_settlement_errors_total ${settlementErrors}`);
       lines.push(`stg_gateway_request_log_dropped_total ${requestLogDropped}`);
+      for (const [channelId, count] of usageConflicts) {
+        lines.push(
+          `stg_gateway_usage_conflicts_total{channel_id="${escapeLabel(channelId)}"} ${count}`,
+        );
+      }
       for (const [scope, count] of ipAllowlistBlocked) {
         lines.push(
           `stg_gateway_ip_allowlist_blocked_total{scope="${escapeLabel(scope)}"} ${count}`,

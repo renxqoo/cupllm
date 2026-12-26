@@ -41,6 +41,8 @@ const adjBig = (m: Map<string, bigint>, k: string, d: bigint) => {
   m.set(k, next < 0n ? 0n : next);
 };
 
+type RequestCheck = { scope: B.RateLimitScope; lim: number; prefix: string };
+
 export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.QuotaGuard {
   const clock = options?.now ?? (() => Date.now());
   const defTtl = options?.defaultHoldTtlMs ?? B.DEFAULT_HOLD_TTL_MS;
@@ -203,8 +205,47 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
     return exp > 0 && nowMs >= exp ? !revoked.delete(h) : true;
   };
 
+  const checkRequests = (checks: readonly RequestCheck[], nowMs: number) => {
+    const b = Math.floor(nowMs / RL_WINDOW_MS);
+    const keys: string[] = [];
+    let tightest: B.RateLimitHeaderState | undefined;
+    let rejected: B.RateLimitInfo | undefined;
+    for (const c of checks) {
+      if (c.lim <= 0) continue;
+      const ev = evaluateSlidingWindow(
+        BigInt(rpm.get(`${c.prefix}:${b - 1}`) ?? 0),
+        BigInt(rpm.get(`${c.prefix}:${b}`) ?? 0),
+        1n,
+        BigInt(c.lim),
+        nowMs,
+      );
+      if (ev.allowed) {
+        keys.push(`${c.prefix}:${b}`);
+        const { limit, remaining, resetMs } = ev;
+        tightest = pickTightestHeader(tightest, { limit, remaining, resetMs });
+      } else if (!rejected || ev.retryAfterMs > rejected.retryAfterMs!) {
+        rejected = B.requestRateLimit(c.scope, ev.limit, ev.retryAfterMs);
+      }
+    }
+    return { keys, tightest, rejected };
+  };
+
   const syncBalance = async (s: B.HydratedOrgBalance) => applyOrg(s);
   return {
+    async countRequest(req) {
+      const nowMs = Math.trunc(req.nowMs ?? clock());
+      if ((++reserveOps & 255) === 0) pruneMaps(nowMs);
+      const { keys, rejected } = checkRequests(
+        [
+          { scope: "org", lim: req.orgRpmLimit ?? 0, prefix: `org:${req.organizationId}` },
+          { scope: "api_key", lim: req.rpmLimit ?? 0, prefix: `key:${req.apiKeyId}` },
+        ],
+        nowMs,
+      );
+      if (rejected) return { allowed: false, rateLimit: rejected };
+      for (const key of keys) rpm.set(key, (rpm.get(key) ?? 0) + 1);
+      return { allowed: true };
+    },
     async reserve(req: B.ReserveRequest): Promise<B.ReserveResult> {
       const nowMs = Math.trunc(req.nowMs ?? clock());
       if ((++reserveOps & 255) === 0) pruneMaps(nowMs);
@@ -258,46 +299,15 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
       }
 
       const b = Math.floor(nowMs / RL_WINDOW_MS);
-      const rpmChecks: readonly { scope: B.RateLimitScope; lim: number; prefix: string }[] = [
+      const rpmChecks: readonly RequestCheck[] = [
         { scope: "org", lim: n.orgRpmLimit, prefix: `org:${n.orgId}` },
         { scope: "api_key", lim: n.apiKeyId ? n.rpmLimit : 0, prefix: `key:${n.apiKeyId}` },
         { scope: "org_model", lim: omKey ? n.orgModelRpmLimit : 0, prefix: `om:${omKey}` },
         { scope: "key_model", lim: kmKey ? n.keyModelRpmLimit : 0, prefix: `km:${kmKey}` },
       ];
-      let tightReq: B.RateLimitHeaderState | undefined;
-      let rpmRej: { scope: B.RateLimitScope; lim: number; retryMs: number } | null = null;
-      const activeRpmKeys: string[] = [];
-      for (const c of rpmChecks) {
-        if (c.lim <= 0) continue;
-        const ev = evaluateSlidingWindow(
-          BigInt(rpm.get(`${c.prefix}:${b - 1}`) ?? 0),
-          BigInt(rpm.get(`${c.prefix}:${b}`) ?? 0),
-          1n,
-          BigInt(c.lim),
-          nowMs,
-        );
-        if (!ev.allowed) {
-          if (!rpmRej || ev.retryAfterMs > rpmRej.retryMs) {
-            rpmRej = { scope: c.scope, lim: ev.limit, retryMs: ev.retryAfterMs };
-          }
-        } else {
-          activeRpmKeys.push(`${c.prefix}:${b}`);
-          tightReq = pickTightestHeader(tightReq, {
-            limit: ev.limit,
-            remaining: ev.remaining,
-            resetMs: ev.resetMs,
-          });
-        }
-      }
-      if (rpmRej) {
-        return rej("RATE_LIMIT_RPM", {
-          scope: rpmRej.scope,
-          limitKind: "rpm",
-          limitValue: rpmRej.lim,
-          retryAfterMs: rpmRej.retryMs,
-          requests: { limit: rpmRej.lim, remaining: 0, resetMs: rpmRej.retryMs },
-        });
-      }
+      const requests = checkRequests(rpmChecks, nowMs);
+      if (requests.rejected) return rej("RATE_LIMIT_RPM", requests.rejected);
+      const { keys: activeRpmKeys, tightest: tightReq } = requests;
 
       let tightTok: B.RateLimitHeaderState | undefined;
       const activeTpmKeys: string[] = [];

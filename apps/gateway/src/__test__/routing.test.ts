@@ -8,7 +8,7 @@ import {
   perMillionRateToAtomRational,
 } from "@gateway/kernel";
 import { resolveChannelProvider } from "@gateway/providers";
-import { backfillCardCeilings, type ModelPricingMeta } from "../pricing.ts";
+import { backfillCardCeilings } from "../pricing.ts";
 import {
   GatewayRouter,
   parseRoutingExtensions,
@@ -16,7 +16,6 @@ import {
   stripRoutingExtensions,
 } from "../routing.ts";
 import {
-  getRouteProfile,
   type CatalogChannel,
   type CatalogChannelKey,
   type CatalogModel,
@@ -152,12 +151,6 @@ const samplePricingPlan = compileRatingPlan({
   currencyDecimals: DEFAULT_CURRENCY_DECIMALS,
 });
 
-const samplePricingMeta: ModelPricingMeta = {
-  modelId: "model-gpt-4o",
-  rateCardIds: ["price-1-sup", "price-1-cust"],
-  sourceDigests: ["a".repeat(64), "b".repeat(64)],
-};
-
 describe("GatewayRouter strategies and OpenRouter extensions", () => {
   test("selects routes according to cost, latency, throughput, and priority strategies", () => {
     const model = makeModel("gpt-4o");
@@ -235,6 +228,42 @@ describe("GatewayRouter strategies and OpenRouter extensions", () => {
       providerPrefs: undefined,
     });
     expect(byPriority.map((c) => c.route.channelId)).toEqual(["ch-nitro", "ch-fast", "ch-cheap"]);
+  });
+
+  test("symptom: a heavier converting route wins over an equal-priority route that speaks the client protocol", () => {
+    const model = makeModel("claude-x");
+    const selectOrder = (nativePriority: number, operation: Operation) =>
+      new GatewayRouter({ now: () => 1_000_000 })
+        .selectCandidatesForModel({
+          model,
+          routes: [
+            makeRoute({
+              id: "r-chat",
+              model,
+              channelId: "ch-chat",
+              channelName: "chat-only",
+              preset: "deepseek",
+              priority: 100,
+              weight: 500,
+            }),
+            makeRoute({
+              id: "r-messages",
+              model,
+              channelId: "ch-messages",
+              channelName: "messages-only",
+              preset: "anthropic",
+              priority: nativePriority,
+              weight: 1,
+            }),
+          ],
+          operation,
+          strategy: "priority",
+          providerPrefs: undefined,
+        })
+        .map((candidate) => candidate.route.id);
+    expect(selectOrder(100, "messages")).toEqual(["r-messages", "r-chat"]);
+    expect(selectOrder(100, "chat")).toEqual(["r-chat", "r-messages"]);
+    expect(selectOrder(99, "messages")).toEqual(["r-chat", "r-messages"]);
   });
 
   test("parses :nitro, :floor, :thinking suffixes, models[], provider.order, zdr, and allow_fallbacks", () => {
@@ -516,7 +545,7 @@ describe("GatewayRouter strategies and OpenRouter extensions", () => {
     expect(wCounts.get("kb")).toBe(2);
   });
 
-  test("M7 & M8: getRouteProfile does not poison priceDigest and syncSnapshotCooldowns prunes and clears recovered PG cooldowns", () => {
+  test("M7 & M8: syncSnapshotCooldowns prunes and clears recovered PG cooldowns", () => {
     let clock = 2_000_000;
     const router = new GatewayRouter({ now: () => clock });
     const model = makeModel("gpt-4o");
@@ -537,8 +566,6 @@ describe("GatewayRouter strategies and OpenRouter extensions", () => {
       strategy: "priority",
       providerPrefs: { only: ["tier-1"], zdr: true },
     });
-    expect(getRouteProfile(route, undefined).priceDigest).toBeNull();
-    expect(getRouteProfile(route, samplePricingMeta).priceDigest).not.toBeNull();
 
     const cooledKey = makeKey("key-pg", "ch-meta", { cooldownUntilMs: clock + 60_000 });
     const localKey = makeKey("key-local", "ch-meta");

@@ -10,7 +10,7 @@ import {
 } from "@gateway/kernel";
 import type { SQL } from "bun";
 import { once } from "node:events";
-import { appendFile, mkdtemp, rm } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
 
@@ -163,6 +163,26 @@ export async function waitFor<T>(
   throw new Error("Timed out waiting for condition");
 }
 
+const SERVICE_ROLES = {
+  gateway: "stg_gateway",
+  console: "stg_console",
+  worker: "stg_worker",
+} as const;
+
+async function createServiceLogins(db: SQL): Promise<void> {
+  const source = await readFile(join(import.meta.dir, "../../infra/postgres/roles.sql"), "utf8");
+  const statements = source.replace(/^\\set .*$/gm, "");
+  const connection = await db.reserve();
+  try {
+    await connection.unsafe(statements);
+    for (const role of Object.values(SERVICE_ROLES)) {
+      await connection.unsafe(`CREATE ROLE ${role}_login LOGIN IN ROLE ${role}`);
+    }
+  } finally {
+    connection.release();
+  }
+}
+
 export async function startIsolatedPgRedis(opts: {
   prefix: string;
   pgUser: string;
@@ -211,6 +231,12 @@ export async function startIsolatedPgRedis(opts: {
   const databaseUrl = `postgres://${opts.pgUser}@127.0.0.1:${pgPort}/${opts.dbName}`;
   const db = createDbPool(databaseUrl, "gateway");
   await migrateDatabase(db);
+  await createServiceLogins(db);
+  const serviceUrl = (service: keyof typeof SERVICE_ROLES) =>
+    databaseUrl.replace(`//${opts.pgUser}@`, `//${SERVICE_ROLES[service]}_login@`);
+  const gatewayDb = createDbPool(serviceUrl("gateway"), "gateway");
+  const consoleDb = createDbPool(serviceUrl("console"), "console");
+  const workerDb = createDbPool(serviceUrl("worker"), "worker");
 
   const redisProc = Bun.spawn(
     [
@@ -234,8 +260,14 @@ export async function startIsolatedPgRedis(opts: {
     databaseUrl,
     redisUrl,
     db,
+    gatewayDb,
+    consoleDb,
+    workerDb,
+    workerUrl: serviceUrl("worker"),
     async stop() {
-      await db.close({ timeout: 2 }).catch(() => undefined);
+      await Promise.allSettled(
+        [db, gatewayDb, consoleDb, workerDb].map((pool) => pool.close({ timeout: 2 })),
+      );
       redisProc.kill();
       await redisProc.exited.catch(() => undefined);
       await runBin(join(PG_BIN, "pg_ctl"), [

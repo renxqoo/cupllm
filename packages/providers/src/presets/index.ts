@@ -49,12 +49,7 @@ export function listProviderPresets(): ProviderPreset[] {
   }));
 }
 
-export function getProviderPreset(key: string): ProviderPreset | null {
-  const hit = PRESET_MAP.get(normalizePresetKey(key));
-  return hit ? { ...hit, config: structuredClone(hit.config) } : null;
-}
-
-export function getProviderPresetReadonly(key: string): Readonly<ProviderPreset> | null {
+export function getProviderPreset(key: string): Readonly<ProviderPreset> | null {
   return PRESET_MAP.get(normalizePresetKey(key)) ?? null;
 }
 

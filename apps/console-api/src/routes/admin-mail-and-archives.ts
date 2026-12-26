@@ -78,8 +78,6 @@ const REDACTED_MAIL_KEYS = new Set([
   "invite_url",
   "reset_token",
   "reset_url",
-  "activation_token",
-  "activation_url",
   "verify_token",
   "verify_url",
   "token_hash",
@@ -107,14 +105,8 @@ function assertMailJobRetryable(
   nowMs: number,
 ): void {
   const payload = parseJsonField<Record<string, unknown>>(existing.payload, {});
-  const effectiveTemplate: MailJobTemplate | "ALERT_NON_TOKEN" =
-    existing.template === "ALERT" && payload.kind === "EMAIL_VERIFY"
-      ? "EMAIL_VERIFY"
-      : existing.template === "ALERT"
-        ? "ALERT_NON_TOKEN"
-        : existing.template;
-
-  if (effectiveTemplate === "ALERT_NON_TOKEN") return;
+  const { template } = existing;
+  if (template === "ALERT") return;
 
   const isUsedOrSuperseded =
     existing.last_error === "superseded" ||
@@ -124,12 +116,8 @@ function assertMailJobRetryable(
     typeof payload.expires_at === "string" ? Date.parse(payload.expires_at) : Number.NaN;
   const isExpired = !Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs;
 
-  if (effectiveTemplate === "PASSWORD_RESET" || effectiveTemplate === "ACCOUNT_ACTIVATION") {
-    const hasToken =
-      hasNonEmptyString(payload.reset_token) ||
-      hasNonEmptyString(payload.reset_url) ||
-      hasNonEmptyString(payload.activation_token) ||
-      hasNonEmptyString(payload.activation_url);
+  if (template === "PASSWORD_RESET" || template === "ACCOUNT_ACTIVATION") {
+    const hasToken = hasNonEmptyString(payload.reset_token) || hasNonEmptyString(payload.reset_url);
     if (isUsedOrSuperseded || !hasToken) {
       throw new GatewayError(
         409,
@@ -147,7 +135,7 @@ function assertMailJobRetryable(
     return;
   }
 
-  if (effectiveTemplate === "EMAIL_VERIFY") {
+  if (template === "EMAIL_VERIFY") {
     const hasToken =
       hasNonEmptyString(payload.verify_token) || hasNonEmptyString(payload.verify_url);
     if (isUsedOrSuperseded || !hasToken) {
@@ -167,7 +155,7 @@ function assertMailJobRetryable(
     return;
   }
 
-  if (effectiveTemplate === "ORG_INVITE") {
+  if (template === "ORG_INVITE") {
     const hasToken =
       hasNonEmptyString(payload.invite_token) || hasNonEmptyString(payload.invite_url);
     if (isUsedOrSuperseded || !hasToken || isExpired) {

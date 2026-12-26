@@ -174,7 +174,7 @@ describe("Audit Hardening Regressions (P1-1, P2-3, P2-4, P3-1)", () => {
     try {
       await migrateDatabase(infra.db);
       prodConsole = createConsoleApps({
-        db: infra.db,
+        db: infra.consoleDb,
         config: loadConsoleConfig({
           DATABASE_URL: infra.databaseUrl,
           REDIS_URL: infra.redisUrl,

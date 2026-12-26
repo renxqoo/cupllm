@@ -1,4 +1,4 @@
-import { fastUuidV7, type WalletTransactionGrantBreakdownItem } from "@gateway/db";
+import { fastUuidV7, type WalletTransactionGrantBreakdownItem, readJsonObject } from "@gateway/db";
 import type { SettlementCurrency } from "@gateway/kernel";
 import type { SQL } from "bun";
 import { readOrgBalancesInTx } from "./hydration.ts";
@@ -79,21 +79,6 @@ type MemberAllocRow = {
   expires_at_ms: string;
 };
 
-function parseResultJson(raw: Record<string, unknown> | string | null): Record<string, unknown> {
-  if (!raw) return {};
-  if (typeof raw === "string") {
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : {};
-    } catch {
-      return {};
-    }
-  }
-  return raw;
-}
-
 export async function calibrateAsyncTaskCharge(
   db: SQL,
   quotaGuard: B.QuotaGuard | null,
@@ -154,7 +139,7 @@ export async function calibrateAsyncTaskCharge(
       };
     }
 
-    const resultObj = parseResultJson(task.result_json);
+    const resultObj = readJsonObject(task.result_json) ?? {};
     const existingCal = resultObj.billing_calibration as Record<string, unknown> | undefined;
     if (existingCal && typeof existingCal === "object") {
       return {

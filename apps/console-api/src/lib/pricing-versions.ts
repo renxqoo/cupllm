@@ -1,3 +1,4 @@
+import { computePriceVersionDigest } from "@gateway/db";
 import type { Dimension, Operation } from "@gateway/ai/values";
 import {
   GatewayError,
@@ -14,10 +15,10 @@ import {
   type PricingSpec,
   type RateCard,
   type Rational,
+  backfillCardCeilings,
 } from "@gateway/kernel";
 import type { SQL } from "bun";
 import { DetailedGatewayError, parseJsonField, TS_ISO_FMT } from "../http.ts";
-import { backfillCardCeilings, computePriceVersionDigest } from "../pricing-compiler.ts";
 import { previewFormulaPricing } from "../pricing-formula-preview.ts";
 import { evaluateCandidateCustomerMargin } from "../pricing-simulator.ts";
 

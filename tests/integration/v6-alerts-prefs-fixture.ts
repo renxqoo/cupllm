@@ -45,6 +45,7 @@ export interface RecordedWebhook {
 
 export interface AlertsPrefsMonitorFixture {
   db: SQL;
+  workerDb: SQL;
   quotaGuard: QuotaGuard;
   gateway: GatewayInstance;
   gatewayOrigin: string;
@@ -129,7 +130,7 @@ export async function createAlertsPrefsMonitorFixture(): Promise<AlertsPrefsMoni
   });
 
   const gateway = createGatewayApp({
-    db,
+    db: infra.gatewayDb,
     quotaGuard,
     config: loadGatewayConfig({
       DATABASE_URL: infra.databaseUrl,
@@ -162,7 +163,7 @@ export async function createAlertsPrefsMonitorFixture(): Promise<AlertsPrefsMoni
   const adminOrigin = `http://127.0.0.1:${adminPort}`;
 
   const strictConsole: ConsoleAppsInstance = createConsoleApps({
-    db,
+    db: infra.consoleDb,
     quotaGuard,
     config: loadConsoleConfig({
       DATABASE_URL: infra.databaseUrl,
@@ -181,7 +182,7 @@ export async function createAlertsPrefsMonitorFixture(): Promise<AlertsPrefsMoni
   await strictConsole.start();
 
   const devConsole: ConsoleAppsInstance = createConsoleApps({
-    db,
+    db: infra.consoleDb,
     quotaGuard,
     config: loadConsoleConfig({
       DATABASE_URL: infra.databaseUrl,
@@ -192,7 +193,7 @@ export async function createAlertsPrefsMonitorFixture(): Promise<AlertsPrefsMoni
       ALERT_SIGNING_SECRET,
       INSECURE_LOCAL_DEV: "1",
       ALLOW_PRIVATE_UPSTREAM: "1",
-      ALLOW_PRIVATE_ALERT_WEBHOOKS: "1",
+      ALLOW_PRIVATE_WEBHOOKS: "1",
       CLIENT_ORIGIN: devClientOrigin,
       ADMIN_ORIGIN: adminOrigin,
       GATEWAY_BASE_URL: gatewayOrigin,
@@ -330,6 +331,7 @@ export async function createAlertsPrefsMonitorFixture(): Promise<AlertsPrefsMoni
 
   return {
     db,
+    workerDb: infra.workerDb,
     quotaGuard,
     gateway,
     gatewayOrigin,

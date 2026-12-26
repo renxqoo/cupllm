@@ -10,7 +10,8 @@ Welcome to the **CupLLM** documentation hub. CupLLM is a high-throughput, commer
 
 - [Quickstart & README](../README.md) ([简体中文](../README.zh-CN.md)) — 3-minute Docker Compose launch and project overview
 - [Client & Agent Integration](./client-integration.md) — Connect Claude Code, Codex, Cursor, Cline, OpenAI SDK, Anthropic SDK, and Gemini SDK
-- [Providers & Smart Routing](./providers-and-routing.md) — All 28 built-in provider presets, channel key pools, routing strategies, OpenRouter extensions, PII guard, and price sync
+- [Protocol Compatibility](./protocol-compatibility.md) — What converts between Chat, Responses, Messages, and Gemini, what is adapted, and what is refused
+- [Providers & Smart Routing](./providers-and-routing.md) — All 29 built-in provider presets, channel key pools, routing strategies, OpenRouter extensions, PII guard, and price sync
 - [API Reference](./api-reference.md) — Public inference endpoints (`/v1/*`, `/v1beta/models/*`), Developer Portal API (`/api/v1/*`), Admin Console API (`/admin/v1/*`), headers, and error codes
 
 ### Deployment & Operations

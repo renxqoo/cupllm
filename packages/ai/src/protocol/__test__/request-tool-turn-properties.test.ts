@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { decodeRequest, encodeRequest } from "../request.ts";
+import { decodeRequest, encodeRequest } from "../convert/request.ts";
+import { validateProtocolRequest } from "../policy/validate.ts";
+import { createRandom } from "../../../../../tests/support/random.ts";
 
 type Protocol = "chat" | "messages" | "gemini" | "responses";
 type Json = Record<string, unknown>;
@@ -14,14 +16,6 @@ const SEED = 20261203;
 const ROUNDS = 200;
 const protocols = ["chat", "messages", "gemini", "responses"] as const;
 const names = ["lookup", "weather", "search"];
-
-function makeRng(seed: number) {
-  let state = seed >>> 0;
-  return (max: number) => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    return Math.floor((state / 0x100000000) * max);
-  };
-}
 
 function randomTurns(pick: (max: number) => number, withIds: boolean): Turn[] {
   let serial = 0;
@@ -250,7 +244,8 @@ const routes = protocols.flatMap((source) =>
 test.each(routes)(
   `property: $source tool turns converted to $target keep every call, result and pairing $ids (seed ${SEED})`,
   ({ source, target, withIds }) => {
-    const pick = makeRng(SEED);
+    const random = createRandom(SEED);
+    const pick = (size: number) => random.int(0, size - 1);
     for (let round = 0; round < ROUNDS; round++) {
       const turns = randomTurns(pick, withIds);
       const split = pick(2) === 0;
@@ -260,6 +255,10 @@ test.each(routes)(
       expect(readRequest(target, encoded), label).toEqual(
         expectedEvents(source, target, turns, split),
       );
+      expect(() => validateProtocolRequest(target, encoded), label).not.toThrow();
+      expect(encodeRequest(decodeRequest(encoded, target), target, "test-model"), label).toEqual(
+        encoded,
+      );
     }
   },
 );
@@ -267,7 +266,8 @@ test.each(routes)(
 test.each(routes)(
   `property: $source message extensions leave $target output and tool pairing intact $ids (seed ${SEED})`,
   ({ source, target, withIds }) => {
-    const pick = makeRng(SEED);
+    const random = createRandom(SEED);
+    const pick = (size: number) => random.int(0, size - 1);
     const field = source === "responses" ? "input" : source === "gemini" ? "contents" : "messages";
     const mode = { mode: "compat" } as const;
     for (let round = 0; round < ROUNDS; round++) {

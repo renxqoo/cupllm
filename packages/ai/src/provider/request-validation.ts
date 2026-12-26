@@ -1,11 +1,15 @@
-import { ModelError, optionalObject } from "../values/errors.ts";
-import type { ProviderModelProfile, ReasoningProfile, RequestPolicy } from "./config.ts";
-import { numberLiteral } from "../protocol/json.ts";
-import { decodeGeminiThinking, readGeminiGenerationConfig } from "../protocol/request-gemini.ts";
-import { wireReasoningEffort } from "../protocol/request-reasoning.ts";
-import { validateConditionalParameters, validateRequestPolicy } from "../protocol/policy.ts";
-import type { Protocol } from "../values/vocabulary.ts";
+import { readGeminiGenerationConfig } from "../protocol/gemini/fields.ts";
+import { decodeGeminiThinking } from "../protocol/gemini/request-decode.ts";
+import {
+  validateConditionalParameters,
+  validateRequestPolicy,
+} from "../protocol/policy/parameters.ts";
+import { wireReasoningEffort } from "../protocol/policy/reasoning.ts";
+import { numberLiteral } from "../protocol/wire/json.ts";
+import { type ProviderModelProfile, type ReasoningProfile, type RequestPolicy } from "./config.ts";
 import { type captureAliasedParameters, validateAliasedParameters } from "./request-aliases.ts";
+import { ModelError, optionalObject } from "../values/errors.ts";
+import { type Protocol } from "../values/vocabulary.ts";
 
 export type ParameterPreservation = {
   reasoningOff?: true;

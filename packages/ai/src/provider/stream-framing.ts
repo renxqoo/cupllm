@@ -1,6 +1,6 @@
 import { ModelError } from "../values/errors.ts";
 import type { StreamFraming } from "./config.ts";
-import { SSEParser, type SSEEvent, type StreamFrames } from "../protocol/sse.ts";
+import { SSEParser, type SSEEvent, type StreamFrames } from "../protocol/wire/sse.ts";
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const base64Pattern = /^[A-Za-z0-9+/]*={0,2}$/;
@@ -194,11 +194,13 @@ export type ProviderStreamFraming = {
   createDecoder(): StreamDecoder;
 };
 
+const maxProviderEventBytes = 32 * 1024 * 1024;
+
 const streamFramings: Record<StreamFraming, ProviderStreamFraming> = {
   sse: {
     accept: "text/event-stream",
     binary: false,
-    createDecoder: () => new SSEParser(),
+    createDecoder: () => new SSEParser(maxProviderEventBytes),
   },
   bedrock_eventstream: {
     accept: "application/vnd.amazon.eventstream",
@@ -209,11 +211,4 @@ const streamFramings: Record<StreamFraming, ProviderStreamFraming> = {
 
 export function getProviderStreamFraming(framing: StreamFraming = "sse"): ProviderStreamFraming {
   return streamFramings[framing];
-}
-
-export function isBinaryStreamContentType(contentType: string): boolean {
-  const normalized = contentType.toLowerCase();
-  return Object.values(streamFramings).some(
-    (framing) => framing.binary && normalized.includes(framing.accept),
-  );
 }

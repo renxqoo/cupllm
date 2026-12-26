@@ -1,7 +1,8 @@
+import { inspectMeteredRequestSignals } from "../../metering-attrs.ts";
 import { expect, test } from "bun:test";
-import { StreamTranslator } from "../stream.ts";
+import { StreamTranslator } from "../convert/stream.ts";
 import { extractUsage, parseClientJson, parseProviderJson, stringifyExact } from "../../index.ts";
-import { extractStreamUsage, validateUsageObject } from "../usage.ts";
+import { extractStreamUsage, validateUsageObject } from "../usage/usage.ts";
 
 test.each([
   ["audio_seconds", "invalid", "invalid_numeric_literal"],
@@ -637,4 +638,15 @@ test("property: DeepSeek cache partition evidence agrees across every ordering o
       else expect(run).toThrow(expect.objectContaining({ code: "usage_alias_conflict" }));
     }
   }
+});
+
+test.each([
+  ["gemini", { tool_choice: "none", tools: [{ googleSearch: {} }] }],
+  ["gemini", { tool_choice: { type: "none" }, tools: [{ googleSearch: {} }] }],
+  ["messages", { tool_choice: "none", tools: [{ type: "web_search_20250305" }] }],
+  ["responses", { tool_choice: { type: "none" }, tools: [{ type: "web_search" }] }],
+] as const)("symptom: a foreign %s tool_choice hid a paid tool", (operation, body) => {
+  expect([...inspectMeteredRequestSignals(body, operation).hostedTools]).toEqual([
+    "web_search_calls",
+  ]);
 });

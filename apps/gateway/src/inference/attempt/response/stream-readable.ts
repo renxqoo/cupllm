@@ -7,33 +7,21 @@ import {
   type ProviderStream,
   type SSEEvent,
 } from "@gateway/ai";
-import { ModelError, type Operation, type Usage } from "@gateway/ai/values";
+import { ModelError, type Usage } from "@gateway/ai/values";
 import { BillingError } from "@gateway/billing";
-import type { InferenceLogAttempt } from "@gateway/db";
+import type { RequestFailure } from "../../../error-response.ts";
 import type { DispatchCandidate } from "../../../routing.ts";
-import type { RequestAccounting } from "../../accounting.ts";
-import type { GatewayDeps, RecordRequestLogInput } from "../../types.ts";
+import type { GatewayDeps } from "../../types.ts";
+import { GATEWAY_DRAINING, recordFinalAttempt, type AttemptScope } from "../outcome.ts";
 import type { StreamReadGuard } from "./stream-idle-wheel.ts";
 import type { StreamResponsePolicy } from "./stream-policy.ts";
 import { EMPTY_BYTES, resolveStreamUsage } from "./stream-relay.ts";
 
-export type ConversationReadableStreamInput = {
+export type ConversationReadableStreamInput = AttemptScope & {
   readonly deps: GatewayDeps;
-  readonly accounting: RequestAccounting;
-  readonly candidate: DispatchCandidate;
   readonly primaryCandidate?: DispatchCandidate | undefined;
-  readonly requestId: string;
-  readonly organizationId: string;
-  readonly operation: Operation;
-  readonly estimatedInputTokens: number;
-  readonly requestStartedAtMs: number;
   readonly attemptStartedAtMs: number;
   readonly ttftMs: number;
-  readonly clientSignal: AbortSignal;
-  readonly drainSignal: AbortSignal;
-  readonly handoffStreamLifecycle: (done: Promise<void>) => void;
-  readonly attempts?: InferenceLogAttempt[] | undefined;
-  readonly recordRequestLog?: ((input: RecordRequestLogInput) => void) | undefined;
   readonly reader: ReadableStreamDefaultReader<Uint8Array>;
   readonly readGuard: StreamReadGuard;
   readonly decoder: ReturnType<PreparedUpstreamRequest["streamFraming"]["createDecoder"]>;
@@ -43,16 +31,15 @@ export type ConversationReadableStreamInput = {
   readonly terminalChunks: ReturnType<typeof createTerminalBuffer>;
   readonly responseId: { value: string | null };
   readonly headers: Record<string, string>;
-  readonly geminiStreamJsonArray?: boolean | undefined;
 };
 
-type TerminalStreamError = {
-  readonly httpStatus: number;
-  readonly errorCode: string;
-  readonly errorMessage: string;
+const NO_OUTPUT: RequestFailure = {
+  status: 502,
+  code: "stream_no_output",
+  message: "Stream terminated without output",
 };
 
-function classifyMidStreamError(error: unknown): TerminalStreamError {
+function classifyMidStreamError(error: unknown): RequestFailure {
   const httpStatus =
     error instanceof BillingError
       ? error.httpStatus
@@ -70,27 +57,18 @@ function classifyMidStreamError(error: unknown): TerminalStreamError {
           ? error.code
           : "upstream_stream_error";
   const errorMessage = error instanceof Error ? error.message : "Upstream stream error";
-  return { httpStatus, errorCode, errorMessage };
+  return { status: httpStatus, code: errorCode, message: errorMessage };
 }
 
 export function createConversationReadableStream(input: ConversationReadableStreamInput): Response {
   const {
     deps,
+    ctx,
     accounting,
     candidate,
     primaryCandidate,
-    requestId,
-    organizationId,
-    operation,
-    estimatedInputTokens,
-    requestStartedAtMs,
     attemptStartedAtMs,
     ttftMs,
-    clientSignal,
-    drainSignal,
-    handoffStreamLifecycle,
-    attempts,
-    recordRequestLog,
     reader,
     readGuard,
     decoder,
@@ -102,6 +80,8 @@ export function createConversationReadableStream(input: ConversationReadableStre
     headers,
   } = input;
 
+  const { requestId, clientSignal, drainSignal } = ctx;
+  const { estimatedInputTokens, operation } = ctx.decoded;
   const policyActive = policy.active;
   const reusableBatch: Uint8Array[] = [];
 
@@ -113,7 +93,7 @@ export function createConversationReadableStream(input: ConversationReadableStre
   const streamLifetime = new Promise<void>((resolve) => {
     resolveStreamLifetime = resolve;
   });
-  handoffStreamLifecycle(streamLifetime);
+  ctx.handoffStreamLifecycle(streamLifetime);
 
   let streamClosed = false;
   let controllerClosed = false;
@@ -203,34 +183,26 @@ export function createConversationReadableStream(input: ConversationReadableStre
   const onDrainAbort = () => {
     void (async () => {
       emitDrainErrorFrame();
-      await finalizeDetached({
-        httpStatus: 503,
-        errorCode: "gateway_draining",
-        errorMessage: "Gateway is shutting down",
-      });
+      await finalizeDetached(GATEWAY_DRAINING);
       closeController();
     })();
   };
 
-  const finalizeDetached = (terminalError?: TerminalStreamError): Promise<void> => {
+  const finalizeDetached = (terminalError?: RequestFailure): Promise<void> => {
     if (finalizePromise) return finalizePromise;
     streamClosed = true;
     const work = (async () => {
       let settledUsage: Usage | null = null;
-      const effectiveError: TerminalStreamError | null =
+      const effectiveError: RequestFailure | null =
         terminalError ??
         (!completedCleanly && abortedByClient
           ? {
-              httpStatus: 499,
-              errorCode: "client_aborted",
-              errorMessage: "Client disconnected mid-stream",
+              status: 499,
+              code: "client_aborted",
+              message: "Client disconnected mid-stream",
             }
           : !completedCleanly && drainSignal.aborted
-            ? {
-                httpStatus: 503,
-                errorCode: "gateway_draining",
-                errorMessage: "Gateway is shutting down",
-              }
+            ? GATEWAY_DRAINING
             : null);
       try {
         readGuard.dispose();
@@ -254,77 +226,37 @@ export function createConversationReadableStream(input: ConversationReadableStre
             candidate,
             primaryCandidate,
             usage,
+            usageConflict: providerStream.usageConflict,
             latencyMs,
             ttftMs,
             responseId: responseId.value,
-            ...(effectiveError ? { errorCode: effectiveError.errorCode } : {}),
+            ...(effectiveError ? { errorCode: effectiveError.code } : {}),
           });
           const outTokens = Number(usage.output_tokens ?? 0);
-          if (!effectiveError || effectiveError.httpStatus < 500) {
+          if (!effectiveError || effectiveError.status < 500) {
             deps.router.recordChannelSuccess(
               candidate.route.channelId,
               ttftMs,
               outTokens,
               latencyMs,
             );
-          } else if (effectiveError.errorCode !== "gateway_draining") {
+          } else if (effectiveError.code !== "gateway_draining") {
             deps.router.recordChannelFailure(candidate.route.channelId);
           }
-          const finalStatus = effectiveError ? effectiveError.httpStatus : 200;
-          attempts?.push({
-            channel_id: candidate.route.channelId,
-            channel_key_hint: candidate.channelKey.secretHint,
-            upstream_model: candidate.route.upstreamModelId,
-            status: finalStatus,
-            latency_ms: Math.max(0, Math.trunc(latencyMs)),
-            ttft_ms: Math.max(0, Math.trunc(ttftMs)),
-            retry_kind: null,
-            error_code: effectiveError ? effectiveError.errorCode : null,
-          });
-          recordRequestLog?.({
+          recordFinalAttempt(ctx, candidate, {
+            failure: effectiveError ?? undefined,
             chargeId: settled.result.chargeId,
-            channelId: candidate.route.channelId,
-            modelPublicId: candidate.model.publicId,
-            httpStatus: finalStatus,
-            durationMs: performance.now() - requestStartedAtMs,
+            latencyMs,
             ttftMs,
-            ...(effectiveError
-              ? {
-                  errorCode: effectiveError.errorCode,
-                  errorMessage: effectiveError.errorMessage,
-                }
-              : {}),
             responseId: responseId.value,
           });
         } else {
-          const noOutputStatus = effectiveError ? effectiveError.httpStatus : 502;
-          const noOutputCode = effectiveError ? effectiveError.errorCode : "stream_no_output";
-          const noOutputMessage = effectiveError
-            ? effectiveError.errorMessage
-            : "Stream terminated without output";
-          await accounting.releaseOnFailure({
-            candidate,
+          const failure = effectiveError ?? NO_OUTPUT;
+          await accounting.releaseOnFailure({ candidate, latencyMs, errorCode: failure.code });
+          recordFinalAttempt(ctx, candidate, {
+            failure,
             latencyMs,
-            errorCode: noOutputCode,
-          });
-          attempts?.push({
-            channel_id: candidate.route.channelId,
-            channel_key_hint: candidate.channelKey.secretHint,
-            upstream_model: candidate.route.upstreamModelId,
-            status: noOutputStatus,
-            latency_ms: Math.max(0, Math.trunc(latencyMs)),
-            ttft_ms: Math.max(0, Math.trunc(ttftMs)),
-            retry_kind: null,
-            error_code: noOutputCode,
-          });
-          recordRequestLog?.({
-            channelId: candidate.route.channelId,
-            modelPublicId: candidate.model.publicId,
-            httpStatus: noOutputStatus,
-            durationMs: performance.now() - requestStartedAtMs,
             ttftMs,
-            errorCode: noOutputCode,
-            errorMessage: noOutputMessage,
             responseId: responseId.value,
           });
         }
@@ -343,7 +275,7 @@ export function createConversationReadableStream(input: ConversationReadableStre
             service: "gateway",
             event: "stream_settlement_failed",
             requestId,
-            organizationId,
+            organizationId: ctx.apiKey.organizationId,
             customerCostAtoms: failedCostAtoms.toString(),
             error: error instanceof Error ? error.message : String(error),
           }),
@@ -357,11 +289,11 @@ export function createConversationReadableStream(input: ConversationReadableStre
             })
             .catch(() => undefined);
         }
-        recordRequestLog?.({
+        ctx.recordRequestLog({
           channelId: candidate.route.channelId,
           modelPublicId: candidate.model.publicId,
           httpStatus: error instanceof BillingError ? error.httpStatus : 503,
-          durationMs: performance.now() - requestStartedAtMs,
+          durationMs: performance.now() - ctx.decoded.startedAtMs,
           ttftMs,
           errorCode: error instanceof BillingError ? error.code : "stream_settlement_failed",
           errorMessage: error instanceof Error ? error.message : "Stream settlement failed",
@@ -502,11 +434,7 @@ export function createConversationReadableStream(input: ConversationReadableStre
         drainSignal.removeEventListener("abort", onDrainAbort);
         if (drainSignal.aborted && !clientSignal.aborted) {
           emitDrainErrorFrame();
-          await finalizeDetached({
-            httpStatus: 503,
-            errorCode: "gateway_draining",
-            errorMessage: "Gateway is shutting down",
-          });
+          await finalizeDetached(GATEWAY_DRAINING);
           closeController();
           return;
         }
@@ -518,9 +446,9 @@ export function createConversationReadableStream(input: ConversationReadableStre
             controller.enqueue(
               formatProtocolSseError(
                 operation,
-                terminalError.httpStatus,
-                terminalError.errorCode,
-                terminalError.errorMessage,
+                terminalError.status,
+                terminalError.code,
+                terminalError.message,
                 requestId,
               ),
             );
@@ -551,7 +479,7 @@ export function createConversationReadableStream(input: ConversationReadableStre
     drainSignal.addEventListener("abort", onDrainAbort, { once: true });
   }
 
-  const bodyStream = input.geminiStreamJsonArray
+  const bodyStream = ctx.decoded.geminiStreamJsonArray
     ? readable.pipeThrough(createGeminiJsonArrayStreamTransform())
     : readable;
   return new Response(bodyStream, { status: 200, headers });

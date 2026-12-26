@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
   VertexTokens,
+  applyAuthToRequest,
   createTransport,
   encryptWithKeyring,
   parseEncryptionKeyring,
-  signUpstreamRequest,
 } from "@gateway/runtime";
 import type { SQL } from "bun";
 import { runAsyncTasksJob } from "../async-tasks-job.ts";
@@ -142,7 +142,7 @@ describe("Worker async-tasks polling, cloud signing, and background calibration"
       expect(captured[2]?.search).toContain("api-version=2024-06-01");
 
       const hmacHeaders = new Headers();
-      await signUpstreamRequest({
+      await applyAuthToRequest({
         auth: {
           scheme: "hmac_sha256",
           signature_header: "x-sig",
@@ -176,6 +176,9 @@ describe("Worker async-tasks polling, cloud signing, and background calibration"
 
     const queryFn = async (strings: TemplateStringsArray, ...values: unknown[]) => {
       const q = strings.join("?").replace(/\s+/g, " ").trim();
+      if (q.includes("FROM public.organizations") && q.includes("customer_group_id")) {
+        return [{ settlement_currency: "USD", customer_group_id: null }];
+      }
       if (q.includes("WHERE t.status = 'SUCCEEDED'") && q.includes("billing_calibration")) {
         return [
           {
@@ -186,10 +189,9 @@ describe("Worker async-tasks polling, cloud signing, and background calibration"
             charge_id: chargeId,
             model_public_id: "sora-2",
             operation: "videos",
-            result_json: { seconds: 6, resolution: "1080p" },
+            result_json: { seconds: 6 },
+            request_pricing_context: { attrs: { resolution: "1080p" } },
             created_at: "2026-06-01T12:00:00.000000Z",
-            settlement_currency: "USD",
-            customer_group_id: null,
             cost_multiplier_bps: 10_000,
             routing_policy: {},
           },
@@ -354,6 +356,9 @@ describe("Worker async-tasks polling, cloud signing, and background calibration"
 
     const queryFn = async (strings: TemplateStringsArray, ...values: unknown[]) => {
       const q = strings.join("?").replace(/\s+/g, " ").trim();
+      if (q.includes("FROM public.organizations") && q.includes("customer_group_id")) {
+        return [{ settlement_currency: "USD", customer_group_id: null }];
+      }
       if (q.includes("WHERE t.status = 'SUCCEEDED'") && q.includes("billing_calibration")) {
         return [
           {
@@ -365,9 +370,8 @@ describe("Worker async-tasks polling, cloud signing, and background calibration"
             model_public_id: "gpt-batch",
             operation: "batches",
             result_json: { status: "completed", usage: { input_tokens: 1000, output_tokens: 500 } },
+            request_pricing_context: null,
             created_at: "2026-06-01T12:00:00.000000Z",
-            settlement_currency: "USD",
-            customer_group_id: null,
             cost_multiplier_bps: 10_000,
             routing_policy: {},
           },

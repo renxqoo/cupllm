@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { SSEParser } from "../sse.ts";
-import { StreamTranslator } from "../stream.ts";
-import { decodeRequest, encodeRequest } from "../request.ts";
+import { SSEParser } from "../wire/sse.ts";
+import { StreamTranslator } from "../convert/stream.ts";
+import { decodeRequest, encodeRequest } from "../convert/request.ts";
 
 const schema = { type: "object", properties: { value: { type: "string" } }, required: ["value"] };
 const tool = { name: "first", input_schema: schema };

@@ -43,7 +43,6 @@ export function boundedCheckoutUrlSchema(maxLength = 2048) {
 }
 
 export const httpUrlSchema = boundedHttpUrlSchema(2048);
-export const checkoutUrlSchema = boundedCheckoutUrlSchema(2048);
 export const headerNameSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 export const headerValueSchema = z
   .string()

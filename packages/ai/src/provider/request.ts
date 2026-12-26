@@ -1,32 +1,15 @@
-import { ModelError, optionalObject } from "../values/errors.ts";
-import type { RequestPolicy, ProviderModelProfile, ProviderAdapterOverrides } from "./config.ts";
-import { clearExactProperty, copyExact } from "../protocol/json.ts";
-import { readGeminiGenerationConfig } from "../protocol/request-gemini.ts";
-import { decodeRequest } from "../protocol/request.ts";
-import { encodeRequest } from "../protocol/request-encode.ts";
-import type { ResponsesToolBindings } from "../protocol/responses-tools.ts";
-import { validateRequestPolicy } from "../protocol/policy.ts";
-import type {
-  ConversionMode,
-  EncodeRequestOptions,
-  ThinkingDisplay,
-} from "../protocol/request-policy.ts";
+import { encodeRequest } from "../protocol/convert/request.ts";
+import { decodeRequest } from "../protocol/convert/request.ts";
+import { readGeminiGenerationConfig } from "../protocol/gemini/fields.ts";
 import {
-  isConversationalOperation,
-  protocols,
-  type Operation,
-  type Protocol,
-} from "../values/vocabulary.ts";
-import {
-  applyBodyTransforms,
-  getAtPath,
-  renderEndpointUrl,
-  resolveEndpointPath,
-} from "./declarative.ts";
-import { applyProviderRequestRules } from "./request-rules.ts";
-import type { MergedProviderOverrides } from "./request-config.ts";
-import type { ResolvedProvider } from "./resolved.ts";
-import { applyRequestParameterAliases, captureAliasedParameters } from "./request-aliases.ts";
+  type ConversionMode,
+  type EncodeRequestOptions,
+  type ThinkingDisplay,
+  type ToolNames,
+} from "../protocol/ir/request.ts";
+import { removeBlockedSampling, validateRequestPolicy } from "../protocol/policy/parameters.ts";
+import { type ResponsesToolBindings } from "../protocol/ir/request.ts";
+import { clearExactProperty, copyExact } from "../protocol/wire/json.ts";
 import { prepareProviderBinaryRequest } from "./binary-response.ts";
 import {
   backfillMissingReasoningOnToolTurns,
@@ -34,33 +17,41 @@ import {
   stripCustomToolType,
 } from "./compatibility.ts";
 import {
+  type ProviderAdapterOverrides,
+  type ProviderModelProfile,
+  type RequestPolicy,
+} from "./config.ts";
+import {
+  applyBodyTransforms,
+  getAtPath,
+  renderEndpointUrl,
+  resolveEndpointPath,
+} from "./declarative.ts";
+import { removeForeignHistory } from "../protocol/native/foreign-history.ts";
+import { applyRequestParameterAliases, captureAliasedParameters } from "./request-aliases.ts";
+import { type MergedProviderOverrides } from "./request-config.ts";
+import { applyProviderRequestRules } from "./request-rules.ts";
+import {
   isUnset,
   rejectGeminiField,
   supportsExplicitThinkingOff,
   type ParameterPreservation,
 } from "./request-validation.ts";
-
-export function providerProbeSample(protocol: Protocol, model: string, stream = false) {
-  const outputBound = 16;
-  const clientBody = encodeRequest(
-    {
-      messages: [{ role: "user", parts: [{ type: "text", text: "ping" }] }],
-      tools: [],
-      stream,
-      maxTokens: outputBound,
-    },
-    protocol,
-    model,
-  );
-  return { clientBody, outputBound };
-}
+import { type DeclarativeProvider } from "./resolved.ts";
+import { ModelError, optionalObject } from "../values/errors.ts";
+import {
+  isConversationalOperation,
+  protocols,
+  type Operation,
+  type Protocol,
+} from "../values/vocabulary.ts";
 
 function endpointPathname(path: string | undefined): string | undefined {
   return path === undefined ? undefined : new URL(path, "https://provider.invalid").pathname;
 }
 
 export function upstreamProtocolFor(
-  resolved: ResolvedProvider,
+  resolved: DeclarativeProvider,
   clientOp: Operation,
   upstreamModel: string,
   isStream = false,
@@ -173,14 +164,6 @@ function geminiOutputField(body: Record<string, unknown>) {
   return { config, usesSnake, configKey, fieldKey };
 }
 
-export function knownOutputLimitPath(body: Record<string, unknown>, protocol: Protocol): string {
-  if (protocol === "chat") return chatOutputField(body);
-  if (protocol === "responses") return "max_output_tokens";
-  if (protocol === "messages") return "max_tokens";
-  const { configKey, fieldKey } = geminiOutputField(body);
-  return configKey + "." + fieldKey;
-}
-
 export function capKnownOutput(
   body: Record<string, unknown>,
   protocol: Protocol,
@@ -217,7 +200,7 @@ export function capKnownOutput(
 }
 
 export function normalizeProviderRequestParameters(
-  resolved: ResolvedProvider,
+  resolved: DeclarativeProvider,
   profile: ProviderModelProfile | undefined,
   operation: Operation,
   upstreamProtocol: Protocol | null,
@@ -254,7 +237,7 @@ export function normalizeProviderRequestParameters(
 }
 
 export function prepareProviderPayload(options: {
-  resolved: ResolvedProvider;
+  resolved: DeclarativeProvider;
   merged: MergedProviderOverrides;
   operation: Operation;
   upstreamProtocol: Protocol | null;
@@ -275,7 +258,9 @@ export function prepareProviderPayload(options: {
   droppedFields: string[];
   eagerInputTools?: ReadonlySet<string>;
   responsesToolBindings?: ResponsesToolBindings;
+  toolNames?: ToolNames;
   thinkingDisplay?: ThinkingDisplay;
+  audioFormat?: string;
   aliases?: { source: string; target: string }[];
   preservation?: ParameterPreservation;
 } {
@@ -283,7 +268,9 @@ export function prepareProviderPayload(options: {
   const droppedFields: string[] = [];
   let eagerInputTools: Set<string> | undefined;
   let responsesToolBindings: ResponsesToolBindings | undefined;
+  let toolNames: ToolNames | undefined;
   let thinkingDisplay: ThinkingDisplay | undefined;
+  let audioFormat: string | undefined;
   let payload: Record<string, unknown>;
   let ruleHeaders: Record<string, string> | undefined;
   const profile = merged.modelProfile;
@@ -319,6 +306,12 @@ export function prepareProviderPayload(options: {
         options.canMutateClientBody && !needsOriginalClientBody
           ? clientBody
           : copyExact(clientBody, { ...clientBody });
+      for (const field of removeForeignHistory(payload, upstreamProtocol, {
+        signedThinking: merged.requires_signed_thinking === true,
+      })) {
+        droppedFields.push(field);
+        options.onFieldDropped?.(operation, upstreamProtocol, field);
+      }
     } else {
       const conversion: EncodeRequestOptions = {
         mode: options.conversionMode ?? "strict",
@@ -336,6 +329,13 @@ export function prepareProviderPayload(options: {
           ? undefined
           : profile?.input_audio_formats?.[upstreamProtocol];
       if (audioFormats) conversion.audioInputFormats = audioFormats;
+      const documentInput = profile?.input_documents?.[upstreamProtocol];
+      if (documentInput) conversion.documentInput = documentInput;
+      const videoInput =
+        upstreamProtocol === "chat" || upstreamProtocol === "gemini"
+          ? profile?.input_videos?.[upstreamProtocol]
+          : undefined;
+      if (videoInput) conversion.videoInput = videoInput;
       if (outputBound !== undefined) conversion.defaultMaxTokens = outputBound;
       if (resolved.config.reasoning_field) {
         conversion.reasoningField = resolved.config.reasoning_field;
@@ -354,7 +354,14 @@ export function prepareProviderPayload(options: {
       );
       normalized.stream = isStream;
       responsesToolBindings = normalized.responsesToolBindings;
+      conversion.onToolNames = (names) => (toolNames = names);
       payload = encodeRequest(normalized, upstreamProtocol, upstreamModel, conversion);
+      if (conversion.mode === "compat")
+        for (const field of removeBlockedSampling(payload, upstreamProtocol, profile)) {
+          if (droppedFields.includes(field)) continue;
+          droppedFields.push(field);
+          conversion.onFieldDropped?.(field);
+        }
       if (
         upstreamProtocol === "chat" &&
         reasoningProfile?.kind === "effort" &&
@@ -364,6 +371,7 @@ export function prepareProviderPayload(options: {
         reasoningOff = true;
       }
       thinkingDisplay = normalized.thinkingDisplay;
+      audioFormat = normalized.audioOutput?.format;
       if (streamMessageTools) {
         for (const tool of normalized.tools) {
           if (tool.eagerInputStreaming) (eagerInputTools ??= new Set()).add(tool.name);
@@ -486,7 +494,9 @@ export function prepareProviderPayload(options: {
     droppedFields,
     ...(eagerInputTools && { eagerInputTools }),
     ...(responsesToolBindings && { responsesToolBindings }),
+    ...(toolNames && { toolNames }),
     ...(thinkingDisplay && { thinkingDisplay }),
+    ...(audioFormat && { audioFormat }),
     ...(normalizedParameters && { aliases: normalizedParameters.aliases }),
     ...((reasoningOff || aliasedValues) && {
       preservation: {

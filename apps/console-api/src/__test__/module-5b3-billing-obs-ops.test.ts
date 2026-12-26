@@ -5,10 +5,7 @@ import type { PaymentAdapter } from "@gateway/payments";
 import { encryptWithKeyring, parseEncryptionKeyring } from "@gateway/runtime";
 import { createConsoleApps } from "../app.ts";
 import { loadConsoleConfig } from "../config.ts";
-import {
-  isAllowedPlaygroundPath,
-  normalizeAllowedPlaygroundPath,
-} from "../routes/client-playground.ts";
+import { normalizeAllowedPlaygroundPath } from "../routes/client-playground.ts";
 import { createAuthRateLimiter } from "../security.ts";
 import {
   createMockSql,
@@ -50,7 +47,7 @@ const makeConfig = (extraEnv?: Record<string, string>) =>
     INSECURE_LOCAL_DEV: "true",
     GATEWAY_BASE_URL: "http://127.0.0.1:8080",
     ALLOW_PRIVATE_UPSTREAM: "true",
-    ALLOW_PRIVATE_ALERT_WEBHOOKS: "true",
+    ALLOW_PRIVATE_WEBHOOKS: "true",
     ...extraEnv,
   });
 
@@ -216,6 +213,8 @@ describe("Module 5B-3: async-tasks, playground, commerce, billing, observability
         if (q.includes("FROM public.channels c JOIN public.channel_keys k")) {
           return [
             {
+              channel_id: CHANNEL_ID,
+              channel_key_id: CHANNEL_KEY_ID,
               provider_preset: tc.preset,
               base_url: "http://127.0.0.1:19999",
               routing_policy: tc.policy,
@@ -270,7 +269,7 @@ describe("Module 5B-3: async-tasks, playground, commerce, billing, observability
       "/v1beta/models/google%2f%2e%2e%2fmetrics:generateContent",
       "/v1beta/models/google%5cgemini:generateContent",
     ]) {
-      expect(isAllowedPlaygroundPath(badPath), badPath).toBe(false);
+      expect(normalizeAllowedPlaygroundPath(badPath), badPath).toBeNull();
     }
 
     let forwardedUrl = "";

@@ -12,6 +12,7 @@ import {
   currencyDecimals as resolveCurrencyDecimals,
   findActiveFx,
   type CompiledSnapshot,
+  type ReservationOutputBound,
 } from "@gateway/kernel";
 import type { AuthenticatedApiKey } from "../auth.ts";
 import {
@@ -224,7 +225,7 @@ export function resolveEffectiveSnapshotForModel(input: {
 export function isModelAffordableWithinBudget(input: {
   readonly modelId: string;
   readonly budgetAtoms: bigint;
-  readonly outputBound: number;
+  readonly outputBound: ReservationOutputBound;
   readonly decoded: DecodedInferenceRequest;
   readonly primaryCandidate: DispatchCandidate | undefined;
   readonly primaryRouteSnap: CompiledSnapshot | null;
@@ -276,8 +277,7 @@ export function computeRetryBudgetPlan(input: {
   readonly deps: GatewayDeps;
   readonly decoded: DecodedInferenceRequest;
   readonly availableBudgetAtoms: bigint;
-  readonly canClampOutput: boolean;
-  readonly effectiveOutputBound: number;
+  readonly effectiveOutputBound: ReservationOutputBound;
   readonly allPricedSnapshots: readonly CompiledSnapshot[];
   readonly distinctModels: readonly CatalogModel[];
   readonly distinctRouteCandidates: readonly DispatchCandidate[];
@@ -287,14 +287,13 @@ export function computeRetryBudgetPlan(input: {
   readonly customerSnapshotsByModelId: ReadonlyMap<string, CompiledSnapshot | null>;
 }): {
   readonly retryEstAtoms: bigint | null;
-  readonly retryOutputBound: number;
+  readonly retryOutputBound: ReservationOutputBound;
   readonly retryModels: readonly CatalogModel[];
 } {
   const {
     deps,
     decoded,
     availableBudgetAtoms,
-    canClampOutput,
     effectiveOutputBound,
     allPricedSnapshots,
     distinctModels,
@@ -305,19 +304,23 @@ export function computeRetryBudgetPlan(input: {
     customerSnapshotsByModelId,
   } = input;
 
+  const clampable =
+    effectiveOutputBound !== "ceiling" && effectiveOutputBound > 0 && allPricedSnapshots.length > 0
+      ? effectiveOutputBound
+      : null;
   let retryEstAtoms: bigint | null = null;
-  let retryOutputBound = effectiveOutputBound;
+  let retryOutputBound: ReservationOutputBound = effectiveOutputBound;
   let retryModels: readonly CatalogModel[] = distinctModels;
 
   if (availableBudgetAtoms <= 0n) {
     return { retryEstAtoms, retryOutputBound, retryModels };
   }
 
-  if (canClampOutput) {
+  if (clampable !== null) {
     const clampedAll = clampOutputForSnapshots({
       snapshots: allPricedSnapshots,
       measurement: decoded.reservationMeasurement,
-      requestedOutputBound: effectiveOutputBound,
+      requestedOutputBound: clampable,
       availableBudgetAtoms,
       minClampedOutputTokens: deps.config.minClampedOutputTokens,
       requiredOutputTokens: decoded.requiredOutputTokens,
@@ -340,10 +343,13 @@ export function computeRetryBudgetPlan(input: {
   }
 
   if (retryEstAtoms === null && distinctModels.length > 1) {
-    const minOut = canClampOutput
-      ? Math.max(deps.config.minClampedOutputTokens, decoded.requiredOutputTokens)
-      : effectiveOutputBound;
-    const probeOut = Math.min(effectiveOutputBound, minOut);
+    const probeOut =
+      clampable === null
+        ? effectiveOutputBound
+        : Math.min(
+            clampable,
+            Math.max(deps.config.minClampedOutputTokens, decoded.requiredOutputTokens),
+          );
     const affordableModels = distinctModels.filter((m) =>
       isModelAffordableWithinBudget({
         modelId: m.id,
@@ -373,11 +379,11 @@ export function computeRetryBudgetPlan(input: {
       if (affordableSnapshots.length === 0) {
         retryModels = affordableModels;
         retryEstAtoms = 0n;
-      } else if (canClampOutput) {
+      } else if (clampable !== null) {
         const clampedSubset = clampOutputForSnapshots({
           snapshots: affordableSnapshots,
           measurement: decoded.reservationMeasurement,
-          requestedOutputBound: effectiveOutputBound,
+          requestedOutputBound: clampable,
           availableBudgetAtoms,
           minClampedOutputTokens: deps.config.minClampedOutputTokens,
           requiredOutputTokens: decoded.requiredOutputTokens,

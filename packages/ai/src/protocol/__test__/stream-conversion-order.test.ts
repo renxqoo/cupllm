@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { SSEParser } from "../sse.ts";
-import { StreamTranslator } from "../stream.ts";
+import { SSEParser } from "../wire/sse.ts";
+import { StreamTranslator } from "../convert/stream.ts";
 
 function convertEvents(
   source: "gemini" | "messages",

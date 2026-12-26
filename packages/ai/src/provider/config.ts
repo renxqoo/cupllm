@@ -1,6 +1,8 @@
 import type {
   AudioInputFormat,
+  DocumentSourceKind,
   AudioInputProtocol,
+  VideoInputProtocol,
   AuthSchemeConfig,
   BinaryResponseOperation,
   Operation,
@@ -60,6 +62,8 @@ type ImageInputBound = {
 export type ProviderModelProfile = {
   input_image_tokens?: Partial<Record<Protocol, ImageInputBound>> | undefined;
   input_audio_formats?: Partial<Record<AudioInputProtocol, AudioInputFormat[]>> | undefined;
+  input_documents?: Partial<Record<Protocol, DocumentSourceKind[]>> | undefined;
+  input_videos?: Partial<Record<VideoInputProtocol, DocumentSourceKind[]>> | undefined;
   reasoning?: ReasoningProfile | undefined;
   reasoning_by_protocol?: Partial<Record<Protocol, ReasoningProfile>> | undefined;
   request_aliases?: Partial<Record<Protocol, RequestParameterAlias[]>> | undefined;
@@ -293,6 +297,7 @@ export type DeclarativeProviderConfig = {
   reasoning_field?: string;
   backfill_missing_reasoning_on_tool_turns?: boolean;
   strip_custom_tool_type?: boolean;
+  requires_signed_thinking?: boolean;
   messages_compat?: MessagesCompatConfig;
   binary_response?: BinaryResponseConfig;
   model_list_probe?: ModelListProbeConfig;
@@ -321,6 +326,7 @@ export type ProviderAdapterOverrides = {
   media_stream_image?: MediaStreamImageRule;
   backfill_missing_reasoning_on_tool_turns?: boolean;
   strip_custom_tool_type?: boolean;
+  requires_signed_thinking?: boolean;
   messages_compat?: MessagesCompatConfig;
   binary_response?: BinaryResponseConfig;
   model_list_probe?: ModelListProbeConfig;

@@ -1,3 +1,4 @@
+import { extractPgCode } from "@gateway/db";
 import {
   createPlatformAdminInputSchema,
   GatewayError,
@@ -10,7 +11,6 @@ import { z } from "zod";
 import type { ConsoleDeps, ConsoleEnv } from "../deps.ts";
 import {
   createSqlUpdateBuilder,
-  extractPgCode,
   getClientIp,
   parseJsonBody,
   parseQuery,

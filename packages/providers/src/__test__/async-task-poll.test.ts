@@ -1,7 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import type { DeclarativeProviderConfig } from "@gateway/ai";
+import { parseProviderJson, type DeclarativeProviderConfig } from "@gateway/ai";
+import { object } from "@gateway/ai/values";
 import { UpstreamPreDispatchError } from "@gateway/contracts";
-import { buildAsyncTaskCancelUrl, buildAsyncTaskStatusUrl, getProviderPreset } from "../index.ts";
+import {
+  buildAsyncTaskCancelUrl,
+  buildAsyncTaskStatusUrl,
+  buildGeneratedFileUrl,
+  extractUpstreamAsyncTaskId,
+} from "../async-task-poll.ts";
+import { getProviderPreset } from "../index.ts";
 
 function makeBaseConfig(
   overrides: Partial<DeclarativeProviderConfig> = {},
@@ -136,4 +143,24 @@ describe("async task poll and cancel URL builders", () => {
       ),
     ).toThrow(UpstreamPreDispatchError);
   });
+});
+
+test.each([
+  ['{"id":12345678901234567890}', "12345678901234567890"],
+  ['{"data":{"task_id":9007199254740993}}', "9007199254740993"],
+  ['{"id":" job-1 "}', "job-1"],
+  ['{"id":"","task_id":7}', "7"],
+  ['{"id":".."}', null],
+  ['{"id":true}', null],
+])("symptom: a numeric task ID lost its last digits (%s)", (wire, id) => {
+  expect(extractUpstreamAsyncTaskId(object(parseProviderJson(wire)))).toBe(id);
+});
+
+test("symptom: files written on Azure could not be read", () => {
+  const { config } = getProviderPreset("azure")!;
+  const file = { id: "file-1", containerId: "cntr_1" };
+  const url = buildGeneratedFileUrl("https://my.openai.azure.com", config, file, true);
+  expect(url.href).toBe(
+    "https://my.openai.azure.com/openai/v1/containers/cntr_1/files/file-1/content?api-version=preview",
+  );
 });

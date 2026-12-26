@@ -1,0 +1,197 @@
+import { readFinish } from "../ir/finish.ts";
+import {
+  isCodeExecutionCall,
+  isCodeExecutionResult,
+  isServerToolBlock,
+  MessagesCodeRuns,
+} from "./code-execution.ts";
+import { messagesFinishes } from "./finish.ts";
+import type { StreamDecoder, StreamDecoderContext } from "../ir/stream.ts";
+import { type Completion } from "../ir/response.ts";
+import { messagesTextCitations } from "./search.ts";
+import { characterCount, readSearchQuery, type UrlCitation } from "../shared/citations.ts";
+import { observePlaintext } from "../usage/plaintext.ts";
+import { readMessagesText } from "../wire/conversation-text.ts";
+import { parseProviderJson, stringifyExact } from "../wire/json.ts";
+import { ModelError, optionalObject, providerObject as object, text } from "../../values/errors.ts";
+
+const maxBlockIndex = 1_000_000;
+
+export function createMessagesStreamDecoder({
+  sink,
+  observed,
+  maxAggregate,
+}: StreamDecoderContext): StreamDecoder {
+  const convert = sink !== undefined;
+  const citations: UrlCitation[] = [];
+  const textBlocks = new Map<number, { start: number; sources: unknown[] }>();
+  const searches = new Map<number, { id: string; input: string }>();
+  const codeCalls = new Map<number, { block: Record<string, unknown>; input: string }>();
+  const runs = new MessagesCodeRuns();
+  const hiddenBlocks = new Set<number>();
+  let textCursor = 0;
+  let retainedBytes = 0;
+  const retain = (value: string) => {
+    if ((retainedBytes += Buffer.byteLength(value)) > maxAggregate)
+      throw new ModelError(502, "conversion_limit", "Server tool metadata exceeds limit");
+  };
+  const advance = (value: string) => {
+    if (convert) textCursor += characterCount(value);
+  };
+  let toolInputs: Map<number, "complete" | "empty"> | undefined;
+  return {
+    citations: () => citations,
+    decode(_event, body, type, _trackSourceContent, pushDelta) {
+      let hasSourceText = false;
+      let hasNamedTool = false;
+      let addsThought = false;
+      let finish: Completion["finish"] | undefined;
+      const index = Number(body.index ?? 0);
+      if (type === "content_block_start") {
+        const block = object(body.content_block);
+        const content = readMessagesText(block, false, convert);
+        if (convert && block.type === "text")
+          textBlocks.set(index, {
+            start: textCursor,
+            sources: Array.isArray(block.citations) ? [...block.citations] : [],
+          });
+        if (block.type === "tool_use") {
+          const toolName = text(block.name);
+          if (!toolName.trim() && !convert) return { terminal: false, hasSourceText, addsThought };
+          hasNamedTool = Boolean(toolName.trim());
+          observePlaintext(observed, toolName);
+          const input = block.input === undefined ? undefined : object(block.input);
+          const args = input && Object.keys(input).length ? stringifyExact(input) : "";
+          if (args) observePlaintext(observed, args);
+          (toolInputs ??= new Map()).set(index, args ? "complete" : "empty");
+          pushDelta({
+            type: "tool",
+            index,
+            text: args,
+            id: text(block.id),
+            name: toolName,
+          });
+        } else if (content?.value) {
+          hasSourceText = content.type === "text";
+          addsThought = content.type === "reasoning";
+          observePlaintext(observed, content.value);
+          if (hasSourceText) advance(content.value);
+          pushDelta({ type: content.type, index, text: content.value });
+        } else if (block.type === "redacted_thinking") {
+          const redacted = text(block.data);
+          if (redacted) pushDelta({ type: "reasoning", index, text: "", redacted });
+        } else if (convert && block.type === "server_tool_use" && block.name === "web_search") {
+          const input = optionalObject(block.input);
+          searches.set(index, {
+            id: text(block.id),
+            input: Object.keys(input).length ? stringifyExact(input) : "",
+          });
+        } else if (convert && isCodeExecutionCall(block)) {
+          codeCalls.set(index, { block, input: "" });
+        } else if (convert && isCodeExecutionResult(block)) {
+          for (const code of runs.result(block)) pushDelta({ type: "code", index, text: "", code });
+          const files = runs.files(block);
+          if (files.length) pushDelta({ type: "files", index, text: "", files });
+        } else if (convert && isServerToolBlock(block)) {
+          hiddenBlocks.add(index);
+        } else if (block.type !== "text" && block.type !== "thinking") {
+          if (convert)
+            throw new ModelError(502, "conversion_loss", "Unsupported Anthropic stream block");
+        }
+      }
+      if (type === "content_block_delta") {
+        const delta = object(body.delta);
+        const content = readMessagesText(delta, true, convert);
+        if (content) {
+          if (content.type === "text") {
+            hasSourceText = content.value.length > 0;
+            if (hasSourceText) observePlaintext(observed, content.value);
+          } else {
+            addsThought = content.value.length > 0;
+            observePlaintext(observed, content.value);
+          }
+          if (content.type === "text") advance(content.value);
+          pushDelta({ type: content.type, index, text: content.value });
+        } else if (delta.type === "signature_delta") {
+          const signature = text(delta.signature);
+          if (signature) pushDelta({ type: "reasoning", index, text: "", signature });
+        } else if (delta.type === "citations_delta") {
+          const block = textBlocks.get(index);
+          if (block && optionalObject(delta.citation).type === "web_search_result_location") {
+            retain(stringifyExact(delta.citation));
+            block.sources.push(delta.citation);
+          }
+        } else if (delta.type === "input_json_delta" && codeCalls.has(index)) {
+          const partial = text(delta.partial_json);
+          retain(partial);
+          codeCalls.get(index)!.input += partial;
+        } else if (delta.type === "input_json_delta" && searches.has(index)) {
+          const partial = text(delta.partial_json);
+          retain(partial);
+          searches.get(index)!.input += partial;
+        } else if (!hiddenBlocks.has(index) && delta.type === "input_json_delta") {
+          const dt = text(delta.partial_json);
+          if (convert && dt && toolInputs?.get(index) === "complete")
+            throw new ModelError(
+              502,
+              "conversion_loss",
+              "Tool input contains both a complete object and JSON deltas",
+            );
+          if (dt) toolInputs?.delete(index);
+          observePlaintext(observed, dt);
+          pushDelta({ type: "tool", index, text: dt });
+        } else if (convert && !hiddenBlocks.has(index)) {
+          throw new ModelError(502, "conversion_loss", "Unsupported Anthropic delta");
+        }
+      }
+      if (type === "content_block_stop") {
+        const block = textBlocks.get(index);
+        if (block) {
+          citations.push(
+            ...messagesTextCitations(block.sources, block.start, textCursor - block.start),
+          );
+          textBlocks.delete(index);
+        }
+        const codeCall = codeCalls.get(index);
+        if (codeCall) {
+          codeCalls.delete(index);
+          runs.call(codeCall.block, codeCall.input);
+        }
+        const search = searches.get(index);
+        if (search) {
+          searches.delete(index);
+          pushDelta({
+            type: "search",
+            index,
+            text: "",
+            id: search.id,
+            query: readSearchQuery(parseProviderJson(search.input || "{}")),
+          });
+        }
+        const input = toolInputs?.get(index);
+        toolInputs?.delete(index);
+        if (input === "empty") {
+          observePlaintext(observed, "{}");
+          if (convert) pushDelta({ type: "tool", index, text: "{}" });
+        }
+      }
+      if (type === "message_delta" && convert) {
+        for (const [position, code] of runs.unanswered().entries())
+          pushDelta({ type: "code", index: maxBlockIndex + position, text: "", code });
+        finish = readFinish(optionalObject(body.delta).stop_reason, messagesFinishes);
+      }
+      return {
+        terminal: type === "message_stop",
+        hasSourceText,
+        hasNamedTool,
+        addsThought,
+        finish,
+        ignoreOutputUsage: type === "message_start",
+        usageDelta: type === "message_delta",
+        ...(type === "content_block_stop"
+          ? { closedBlock: Number(body.index ?? body.output_index ?? 0) }
+          : {}),
+      };
+    },
+  };
+}

@@ -34,9 +34,3 @@ export function providerObject(value: unknown): Record<string, unknown> {
     throw new ModelError(502, "invalid_upstream", "Provider returned an invalid object");
   return value as Record<string, unknown>;
 }
-
-export function sanitizeHttpErrorStatus(status: unknown, fallback = 400): number {
-  return typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599
-    ? status
-    : fallback;
-}

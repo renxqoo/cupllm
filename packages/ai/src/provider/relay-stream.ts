@@ -1,8 +1,9 @@
 import { ModelError } from "../values/errors.ts";
 import type { Operation, UsageDialect } from "../values/vocabulary.ts";
-import { hasChoiceFinishReason, isNamedStreamFailure } from "../protocol/finish.ts";
-import { observeCompletionsPlaintext, type PlaintextStats } from "../protocol/plaintext.ts";
-import type { SSEEvent } from "../protocol/sse.ts";
+import { splitCandidates } from "../protocol/wire/candidates.ts";
+import { hasChoiceFinishReason, isNamedStreamFailure } from "../protocol/wire/finish.ts";
+import { observeCompletionsPlaintext, type PlaintextStats } from "../protocol/usage/plaintext.ts";
+import type { SSEEvent } from "../protocol/wire/sse.ts";
 import {
   evaluateErrorRules,
   classifyProviderResponseError,
@@ -21,13 +22,12 @@ export type RelayedFrame = {
   businessOutput: boolean;
 };
 
-export type ProviderRelayStream = ReturnType<typeof createProviderRelayStream>;
-
 export function createProviderRelayStream(
   operation: Operation,
   usageDialect: UsageDialect,
   overrides: MergedProviderOverrides,
   upstreamStatus: number,
+  candidates = 1,
   observeResponse?: (
     body: Record<string, unknown> | undefined,
     event: string,
@@ -40,6 +40,7 @@ export function createProviderRelayStream(
   let terminal = false;
   let terminalEvent: string | undefined;
   let holding = false;
+  const finished = new Set<number>();
   let sawDone = false;
   let failedFrame: Record<string, unknown> | undefined;
 
@@ -109,10 +110,10 @@ export function createProviderRelayStream(
         terminalEvent ??= safeProviderIdentifier(
           namedTerminal || event.event !== "message" ? event.event : parsed?.type,
         );
-      holding ||=
-        terminal ||
-        imageResult ||
-        (operation === "completions" && !!parsed && hasChoiceFinishReason(parsed));
+      if (parsed && operation === "completions")
+        for (const { index, body } of splitCandidates(parsed, operation))
+          if (hasChoiceFinishReason(body)) finished.add(index);
+      holding ||= terminal || imageResult || finished.size >= candidates;
       return {
         parsed,
         hold: holding,
@@ -125,10 +126,12 @@ export function createProviderRelayStream(
         outputStats.chunks > 0 &&
         media.usage?.output_tokens === "0"
       ) {
-        throw new ModelError(
-          502,
-          "usage_alias_conflict",
-          "Final zero usage conflicts with streamed output",
+        media.discardOutputUsage(
+          new ModelError(
+            502,
+            "usage_alias_conflict",
+            "Final zero usage conflicts with streamed output",
+          ),
         );
       }
       if (!terminal || incompleteFrame) {

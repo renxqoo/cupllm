@@ -1,17 +1,16 @@
-import type { AttrValue, Usage } from "@gateway/ai/values";
-import type { AsyncTaskRecord } from "@gateway/billing";
+import { readJsonObject } from "@gateway/db";
+import type { AsyncTaskPollOutcome, AsyncTaskRecord } from "@gateway/billing";
 import { customerAsyncTaskResult } from "@gateway/contracts";
-import type { AsyncTaskRefundEligibility, AsyncTaskStatus } from "@gateway/db";
+import type {
+  AsyncTaskRefundEligibility,
+  AsyncTaskRequestPricingContext,
+  AsyncTaskStatus,
+} from "@gateway/db";
+import { parseJsonField } from "@gateway/kernel";
 import type { SQL } from "bun";
 
-export type AsyncTaskRequestPricingContext = {
-  readonly attrs?: Record<string, AttrValue> | undefined;
-  readonly requestMetrics?: Record<string, string> | undefined;
-  readonly requestCustomMetrics?: Record<string, string> | undefined;
-};
-
 export type GatewayAsyncTaskRecord = AsyncTaskRecord & {
-  readonly request_pricing_context?: AsyncTaskRequestPricingContext | null | undefined;
+  readonly request_pricing_context: AsyncTaskRequestPricingContext | null;
 };
 
 export type RawAsyncTaskRow = Omit<
@@ -19,11 +18,11 @@ export type RawAsyncTaskRow = Omit<
   "result_json" | "request_pricing_context"
 > & {
   result_json: Record<string, unknown> | string | null;
-  request_pricing_context?:
-    AsyncTaskRequestPricingContext | Record<string, unknown> | string | null | undefined;
+  request_pricing_context: AsyncTaskRequestPricingContext | string | null;
 };
 
-export const ASYNC_TASK_COLUMNS = `
+export function asyncTaskColumns(db: SQL) {
+  return db`
   id, request_id, charge_id, organization_id, api_key_id,
   channel_id, channel_key_id, model_public_id, operation,
   upstream_task_id, status, user_cancelled, upstream_billed,
@@ -33,109 +32,17 @@ export const ASYNC_TASK_COLUMNS = `
   to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at,
   to_char(completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS completed_at
 `;
-
-export function expandAsyncTaskColumns(strings: TemplateStringsArray): TemplateStringsArray {
-  const expanded = strings.map((part) =>
-    part.replaceAll("__ASYNC_TASK_COLS__", ASYNC_TASK_COLUMNS),
-  );
-  Object.defineProperty(expanded, "raw", {
-    value: Object.freeze([...expanded]),
-    enumerable: false,
-    configurable: false,
-    writable: false,
-  });
-  return Object.freeze(expanded) as unknown as TemplateStringsArray;
-}
-
-export function queryAsyncTaskRows(
-  db: SQL,
-): (strings: TemplateStringsArray, ...params: unknown[]) => Promise<RawAsyncTaskRow[]> {
-  return (strings: TemplateStringsArray, ...params: unknown[]) =>
-    db<RawAsyncTaskRow[]>(expandAsyncTaskColumns(strings), ...params);
-}
-
-export function parseJsonObject(
-  raw: Record<string, unknown> | string | null | undefined,
-): Record<string, unknown> | null {
-  if (raw === null || raw === undefined) return null;
-  if (typeof raw === "string") {
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : null;
-    } catch {
-      return null;
-    }
-  }
-  return typeof raw === "object" && !Array.isArray(raw) ? raw : null;
-}
-
-export function sanitizeAttrsRecord(raw: unknown): Record<string, AttrValue> {
-  const out: Record<string, AttrValue> = {};
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
-      out[k] = v;
-    }
-  }
-  return out;
-}
-
-export function sanitizeStringRecord(raw: unknown): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (typeof v === "string") out[k] = v;
-  }
-  return out;
-}
-
-const NON_NEG_DEC_RE = /^(0|[1-9][0-9]*)(?:\.[0-9]+)?$/;
-const CALIBRATION_USAGE_DIMS = [
-  "input_tokens",
-  "output_tokens",
-  "cached_input_tokens",
-  "reasoning_tokens",
-  "images",
-  "audio_seconds",
-  "characters",
-] as const;
-
-function parseNonNegDecimalString(raw: unknown): string | undefined {
-  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return String(raw);
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (NON_NEG_DEC_RE.test(trimmed)) return trimmed;
-  }
-  return undefined;
-}
-
-export function extractCalibrationUsage(rawBody: Record<string, unknown>): Usage {
-  const usage: Usage = { requests: "1" };
-  const rawUsage = parseJsonObject(rawBody.usage as Record<string, unknown> | null | undefined);
-  const videoSec = parseNonNegDecimalString(
-    rawBody.seconds ?? rawBody.duration ?? rawUsage?.video_seconds,
-  );
-  if (videoSec !== undefined) usage.video_seconds = videoSec;
-  if (rawUsage) {
-    for (const dim of CALIBRATION_USAGE_DIMS) {
-      const parsed = parseNonNegDecimalString(rawUsage[dim]);
-      if (parsed !== undefined) usage[dim] = parsed;
-    }
-  }
-  return usage;
 }
 
 export function normalizeAsyncTaskRecord(row: RawAsyncTaskRow): GatewayAsyncTaskRecord {
-  const resultJson = parseJsonObject(row.result_json);
-  const pricingCtx = parseJsonObject(
-    row.request_pricing_context as Record<string, unknown> | string | null | undefined,
-  ) as AsyncTaskRequestPricingContext | null;
+  const resultJson = readJsonObject(row.result_json);
   return {
     ...row,
     result_json: resultJson,
-    request_pricing_context: pricingCtx,
+    request_pricing_context: parseJsonField<AsyncTaskRequestPricingContext | null>(
+      row.request_pricing_context,
+      null,
+    ),
   };
 }
 
@@ -184,7 +91,6 @@ export async function updateAsyncTaskChargeId(
   taskId: string,
   chargeId: string,
 ): Promise<void> {
-  if (typeof (db as unknown) !== "function") return;
   await db`
     UPDATE public.async_tasks
     SET charge_id = ${chargeId}::uuid, updated_at = now()
@@ -204,50 +110,23 @@ export async function persistVideoAsyncTask(
     readonly channelKeyId: string | null;
     readonly modelPublicId: string;
     readonly upstreamTaskId: string;
-    readonly status: AsyncTaskStatus;
+    readonly outcome: AsyncTaskPollOutcome;
     readonly resultJson: Record<string, unknown>;
-    readonly requestPricingContext?: AsyncTaskRequestPricingContext | null | undefined;
+    readonly requestPricingContext: AsyncTaskRequestPricingContext;
     readonly nowIso: string;
   },
 ): Promise<GatewayAsyncTaskRecord> {
-  const isTerminal =
-    input.status === "SUCCEEDED" || input.status === "FAILED" || input.status === "CANCELLED";
+  const { status } = input.outcome;
+  const failure = input.outcome.status === "FAILED" ? input.outcome : null;
+  const isTerminal = status !== "QUEUED" && status !== "PROCESSING";
   const refundEligibility: AsyncTaskRefundEligibility =
-    input.status === "SUCCEEDED" ? "NOT_APPLICABLE" : "PENDING";
+    status === "SUCCEEDED" ? "NOT_APPLICABLE" : "PENDING";
   const completedAt = isTerminal ? input.nowIso : null;
-  const pricingCtx = input.requestPricingContext ?? null;
-
-  if (typeof (db as unknown) !== "function") {
-    return {
-      id: input.taskUuid,
-      request_id: input.requestId,
-      charge_id: input.chargeId,
-      organization_id: input.organizationId,
-      api_key_id: input.apiKeyId,
-      channel_id: input.channelId,
-      channel_key_id: input.channelKeyId,
-      model_public_id: input.modelPublicId,
-      operation: "videos",
-      upstream_task_id: input.upstreamTaskId,
-      status: input.status,
-      user_cancelled: false,
-      upstream_billed: false,
-      failure_category: null,
-      refund_eligibility: refundEligibility,
-      refund_tx_id: null,
-      result_json: input.resultJson,
-      request_pricing_context: pricingCtx,
-      created_at: input.nowIso,
-      updated_at: input.nowIso,
-      completed_at: completedAt,
-    };
-  }
-
-  const [row] = await queryAsyncTaskRows(db)`
+  const [row] = await db<RawAsyncTaskRow[]>`
     INSERT INTO public.async_tasks (
       id, request_id, charge_id, organization_id, api_key_id,
       channel_id, channel_key_id, model_public_id, operation,
-      upstream_task_id, status, refund_eligibility, result_json,
+      upstream_task_id, status, failure_category, upstream_billed, refund_eligibility, result_json,
       request_pricing_context, completed_at
     ) VALUES (
       ${input.taskUuid}::uuid,
@@ -260,15 +139,17 @@ export async function persistVideoAsyncTask(
       ${input.modelPublicId},
       'videos',
       ${input.upstreamTaskId},
-      ${input.status},
+      ${status},
+      ${failure?.failureCategory ?? null},
+      ${failure?.upstreamBilled ?? false},
       ${refundEligibility},
       ${db.json(input.resultJson)},
-      ${pricingCtx !== null ? db.json(pricingCtx) : null},
+      ${db.json(input.requestPricingContext)},
       ${completedAt}::timestamptz
     )
     ON CONFLICT (request_id) DO UPDATE
       SET updated_at = public.async_tasks.updated_at
-    RETURNING __ASYNC_TASK_COLS__
+    RETURNING ${asyncTaskColumns(db)}
   `;
   if (!row) {
     throw new Error("Failed to persist async task row");

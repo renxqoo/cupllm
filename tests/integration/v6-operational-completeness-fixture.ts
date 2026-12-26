@@ -58,6 +58,7 @@ function makeDummyAdapter(provider: "stripe" | "epay"): PaymentAdapter {
 
 export interface V10Fixture {
   db: SQL;
+  workerDb: SQL;
   quotaGuard: QuotaGuard;
   gateway: GatewayInstance;
   gatewayOrigin: string;
@@ -137,7 +138,7 @@ export async function startV10Fixture(): Promise<V10Fixture> {
   });
 
   const gateway = createGatewayApp({
-    db,
+    db: infra.gatewayDb,
     quotaGuard,
     config: loadGatewayConfig({
       DATABASE_URL: infra.databaseUrl,
@@ -163,7 +164,7 @@ export async function startV10Fixture(): Promise<V10Fixture> {
   const adminOrigin = `http://127.0.0.1:${adminPort}`;
 
   const consoleApps: ConsoleAppsInstance = createConsoleApps({
-    db,
+    db: infra.consoleDb,
     quotaGuard,
     paymentAdapters: {
       stripe: makeDummyAdapter("stripe"),
@@ -238,6 +239,7 @@ export async function startV10Fixture(): Promise<V10Fixture> {
 
   return {
     db,
+    workerDb: infra.workerDb,
     quotaGuard,
     gateway,
     gatewayOrigin,

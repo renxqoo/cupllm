@@ -31,6 +31,9 @@ import { registerPublicMetadataRoutes } from "./public-metadata.ts";
 import { createRequestLogWriter } from "./request-log-writer.ts";
 import { GatewayRouter, type KeyCooldownChangeEvent } from "./routing.ts";
 import { createSnapshotStore } from "./snapshot.ts";
+import { registerConversationRoutes } from "./conversation-routes.ts";
+import { registerProviderFileRoutes } from "./provider-file-routes.ts";
+import { registerStoredResponseRoutes } from "./stored-response-routes.ts";
 import { createSubsidyBudgetTracker } from "./subsidy.ts";
 
 export type GatewayHonoEnv = {
@@ -95,10 +98,6 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
   const maxPendingCooldowns = 4_096;
 
   const flushKeyCooldowns = async (): Promise<void> => {
-    if (typeof (db as unknown) !== "function") {
-      pendingKeyCooldowns.clear();
-      return;
-    }
     while (pendingKeyCooldowns.size > 0) {
       const batch = Array.from(pendingKeyCooldowns.values());
       pendingKeyCooldowns.clear();
@@ -282,6 +281,9 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
 
   registerPublicMetadataRoutes(app, deps);
   registerAsyncTaskRoutes(app, deps);
+  registerStoredResponseRoutes(app, deps);
+  registerConversationRoutes(app, deps);
+  registerProviderFileRoutes(app, deps);
 
   app.post(`${publicInferencePaths.messages}/count_tokens`, (c) =>
     proxyCountTokensRequest({

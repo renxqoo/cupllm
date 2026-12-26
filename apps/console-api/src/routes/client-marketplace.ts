@@ -12,7 +12,7 @@ import {
   type PricingSpecContract,
   type TimeWindowContract,
 } from "@gateway/contracts";
-import { loadCurrencyDecimalsMap } from "@gateway/db";
+import { loadCurrencyDecimalsMap, type FxRateRow } from "@gateway/db";
 import {
   compareRational,
   compileFormulaSpec,
@@ -30,12 +30,12 @@ import {
   type ExactRational,
   type FormulaSpec,
   type Rational,
+  atomRationalToDisplayRateString,
 } from "@gateway/kernel";
 import type { Hono } from "hono";
 import type { ConsoleDeps, ConsoleEnv } from "../deps.ts";
 import { parseJsonField, TS_ISO_FMT } from "../http.ts";
 import { readDefaultSettlementCurrency } from "../org-provisioning.ts";
-import { atomRationalToDisplayRateString, type ActiveFxRow } from "../pricing-compiler.ts";
 
 export { normalizeModelCapabilities };
 
@@ -207,7 +207,7 @@ function deriveLinearFormulaPerMillionPreview(input: {
 function findMarketplaceAtomFx(
   sourceCurrency: string,
   targetCurrency: string,
-  activeFxRows: readonly ActiveFxRow[],
+  activeFxRows: readonly FxRateRow[],
   decimalsMap: CurrencyDecimalsMap,
 ): { numerator: bigint; denominator: bigint } | null {
   if (sourceCurrency === targetCurrency) return { numerator: 1n, denominator: 1n };
@@ -233,7 +233,7 @@ export function buildMarketplaceDisplayRates(
     pricing_spec: PricingSpecContract;
   }[],
   targetCurrency: string,
-  activeFxRows: readonly ActiveFxRow[],
+  activeFxRows: readonly FxRateRow[],
   decimalsMap: CurrencyDecimalsMap,
 ): MarketplaceDisplayRates | null {
   if (cards.length === 0) return null;
@@ -507,7 +507,7 @@ export function registerClientMarketplaceRoutes(app: Hono<ConsoleEnv>, deps: Con
         WHERE settlement_enabled = true OR fiat_payment_enabled = true
         ORDER BY code ASC
       `,
-      deps.db<ActiveFxRow[]>`
+      deps.db<FxRateRow[]>`
         SELECT
           id, base_currency, quote_currency,
           rate_numerator::text, rate_denominator::text,

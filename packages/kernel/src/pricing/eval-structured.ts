@@ -22,7 +22,6 @@ import {
   hasRatedDimensionUsage,
   hasRequiredSnapshotTokenUsage,
   hasRequiredTokenCounts,
-  missingSnapshotUsageDimensions,
   selectCliffTierIndex,
   withTtlCliffEvidence,
 } from "./usage-evidence.ts";
@@ -35,7 +34,6 @@ export {
   hasCliffDriverEvidence,
   hasRatedDimensionUsage,
   hasRequiredSnapshotTokenUsage,
-  missingSnapshotUsageDimensions,
   selectCliffTierIndex,
   withTtlCliffEvidence,
 };

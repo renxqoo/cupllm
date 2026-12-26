@@ -1,7 +1,7 @@
 import type { ChannelRuntimeOverrideView } from "@gateway/contracts";
 import type { UpstreamBalanceSnapshot } from "@gateway/providers";
 import type { SQL } from "bun";
-import { parseJsonField } from "../http.ts";
+import { parseJsonField, roundNullable } from "../http.ts";
 import {
   addCurrencyAtoms,
   addSlotCounts,
@@ -11,7 +11,6 @@ import {
   computeRate,
   emptyFailureBreakdown,
   isChannelFailureKind,
-  roundNullable,
   WINDOW_SPECS,
   type FailureBreakdown,
   type HealthWindow,

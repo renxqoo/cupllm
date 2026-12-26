@@ -7,10 +7,10 @@ import {
   type Usage,
   type UsageDialect,
 } from "../values/vocabulary.ts";
-import { readChatContent, readMessagesText } from "./conversation-text.ts";
-import { hasConversationCompletion, isNamedStreamFailure } from "./finish.ts";
-import { SSEParser } from "./sse.ts";
-import { extractStreamUsage, openAIStreamUsageTotal, providerUsageTotal } from "./usage.ts";
+import { readChatContent, readMessagesText } from "./wire/conversation-text.ts";
+import { hasConversationCompletion, isNamedStreamFailure } from "./wire/finish.ts";
+import { SSEParser } from "./wire/sse.ts";
+import { extractStreamUsage, openAIStreamUsageTotal, providerUsageTotal } from "./usage/usage.ts";
 
 export async function readPlaygroundStream(
   body: ReadableStream<Uint8Array>,
@@ -290,36 +290,6 @@ export function preparePlaygroundForwardBody(
     ...(isConversationalOperation(operation) && stream !== undefined ? { stream } : {}),
     model,
   };
-}
-
-export function playgroundExampleBody(operation: Operation): Record<string, unknown> {
-  switch (operation) {
-    case "chat":
-      return { messages: [{ role: "user", content: "Hello" }] };
-    case "responses":
-      return { input: "Hello" };
-    case "messages":
-      return { max_tokens: 256, messages: [{ role: "user", content: "Hello" }] };
-    case "gemini":
-      return { contents: [{ role: "user", parts: [{ text: "Hello" }] }] };
-    case "completions":
-      return { prompt: "Hello", max_tokens: 64 };
-    case "embeddings":
-    case "moderations":
-      return { input: "Hello" };
-    case "images":
-    case "image_edits":
-    case "music":
-      return { prompt: "Hello" };
-    case "videos":
-      return { prompt: "Hello", ratio: "16:9" };
-    case "speech":
-      return { input: "Hello", response_format: "mp3" };
-    case "rerank":
-      return { query: "Hello", documents: ["Sample document"] };
-    default:
-      return {};
-  }
 }
 
 function shellSingleQuote(value: string): string {

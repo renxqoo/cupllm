@@ -1,4 +1,4 @@
-import type { AttrValue, Operation, Usage } from "@gateway/ai/values";
+import type { AttrValue, ModelError, Operation, Usage } from "@gateway/ai/values";
 import type {
   EdgeIpGuard,
   HoldLease,
@@ -7,7 +7,7 @@ import type {
   SettlementBatcher,
 } from "@gateway/billing";
 import type { InferenceLogAttempt } from "@gateway/db";
-import type { CompiledSnapshot, SnapshotReservationMeasurement } from "@gateway/kernel";
+import type { CompiledSnapshot, ReservationOutputBound } from "@gateway/kernel";
 import type { ModerationWebhookClient, PiiGuard } from "@gateway/providers";
 import type { createTransport, Lifecycle, VertexTokens } from "@gateway/runtime";
 import type { SQL } from "bun";
@@ -16,6 +16,8 @@ import type { ApiKeyCache, AuthenticatedApiKey } from "../auth.ts";
 import type { GatewayConfig } from "../config.ts";
 import type { GatewayMetrics } from "../metrics.ts";
 import type { RequestLogWriter } from "../request-log-writer.ts";
+import type { FilePin } from "../provider-files.ts";
+import type { RequestMeasurement } from "../pricing.ts";
 import type { DispatchCandidate, GatewayRouter, ParsedRoutingRequest } from "../routing.ts";
 import type { CatalogModel, GatewaySnapshot, SnapshotStore } from "../snapshot.ts";
 import type { SubsidyBudgetTracker } from "../subsidy.ts";
@@ -34,6 +36,11 @@ export function sanitizeUpstreamContentType(
     return unsafeFallback;
   }
   return trimmed;
+}
+
+export function droppedFieldsHeader(fields: readonly string[]): Record<string, string> {
+  const safe = fields.filter((field) => /^[A-Za-z0-9_.*-]+$/.test(field));
+  return safe.length > 0 ? { "x-gateway-dropped-fields": safe.join(",") } : {};
 }
 
 export function candidateRouteKey(modelId: string, channelId: string): string {
@@ -63,7 +70,19 @@ export type GatewayDeps = {
   readonly nowMs: () => number;
 };
 
+export type StoredTurnPlan = {
+  readonly id: string;
+  readonly previousId: string | null;
+  readonly ancestorIds: readonly string[];
+  readonly historyLength: number;
+  readonly conversationId: string | null;
+  readonly store: boolean;
+  readonly background: boolean;
+};
+
 export type DecodedInferenceRequest = {
+  readonly storedTurn?: StoredTurnPlan | undefined;
+  readonly filePin?: FilePin | undefined;
   readonly requestId: string;
   readonly operation: Operation;
   readonly isStream: boolean;
@@ -74,13 +93,15 @@ export type DecodedInferenceRequest = {
   readonly rawModel: string;
   readonly routing: ParsedRoutingRequest;
   readonly estimatedInputTokens: number;
-  readonly requestedOutputBound: number;
+  readonly requestedOutputBound: ReservationOutputBound;
+  readonly candidates: number;
   readonly requiredOutputTokens: number;
   readonly inputCharacters?: string | undefined;
   readonly serviceTier?: string | undefined;
   readonly pricingAttrs?: Record<string, AttrValue> | undefined;
+  readonly pricedAttributes?: Record<string, string> | undefined;
   readonly requestMetrics?: Record<string, string> | undefined;
-  readonly reservationMeasurement: SnapshotReservationMeasurement;
+  readonly reservationMeasurement: RequestMeasurement;
   readonly startedAtMs: number;
 };
 
@@ -88,12 +109,11 @@ export type AdmittedRequest = {
   readonly lease: HoldLease;
   readonly admittedAtMs: number;
   readonly admittedAtIso: string;
-  readonly effectiveOutputBound: number;
+  readonly effectiveOutputBound: ReservationOutputBound;
   readonly maxEstAtoms: bigint;
   readonly minBalanceAtoms?: bigint | undefined;
   readonly customerSnapshotsByModelId: ReadonlyMap<string, CompiledSnapshot | null>;
   readonly customerSnapshotsByRouteKey?: ReadonlyMap<string, CompiledSnapshot | null> | undefined;
-  readonly requestCustomMetrics?: Record<string, string> | undefined;
   readonly admittedModelIds: ReadonlySet<string>;
   readonly rateLimit?: RateLimitInfo | undefined;
   readonly stopRenew: () => void;
@@ -121,8 +141,8 @@ export type RequestContext = {
   readonly clientSignal: AbortSignal;
   readonly drainSignal: AbortSignal;
   readonly handoffStreamLifecycle: (done: Promise<void>) => void;
-  readonly attempts?: InferenceLogAttempt[] | undefined;
-  readonly recordRequestLog?: ((input: RecordRequestLogInput) => void) | undefined;
+  readonly attempts: InferenceLogAttempt[];
+  readonly recordRequestLog: (input: RecordRequestLogInput) => void;
 };
 
 export type AttemptRetrySignal = {
@@ -138,11 +158,12 @@ export type AttemptResult =
   { readonly kind: "response"; readonly response: Response } | AttemptRetrySignal;
 
 export type SettleSuccessInput = {
+  readonly usageConflict?: ModelError | undefined;
   readonly chargeId?: string | undefined;
   readonly candidate: DispatchCandidate;
   readonly primaryCandidate?: DispatchCandidate | undefined;
   readonly usage: Usage;
-  readonly customMetrics?: Readonly<Record<string, string>> | undefined;
+  readonly responseBody?: Record<string, unknown> | undefined;
   readonly latencyMs: number;
   readonly ttftMs?: number | null | undefined;
   readonly responseId?: string | null | undefined;

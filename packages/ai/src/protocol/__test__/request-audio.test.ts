@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { estimateRequestTokens } from "../characters.ts";
-import { decodeRequest, encodeRequest } from "../request.ts";
+import { estimateRequestTokens } from "../usage/characters.ts";
+import { decodeRequest, encodeRequest } from "../convert/request.ts";
 
 const audio = { data: "UklGRiQAAABXQVZFZm10IA==", format: "wav" };
 const chat = {

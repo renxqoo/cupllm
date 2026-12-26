@@ -63,7 +63,7 @@ const topup = (
   bonusAtoms?: bigint,
   bonusExpiresAt?: string,
 ) =>
-  creditTopup(db, redis, {
+  creditTopup(infra!.consoleDb, redis, {
     organizationId: orgId,
     cashAtoms,
     bonusAtoms,
@@ -153,21 +153,21 @@ describe("v6 billing consistency (PG 17 + Redis)", () => {
       top1.transactionId,
     ]);
 
-    const gSoon = await grantCredit(db, redis, {
+    const gSoon = await grantCredit(infra!.consoleDb, redis, {
       organizationId: orgId,
       source: "SIGNUP_BONUS",
       amountAtoms: 200n,
       expiresAt: soonIso,
       idempotencyKey: `b1-gsoon-${orgId}`,
     });
-    await grantCredit(db, redis, {
+    await grantCredit(infra!.consoleDb, redis, {
       organizationId: orgId,
       source: "ADMIN_GRANT",
       amountAtoms: 150n,
       expiresAt: pastIso,
       idempotencyKey: `b1-gexp-${orgId}`,
     });
-    const sub = await activateOrResetSubscription(db, redis, {
+    const sub = await activateOrResetSubscription(infra!.workerDb, redis, {
       organizationId: orgId,
       planId,
       allowanceAtoms: 500n,
@@ -206,19 +206,19 @@ describe("v6 billing consistency (PG 17 + Redis)", () => {
     >`SELECT remaining_atoms::text FROM public.wallet_grants WHERE id = ${gSoon.grantId!}::uuid`;
     expect(BigInt(soonRow!.remaining_atoms)).toBe(0n);
 
-    const ref1 = await refundUsageCharge(db, redis, {
+    const ref1 = await refundUsageCharge(infra!.consoleDb, redis, {
       chargeId: r2.chargeId!,
       amountAtoms: 200n,
       reason: "partial cash",
       idempotencyKey: `b1-ref1-${orgId}`,
     });
-    const ref2 = await refundUsageCharge(db, redis, {
+    const ref2 = await refundUsageCharge(infra!.consoleDb, redis, {
       chargeId: r2.chargeId!,
       amountAtoms: 150n,
       reason: "cash+grant",
       idempotencyKey: `b1-ref2-${orgId}`,
     });
-    const refDup = await refundUsageCharge(db, redis, {
+    const refDup = await refundUsageCharge(infra!.consoleDb, redis, {
       chargeId: r2.chargeId!,
       amountAtoms: 150n,
       reason: "dup",
@@ -237,10 +237,10 @@ describe("v6 billing consistency (PG 17 + Redis)", () => {
     >`SELECT refunded_atoms::text FROM public.usage_daily_rollups WHERE organization_id = ${orgId}::uuid`;
     expect(BigInt(rollupRef!.refunded_atoms)).toBe(350n);
 
-    const expRes = await expireDueGrants(db, redis);
+    const expRes = await expireDueGrants(infra!.workerDb, redis);
     expect([expRes.expiredGrantCount, expRes.expiredAtomsTotal]).toEqual([1, 150n]);
 
-    const subReset = await activateOrResetSubscription(db, redis, {
+    const subReset = await activateOrResetSubscription(infra!.workerDb, redis, {
       organizationId: orgId,
       planId,
       allowanceAtoms: 400n,
@@ -256,7 +256,7 @@ describe("v6 billing consistency (PG 17 + Redis)", () => {
       status: "CANCELLED",
       idempotencyKey: `b1-sub-cancel-${orgId}`,
     });
-    const adj = await adminAdjustWallet(db, redis, {
+    const adj = await adminAdjustWallet(infra!.consoleDb, redis, {
       organizationId: orgId,
       cashDeltaAtoms: 250n,
       reason: "goodwill",
@@ -385,7 +385,7 @@ describe("v6 billing consistency (PG 17 + Redis)", () => {
     await topup(orgId, 50_000_000_000n, `b4-seed-${orgId}`);
     const pastIso = new Date(Date.now() - 5_000).toISOString();
     for (let i = 0; i < 4; i++) {
-      await grantCredit(db, redis, {
+      await grantCredit(infra!.consoleDb, redis, {
         organizationId: orgId,
         source: "ADMIN_GRANT",
         amountAtoms: 500_000n,
@@ -410,7 +410,7 @@ describe("v6 billing consistency (PG 17 + Redis)", () => {
     const mutTasks = [
       ...Array.from({ length: 8 }, (_, i) => topup(orgId, 10_000_000n, `b4-top-${i}-${orgId}`)),
       ...seedBatch.items.map((x, i) =>
-        refundUsageCharge(db, redis, {
+        refundUsageCharge(infra!.consoleDb, redis, {
           chargeId: x.chargeId!,
           amountAtoms: 500_000n,
           reason: `b4-ref-${i}`,
@@ -418,14 +418,14 @@ describe("v6 billing consistency (PG 17 + Redis)", () => {
         }),
       ),
       ...Array.from({ length: 4 }, (_, i) =>
-        adminAdjustWallet(db, redis, {
+        adminAdjustWallet(infra!.consoleDb, redis, {
           organizationId: orgId,
           cashDeltaAtoms: 250_000n,
           reason: `b4-adj-${i}`,
           idempotencyKey: `b4-adj-${i}-${orgId}`,
         }),
       ),
-      ...Array.from({ length: 4 }, () => expireDueGrants(db, redis)),
+      ...Array.from({ length: 4 }, () => expireDueGrants(infra!.workerDb, redis)),
     ];
     await Promise.all([...settleTasks, ...mutTasks]);
     await batcher.drain();
@@ -444,7 +444,7 @@ describe("v6 billing consistency (PG 17 + Redis)", () => {
 
   test("C3: STALE_EXPIRY rehydrates cleanly on hydrated_as_of_ms with unchanged balance_version (zero livelock)", async () => {
     const { orgId, keyId } = await createOrgFixture("USD");
-    await grantCredit(db, redis, {
+    await grantCredit(infra!.consoleDb, redis, {
       organizationId: orgId,
       source: "SIGNUP_BONUS",
       amountAtoms: 500_000_000n,
@@ -467,7 +467,7 @@ describe("v6 billing consistency (PG 17 + Redis)", () => {
     ]);
     expect(after!.hydratedAsOfMs).toBeGreaterThan(before!.hydratedAsOfMs);
 
-    await expireDueGrants(db, redis);
+    await expireDueGrants(infra!.workerDb, redis);
     await assertConserved();
   });
 
@@ -591,7 +591,7 @@ describe("v6 billing consistency (PG 17 + Redis)", () => {
     ) {
       const orderId = fastUuidV7();
       await db`INSERT INTO public.payment_orders (id, organization_id, kind, provider, external_id, status, fiat_currency, fiat_amount_cents, credit_currency, credit_atoms, bonus_atoms, paid_at) VALUES (${orderId}::uuid, ${referee}::uuid, 'TOPUP', 'stripe', ${extId}, 'PAID', 'USD', 1000, 'USD', ${cash.toString()}::bigint, ${bonus.toString()}::bigint, now())`;
-      await creditTopup(db, redis, {
+      await creditTopup(infra!.consoleDb, redis, {
         organizationId: referee,
         cashAtoms: cash,
         bonusAtoms: bonus,
@@ -599,7 +599,7 @@ describe("v6 billing consistency (PG 17 + Redis)", () => {
         referenceType: "payment_order",
         referenceId: orderId,
       });
-      const rGrant = await grantCredit(db, redis, {
+      const rGrant = await grantCredit(infra!.consoleDb, redis, {
         organizationId: referrer,
         source: "REFERRAL_REWARD",
         amountAtoms: reward,
@@ -711,7 +711,7 @@ describe("v6 billing consistency (PG 17 + Redis)", () => {
       idempotencyKey: string,
       extra?: Partial<Parameters<typeof activateOrResetSubscription>[2]>,
     ) =>
-      activateOrResetSubscription(db, redis, {
+      activateOrResetSubscription(infra!.workerDb, redis, {
         organizationId: orgId,
         planId,
         allowanceAtoms,

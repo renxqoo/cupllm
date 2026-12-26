@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { decodeResponse, encodeResponse } from "../response.ts";
-import { SSEParser, encodeSSE } from "../sse.ts";
-import { StreamTranslator } from "../stream.ts";
+import { decodeResponse, encodeResponse } from "../convert/response.ts";
+import { SSEParser, encodeSSE } from "../wire/sse.ts";
+import { StreamTranslator } from "../convert/stream.ts";
 import { formatProtocolError } from "../../index.ts";
-import { decodeRequest, encodeRequest } from "../request.ts";
+import { decodeRequest, encodeRequest } from "../convert/request.ts";
 import type { Protocol } from "../../values/vocabulary.ts";
 
 const convert = (body: Record<string, unknown>, source: Protocol, target: Protocol) =>
@@ -55,7 +55,11 @@ test("cross-protocol conversion rejects audio and video instead of sending them 
     ]) {
       const body = { contents: [{ role: "user", parts: [part] }] };
       expect(() => convert(body, "gemini", "messages")).toThrow(
-        mimeType === "audio/wav" && "inlineData" in part ? "input audio" : "image media type",
+        mimeType === "audio/wav" && "inlineData" in part
+          ? "input audio"
+          : mimeType === "video/mp4"
+            ? "video"
+            : "image media type",
       );
     }
   }
@@ -111,7 +115,9 @@ test.each(["chat", "responses", "gemini"] as const)(
           target,
         );
       expect(JSON.stringify(withTool("custom"))).toContain(JSON.stringify(name));
-      expect(() => withTool(version!)).toThrow("versioned tool");
+      expect(() => withTool(version!)).toThrow(
+        name === "web_search" ? "tools.web_search.input_schema" : "versioned tool",
+      );
     }
   },
 );
@@ -144,7 +150,7 @@ test("cross-protocol requests preserve zero, ordered tools and results", () => {
   expect(request.temperature).toBe(0);
   expect(request.topP).toBe(0);
   for (const target of ["chat", "responses", "messages", "gemini"] as Protocol[]) {
-    const encoded = encodeRequest(request, target, "target-model");
+    const encoded = encodeRequest(request, target, "target-model", { mode: "compat" });
     const serialized = JSON.stringify(encoded);
     expect(serialized).toContain("北京");
     expect(serialized).toContain("call_1");
@@ -153,9 +159,9 @@ test("cross-protocol requests preserve zero, ordered tools and results", () => {
   }
 });
 test("unsupported semantics reject rather than silently vanish", () => {
-  expect(() =>
-    decodeRequest({ messages: [{ role: "user", content: "x" }], logprobs: true }, "chat"),
-  ).toThrow("logprobs");
+  expect(() => decodeRequest({ messages: [{ role: "user", content: "x" }], n: 0 }, "chat")).toThrow(
+    "preserve n",
+  );
   expect(() =>
     decodeRequest({ messages: [], tools: [{ type: "web_search" }] }, "responses"),
   ).toThrow();
@@ -462,12 +468,12 @@ test("compat reports dropped cache hints and preserves parallel tool choices whi
 
   const rejected: string[] = [];
   expect(() =>
-    decodeRequest({ messages: [{ role: "user", content: "x" }], logprobs: true }, "chat", {
+    decodeRequest({ messages: [{ role: "user", content: "x" }], functions: [] }, "chat", {
       mode: "compat",
       onFieldRejected: (field) => rejected.push(field),
     }),
-  ).toThrow("logprobs");
-  expect(rejected).toEqual(["logprobs"]);
+  ).toThrow("functions");
+  expect(rejected).toEqual(["functions"]);
 
   expect(formatProtocolError("messages", 429, "rate_limit_rpm", "Too many", "req-1")).toEqual({
     type: "error",

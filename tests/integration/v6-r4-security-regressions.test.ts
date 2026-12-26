@@ -6,7 +6,6 @@ import {
   reconcileQuotaCache,
   refundUsageCharge,
   settleChargeBatch,
-  switchOrganizationCurrency,
   upsertMemberAllocation,
 } from "@gateway/billing";
 import { fastUuidV7 } from "@gateway/db";
@@ -63,38 +62,9 @@ function createMockStripeAdapter(orderIdRef: { id: string }): PaymentAdapter {
 }
 
 describe("R4 Backend Security & Financial Integrity Integration Regressions (C1-C2, H1-H4, M1-M3)", () => {
-  test("C1 symptom: concurrent createTopupOrder and switchOrganizationCurrency create mismatched credit_currency or fulfill wrong-currency order", async () => {
+  test("C1 symptom: a payment order carries or fulfills a currency other than its organization settles in", async () => {
     const orderRef = { id: "" };
     const adapter = createMockStripeAdapter(orderRef);
-
-    for (let i = 0; i < 6; i++) {
-      const org = await f.seedOrgWithKey({ name: `c1-race-${i}`, currency: "USD" });
-      const [topupRes, switchRes] = await Promise.allSettled([
-        createTopupOrder(f.db, adapter, {
-          organizationId: org.orgId,
-          fiatCurrency: "USD",
-          fiatAmountCents: 1000,
-          returnUrl: "https://app.example.com/ok",
-          cancelUrl: "https://app.example.com/cancel",
-        }),
-        switchOrganizationCurrency(f.db, f.quotaGuard, {
-          organizationId: org.orgId,
-          newCurrency: "CNY",
-        }),
-      ]);
-      const [orgRow] = await f.db<{ settlement_currency: string }[]>`
-        SELECT settlement_currency FROM public.organizations WHERE id = ${org.orgId}::uuid
-      `;
-      const orders = await f.db<{ credit_currency: string }[]>`
-        SELECT credit_currency FROM public.payment_orders WHERE organization_id = ${org.orgId}::uuid
-      `;
-      for (const ord of orders) {
-        expect(ord.credit_currency).toBe(orgRow!.settlement_currency);
-      }
-      if (topupRes.status === "fulfilled" && switchRes.status === "fulfilled") {
-        expect(orders[0]?.credit_currency).toBe("CNY");
-      }
-    }
 
     const trigOrg = await f.seedOrgWithKey({ name: "c1-trigger", currency: "USD" });
     let trigCode = "";

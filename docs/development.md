@@ -24,7 +24,7 @@ bun run setup:local
 # Start isolated local PostgreSQL 17 (127.0.0.1:55442) and Redis
 bun run infra:up
 
-# Apply all 11 checksummed SQL migrations
+# Apply all 12 checksummed SQL migrations
 bun run db:migrate
 
 # Launch mock-providers (:9088), gateway (:8080), worker (:8082), and console-api (:8092/:8093)
@@ -115,7 +115,7 @@ dist/bin/stg-server healthcheck [--timeout-ms=2000] <url> [url...]
 
 - **Unit & Architecture (`bun run test`)**: Fast in-memory tests colocated in `src/__test__/` plus cross-workspace invariants in `tests/unit/architecture.test.ts`, `tests/unit/admin-api-coverage.test.ts`, and `tests/unit/client-api-coverage.test.ts`.
 - **Compatibility Matrix (`bun run test:compatibility`)**: Exercises Claude Code (`/v1/messages`), Codex (`/v1/responses`), Cursor/Cline (`/v1/chat/completions`), Gemini (`/v1beta/models/*`), multimodal, lossless failover, and OpenRouter ecosystem routes against `apps/mock-providers`.
-- **Real DB + Redis Integration (`bun run test:integration`)**: Runs against live PostgreSQL 17 and Redis, checking concurrency, OAuth security, payment webhooks, multi-currency pricing, risk controls, enterprise allocations, and `auditBillingConservation` (`I1–I6 === 0`).
+- **Real DB + Redis Integration (`bun run test:integration`)**: Runs against live PostgreSQL 17 and Redis, checking concurrency, OAuth security, payment webhooks, multi-currency pricing, risk controls, enterprise allocations, and `auditBillingConservation` (`I1–I6 === 0`). The services under test connect with the restricted roles from `infra/postgres/roles.sql`, so a query without a matching grant fails here.
 - **Durability Drill (`bun run test:durability`)**: Spawns real Gateway + Worker processes, issues in-flight streaming requests, sends `SIGKILL`, and proves `100%` orphan hold recovery and mid-stream disconnect accounting.
 
 ### Frontend Suites

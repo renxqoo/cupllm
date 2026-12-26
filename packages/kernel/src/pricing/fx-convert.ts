@@ -7,6 +7,7 @@ import {
   type CurrencyCode,
   type CurrencyDecimalsMap,
 } from "../money.ts";
+import type { CompiledRatingPlan } from "./compiler.ts";
 import { parseJsonField } from "./hydration.ts";
 import {
   UNIT_RATIONAL,
@@ -16,6 +17,7 @@ import {
   perUnitRateToAtomRational,
   reduceRational,
 } from "./rational.ts";
+import { findActiveFx } from "./resolver.ts";
 import type { ExactRational, PricingSpec, Rational } from "./types.ts";
 
 export type ActiveFxRateEntry = {
@@ -50,7 +52,7 @@ export type ConvertSignedAtomsByActiveFxInput = Omit<ConvertAtomsByActiveFxInput
   readonly rounding?: "floor" | "ceil" | undefined;
 };
 
-export type LegacyModelPricingRates = {
+export type DisplayPricingRates = {
   input?: string | undefined;
   output?: string | undefined;
   cache_read?: string | undefined;
@@ -186,6 +188,29 @@ export function convertAtomsByActiveFx(input: ConvertAtomsByActiveFxInput): bigi
   });
 }
 
+export function convertAtomsToUsd(
+  plan: CompiledRatingPlan,
+  input: {
+    readonly atoms: bigint;
+    readonly currency: CurrencyCode;
+    readonly ratedAtMs: number;
+    readonly decimals?: CurrencyDecimalsMap | undefined;
+  },
+): bigint {
+  const { atoms, currency, ratedAtMs, decimals } = input;
+  if (currency === "USD") return atoms;
+  const fx = findActiveFx(plan, currency, "USD", ratedAtMs);
+  if (!fx) return 0n;
+  return convertAtomsWithFx({
+    atoms,
+    rateNumerator: fx.rate.numerator,
+    rateDenominator: fx.rate.denominator,
+    baseDecimals: resolveCurrencyDecimals(currency, decimals),
+    quoteDecimals: resolveCurrencyDecimals("USD", decimals),
+    rounding: "ceil",
+  });
+}
+
 export function convertSignedAtomsByActiveFx(
   input: ConvertSignedAtomsByActiveFxInput,
 ): bigint | null {
@@ -207,8 +232,8 @@ export function convertSignedAtomsByActiveFx(
   return converted === null ? null : sign * converted;
 }
 
-export function convertLegacyRatesToPriceVersionPayload(
-  rates: LegacyModelPricingRates,
+export function convertDisplayRatesToPriceVersionPayload(
+  rates: DisplayPricingRates,
   currency: CurrencyCode,
   decimalsMap?: CurrencyDecimalsMap,
 ): {
@@ -281,16 +306,16 @@ export function atomRationalToDisplayRateString(
   return formatDecimalRational(reduceRational(num, den));
 }
 
-export function extractLegacyRatesFromPriceVersion(
+export function extractDisplayRatesFromPriceVersion(
   rawRates: Partial<Record<Dimension, Rational>> | string | null,
   rawSpec: PricingSpec | string | null,
   currency: CurrencyCode,
   decimalsMap?: CurrencyDecimalsMap,
-): LegacyModelPricingRates | null {
+): DisplayPricingRates | null {
   const rates = parseJsonField<Partial<Record<Dimension, Rational>> | null>(rawRates, null);
   const spec = parseJsonField<PricingSpec | null>(rawSpec, null);
   if (!rates && !spec) return null;
-  const out: LegacyModelPricingRates = {};
+  const out: DisplayPricingRates = {};
   const fmt = (r: Rational | undefined, perMillion: boolean) =>
     atomRationalToDisplayRateString(r, { currency, perMillion, decimalsMap });
   const input = fmt(rates?.input_tokens, true);

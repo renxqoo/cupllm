@@ -1,14 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
-  adminChargeRefundInputSchema,
-  adminWalletAdjustInputSchema,
-  adminWalletGrantInputSchema,
   authSessionResponseSchema,
-  checkoutUrlSchema,
   createApiKeyInputSchema,
   createChannelInputSchema,
   createOrganizationInputSchema,
-  createPaymentRefundInputSchema,
   createPlanInputSchema,
   createTopupOrderInputSchema,
   emailLoginInputSchema,
@@ -27,7 +22,6 @@ import {
   safeReturnToSchema,
   updateOrganizationInputSchema,
   usageChargeSchema,
-  walletSummarySchema,
 } from "../index.ts";
 
 const ORG_ID = "01955555-5555-7555-8555-000000000001";
@@ -261,52 +255,6 @@ describe("v6 catalog, pricing sync & quickstart contracts", () => {
 });
 
 describe("v6 billing & commerce contracts", () => {
-  test("walletSummarySchema enforces frozen_debt and debt_atoms consistency with cash_atoms", () => {
-    const healthy = walletSummarySchema.parse({
-      organization_id: ORG_ID,
-      currency: "USD",
-      cash_atoms: "5000000000",
-      grant_remaining_atoms: "1000000000",
-      subscription_remaining_atoms: "0",
-      available_atoms: "6000000000",
-      reserved_atoms: "0",
-      frozen_debt: false,
-      debt_atoms: "0",
-      balance_version: "4",
-      updated_at: NOW,
-    });
-    expect(healthy.frozen_debt).toBe(false);
-
-    const indebted = walletSummarySchema.parse({
-      organization_id: ORG_ID,
-      currency: "USD",
-      cash_atoms: "-250000000",
-      grant_remaining_atoms: "0",
-      subscription_remaining_atoms: "0",
-      available_atoms: "0",
-      reserved_atoms: "0",
-      frozen_debt: true,
-      debt_atoms: "250000000",
-      balance_version: "5",
-      updated_at: NOW,
-    });
-    expect(indebted.frozen_debt).toBe(true);
-    expect(indebted.debt_atoms).toBe("250000000");
-
-    expect(
-      walletSummarySchema.safeParse({
-        ...indebted,
-        frozen_debt: false,
-      }).success,
-    ).toBe(false);
-    expect(
-      walletSummarySchema.safeParse({
-        ...indebted,
-        debt_atoms: "0",
-      }).success,
-    ).toBe(false);
-  });
-
   test("usageChargeSchema enforces cost decomposition and refund bounds", () => {
     const valid = {
       id: CHARGE_ID,
@@ -345,40 +293,7 @@ describe("v6 billing & commerce contracts", () => {
     expect(usageChargeSchema.safeParse({ ...valid, refunded_atoms: "1501" }).success).toBe(false);
   });
 
-  test("admin billing actions reject zero deltas and commerce enforces refund/self-referral bounds", () => {
-    expect(
-      adminWalletAdjustInputSchema.safeParse({
-        organization_id: ORG_ID,
-        cash_delta_atoms: "0",
-        reason: "noop",
-        idempotency_key: "adj-1",
-      }).success,
-    ).toBe(false);
-    expect(
-      adminWalletAdjustInputSchema.safeParse({
-        organization_id: ORG_ID,
-        cash_delta_atoms: "-1000",
-        reason: "correction",
-        idempotency_key: "adj-2",
-      }).success,
-    ).toBe(true);
-    expect(
-      adminChargeRefundInputSchema.safeParse({
-        charge_id: CHARGE_ID,
-        amount_atoms: "500",
-        reason: "overcharge",
-        idempotency_key: "ref-1",
-      }).success,
-    ).toBe(true);
-    expect(
-      adminWalletGrantInputSchema.safeParse({
-        organization_id: ORG_ID,
-        amount_atoms: "1000000",
-        reason: "promo",
-        idempotency_key: "grant-1",
-      }).success,
-    ).toBe(true);
-
+  test("commerce enforces refund/self-referral bounds", () => {
     expect(
       createPlanInputSchema.safeParse({
         code: "pro_monthly",
@@ -503,7 +418,7 @@ describe("v6 billing & commerce contracts", () => {
     ).toBe(true);
   });
 
-  test("R2 security regressions: control-char return_to (H1), unsafe URL schemes (H4), and refund PENDING + idempotency_key (C3)", () => {
+  test("R2 security regressions: control-char return_to (H1), unsafe URL schemes (H4), and refund PENDING (C3)", () => {
     for (const bad of ["/\t/evil.com", "/\n/evil.com", "/\r/evil.com", "/foo\x00bar"]) {
       expect(safeReturnToSchema.safeParse(bad).success, bad).toBe(false);
     }
@@ -515,11 +430,9 @@ describe("v6 billing & commerce contracts", () => {
       "https://example.com/\nfoo",
     ]) {
       expect(httpUrlSchema.safeParse(badUrl).success, badUrl).toBe(false);
-      expect(checkoutUrlSchema.safeParse(badUrl).success, badUrl).toBe(false);
     }
     expect(httpUrlSchema.safeParse("https://example.com/ok").success).toBe(true);
     expect(httpUrlSchema.safeParse("weixin://wxpay/bizpayurl?pr=123").success).toBe(false);
-    expect(checkoutUrlSchema.safeParse("weixin://wxpay/bizpayurl?pr=123").success).toBe(true);
     expect(
       createTopupOrderInputSchema.safeParse({
         provider: "stripe",
@@ -543,22 +456,5 @@ describe("v6 billing & commerce contracts", () => {
       }).success,
     ).toBe(false);
     expect(paymentRefundStatusSchema.safeParse("PENDING").success).toBe(true);
-    expect(
-      createPaymentRefundInputSchema.safeParse({
-        payment_order_id: CHARGE_ID,
-        fiat_cents: 500,
-        kind: "REFUND",
-        reason: "duplicate charge",
-      }).success,
-    ).toBe(false);
-    expect(
-      createPaymentRefundInputSchema.safeParse({
-        payment_order_id: CHARGE_ID,
-        fiat_cents: 500,
-        kind: "REFUND",
-        reason: "duplicate charge",
-        idempotency_key: "refund-idem-key-1234",
-      }).success,
-    ).toBe(true);
   });
 });

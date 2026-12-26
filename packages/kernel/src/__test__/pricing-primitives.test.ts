@@ -4,7 +4,6 @@ import {
   compileRatingPlan,
   compileSnapshot,
   evaluateSnapshotAtoms,
-  evaluateSnapshotBreakdown,
   formatAtomsToDecimal,
   formatDecimalRational,
   gcdBigInt,
@@ -14,6 +13,7 @@ import {
   type PricingSnapshot,
   type RateCard,
 } from "../index.ts";
+import { evaluateSnapshotBreakdown } from "../../../../tests/support/snapshot-pricing.ts";
 
 const RATED_AT = "2026-12-22T12:00:00.000Z";
 
@@ -143,7 +143,7 @@ describe("kernel shared pricing primitives and precision regressions", () => {
     expect(normalizeUsageForSnapshot(aggSnap, alreadyClean)).toBe(alreadyClean);
   });
 
-  test("evaluateSnapshotAtoms and evaluateSnapshotBreakdown accept EvaluateSnapshotOptions alongside inputCharacters string", () => {
+  test("evaluation prices request metrics, custom metrics and input characters", () => {
     const formulaCard: RateCard = {
       id: "rc-opt-formula",
       side: "CUSTOMER",
@@ -193,8 +193,10 @@ describe("kernel shared pricing primitives and precision regressions", () => {
     const breakdown = evaluateSnapshotBreakdown(formulaSnap, {}, opts);
     expect(breakdown.total_atoms).toBe(140_000_000n);
     expect(breakdown.components).toHaveLength(2);
-    expect(evaluateSnapshotAtoms(charSnap, {}, "25")).toBe(50n);
-    expect(evaluateSnapshotBreakdown(charSnap, {}, "25").total_atoms).toBe(50n);
+    expect(evaluateSnapshotAtoms(charSnap, {}, { inputCharacters: "25" })).toBe(50n);
+    expect(evaluateSnapshotBreakdown(charSnap, {}, { inputCharacters: "25" }).total_atoms).toBe(
+      50n,
+    );
   });
 
   test("applyCostMultiplierBps applies exact ceiling scaling, handles boundaries, and rejects non-integer bps", () => {

@@ -126,7 +126,7 @@ export async function createFormulaPricingFixture() {
   const upstreamPort = upstreamServer.port!;
 
   const gateway: GatewayInstance = createGatewayApp({
-    db,
+    db: infra.gatewayDb,
     quotaGuard,
     config: loadGatewayConfig({
       DATABASE_URL: infra.databaseUrl,
@@ -152,7 +152,7 @@ export async function createFormulaPricingFixture() {
   const adminOrigin = `http://127.0.0.1:${adminPort}`;
 
   const consoleApps: ConsoleAppsInstance = createConsoleApps({
-    db,
+    db: infra.consoleDb,
     quotaGuard,
     config: loadConsoleConfig({
       DATABASE_URL: infra.databaseUrl,

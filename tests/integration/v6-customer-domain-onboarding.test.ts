@@ -523,7 +523,7 @@ describe("V14-4 ~ V14-5: tri-state enterprise onboarding & 20-way concurrent app
     expect(queuedJob!.payload.reset_url).toBe("[redacted]");
 
     const sentMessages: MailMessage[] = [];
-    const mailOutcome = await runAlertsAndMailJob(h.db, {
+    const mailOutcome = await runAlertsAndMailJob(h.workerDb, {
       mailSender: async (msg) => {
         sentMessages.push(msg);
       },

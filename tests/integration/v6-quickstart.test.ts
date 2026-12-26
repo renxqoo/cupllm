@@ -141,7 +141,7 @@ beforeAll(async () => {
   externalMockOrigin = `http://127.0.0.1:${externalMockServer.port}`;
 
   gateway = createGatewayApp({
-    db,
+    db: infra.gatewayDb,
     quotaGuard,
     config: loadGatewayConfig({
       DATABASE_URL: infra.databaseUrl,
@@ -165,7 +165,7 @@ beforeAll(async () => {
   adminOrigin = `http://127.0.0.1:${adminPort}`;
 
   consoleApps = createConsoleApps({
-    db,
+    db: infra.consoleDb,
     quotaGuard,
     config: loadConsoleConfig({
       DATABASE_URL: infra.databaseUrl,

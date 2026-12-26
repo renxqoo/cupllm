@@ -117,10 +117,6 @@ export function normalizeAllowedPlaygroundPath(rawPath: string): string | null {
   return `${parsed.pathname}?alt=sse`;
 }
 
-export function isAllowedPlaygroundPath(rawPath: string): boolean {
-  return normalizeAllowedPlaygroundPath(rawPath) !== null;
-}
-
 function buildTargetRequest(
   gatewayBaseUrl: string,
   input: z.infer<typeof playgroundProxyBodySchema>,

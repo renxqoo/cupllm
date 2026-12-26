@@ -10,7 +10,7 @@ Most setup and integration questions are covered in the documentation:
 - [Deployment Guide](./docs/deployment.md) — Docker Compose quickstart, HTTPS / Caddy, systemd, PostgreSQL 17 & Redis
 - [Configuration Reference](./docs/configuration.md) — Environment variables for Gateway, Console API, Worker, OAuth, and Payments
 - [Client & Agent Integration](./docs/client-integration.md) — Claude Code, Codex, Cursor, Cline, and official SDKs
-- [Providers & Smart Routing](./docs/providers-and-routing.md) — 28 built-in presets, routing strategies, and OpenRouter extensions
+- [Providers & Smart Routing](./docs/providers-and-routing.md) — 29 built-in presets, routing strategies, and OpenRouter extensions
 - [API Reference](./docs/api-reference.md) — Public inference routes, Console APIs, health checks, and OpenAPI spec
 - [Operations & Runbook](./docs/operations.md) — Prometheus alerts, backups, cold-month partition archival, key rotation, and recovery
 

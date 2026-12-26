@@ -2,10 +2,10 @@ import { expect, test } from "bun:test";
 import {
   compileRatingPlan,
   evaluateSnapshotAtoms,
-  quoteSnapshotReservation,
   resolvePricingSnapshot,
   type RateCard,
 } from "../index.ts";
+import { quoteSnapshotReservation } from "../../../../tests/support/snapshot-pricing.ts";
 
 const R = (numerator: string) => ({ numerator, denominator: "1" });
 

@@ -1,10 +1,3 @@
-import { isPlainObject, optionalObject } from "./values/errors.ts";
-import type { Protocol } from "./values/vocabulary.ts";
-import { numberLiteral, stringifyExact } from "./protocol/json.ts";
-import { isResponsesNamespace } from "./protocol/responses-tools.ts";
-import { hasInlineMessageFields } from "./message-input.ts";
-import { requestFields } from "./protocol/request-policy.ts";
-import type { TextInputControls } from "./provider/config.ts";
 import {
   chatCacheControls,
   countImageUrl,
@@ -18,6 +11,13 @@ import {
   type InlineImages,
 } from "./input-estimate-media.ts";
 import { geminiOverhead, messagesOverhead } from "./input-estimate-text.ts";
+import { hasInlineMessageFields } from "./message-input.ts";
+import { requestFields } from "./protocol/policy/fields.ts";
+import { isResponsesNamespace } from "./protocol/responses/tools.ts";
+import { numberLiteral } from "./protocol/wire/json.ts";
+import { type TextInputControls } from "./provider/config.ts";
+import { isPlainObject, optionalObject } from "./values/errors.ts";
+import { type Protocol } from "./values/vocabulary.ts";
 
 const textChatFields = new Set([
   ...requestFields.chat,
@@ -309,103 +309,4 @@ export function textInputOverhead(
   controls?: TextInputControls,
 ) {
   return textEstimators[protocol].overhead(payload, controls);
-}
-
-function estimateTextInput(
-  protocol: Protocol,
-  payload: Record<string, unknown>,
-  body?: string,
-  controls?: TextInputControls,
-): number | undefined {
-  const overhead = textInputOverhead(protocol, payload, controls);
-  if (typeof overhead !== "number") return undefined;
-  return Buffer.byteLength(body ?? stringifyExact(payload)) + overhead;
-}
-
-export function estimateTextInputForProtocol(
-  upstreamProtocol: Protocol | null,
-  usageDialect: string,
-  payload: Record<string, unknown>,
-  body: string,
-  controls?: TextInputControls,
-): number | undefined {
-  if (!upstreamProtocol || !matchesTextDialect(upstreamProtocol, usageDialect)) return undefined;
-  return estimateTextInput(upstreamProtocol, payload, body, controls);
-}
-
-export function estimateTextChatInput(
-  payload: Record<string, unknown>,
-  body?: string,
-  controls?: TextInputControls,
-) {
-  return estimateTextInput("chat", payload, body, controls);
-}
-
-export function estimateTextResponsesInput(payload: Record<string, unknown>, body?: string) {
-  return estimateTextInput("responses", payload, body);
-}
-
-export function estimateTextMessagesInput(payload: Record<string, unknown>, body?: string) {
-  return estimateTextInput("messages", payload, body);
-}
-
-export function estimateTextGeminiInput(payload: Record<string, unknown>, body?: string) {
-  return estimateTextInput("gemini", payload, body);
-}
-
-const plainChatFields = new Set([
-  "model",
-  "messages",
-  "stream",
-  "stream_options",
-  "max_tokens",
-  "max_completion_tokens",
-  "temperature",
-  "top_p",
-  "frequency_penalty",
-  "presence_penalty",
-  "seed",
-  "n",
-]);
-
-export function isPlainTextChatRequest(body: string, model: string): boolean {
-  let payload: unknown;
-  try {
-    payload = JSON.parse(body);
-  } catch {
-    return false;
-  }
-  if (
-    !isPlainObject(payload) ||
-    payload.model !== model ||
-    !hasOnlyFields(payload, plainChatFields)
-  )
-    return false;
-  const options = payload.stream_options;
-  if (
-    options !== undefined &&
-    (!isPlainObject(options) ||
-      Object.keys(options).some((key) => key !== "include_usage") ||
-      options.include_usage !== true)
-  )
-    return false;
-  return (
-    (payload.n === undefined || payload.n === 1) &&
-    (payload.stream === undefined || typeof payload.stream === "boolean") &&
-    Object.entries(payload).every(
-      ([key, value]) =>
-        ["model", "messages", "stream", "stream_options"].includes(key) ||
-        (typeof value === "number" && Number.isFinite(value)),
-    ) &&
-    Array.isArray(payload.messages) &&
-    payload.messages.length > 0 &&
-    payload.messages.every(
-      (message) =>
-        isPlainObject(message) &&
-        Object.keys(message).length === 2 &&
-        typeof message.content === "string" &&
-        typeof message.role === "string" &&
-        ["system", "developer", "user", "assistant"].includes(message.role),
-    )
-  );
 }

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { extractCustomMetrics, extractRequestPricingMetrics } from "../pricing-metrics.ts";
+import { extractRequestPricingMetrics } from "../pricing-metrics.ts";
 
-describe("packages/ai request & custom pricing metrics extraction", () => {
+describe("packages/ai request pricing metrics extraction", () => {
   test("extracts exact terminating decimal megapixels, steps, documents, fps, and seconds", () => {
     const img = extractRequestPricingMetrics("images", {
       size: "1024x2048",
@@ -60,37 +60,5 @@ describe("packages/ai request & custom pricing metrics extraction", () => {
       const exactPixels = BigInt(width) * BigInt(height);
       expect(scaledVal * (1n << 20n)).toBeGreaterThanOrEqual(exactPixels * scale);
     }
-  });
-
-  test("extracts safe dot-path custom metrics and blocks prototype pollution paths", () => {
-    const extracted = extractCustomMetrics(
-      { usage: { compute_seconds: 12.5 }, extra: { quality: "2" } },
-      [
-        { name: "compute_sec", source: "response", path: "usage.compute_seconds", ceiling: "600" },
-        { name: "quality", source: "response", path: "extra.quality", ceiling: "10" },
-        {
-          name: "missing_def",
-          source: "response",
-          path: "usage.none",
-          default_value: "3",
-          ceiling: "10",
-        },
-        { name: "req_only", source: "request", path: "extra.quality", default_value: "9" },
-        {
-          name: "unsafe",
-          source: "response",
-          path: "__proto__.polluted",
-          default_value: "0",
-          ceiling: "10",
-        },
-      ],
-      "response",
-    );
-    expect(extracted).toEqual({
-      compute_sec: "12.5",
-      quality: "2",
-      missing_def: "3",
-      unsafe: "0",
-    });
   });
 });

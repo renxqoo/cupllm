@@ -41,6 +41,8 @@ export type MockUpstreamController = {
 
 export type RiskControlHarness = {
   readonly db: SQL;
+  readonly workerDb: SQL;
+  readonly gatewayDb: SQL;
   readonly redis: RedisClient;
   readonly redisUrl: string;
   readonly databaseUrl: string;
@@ -284,12 +286,12 @@ export async function startRiskControlHarness(redisPrefix: string): Promise<Risk
   };
 
   const gateway1 = createGatewayApp({
-    db,
+    db: infra.gatewayDb,
     quotaGuard,
     config: loadGatewayConfig({ ...gwBaseEnv, GATEWAY_INSTANCE_ID: `gw1-${redisPrefix}` }),
   });
   const gateway2 = createGatewayApp({
-    db,
+    db: infra.gatewayDb,
     config: loadGatewayConfig({ ...gwBaseEnv, GATEWAY_INSTANCE_ID: `gw2-${redisPrefix}` }),
   });
   await Promise.all([gateway1.start(), gateway2.start()]);
@@ -312,7 +314,7 @@ export async function startRiskControlHarness(redisPrefix: string): Promise<Risk
   const adminOrigin = `http://127.0.0.1:${adminPort}`;
 
   const consoleApps: ConsoleAppsInstance = createConsoleApps({
-    db,
+    db: infra.consoleDb,
     quotaGuard,
     config: loadConsoleConfig({
       DATABASE_URL: infra.databaseUrl,
@@ -592,6 +594,8 @@ export async function startRiskControlHarness(redisPrefix: string): Promise<Risk
 
   return {
     db,
+    workerDb: infra.workerDb,
+    gatewayDb: infra.gatewayDb,
     redis,
     redisUrl: infra.redisUrl,
     databaseUrl: infra.databaseUrl,

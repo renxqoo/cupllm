@@ -111,8 +111,6 @@ export const cancelSubscriptionInputSchema = z
   })
   .strict();
 
-export type CancelSubscriptionInput = z.infer<typeof cancelSubscriptionInputSchema>;
-
 export const createTopupOrderInputSchema = z
   .object({
     provider: paymentProviderSchema,
@@ -122,8 +120,6 @@ export const createTopupOrderInputSchema = z
     cancel_url: boundedHttpUrlSchema(1024).optional(),
   })
   .strict();
-
-export type CreateTopupOrderInput = z.infer<typeof createTopupOrderInputSchema>;
 
 export const paymentOrderSchema = z
   .object({
@@ -174,18 +170,6 @@ export const paymentOrderSchema = z
 
 export type PaymentOrderView = z.infer<typeof paymentOrderSchema>;
 
-export const createPaymentRefundInputSchema = z
-  .object({
-    payment_order_id: z.uuid(),
-    fiat_cents: z.number().int().min(1).max(1_000_000_000),
-    kind: paymentRefundKindSchema.default("REFUND"),
-    reason: z.string().trim().min(1).max(500),
-    idempotency_key: z.string().trim().min(8).max(128),
-  })
-  .strict();
-
-export type CreatePaymentRefundInput = z.infer<typeof createPaymentRefundInputSchema>;
-
 export const paymentRefundSchema = z
   .object({
     id: z.uuid(),
@@ -220,8 +204,6 @@ export const billingProfileSchema = z
   })
   .strict();
 
-export type BillingProfile = z.infer<typeof billingProfileSchema>;
-
 export const invoiceSchema = z
   .object({
     id: z.uuid(),
@@ -245,8 +227,6 @@ export const voidInvoiceInputSchema = z
   })
   .strict();
 
-export type VoidInvoiceInput = z.infer<typeof voidInvoiceInputSchema>;
-
 export const createRedeemCodeInputSchema = z
   .object({
     code: z.string().trim().min(6).max(64).optional(),
@@ -266,8 +246,6 @@ export const updateRedeemCodeInputSchema = z
   .refine((v) => v.expires_at !== undefined || v.max_uses !== undefined, {
     message: "At least one of expires_at or max_uses must be provided",
   });
-
-export type UpdateRedeemCodeInput = z.infer<typeof updateRedeemCodeInputSchema>;
 
 export const claimRedeemCodeInputSchema = z
   .object({
@@ -293,17 +271,6 @@ export const redeemCodeSchema = z
   });
 
 export type RedeemCodeView = z.infer<typeof redeemCodeSchema>;
-
-export const redeemCodeClaimResponseSchema = z
-  .object({
-    code_id: z.uuid(),
-    organization_id: z.uuid(),
-    wallet_grant_id: z.uuid(),
-    currency: settlementCurrencySchema,
-    grant_atoms: positiveAtomsSchema,
-    claimed_at: z.iso.datetime({ offset: true }),
-  })
-  .strict();
 
 export const referralRewardSchema = z
   .object({
@@ -337,13 +304,3 @@ export const referralRewardSchema = z
   });
 
 export type ReferralRewardView = z.infer<typeof referralRewardSchema>;
-
-export const referralSummarySchema = z
-  .object({
-    referral_code: z.string().min(1).max(64),
-    currency: settlementCurrencySchema,
-    total_referrals: z.number().int().min(0),
-    total_reward_atoms: atomsSchema,
-    total_clawed_back_atoms: atomsSchema,
-  })
-  .strict();

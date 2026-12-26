@@ -1,24 +1,15 @@
 import { expect, test } from "bun:test";
 import {
-  calculateCompiledCostAtoms,
-  compilePricing,
   compileRatingPlan,
   evaluateSnapshotAtoms,
-  quoteSnapshotReservation,
   resolvePricingSnapshot,
   type FxRateVersion,
   type PriceModifier,
   type RateCard,
 } from "../index.ts";
+import { quoteSnapshotReservation } from "../../../../tests/support/snapshot-pricing.ts";
 import type { Usage } from "@gateway/ai/values";
-
-function makeRng(seed: number) {
-  let state = seed >>> 0;
-  return () => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    return state / 0x100000000;
-  };
-}
+import { createRandom } from "../../../../tests/support/random.ts";
 
 function randInt(rng: () => number, min: number, max: number): number {
   return min + Math.floor(rng() * (max - min + 1));
@@ -205,7 +196,7 @@ function randRate(rng: () => number) {
 }
 
 test("property: across 5,000 randomized multi-curve/matrix/quantizer/TTL/modifier/FX scenarios, reservation >= actual, monotonic, and JSON snapshot round-trip is bit-exact", () => {
-  const rng = makeRng(20261128);
+  const rng = createRandom(20261128);
   const scenarios = 5000;
 
   for (let i = 0; i < scenarios; i++) {
@@ -470,63 +461,6 @@ test("property: across 5,000 randomized multi-curve/matrix/quantizer/TTL/modifie
   }
 });
 
-test("property: flat snapshot evaluation matches calculateCompiledCostAtoms across 1,000 random tariffs", () => {
-  const rng = makeRng(99887766);
-  for (let i = 0; i < 1000; i++) {
-    const rates = {
-      input_tokens: randRate(rng),
-      output_tokens: randRate(rng),
-      cached_input_tokens: randRate(rng),
-      audio_seconds: randRate(rng),
-      web_search_calls: randRate(rng),
-    };
-    const card: RateCard = {
-      id: `flat-${i}`,
-      side: "CUSTOMER",
-      currency: "USD",
-      basis: "PROVIDER_USAGE",
-      model: "m",
-      operation: "chat",
-      rates,
-      ceilings: {
-        input_tokens: "100000",
-        output_tokens: "100000",
-        cached_input_tokens: "100000",
-        audio_seconds: "1000",
-        web_search_calls: "100",
-      },
-    };
-    const plan = compileRatingPlan({ rateCards: [card] });
-    const snap = resolvePricingSnapshot(plan, {
-      side: "CUSTOMER",
-      model: "m",
-      operation: "chat",
-      currency: "USD",
-      rated_at: "2026-06-15T12:00:00Z",
-    });
-    const frac = String(randInt(rng, 0, 9999)).padStart(4, "0");
-    const usage: Usage = {
-      input_tokens: String(randInt(rng, 0, 100_000)),
-      output_tokens: String(randInt(rng, 0, 100_000)),
-      cached_input_tokens: String(randInt(rng, 0, 100_000)),
-      audio_seconds: `${randInt(rng, 0, 500)}.${frac}`,
-      web_search_calls: String(randInt(rng, 0, 20)),
-    };
-    const snapAtoms = evaluateSnapshotAtoms(snap, usage);
-    const compiled = compilePricing({ currency: "USD", rates });
-    expect(snapAtoms).toBe(calculateCompiledCostAtoms(usage, compiled));
-
-    const perDimRounded =
-      calculateCompiledCostAtoms({ input_tokens: usage.input_tokens! }, compiled) +
-      calculateCompiledCostAtoms({ output_tokens: usage.output_tokens! }, compiled) +
-      calculateCompiledCostAtoms({ cached_input_tokens: usage.cached_input_tokens! }, compiled) +
-      calculateCompiledCostAtoms({ audio_seconds: usage.audio_seconds! }, compiled) +
-      calculateCompiledCostAtoms({ web_search_calls: usage.web_search_calls! }, compiled);
-    expect(snapAtoms <= perDimRounded).toBe(true);
-    expect(perDimRounded - snapAtoms < 5n).toBe(true);
-  }
-});
-
 function reasoningSplitCard(rng: () => number, index: number, bound: number, withCliff: boolean) {
   const rate = () => ({
     numerator: String(randInt(rng, 1, 60)),
@@ -606,7 +540,7 @@ test.each([
 ] as const)(
   "property: %s the exhaustive worst case over every input, output and reasoning split within bounds (seed 20261130)",
   (_label, withCliff) => {
-    const rng = makeRng(withCliff ? 20261131 : 20261130);
+    const rng = createRandom(withCliff ? 20261131 : 20261130);
     for (let i = 0; i < 300; i++) {
       const bound = randInt(rng, 2, 20);
       const estimated = randInt(rng, 1, 4);
@@ -708,8 +642,8 @@ test.each([8, 17, 33])(
         rated_at: "2026-01-01T00:00:00Z",
       },
     );
-    for (const bound of ["zero", threshold - 1, threshold, threshold + 1] as const) {
-      const output = bound === "zero" ? 0 : bound;
+    for (const bound of [0, threshold - 1, threshold, threshold + 1] as const) {
+      const output = bound;
       const quote = quoteSnapshotReservation(snapshot, {}, bound);
       const worst = output < threshold ? "10" : "100";
       expect(quote.amount_atoms).toBe(worst);

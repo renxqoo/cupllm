@@ -1,6 +1,12 @@
 import { availableParallelism } from "node:os";
 import type { PiiGuardMode } from "@gateway/providers";
-import { parseEncryptionKeyring, validateCidr, type EncryptionKeyring } from "@gateway/runtime";
+import {
+  parseBool,
+  parseCidrList,
+  parseEncryptionKeyring,
+  parseIntInRange,
+  type EncryptionKeyring,
+} from "@gateway/runtime";
 
 export type RequestLogMode = "errors_only" | "all";
 export type InferenceLogMode = "full" | "errors_only" | "off";
@@ -44,31 +50,10 @@ export type GatewayConfig = {
   readonly snapshotRefreshMs: number;
   readonly apiKeyCacheTtlMs: number;
   readonly minClampedOutputTokens: number;
+  readonly responseStoreTtlDays: number;
+  readonly conversationStorageBytes: number;
   readonly defaultRoutingStrategy: RoutingStrategy;
 };
-
-function parseIntInRange(
-  raw: string | undefined,
-  fallback: number,
-  min: number,
-  max: number,
-  name: string,
-): number {
-  if (raw === undefined || raw.trim() === "") return fallback;
-  const parsed = Number(raw);
-  if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
-    throw new RangeError(`${name} must be an integer between ${min} and ${max}`);
-  }
-  return parsed;
-}
-
-function parseBool(raw: string | undefined, fallback: boolean): boolean {
-  if (raw === undefined || raw.trim() === "") return fallback;
-  const normalized = raw.trim().toLowerCase();
-  if (normalized === "1" || normalized === "true" || normalized === "yes") return true;
-  if (normalized === "0" || normalized === "false" || normalized === "no") return false;
-  throw new TypeError(`Invalid boolean value: ${raw}`);
-}
 
 function parsePiiMode(raw: string | undefined): PiiGuardMode {
   if (!raw || raw.trim() === "") return "off";
@@ -122,14 +107,6 @@ function parseGatewayWorkers(raw: string | undefined): number {
     return Math.max(1, Math.min(64, availableParallelism()));
   }
   return parseIntInRange(raw, 1, 1, 64, "GATEWAY_WORKERS");
-}
-
-function parseCidrs(raw: string | undefined): string[] {
-  if (!raw || raw.trim() === "") return [];
-  return raw
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
 }
 
 export function loadGatewayConfig(
@@ -211,10 +188,8 @@ export function loadGatewayConfig(
     batchMaxSize: parseIntInRange(env.BATCH_MAX_SIZE, 256, 1, 1024, "BATCH_MAX_SIZE"),
     settlementLanes: parseIntInRange(env.SETTLEMENT_LANES, 4, 1, 16, "SETTLEMENT_LANES"),
     allowPrivateUpstream: parseBool(env.ALLOW_PRIVATE_UPSTREAM, false),
-    privateUpstreamCidrs: parseCidrs(env.PRIVATE_UPSTREAM_CIDRS).map((entry) =>
-      validateCidr(entry),
-    ),
-    trustedProxyCidrs: parseCidrs(env.TRUSTED_PROXY_CIDRS).map((entry) => validateCidr(entry)),
+    privateUpstreamCidrs: parseCidrList(env.PRIVATE_UPSTREAM_CIDRS),
+    trustedProxyCidrs: parseCidrList(env.TRUSTED_PROXY_CIDRS),
     maxBodyBytes: parseIntInRange(
       env.MAX_BODY_BYTES,
       16 * 1024 * 1024,
@@ -280,6 +255,23 @@ export function loadGatewayConfig(
       4096,
       "MIN_CLAMPED_OUTPUT_TOKENS",
     ),
+    responseStoreTtlDays: parseIntInRange(
+      env.RESPONSE_STORE_TTL_DAYS,
+      30,
+      0,
+      365,
+      "RESPONSE_STORE_TTL_DAYS",
+    ),
+    conversationStorageBytes:
+      parseIntInRange(
+        env.CONVERSATION_STORAGE_MB,
+        1024,
+        0,
+        1024 * 1024,
+        "CONVERSATION_STORAGE_MB",
+      ) *
+      1024 *
+      1024,
     defaultRoutingStrategy: parseRoutingStrategy(env.DEFAULT_ROUTING_STRATEGY),
   };
 }

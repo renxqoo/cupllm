@@ -40,6 +40,7 @@ function sendHttp(
 
 interface Fixture {
   db: SQL;
+  workerDb: SQL;
   quotaGuard: QuotaGuard;
   gateway: GatewayInstance;
   gatewayOrigin: string;
@@ -94,7 +95,7 @@ beforeAll(async () => {
   });
 
   const gateway = createGatewayApp({
-    db,
+    db: infra.gatewayDb,
     quotaGuard,
     config: loadGatewayConfig({
       DATABASE_URL: infra.databaseUrl,
@@ -120,7 +121,7 @@ beforeAll(async () => {
   const adminOrigin = `http://127.0.0.1:${adminPort}`;
 
   const consoleApps: ConsoleAppsInstance = createConsoleApps({
-    db,
+    db: infra.consoleDb,
     quotaGuard,
     config: loadConsoleConfig({
       DATABASE_URL: infra.databaseUrl,
@@ -203,6 +204,7 @@ beforeAll(async () => {
 
   f = {
     db,
+    workerDb: infra.workerDb,
     quotaGuard,
     gateway,
     gatewayOrigin,
@@ -280,7 +282,7 @@ describe("v6 complete 45-table UI & API parity", () => {
     expect(resetMailAdmin!.payload.token_hash).toBe("[redacted]");
 
     const sentMessages: MailMessage[] = [];
-    const jobRes = await runAlertsAndMailJob(f.db, {
+    const jobRes = await runAlertsAndMailJob(f.workerDb, {
       mailSender: async (msg) => {
         sentMessages.push(msg);
       },

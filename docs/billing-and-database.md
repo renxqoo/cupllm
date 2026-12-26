@@ -6,19 +6,19 @@ CupLLM stores all authoritative operational, catalog, identity, payment, and led
 
 ## 1. Single PostgreSQL 17 Schema
 
-Migrations live exclusively in [`packages/db/src/migrations/`](../packages/db/src/migrations/) — currently **11 checksummed SQL migrations** (`0001_v6_baseline.sql` through `0011_v6_integrity_and_pricing_hardening.sql`) verified against `manifest.json` and embedded directly into the `stg-server` binary (`embedded.ts`).
+Migrations live exclusively in [`packages/db/src/migrations/`](../packages/db/src/migrations/) — currently **13 checksummed SQL migrations** (`0001_v6_baseline.sql` through `0013_v6_conversations_and_background.sql`) verified against `manifest.json` and embedded directly into the `stg-server` binary (`embedded.ts`).
 
-The schema defines **49 tables** organized by domain:
+The schema defines **53 tables** organized by domain:
 
-| Domain                | Tables                                                                                                                                                                                                |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Identity & Access     | `users`, `oauth_accounts`, `sessions`, `organizations`, `org_members`, `org_invitations`, `api_keys`, `api_key_spend_buckets`, `rate_limit_overrides`                                                 |
-| Enterprise & Controls | `enterprise_applications`, `enterprise_member_allocations`, `org_billing_profiles`, `org_routing_preferences`                                                                                         |
-| Providers & Catalog   | `channels`, `channel_keys`, `channel_health_events`, `channel_runtime_overrides`, `models`, `model_routes`                                                                                            |
-| Pricing & Currencies  | `currencies`, `fx_rate_versions`, `pricing_catalog`, `price_versions`, `pricing_modifiers`, `org_pricing_overrides`, `pricing_snapshots`                                                              |
-| Wallet & Billing      | `wallets`, `wallet_grants`, `subscriptions`, `wallet_transactions`, `usage_charges` (monthly partitioned), `usage_charges_archived_months`, `usage_daily_rollups`                                     |
-| Commerce & Growth     | `plans`, `payment_orders`, `payment_refunds`, `invoices`, `redeem_codes`, `redeem_code_claims`, `referral_rewards`                                                                                    |
-| Observability & Ops   | `inference_request_logs` (monthly partitioned), `async_tasks`, `alert_rules`, `alert_deliveries`, `usage_monitor_findings`, `mail_jobs`, `admin_audit_logs`, `platform_settings`, `schema_migrations` |
+| Domain                | Tables                                                                                                                                                                                                                                                                                                       |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Identity & Access     | `users`, `oauth_accounts`, `sessions`, `organizations`, `org_members`, `org_invitations`, `api_keys`, `api_key_spend_buckets`, `rate_limit_overrides`                                                                                                                                                        |
+| Enterprise & Controls | `enterprise_applications`, `enterprise_member_allocations`, `org_billing_profiles`, `org_routing_preferences`                                                                                                                                                                                                |
+| Providers & Catalog   | `channels`, `channel_keys`, `channel_health_events`, `channel_runtime_overrides`, `models`, `model_routes`                                                                                                                                                                                                   |
+| Pricing & Currencies  | `currencies`, `fx_rate_versions`, `pricing_catalog`, `price_versions`, `pricing_modifiers`, `org_pricing_overrides`, `pricing_snapshots`                                                                                                                                                                     |
+| Wallet & Billing      | `wallets`, `wallet_grants`, `subscriptions`, `wallet_transactions`, `usage_charges` (monthly partitioned), `usage_charges_archived_months`, `usage_daily_rollups`                                                                                                                                            |
+| Commerce & Growth     | `plans`, `payment_orders`, `payment_refunds`, `invoices`, `redeem_codes`, `redeem_code_claims`, `referral_rewards`                                                                                                                                                                                           |
+| Observability & Ops   | `inference_request_logs` (monthly partitioned), `async_tasks`, `stored_responses`, `stored_response_events`, `conversations`, `conversation_items`, `provider_files`, `alert_rules`, `alert_deliveries`, `usage_monitor_findings`, `mail_jobs`, `admin_audit_logs`, `platform_settings`, `schema_migrations` |
 
 ### Hot-Partition Indexing Discipline
 

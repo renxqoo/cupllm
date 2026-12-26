@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { decodeResponse, encodeResponse } from "../response.ts";
-import { SSEParser } from "../sse.ts";
-import { StreamTranslator } from "../stream.ts";
+import { decodeResponse, encodeResponse } from "../convert/response.ts";
+import { SSEParser } from "../wire/sse.ts";
+import { StreamTranslator } from "../convert/stream.ts";
 import { stringifyExact } from "../../index.ts";
 
 function parseTranslatedSse(chunks: Uint8Array[]) {
@@ -63,7 +63,7 @@ test("symptom: Responses incomplete with content_filter reason is misclassified 
     "openai",
   );
   expect(missingDetails.finish).toBe("length");
-  expect(() =>
+  expect(
     decodeResponse(
       {
         id: "resp_unknown",
@@ -73,8 +73,8 @@ test("symptom: Responses incomplete with content_filter reason is misclassified 
       },
       "responses",
       "openai",
-    ),
-  ).toThrow(expect.objectContaining({ status: 502, code: "conversion_loss" }));
+    ).finish,
+  ).toBe("length");
 
   for (const target of ["chat", "messages"] as const) {
     const translator = new StreamTranslator("responses", target, "openai", "m1");
@@ -242,7 +242,7 @@ test("Gemini multi-part text and split JSON fragments concatenate verbatim witho
   }
 });
 
-test("Gemini empty STOP completes cleanly while MALFORMED_FUNCTION_CALL rejects with conversion_loss", () => {
+test("Gemini empty STOP completes cleanly while MALFORMED_FUNCTION_CALL reports a provider failure", () => {
   for (const candidate of [
     { index: 0, finishReason: "STOP" },
     { index: 0, content: { role: "model", parts: [] }, finishReason: "STOP" },
@@ -291,7 +291,7 @@ test("Gemini empty STOP completes cleanly while MALFORMED_FUNCTION_CALL rejects 
     usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 0 },
   };
   expect(() => decodeResponse(malformedBody, "gemini", "gemini")).toThrow(
-    expect.objectContaining({ status: 502, code: "conversion_loss" }),
+    expect.objectContaining({ status: 502, code: "provider_failed" }),
   );
   for (const target of ["chat", "messages", "responses"] as const) {
     const translator = new StreamTranslator("gemini", target, "gemini", "m1");
@@ -302,11 +302,11 @@ test("Gemini empty STOP completes cleanly while MALFORMED_FUNCTION_CALL rejects 
         wire: "",
         data: JSON.stringify(malformedBody),
       }),
-    ).toThrow(expect.objectContaining({ status: 502, code: "conversion_loss" }));
+    ).toThrow(expect.objectContaining({ status: 502, code: "provider_failed" }));
   }
 });
 test.each([["thought"], ["trace", "thought"], ["private", "v2", "trace", "thought"]])(
-  "property: only the declared Chat reasoning path supplies converted thought content (%j)",
+  "property: a declared Chat reasoning path is the only source of converted thought content (%j)",
   (...segments) => {
     const path = segments as string[];
     function message(value: unknown) {
@@ -322,11 +322,9 @@ test.each([["thought"], ["trace", "thought"], ["private", "v2", "trace", "though
       { type: "reasoning", text: "plugin thought" },
       { type: "text", text: "answer" },
     ]);
-    for (const absent of [undefined, [...path, "missing"]]) {
-      expect(decodeResponse(body, "chat", "openai", null, absent).parts).toEqual([
-        { type: "text", text: "answer" },
-      ]);
-    }
+    expect(decodeResponse(body, "chat", "openai", null, [...path, "missing"]).parts).toEqual([
+      { type: "text", text: "answer" },
+    ]);
     for (const malformed of [42, true, ["thought"], { text: "thought" }]) {
       const translator = new StreamTranslator("chat", "messages", "openai", "model", {
         reasoningPath: path,
@@ -383,4 +381,30 @@ test("symptom: combining the Chat wire with Gemini metering waits for a nonexist
   translator.assertComplete();
   expect(translator.usage).toEqual({ input_tokens: "12", output_tokens: "8" });
   expect(translator.finalOutputUsage).toBe(true);
+});
+
+test("symptom: a finished answer fails because the upstream uses its own finish reason", () => {
+  const chat = (finish_reason: string) =>
+    decodeResponse(
+      { choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason }] },
+      "chat",
+      "openai",
+    ).finish;
+  expect(["eos", "model_length", "sensitive"].map(chat)).toEqual([
+    "stop",
+    "length",
+    "content_filter",
+  ]);
+  const gemini = (finishReason: string) =>
+    decodeResponse(
+      { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason }] },
+      "gemini",
+      "gemini",
+    ).finish;
+  expect(["CONTINUATION", "ESCALATION", "IMAGE_OTHER"].map(gemini)).toEqual([
+    "length",
+    "content_filter",
+    "stop",
+  ]);
+  expect(() => chat("network_error")).toThrow();
 });

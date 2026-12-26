@@ -125,7 +125,7 @@ export async function createAdminAuditFixture() {
     servers.push(upstreamSrv);
     const upstreamOrigin = local(upstreamSrv.port!);
     gateway = createGatewayApp({
-      db: infra.db,
+      db: infra.gatewayDb,
       quotaGuard,
       config: loadGatewayConfig({
         DATABASE_URL: infra.databaseUrl,
@@ -145,7 +145,7 @@ export async function createAdminAuditFixture() {
     const [cPort, aPort] = await Promise.all([findFreePort(), findFreePort()]);
     const [clientOrigin, adminOrigin] = [local(cPort), local(aPort)];
     consoleApps = createConsoleApps({
-      db: infra.db,
+      db: infra.consoleDb,
       quotaGuard,
       config: consoleCfg(infra.databaseUrl, infra.redisUrl, prefix, [
         clientOrigin,

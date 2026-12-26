@@ -1,23 +1,9 @@
 export type PiiGuardMode = "redact" | "block" | "off";
 
-export type PiiBuiltinRuleName =
-  "private_key" | "api_key" | "credit_card" | "ssn" | "email" | "phone";
+type PiiRule = "private_key" | "api_key" | "credit_card" | "ssn" | "email" | "phone";
 
-export type PiiCustomRule = {
-  readonly name: string;
-  readonly pattern: string | RegExp;
-  readonly replacement?: string | undefined;
-  readonly flags?: string | undefined;
-};
-
-export type PiiGuardOptions = {
-  readonly mode?: PiiGuardMode | undefined;
-  readonly enabledRules?: readonly PiiBuiltinRuleName[] | undefined;
-  readonly customRules?: readonly PiiCustomRule[] | undefined;
-};
-
-export type PiiFinding = {
-  readonly rule: string;
+type PiiFinding = {
+  readonly rule: PiiRule;
   readonly start: number;
   readonly end: number;
   readonly replacement: string;
@@ -29,14 +15,16 @@ export type PiiGuardResult = {
   readonly findings: readonly PiiFinding[];
 };
 
-const ALL_BUILTIN_RULES: readonly PiiBuiltinRuleName[] = [
-  "private_key",
-  "api_key",
-  "credit_card",
-  "ssn",
-  "email",
-  "phone",
-];
+export type PiiGuardStream = {
+  readonly pendingLength: number;
+  push(text: string): PiiGuardResult;
+  end(): PiiGuardResult;
+};
+
+export type PiiGuard = {
+  inspect(text: string): PiiGuardResult;
+  openStream(): PiiGuardStream;
+};
 
 const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----/g;
 const PEM_END_RE = /-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----/g;
@@ -63,8 +51,15 @@ const CARD_PREFIX_RE =
   /^(?:4[0-9]{12}(?:[0-9]{3}(?:[0-9]{3})?)?|(?:5[1-5][0-9]{2}|222[1-9]|22[3-9][0-9]|2[3-6][0-9]{2}|27[01][0-9]|2720)[0-9]{12}|3[47][0-9]{13}|(?:6011|65[0-9]{2}|64[4-9][0-9])[0-9]{12}|62[0-9]{14,17}|(?:30[0-5]|36|38)[0-9]{11,13}|35[0-9]{14})$/;
 
 const MAX_PEM_SPAN_CHARS = 16_384;
+const MAX_UNBROKEN_CHARS = 16_384;
+const SPACED_NUMBER_CHARS = 32;
+const SPACED_NUMBER_RES = [CARD_CANDIDATE_RE, CN_PHONE_RE, US_PHONE_RE, E164_PHONE_RE];
+const SEPARATOR_RE = /[^A-Za-z0-9._%+\-/~=@()\ud800-\udbff]/;
+const BEARER_PREFIX_RE = /Bearer[ \t]+$/;
+const PEM_FOOTER_RE = /-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----$/;
+const PEM_OPEN_HEADER_RE = /-----BEGIN [A-Z0-9 ]{0,32}(?:PRIVATE KEY-{0,4})?$/;
 
-export function isValidLuhn(digits: string): boolean {
+function isValidLuhn(digits: string): boolean {
   if (!/^[0-9]{13,19}$/.test(digits)) return false;
   if (/^([0-9])\1+$/.test(digits)) return false;
   let sum = 0;
@@ -84,7 +79,7 @@ export function isValidLuhn(digits: string): boolean {
 function collectRegexMatches(
   text: string,
   pattern: RegExp,
-  rule: string,
+  rule: PiiRule,
   replacement: string,
   out: PiiFinding[],
   predicate?: (matched: string) => boolean,
@@ -191,16 +186,6 @@ function isValidE164Candidate(matched: string): boolean {
   return digits.length >= 8 && digits.length <= 15;
 }
 
-function compileCustomRegex(rule: PiiCustomRule): RegExp {
-  if (rule.pattern instanceof RegExp) {
-    const flags = rule.pattern.flags.includes("g") ? rule.pattern.flags : `${rule.pattern.flags}g`;
-    return new RegExp(rule.pattern.source, flags);
-  }
-  const baseFlags = rule.flags ?? "";
-  const flags = baseFlags.includes("g") ? baseFlags : `${baseFlags}g`;
-  return new RegExp(rule.pattern, flags);
-}
-
 function resolveNonOverlapping(raw: PiiFinding[]): PiiFinding[] {
   if (raw.length <= 1) return raw;
   raw.sort((a, b) => a.start - b.start || b.end - b.start - (a.end - a.start));
@@ -215,128 +200,111 @@ function resolveNonOverlapping(raw: PiiFinding[]): PiiFinding[] {
   return merged;
 }
 
-type CompiledCustomRule = {
-  readonly name: string;
-  readonly regex: RegExp;
-  readonly replacement: string;
-};
-
-function compileCustomRules(customRules?: readonly PiiCustomRule[]): readonly CompiledCustomRule[] {
-  if (!customRules || customRules.length === 0) return [];
-  return customRules.map((rule) => ({
-    name: rule.name,
-    regex: compileCustomRegex(rule),
-    replacement: rule.replacement ?? `[REDACTED_${rule.name.toUpperCase()}]`,
-  }));
-}
-
-function scanPiiWithCompiled(
-  text: string,
-  enabled: ReadonlySet<PiiBuiltinRuleName>,
-  compiledCustom: readonly CompiledCustomRule[],
-): PiiFinding[] {
-  if (text.length === 0) return [];
+function scanPii(text: string): PiiFinding[] {
   const raw: PiiFinding[] = [];
-
-  if (enabled.has("private_key")) {
-    collectPrivateKeyMatches(text, raw);
-  }
-  if (enabled.has("api_key")) {
-    collectRegexMatches(text, BEARER_TOKEN_RE, "api_key", "Bearer [REDACTED_TOKEN]", raw);
-    collectRegexMatches(text, SK_API_KEY_RE, "api_key", "[REDACTED_API_KEY]", raw);
-    collectRegexMatches(text, AWS_ACCESS_KEY_RE, "api_key", "[REDACTED_AWS_KEY]", raw);
-    collectRegexMatches(text, GH_TOKEN_RE, "api_key", "[REDACTED_GH_TOKEN]", raw);
-  }
-  if (enabled.has("credit_card")) {
-    collectRegexMatches(
-      text,
-      CARD_CANDIDATE_RE,
-      "credit_card",
-      "[REDACTED_CARD]",
-      raw,
-      isValidCardCandidate,
-    );
-  }
-  if (enabled.has("ssn")) {
-    collectRegexMatches(text, SSN_RE, "ssn", "[REDACTED_SSN]", raw);
-  }
-  if (enabled.has("email")) {
-    collectRegexMatches(text, EMAIL_RE, "email", "[REDACTED_EMAIL]", raw);
-  }
-  if (enabled.has("phone")) {
-    collectRegexMatches(text, CN_PHONE_RE, "phone", "[REDACTED_PHONE]", raw);
-    collectRegexMatches(text, US_PHONE_RE, "phone", "[REDACTED_PHONE]", raw);
-    collectRegexMatches(
-      text,
-      E164_PHONE_RE,
-      "phone",
-      "[REDACTED_PHONE]",
-      raw,
-      isValidE164Candidate,
-    );
-  }
-  for (const custom of compiledCustom) {
-    collectRegexMatches(text, custom.regex, custom.name, custom.replacement, raw);
-  }
+  collectPrivateKeyMatches(text, raw);
+  collectRegexMatches(text, BEARER_TOKEN_RE, "api_key", "Bearer [REDACTED_TOKEN]", raw);
+  collectRegexMatches(text, SK_API_KEY_RE, "api_key", "[REDACTED_API_KEY]", raw);
+  collectRegexMatches(text, AWS_ACCESS_KEY_RE, "api_key", "[REDACTED_AWS_KEY]", raw);
+  collectRegexMatches(text, GH_TOKEN_RE, "api_key", "[REDACTED_GH_TOKEN]", raw);
+  collectRegexMatches(
+    text,
+    CARD_CANDIDATE_RE,
+    "credit_card",
+    "[REDACTED_CARD]",
+    raw,
+    isValidCardCandidate,
+  );
+  collectRegexMatches(text, SSN_RE, "ssn", "[REDACTED_SSN]", raw);
+  collectRegexMatches(text, EMAIL_RE, "email", "[REDACTED_EMAIL]", raw);
+  collectRegexMatches(text, CN_PHONE_RE, "phone", "[REDACTED_PHONE]", raw);
+  collectRegexMatches(text, US_PHONE_RE, "phone", "[REDACTED_PHONE]", raw);
+  collectRegexMatches(text, E164_PHONE_RE, "phone", "[REDACTED_PHONE]", raw, isValidE164Candidate);
   return resolveNonOverlapping(raw);
 }
 
-function applyGuardWithCompiled(
-  text: string,
-  mode: PiiGuardMode,
-  enabled: ReadonlySet<PiiBuiltinRuleName>,
-  compiledCustom: readonly CompiledCustomRule[],
-): PiiGuardResult {
-  if (mode === "off" || text.length === 0) {
-    return { action: "pass", text, findings: [] };
-  }
-  const findings = scanPiiWithCompiled(text, enabled, compiledCustom);
-  if (findings.length === 0) {
-    return { action: "pass", text, findings: [] };
-  }
-  if (mode === "block") {
-    return { action: "blocked", text, findings };
-  }
+function inspectText(text: string, mode: PiiGuardMode): PiiGuardResult {
+  const findings = mode === "off" || text.length === 0 ? [] : scanPii(text);
+  if (findings.length === 0) return { action: "pass", text, findings };
+  if (mode === "block") return { action: "blocked", text, findings };
   let output = "";
   let pos = 0;
   for (const finding of findings) {
-    output += text.slice(pos, finding.start);
-    output += finding.replacement;
+    output += text.slice(pos, finding.start) + finding.replacement;
     pos = finding.end;
   }
-  output += text.slice(pos);
-  return { action: "redacted", text: output, findings };
+  return { action: "redacted", text: output + text.slice(pos), findings };
 }
 
-export function scanPii(text: string, options: Omit<PiiGuardOptions, "mode"> = {}): PiiFinding[] {
-  if (text.length === 0) return [];
-  const enabled = new Set<PiiBuiltinRuleName>(options.enabledRules ?? ALL_BUILTIN_RULES);
-  const compiledCustom = compileCustomRules(options.customRules);
-  return scanPiiWithCompiled(text, enabled, compiledCustom);
+function crossesSpacedNumber(text: string, cut: number): boolean {
+  const from = Math.max(0, cut - SPACED_NUMBER_CHARS);
+  const window = text.slice(from, cut + SPACED_NUMBER_CHARS);
+  return SPACED_NUMBER_RES.some((pattern) => {
+    pattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(window)) !== null) {
+      const start = from + match.index;
+      if (start >= cut) return false;
+      if (start + match[0].length > cut) return true;
+      pattern.lastIndex = match.index + 1;
+    }
+    return false;
+  });
 }
 
-export function applyPiiGuard(text: string, options: PiiGuardOptions = {}): PiiGuardResult {
-  const mode = options.mode ?? "redact";
-  if (mode === "off" || text.length === 0) {
-    return { action: "pass", text, findings: [] };
+function separatesMatches(text: string, cut: number): boolean {
+  const last = text[cut - 1]!;
+  if (!SEPARATOR_RE.test(last)) return false;
+  if (last !== " " && last !== "\t") return true;
+  if (BEARER_PREFIX_RE.test(text.slice(0, cut))) return false;
+  if (!/[0-9) \t-]/.test(text[cut - 2] ?? "")) return true;
+  const next = text[cut];
+  if (next !== undefined && !/[0-9( \t-]/.test(next)) return true;
+  return cut + SPACED_NUMBER_CHARS <= text.length && !crossesSpacedNumber(text, cut);
+}
+
+function settledLength(text: string): number {
+  const keys: PiiFinding[] = [];
+  collectPrivateKeyMatches(text, keys);
+  let limit = PEM_OPEN_HEADER_RE.exec(text)?.index ?? text.length;
+  for (const { start, end } of keys) {
+    const open = !PEM_FOOTER_RE.test(text.slice(start, end));
+    if (open && text.length - start < MAX_PEM_SPAN_CHARS) limit = Math.min(limit, start);
   }
-  const enabled = new Set<PiiBuiltinRuleName>(options.enabledRules ?? ALL_BUILTIN_RULES);
-  const compiledCustom = compileCustomRules(options.customRules);
-  return applyGuardWithCompiled(text, mode, enabled, compiledCustom);
+  for (let cut = limit; cut > 0; cut--) {
+    const key = keys.find(({ start, end }) => cut > start && cut < end);
+    if (key) cut = key.start;
+    if (cut > 0 && separatesMatches(text, cut)) return cut;
+  }
+  if (limit <= MAX_UNBROKEN_CHARS) return 0;
+  const forced = limit - MAX_UNBROKEN_CHARS / 2;
+  return scanPii(text).find(({ start, end }) => forced > start && forced < end)?.start ?? forced;
 }
 
-export type PiiGuard = {
-  inspect(text: string): PiiGuardResult;
-};
-
-export function createPiiGuard(options: PiiGuardOptions = {}): PiiGuard {
-  const mode = options.mode ?? "redact";
-  const enabled = new Set<PiiBuiltinRuleName>(options.enabledRules ?? ALL_BUILTIN_RULES);
-  const compiledCustom = compileCustomRules(options.customRules);
-
+export function createPiiGuard({ mode }: { readonly mode: PiiGuardMode }): PiiGuard {
+  const inspect = (text: string) => inspectText(text, mode);
   return {
-    inspect(text: string): PiiGuardResult {
-      return applyGuardWithCompiled(text, mode, enabled, compiledCustom);
+    inspect,
+    openStream() {
+      let pending = "";
+      return {
+        get pendingLength() {
+          return pending.length;
+        },
+        push(text) {
+          pending += text;
+          const settles = SEPARATOR_RE.test(text) || pending.length > MAX_UNBROKEN_CHARS;
+          const length = mode === "off" ? pending.length : settles ? settledLength(pending) : 0;
+          const settled = pending.slice(0, length);
+          pending = pending.slice(length);
+          return inspect(settled);
+        },
+        end() {
+          const rest = pending;
+          pending = "";
+          return inspect(rest);
+        },
+      };
     },
   };
 }

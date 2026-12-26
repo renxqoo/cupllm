@@ -2,8 +2,6 @@ import {
   type ActiveFxRateEntry,
   type SettlementCurrency,
   convertAtomsByActiveFx,
-  convertPointsToUsdAtoms,
-  convertUsdToPointsAtoms,
 } from "@gateway/kernel";
 import type { SQL } from "bun";
 import { type CommerceSettings, failPayment } from "./types.ts";
@@ -97,24 +95,6 @@ export async function readCommerceSettings(sql: SQL): Promise<CommerceSettings> 
     }
   }
   return settings;
-}
-
-export function convertReferralRewardAtoms(
-  baseAtoms: bigint,
-  srcCur: SettlementCurrency,
-  dstCur: SettlementCurrency,
-  rateBps: number,
-  pointsPerUsd: bigint,
-): bigint {
-  if (baseAtoms <= 0n || rateBps <= 0) return 0n;
-  if (!Number.isInteger(rateBps) || rateBps > 10_000) {
-    failPayment("INVALID_REFERRAL_RATE", "Invalid referral_rate_bps");
-  }
-  const sourceRewardAtoms = (baseAtoms * BigInt(rateBps)) / BASIS_POINTS_DENOMINATOR;
-  if (sourceRewardAtoms <= 0n || srcCur === dstCur) return sourceRewardAtoms;
-  return srcCur === "USD"
-    ? convertUsdToPointsAtoms(sourceRewardAtoms, pointsPerUsd, "floor")
-    : convertPointsToUsdAtoms(sourceRewardAtoms, pointsPerUsd, "floor");
 }
 
 export async function readCurrencyMetadata(

@@ -1,27 +1,20 @@
 import { expect, test } from "bun:test";
-import { previewProviderRequest } from "../preview.ts";
 import {
-  applyBodyTransforms,
-  describeProviderError,
-  mergeAdapterOverrides,
-} from "../provider/declarative.ts";
-import {
-  observeProviderResponse,
-  providerTaskQueryError,
-} from "../provider/response-observation.ts";
+  answerProviderExchange,
+  prepareProviderExchange,
+} from "../../../../tests/support/provider-exchange.ts";
+import { applyBodyTransforms, mergeAdapterOverrides } from "../provider/declarative.ts";
 import { mergeOverridesForResolved } from "../provider/request-config.ts";
 import { prepareProviderPayload } from "../provider/request.ts";
 import {
   createProviderRelayStream,
-  evaluateErrorRules,
-  isKnownRequestParameter,
   parseClientJson,
-  parseProviderJson,
   type DeclarativeProvider,
-  type MessagesCompatConfig,
   stringifyExact,
   type DeclarativeProviderConfig,
 } from "../index.ts";
+import type { MessagesCompatConfig } from "../provider/config.ts";
+import { isKnownRequestParameter } from "../protocol/policy/fields.ts";
 
 const config: DeclarativeProviderConfig = {
   base_dialect: "openai_chat",
@@ -39,65 +32,6 @@ const statuses = [
   ["1.00000000000000001", 1, false],
   ["1004.00000000000001", 1004, false],
 ] as const;
-
-test.each(statuses)(
-  "rounded status %s must not impersonate an exact error or success code",
-  (source, code, exact) => {
-    const body = parseProviderJson(`{"meta":{"status":${source}}}`) as Record<string, unknown>;
-    const diagnostics = { code_path: path, ok_values: [code], summaries: { [code]: "known" } };
-    for (const condition of [{ equals: code }, { in: [code] }]) {
-      const error = evaluateErrorRules(200, body, [
-        { path, ...condition, retry_kind: "client_error", execution: "NOT_EXECUTED" },
-      ]);
-      if (exact) {
-        expect(error?.execution).toBe("NOT_EXECUTED");
-        expect(String(error?.code)).toBe(String(code));
-      } else expect(error).toBeNull();
-    }
-    const mismatch = evaluateErrorRules(200, body, [
-      { path, not_equals: code, retry_kind: "retryable" },
-    ]);
-    if (exact) expect(mismatch).toBeNull();
-    else expect(mismatch).toEqual({ retry_kind: "retryable", rule_index: 0 });
-    expect(providerTaskQueryError(body, undefined, diagnostics)).toEqual(exact ? undefined : {});
-    const observation = observeProviderResponse("videos", body, undefined, diagnostics);
-    expect(observation.upstream_business_code).toBe(exact ? String(code) : undefined);
-    expect(observation.provider_error).toEqual(exact ? undefined : { source: "body" });
-    expect(describeProviderError(diagnostics, undefined, body)?.summary).toBe(
-      exact ? "known" : undefined,
-    );
-  },
-);
-
-test.each(statuses)(
-  "standard error envelopes must never report a rounded provider code for %s",
-  (source, code, exact) => {
-    for (const envelope of [
-      `{"error":{"code":${source}}}`,
-      `{"error":{"status":${source}}}`,
-      `{"code":${source}}`,
-      `{"response":{"error":{"code":${source}}}}`,
-    ]) {
-      const body = parseProviderJson(envelope) as Record<string, unknown>;
-      const error = observeProviderResponse(
-        "responses",
-        body,
-        undefined,
-        undefined,
-        undefined,
-        true,
-      );
-      expect(error.provider_error, envelope).toEqual({
-        source: "body",
-        ...(exact && { code: String(code) }),
-      });
-      if (envelope.startsWith('{"error":{"code"'))
-        expect(providerTaskQueryError(body, undefined)).toEqual(
-          exact ? { code: String(code) } : {},
-        );
-    }
-  },
-);
 
 test.each(statuses)(
   "a media stream with status %s only completes on exact equality",
@@ -130,27 +64,6 @@ test.each(statuses)(
     expect(stringifyExact(result)).toBe(exact ? '{"meta":{}}' : raw);
   },
 );
-
-test("diagnostic headers do not erase inherited business status checks or transfer them to another path", () => {
-  const provider = { ...config, error_diagnostics: { code_path: path, ok_values: [0] } };
-  const header = { error_diagnostics: { request_id_header: "x-run-request-id" } };
-  const body = { meta: { status: 7 }, other: 7 };
-  for (const layer of ["channel", "route"]) {
-    const merged = mergeAdapterOverrides(
-      provider,
-      layer === "channel" ? header : undefined,
-      layer === "route" ? header : undefined,
-    );
-    expect(providerTaskQueryError(body, undefined, merged.error_diagnostics)).toEqual({
-      code: "7",
-    });
-    expect(providerTaskQueryError(body, path, merged.error_diagnostics)).toBeUndefined();
-  }
-  const changed = mergeAdapterOverrides(provider, header, {
-    error_diagnostics: { code_path: "other" },
-  });
-  expect(providerTaskQueryError(body, undefined, changed.error_diagnostics)).toBeUndefined();
-});
 
 test("decimal video durations must not cross a rounding or truncation boundary in binary floating point", () => {
   for (const whole of [0, 1, 4, 59, 9999]) {
@@ -205,9 +118,6 @@ const upstreamModel = "test-model";
 const provider: DeclarativeProvider = {
   name: "fixture",
   version: "1.0.0",
-  source: "builtin",
-  plugin_id: null,
-  kind: "DECLARATIVE",
   config,
 };
 
@@ -371,8 +281,8 @@ test("Messages compatibility requires the configured effort for thinking without
 });
 
 test("Messages conversion must not replace Chat content, role or tool fields with reasoning history", async () => {
-  const result = await previewProviderRequest(compatRequest);
-  expect(result.prepared_request.body.messages).toContainEqual({
+  const result = await prepareProviderExchange(compatRequest);
+  expect(result.body.messages).toContainEqual({
     role: "assistant",
     content: [{ type: "text", text: "Answer" }],
     thought: "Prior",
@@ -380,7 +290,7 @@ test("Messages conversion must not replace Chat content, role or tool fields wit
   const { resolved } = compatRequest;
   for (const field of ["content", "role", "tool_calls", "refusal", "tool_call_id", "name"]) {
     await expect(
-      previewProviderRequest({
+      prepareProviderExchange({
         ...compatRequest,
         resolved: { ...resolved, config: { ...resolved.config, reasoning_field: field } },
       }),
@@ -394,12 +304,12 @@ test("strict Messages conversion must reject inventory versions that round to on
       '"version":1',
       '"version":' + version,
     );
-    const request = previewProviderRequest({
+    const request = prepareProviderExchange({
       ...compatRequest,
       clientBody: parseClientJson(raw) as Record<string, unknown>,
     });
     if (version === "1" || version === "10e-1") {
-      expect((await request).prepared_request.body.reasoning_effort).toBe("high");
+      expect((await request).body.reasoning_effort).toBe("high");
     } else {
       await expect(request).rejects.toMatchObject({ status: 422, code: "conversion_loss" });
     }
@@ -439,7 +349,7 @@ test.each([
   "conditional rules must not lose the negotiated binary setting %s",
   async (path, value) => {
     const preview = (op: "drop" | "force_set") =>
-      previewProviderRequest({
+      prepareProviderExchange({
         ...binaryRequest,
         routeAdapterOverrides: {
           request_rules: [
@@ -454,7 +364,7 @@ test.each([
       status: 422,
       code: "unsupported_capability",
     });
-    expect((await preview("drop")).prepared_request.body.audio).toEqual({
+    expect((await preview("drop")).body.audio).toEqual({
       format: "wav",
       encoding: "hex",
     });
@@ -464,7 +374,7 @@ test.each([
 test("binary settings cannot overwrite scalar request fields or each other", async () => {
   const { resolved } = binaryRequest;
   const preview = (upstream_format_path: string, upstream_encoding_path: string) =>
-    previewProviderRequest({
+    prepareProviderExchange({
       ...binaryRequest,
       resolved: {
         ...resolved,
@@ -478,7 +388,7 @@ test("binary settings cannot overwrite scalar request fields or each other", asy
         },
       },
     });
-  expect((await preview("audio.format", "audio.encoding")).prepared_request.body).toMatchObject({
+  expect((await preview("audio.format", "audio.encoding")).body).toMatchObject({
     model: upstreamModel,
     input: "hi",
     audio: { format: "wav", encoding: "hex" },
@@ -494,23 +404,25 @@ test("binary settings cannot overwrite scalar request fields or each other", asy
   });
 });
 
-test("a malformed binary result cannot pass a successful provider preview", async () => {
+test("a malformed binary result cannot pass as a successful answer", async () => {
   for (const encoding of ["hex", "base64"] as const) {
     const { resolved } = binaryRequest;
     const sample = (audio: string, format: string) =>
-      previewProviderRequest({
-        ...binaryRequest,
-        resolved: {
-          ...resolved,
-          config: {
-            ...resolved.config,
-            binary_response: { ...resolved.config.binary_response, encoding },
+      answerProviderExchange(
+        {
+          ...binaryRequest,
+          resolved: {
+            ...resolved,
+            config: {
+              ...resolved.config,
+              binary_response: { ...resolved.config.binary_response, encoding },
+            },
           },
         },
-        mockUpstreamResponse: { status: 200, body: { data: { audio, format } } },
-      });
+        { status: 200, body: { data: { audio, format } } },
+      );
     const valid = encoding === "hex" ? "52494646" : "UklGRg==";
-    expect((await sample(valid, "wav")).decoded_response?.status).toBe(200);
+    await sample(valid, "wav");
     for (const [audio, format] of [
       ["abc", "wav"],
       [valid, "mp3"],

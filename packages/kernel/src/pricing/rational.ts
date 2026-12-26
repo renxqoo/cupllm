@@ -1,11 +1,9 @@
 import {
-  CURRENCY_DECIMALS,
   currencyDecimals,
   gcdBigInt,
   type CurrencyCode,
   type CurrencyDecimalsMap,
 } from "../money.ts";
-import type { Pricing } from "../values.ts";
 import type { ExactRational, Rational } from "./types.ts";
 
 export const MAX_ATOMS = 10n ** 38n - 1n;
@@ -174,26 +172,6 @@ export function quantizeQuantity(
   return effective;
 }
 
-export function scaleRatesExact(
-  rates: Pricing["rates"],
-  numerator: bigint,
-  denominator: bigint,
-): Pricing["rates"] | null {
-  if (numerator <= 0n || denominator <= 0n) return null;
-  const out: Record<string, { numerator: string; denominator: string }> = {};
-  for (const [metric, rate] of Object.entries(rates)) {
-    if (!rate) continue;
-    const rawNum = BigInt(rate.numerator) * numerator;
-    const rawDen = BigInt(rate.denominator) * denominator;
-    const g = gcd(rawNum, rawDen);
-    const nStr = (rawNum / g).toString();
-    const dStr = (rawDen / g).toString();
-    if (nStr.length > 38 || dStr.length > 38) return null;
-    out[metric] = { numerator: nStr, denominator: dStr };
-  }
-  return out as Pricing["rates"];
-}
-
 export function parseRateInput(raw: string | Rational): ExactRational {
   if (typeof raw === "string") {
     const slash = raw.indexOf("/");
@@ -226,12 +204,4 @@ export function perUnitRateToAtomRational(
   const exact = parseRateInput(ratePerUnit);
   const scale = 10n ** BigInt(currencyDecimals(currency, decimalsMap));
   return formatRational(reduceRational(exact.numerator * scale, exact.denominator));
-}
-
-export function usdToPointsAtomFxRate(pointsPerUsd: bigint): Rational {
-  if (pointsPerUsd <= 0n) {
-    throw new RangeError("pointsPerUsd must be positive");
-  }
-  const divisor = 10n ** BigInt(CURRENCY_DECIMALS.USD - CURRENCY_DECIMALS.POINTS);
-  return formatRational(reduceRational(pointsPerUsd, divisor));
 }

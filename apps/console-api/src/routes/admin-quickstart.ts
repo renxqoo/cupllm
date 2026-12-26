@@ -1,3 +1,4 @@
+import { convertDisplayRatesToPriceVersionPayload } from "@gateway/kernel";
 import { timingSafeEqual } from "node:crypto";
 import { grantCreditInTx, type HydratedOrgBalance } from "@gateway/billing";
 import {
@@ -10,8 +11,8 @@ import {
   type ModelRouteView,
   type ModelView,
 } from "@gateway/contracts";
-import { fastUuidV7 } from "@gateway/db";
-import { getProviderPresetReadonly } from "@gateway/providers";
+import { fastUuidV7, loadCurrencyDecimalsMap } from "@gateway/db";
+import { getProviderPreset } from "@gateway/providers";
 import { encryptWithKeyring } from "@gateway/runtime";
 import type { Hono } from "hono";
 import { z } from "zod";
@@ -49,10 +50,6 @@ import {
   defaultPersonalOrgName,
   readDefaultSettlementCurrency,
 } from "../org-provisioning.ts";
-import {
-  convertLegacyRatesToPriceVersionPayload,
-  loadCurrencyDecimalsMap,
-} from "../pricing-compiler.ts";
 import {
   appendSetCookie,
   createSessionRecord,
@@ -160,7 +157,7 @@ export function registerAdminQuickstartRoutes(app: Hono<ConsoleEnv>, deps: Conso
     }
 
     const input = await parseJsonBody(c, quickstartBootstrapExtendedSchema);
-    const preset = getProviderPresetReadonly(input.provider_preset);
+    const preset = getProviderPreset(input.provider_preset);
     if (!preset) {
       throw new GatewayError(
         400,
@@ -389,7 +386,7 @@ export function registerAdminQuickstartRoutes(app: Hono<ConsoleEnv>, deps: Conso
           ["CUSTOMER", customerRates],
         ];
         for (const [side, rawRates] of sideBundles) {
-          const payload = convertLegacyRatesToPriceVersionPayload(rawRates, "USD", decimalsMap);
+          const payload = convertDisplayRatesToPriceVersionPayload(rawRates, "USD", decimalsMap);
           if (
             Object.keys(payload.rates).length === 0 &&
             payload.pricingSpec.reasoning_rate === undefined

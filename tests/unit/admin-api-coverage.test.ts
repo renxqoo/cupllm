@@ -23,7 +23,7 @@ async function adminEndpoints() {
     config: loadConsoleConfig({
       DATABASE_URL: "postgres://127.0.0.1:5432/console_route_listing",
       KEY_PEPPER: "route-listing-pepper-000000000000000000000000",
-      ENCRYPTION_KEY: `v1:${"11".repeat(32)}`,
+      ENCRYPTION_KEYS: `v1:${"11".repeat(32)}`,
       CLIENT_ORIGIN: "http://127.0.0.1:8092",
       ADMIN_ORIGIN: "http://127.0.0.1:8093",
     }),

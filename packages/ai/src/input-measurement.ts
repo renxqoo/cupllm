@@ -7,7 +7,7 @@ import { hasUnmeteredContext, inspectMeteredRequestSignals } from "./metering.ts
 import {
   measureRequestInputTokens,
   type RequestInputTokenEstimate,
-} from "./protocol/characters.ts";
+} from "./protocol/usage/characters.ts";
 import type { TextInputControls } from "./provider/config.ts";
 import { isConversationalOperation, type Operation, type Protocol } from "./values/vocabulary.ts";
 

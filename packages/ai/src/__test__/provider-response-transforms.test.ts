@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { parseProviderJson } from "../protocol/json.ts";
+import { parseProviderJson } from "../protocol/wire/json.ts";
 import { applyResponseTransforms, extractUsageAliases } from "../provider/declarative.ts";
 
 test("provider response transforms remove vendor metadata while preserving completion content", () => {

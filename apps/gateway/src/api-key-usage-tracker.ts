@@ -42,7 +42,6 @@ export function createApiKeyUsageTracker(
 
   async function writeBatch(batch: readonly [string, number][]): Promise<void> {
     if (batch.length === 0) return;
-    if (typeof (db as unknown) !== "function") return;
     const ids = batch.map(([id]) => id);
     const timestamps = batch.map(([, tsMs]) => new Date(tsMs).toISOString());
     const idsParam = typeof db.array === "function" ? db.array(ids, "UUID") : ids;

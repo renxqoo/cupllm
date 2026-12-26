@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
   apiKeySchema,
-  asyncTaskViewSchema,
   channelTestResultSchema,
   createAlertRuleInputSchema,
   createCurrencyInputSchema,
@@ -11,8 +10,6 @@ import {
   createPriceVersionInputSchema,
   createPricingModifierInputSchema,
   fallbackSubsidyPolicySchema,
-  inferenceRequestLogViewSchema,
-  modelOnboardingApplyInputSchema,
   sessionViewSchema,
   simulatePricingResponseSchema,
   simulatePricingSchema,
@@ -29,7 +26,6 @@ const ORG_ID = "01955555-5555-7555-8555-000000000001";
 const USER_ID = "01955555-5555-7555-8555-000000000002";
 const MODEL_ID = "01955555-5555-7555-8555-000000000003";
 const PRICE_ID = "01955555-5555-7555-8555-000000000004";
-const CHANNEL_ID = "01955555-5555-7555-8555-000000000005";
 const NOW = "2026-12-22T03:00:00.000Z";
 
 describe("currencies & FX contracts", () => {
@@ -412,63 +408,6 @@ describe("standard pricing, modifiers, overrides, and simulation contracts", () 
 describe("ops-parity contracts", () => {
   test("validates async tasks, request logs, channel overrides/tests, onboarding, org preferences, allocations, alerts, and profile security", () => {
     expect(
-      asyncTaskViewSchema.safeParse({
-        id: ORG_ID,
-        request_id: USER_ID,
-        charge_id: null,
-        organization_id: ORG_ID,
-        api_key_id: null,
-        channel_id: CHANNEL_ID,
-        channel_key_id: null,
-        model_public_id: "sora-2",
-        operation: "videos",
-        upstream_task_id: "vid_123",
-        status: "FAILED",
-        user_cancelled: false,
-        upstream_billed: false,
-        failure_category: "UPSTREAM_SYSTEM",
-        refund_eligibility: "AUTO_REFUNDED",
-        refund_tx_id: null,
-        result_json: null,
-        created_at: NOW,
-        updated_at: NOW,
-        completed_at: NOW,
-      }).success,
-    ).toBe(true);
-
-    expect(
-      inferenceRequestLogViewSchema.safeParse({
-        request_id: USER_ID,
-        started_at: NOW,
-        charge_id: null,
-        organization_id: ORG_ID,
-        api_key_id: null,
-        operation: "chat",
-        model_public_id: "deepseek-flash",
-        channel_id: CHANNEL_ID,
-        http_status: 200,
-        duration_ms: 145,
-        ttft_ms: 48,
-        error_code: null,
-        error_message: null,
-        response_id: "chatcmpl-1",
-        app_referer: "https://app.example.com",
-        app_title: "Cursor",
-        tags: ["prod"],
-        attempts: [
-          {
-            channel_id: CHANNEL_ID,
-            channel_key_hint: "sk-...ab",
-            upstream_model: "deepseek-chat",
-            status: 200,
-            latency_ms: 140,
-            ttft_ms: 48,
-          },
-        ],
-      }).success,
-    ).toBe(true);
-
-    expect(
       upsertChannelRuntimeOverrideInputSchema.safeParse({
         forced_status: "DRAINING",
         expires_at: NOW,
@@ -497,20 +436,6 @@ describe("ops-parity contracts", () => {
         enabled: true,
         max_subsidy_per_request_atoms: "200000000",
         max_subsidy_per_hour_atoms: "900000000",
-      }).success,
-    ).toBe(true);
-
-    expect(
-      modelOnboardingApplyInputSchema.safeParse({
-        channel_id: CHANNEL_ID,
-        items: [
-          {
-            upstream_model_id: "deepseek-chat",
-            public_id: "deepseek-flash",
-            display_name: "DeepSeek Flash",
-            provider_family: "deepseek",
-          },
-        ],
       }).success,
     ).toBe(true);
 

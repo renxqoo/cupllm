@@ -69,43 +69,6 @@ export const walletTransactionKindSchema = z.enum([
 
 export const usageChargeStatusSchema = z.enum(["SETTLED", "ERROR"]);
 
-export const walletSummarySchema = z
-  .object({
-    organization_id: z.uuid(),
-    currency: settlementCurrencySchema,
-    cash_atoms: signedAtomsSchema,
-    grant_remaining_atoms: atomsSchema,
-    subscription_remaining_atoms: atomsSchema,
-    available_atoms: atomsSchema,
-    reserved_atoms: atomsSchema,
-    frozen_debt: z.boolean(),
-    debt_atoms: atomsSchema,
-    balance_version: atomsSchema,
-    updated_at: z.iso.datetime({ offset: true }),
-  })
-  .strict()
-  .superRefine((wallet, ctx) => {
-    const cash = BigInt(wallet.cash_atoms);
-    const isNegative = cash < 0n;
-    if (wallet.frozen_debt !== isNegative) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["frozen_debt"],
-        message: "frozen_debt must match cash_atoms < 0",
-      });
-    }
-    const expectedDebt = isNegative ? (-cash).toString() : "0";
-    if (wallet.debt_atoms !== expectedDebt) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["debt_atoms"],
-        message: "debt_atoms must equal max(0, -cash_atoms)",
-      });
-    }
-  });
-
-export type WalletSummary = z.infer<typeof walletSummarySchema>;
-
 export const walletGrantSchema = z
   .object({
     id: z.uuid(),
@@ -271,60 +234,9 @@ export const usageChargesQuerySchema = z
     message: "before_created_at and before_id must be provided together",
   });
 
-export const usageDailyRollupsQuerySchema = z
-  .object({
-    from: z.iso.date(),
-    to: z.iso.date(),
-    organization_id: z.uuid().optional(),
-    api_key_id: z.uuid().optional(),
-    model_id: z.uuid().optional(),
-    channel_id: z.uuid().optional(),
-  })
-  .strict()
-  .refine((q) => q.from <= q.to, {
-    path: ["to"],
-    message: "to date must be on or after from date",
-  });
-
-export const adminChargeRefundInputSchema = z
-  .object({
-    charge_id: z.uuid(),
-    amount_atoms: positiveAtomsSchema,
-    reason: z.string().trim().min(1).max(500),
-    idempotency_key: z.string().trim().min(1).max(128),
-  })
-  .strict();
-
-export type AdminChargeRefundInput = z.infer<typeof adminChargeRefundInputSchema>;
-
-export const adminWalletAdjustInputSchema = z
-  .object({
-    organization_id: z.uuid(),
-    cash_delta_atoms: nonZeroSignedAtomsSchema,
-    reason: z.string().trim().min(1).max(500),
-    idempotency_key: z.string().trim().min(1).max(128),
-  })
-  .strict();
-
-export type AdminWalletAdjustInput = z.infer<typeof adminWalletAdjustInputSchema>;
-
-export const adminWalletGrantInputSchema = z
-  .object({
-    organization_id: z.uuid(),
-    amount_atoms: positiveAtomsSchema,
-    expires_at: z.iso.datetime({ offset: true }).nullable().optional(),
-    reason: z.string().trim().min(1).max(500),
-    idempotency_key: z.string().trim().min(1).max(128),
-  })
-  .strict();
-
-export type AdminWalletGrantInput = z.infer<typeof adminWalletGrantInputSchema>;
-
 export const adminRevokeWalletGrantInputSchema = z
   .object({
     reason: z.string().trim().min(1).max(500),
     idempotency_key: z.string().trim().min(8).max(128),
   })
   .strict();
-
-export type AdminRevokeWalletGrantInput = z.infer<typeof adminRevokeWalletGrantInputSchema>;

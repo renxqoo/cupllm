@@ -1,11 +1,6 @@
 import { expect, test } from "bun:test";
-import {
-  compileRatingPlan,
-  quoteReservation,
-  quoteSnapshotReservation,
-  resolvePricingSnapshot,
-  type RateCard,
-} from "../index.ts";
+import { compileRatingPlan, resolvePricingSnapshot, type RateCard } from "../index.ts";
+import { quoteSnapshotReservation } from "../../../../tests/support/snapshot-pricing.ts";
 
 const R = (numerator: string) => ({ numerator, denominator: "1" });
 
@@ -25,14 +20,6 @@ test("symptom: a shared tool-call limit reserves combinations the request cannot
     operation: "responses",
     rated_at: "2026-06-15T12:00:00Z",
   });
-  const flat = {
-    id: card.id,
-    provider_id: "local",
-    basis: card.basis,
-    currency: card.currency,
-    rates: card.rates,
-    ceilings: card.ceilings,
-  };
   for (const [maxTotalToolCalls, amount] of [
     [0, "0"],
     [1, "2000"],
@@ -41,6 +28,5 @@ test("symptom: a shared tool-call limit reserves combinations the request cannot
     [5, "7000"],
   ] as const) {
     expect(quoteSnapshotReservation(snapshot, { maxTotalToolCalls }, 0).amount_atoms).toBe(amount);
-    expect(quoteReservation([flat], "USD", { maxTotalToolCalls }, 0).amount_atoms).toBe(amount);
   }
 });

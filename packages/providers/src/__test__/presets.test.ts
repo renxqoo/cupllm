@@ -1,16 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { compileProviderBinding, prepareUpstreamRequest, type RequestSigner } from "@gateway/ai";
-import { completeDeclarativeProviderConfigSchema, providerNameSchema } from "@gateway/contracts";
+import type { Operation } from "@gateway/ai/values";
+import { providerNameSchema } from "@gateway/contracts";
 import {
   PROVIDER_PRESETS,
   getProviderPreset,
   hasProviderPreset,
   listProviderPresets,
   resolveChannelProvider,
-  resolveProvider,
 } from "../index.ts";
 
-const EXPECTED_28_KEYS = [
+const EXPECTED_KEYS = [
   "openai",
   "anthropic",
   "gemini",
@@ -19,6 +19,7 @@ const EXPECTED_28_KEYS = [
   "azure",
   "bedrock",
   "vertex",
+  "vertex_anthropic",
   "deepseek",
   "qwen",
   "zhipu",
@@ -55,7 +56,8 @@ const testSigner: RequestSigner = {
   async sign(auth, request) {
     if (auth.scheme === "azure_key") {
       request.headers.set("api-key", "test-azure-key");
-      request.url.searchParams.set("api-version", auth.default_api_version ?? "2024-10-21");
+      if (!request.url.searchParams.has("api-version"))
+        request.url.searchParams.set("api-version", auth.default_api_version ?? "2024-10-21");
       return;
     }
     if (auth.scheme === "aws_sigv4") {
@@ -75,14 +77,14 @@ const testSigner: RequestSigner = {
 };
 
 describe("built-in declarative provider presets", () => {
-  test("exposes all 28 unique declarative presets validating against completeDeclarativeProviderConfigSchema", () => {
+  test("exposes all 29 unique declarative presets with usable names and URLs", () => {
     const presets = listProviderPresets();
-    expect(presets).toHaveLength(28);
-    expect(PROVIDER_PRESETS).toHaveLength(28);
+    expect(presets).toHaveLength(29);
+    expect(PROVIDER_PRESETS).toHaveLength(29);
 
     const keys = presets.map((preset) => preset.key);
-    expect(new Set(keys).size).toBe(28);
-    expect(keys).toEqual(EXPECTED_28_KEYS);
+    expect(new Set(keys).size).toBe(29);
+    expect(keys).toEqual(EXPECTED_KEYS);
 
     for (const preset of presets) {
       expect(providerNameSchema.safeParse(preset.key).success, preset.key).toBe(true);
@@ -92,8 +94,6 @@ describe("built-in declarative provider presets", () => {
       expect(parsedUrl.protocol === "https:" || parsedUrl.protocol === "http:", preset.key).toBe(
         true,
       );
-      const parsedConfig = completeDeclarativeProviderConfigSchema.safeParse(preset.config);
-      expect(parsedConfig.success, preset.key).toBe(true);
       expect(hasProviderPreset(preset.key)).toBe(true);
     }
 
@@ -142,7 +142,97 @@ describe("built-in declarative provider presets", () => {
     expect(getProviderPreset("openai_compatible")?.config.endpoints.files?.path).toBe("/v1/files");
   });
 
-  test("resolveProvider round-trips all 28 presets through @gateway/ai prepareUpstreamRequest", async () => {
+  async function plan(
+    preset: string,
+    baseUrl: string,
+    operation: Operation,
+    clientBody: Record<string, unknown>,
+    isStream = false,
+  ) {
+    const { provider } = resolveChannelProvider(preset, { base_url: baseUrl })!;
+    const prepared = await prepareUpstreamRequest({
+      binding: compileProviderBinding(provider, {
+        baseUrl,
+        upstreamModel: "dep@1",
+        channelAdapterConfig: undefined,
+        routeAdapterOverrides: undefined,
+        requestPolicy: { conversion_mode: "compat" },
+      }),
+      signer: testSigner,
+      operation,
+      clientBody: { model: "public", ...clientBody },
+      isStream,
+      signal: new AbortController().signal,
+    });
+    const body =
+      typeof prepared.body === "string" ? prepared.body : new TextDecoder().decode(prepared.body);
+    return { url: prepared.url, body: JSON.parse(body) as Record<string, unknown> };
+  }
+
+  test("symptom: switching a conversation to Claude mid-session fails on unsigned thinking", async () => {
+    const request = {
+      max_tokens: 8,
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "plan", signature: "" },
+            { type: "text", text: "hi" },
+          ],
+        },
+        { role: "user", content: "go" },
+      ],
+    };
+    for (const [preset, kept] of [
+      ["anthropic", ["text"]],
+      ["vertex_anthropic", ["text"]],
+    ] as const) {
+      const { body } = await plan(preset, "https://upstream.example", "messages", request);
+      const [assistant] = body.messages as { content: { type: string }[] }[];
+      expect(
+        assistant!.content.map(({ type }) => type),
+        preset,
+      ).toEqual([...kept]);
+    }
+  });
+
+  test("symptom: Azure Responses, image and speech requests are sent to the chat completions path", async () => {
+    const base = "https://r.openai.azure.com";
+    const input = [{ role: "user", content: "hi" }];
+    for (const [operation, path, request] of [
+      ["responses", "/openai/v1/responses", { input }],
+      ["images", "/openai/v1/images/generations", { prompt: "cat" }],
+      ["speech", "/openai/v1/audio/speech", { input: "hi", voice: "alloy" }],
+    ] as const) {
+      const { url, body } = await plan("azure", base, operation, request);
+      expect(url.pathname, operation).toBe(path);
+      expect(url.searchParams.get("api-version"), operation).toBe("preview");
+      expect(body.model, operation).toBe("dep@1");
+    }
+    const chat = await plan("azure", base, "chat", { messages: input });
+    expect(chat.url.pathname).toBe("/openai/deployments/dep%401/chat/completions");
+  });
+
+  test("Claude on Vertex uses raw predict paths and the Vertex body envelope", async () => {
+    const root = "/v1/projects/p/locations/global/publishers/anthropic";
+    const request = { max_tokens: 8, messages: [{ role: "user", content: "hi" }] };
+    for (const [stream, method] of [
+      [false, "rawPredict"],
+      [true, "streamRawPredict"],
+    ] as const) {
+      const { url, body } = await plan(
+        "vertex_anthropic",
+        `https://aiplatform.googleapis.com${root}`,
+        "messages",
+        { ...request, stream },
+        stream,
+      );
+      expect(decodeURIComponent(url.pathname)).toBe(`${root}/models/dep@1:${method}`);
+      expect(body).toEqual({ ...request, stream, anthropic_version: "vertex-2023-10-16" });
+    }
+  });
+
+  test("resolveChannelProvider round-trips all 29 presets through @gateway/ai prepareUpstreamRequest", async () => {
     const controller = new AbortController();
     for (const preset of PROVIDER_PRESETS) {
       const resolved = resolveChannelProvider(preset.key, {
@@ -179,7 +269,69 @@ describe("built-in declarative provider presets", () => {
       expect(() => JSON.parse(rawBody), preset.key).not.toThrow();
     }
 
-    expect(resolveProvider("nonexistent_vendor")).toBeNull();
-    expect(resolveProvider("openai-compatible")?.name).toBe("openai_compatible");
+    expect(resolveChannelProvider("nonexistent_vendor")).toBeNull();
+    expect(resolveChannelProvider("openai-compatible")?.provider.name).toBe("openai_compatible");
   });
+});
+
+async function convertedBody(preset: string, upstreamModel: string, extra: object) {
+  const { provider: resolved, baseUrl } = resolveChannelProvider(preset)!;
+  const prepared = await prepareUpstreamRequest({
+    binding: compileProviderBinding(resolved, {
+      baseUrl,
+      upstreamModel,
+      channelAdapterConfig: undefined,
+      routeAdapterOverrides: undefined,
+      requestPolicy: { conversion_mode: "compat" },
+    }),
+    signer: testSigner,
+    operation: "chat",
+    clientBody: { model: "public", messages: [{ role: "user", content: "hi" }], ...extra },
+    isStream: false,
+    signal: new AbortController().signal,
+  });
+  return { body: JSON.parse(String(prepared.body)), dropped: prepared.droppedFields };
+}
+
+test("symptom: Chat sampling defaults make every converted request to newer Claude models fail", async () => {
+  const sampling = { temperature: 0.7, top_p: 0.9 };
+  for (const model of [
+    "claude-opus-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5",
+    "claude-opus-4-7",
+  ]) {
+    const { body, dropped } = await convertedBody("anthropic", model, sampling);
+    expect(body.temperature, model).toBeUndefined();
+    expect(body.top_p, model).toBeUndefined();
+    expect(dropped.sort(), model).toEqual(["temperature", "top_p"]);
+  }
+  const older = await convertedBody("anthropic", "claude-sonnet-4-6", { temperature: 0.7 });
+  expect(older.body.temperature).toBe(0.7);
+  expect(older.dropped).toEqual([]);
+});
+
+test("symptom: reasoning effort reaches Claude models in a form they reject", async () => {
+  const effort = { reasoning_effort: "xhigh" };
+  const haiku = await convertedBody("anthropic", "claude-haiku-4-5-20251001", effort);
+  expect(haiku.body.thinking).toEqual({ type: "enabled", budget_tokens: 4096 });
+  expect(haiku.body.output_config).toBeUndefined();
+  const opus = await convertedBody("anthropic", "claude-opus-5-6", effort);
+  expect(opus.body).toMatchObject({
+    thinking: { type: "adaptive" },
+    output_config: { effort: "xhigh" },
+  });
+});
+
+test("symptom: Chat audio input never reaches Gemini although it accepts audio", async () => {
+  const messages = [
+    {
+      role: "user",
+      content: [{ type: "input_audio", input_audio: { data: "UklGRg==", format: "wav" } }],
+    },
+  ];
+  const { body } = await convertedBody("gemini", "gemini-3.8-flash", { messages });
+  expect(body.contents[0].parts).toEqual([
+    { inlineData: { mimeType: "audio/wav", data: "UklGRg==" } },
+  ]);
 });

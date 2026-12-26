@@ -13,12 +13,11 @@ import {
   type QuotaGuard,
   assertLuaSafeAtoms,
   cmpAsc,
-  extractPgCode,
   minBig,
   toBigInt,
 } from "./types.ts";
 
-export { assertLuaSafeAtoms, cmpAsc, extractPgCode, minBig, toBigInt };
+export { assertLuaSafeAtoms, cmpAsc, minBig, toBigInt };
 
 export type LockedWallet = {
   organizationId: string;

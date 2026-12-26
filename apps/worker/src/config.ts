@@ -1,6 +1,12 @@
-import { createHmac } from "node:crypto";
 import type { PricingSyncSource } from "@gateway/providers";
-import { parseEncryptionKeyring, validateCidr, type EncryptionKeyring } from "@gateway/runtime";
+import {
+  parseBool,
+  parseCidrList,
+  parseEncryptionKeyring,
+  parseIntInRange,
+  resolveAlertSigningSecret,
+  type EncryptionKeyring,
+} from "@gateway/runtime";
 
 export type WorkerConfig = {
   readonly databaseUrl: string;
@@ -32,58 +38,11 @@ export type WorkerConfig = {
   readonly privateUpstreamCidrs: readonly string[];
 };
 
-function parseIntInRange(
-  raw: string | undefined,
-  fallback: number,
-  min: number,
-  max: number,
-  name: string,
-): number {
-  if (raw === undefined || raw.trim() === "") return fallback;
-  const parsed = Number(raw);
-  if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
-    throw new RangeError(`${name} must be an integer between ${min} and ${max}`);
-  }
-  return parsed;
-}
-
-function parseBool(raw: string | undefined, fallback: boolean): boolean {
-  if (raw === undefined || raw.trim() === "") return fallback;
-  const normalized = raw.trim().toLowerCase();
-  if (normalized === "1" || normalized === "true" || normalized === "yes") return true;
-  if (normalized === "0" || normalized === "false" || normalized === "no") return false;
-  throw new TypeError(`Invalid boolean value: ${raw}`);
-}
-
 function parsePricingSource(raw: string | undefined): PricingSyncSource | undefined {
   if (!raw || raw.trim() === "") return undefined;
   const normalized = raw.trim().toLowerCase();
   if (normalized === "openrouter" || normalized === "litellm") return normalized;
   throw new TypeError(`Invalid WORKER_PRICING_SYNC_SOURCE: ${raw}`);
-}
-
-function parseCidrs(raw: string | undefined): string[] {
-  if (!raw || raw.trim() === "") return [];
-  return raw
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
-}
-
-function resolveWorkerAlertSigningSecret(
-  env: Readonly<Record<string, string | undefined>>,
-): string {
-  const explicit = env.ALERT_SIGNING_SECRET?.trim();
-  if (explicit) return explicit;
-  const keyPepper = env.KEY_PEPPER?.trim();
-  if (keyPepper) {
-    return createHmac("sha256", keyPepper).update("alert-signing-v1").digest("hex");
-  }
-  const insecureLocalDev = parseBool(env.INSECURE_LOCAL_DEV, false);
-  if (env.NODE_ENV?.trim().toLowerCase() === "production" && !insecureLocalDev) {
-    throw new Error("ALERT_SIGNING_SECRET or KEY_PEPPER is required in production");
-  }
-  return createHmac("sha256", "stg-local-dev-alert-key").update("alert-signing-v1").digest("hex");
 }
 
 export function loadWorkerConfig(
@@ -194,11 +153,9 @@ export function loadWorkerConfig(
       "WORKER_PARTITION_RUNWAY_MONTHS",
     ),
     alertWebhookUrl: env.ALERT_WEBHOOK_URL?.trim() || undefined,
-    alertSigningSecret: resolveWorkerAlertSigningSecret(env),
+    alertSigningSecret: resolveAlertSigningSecret(env),
     allowPrivateWebhooks: parseBool(env.ALLOW_PRIVATE_WEBHOOKS, false),
     allowPrivateUpstream: parseBool(env.ALLOW_PRIVATE_UPSTREAM, false),
-    privateUpstreamCidrs: parseCidrs(env.PRIVATE_UPSTREAM_CIDRS).map((entry) =>
-      validateCidr(entry),
-    ),
+    privateUpstreamCidrs: parseCidrList(env.PRIVATE_UPSTREAM_CIDRS),
   };
 }

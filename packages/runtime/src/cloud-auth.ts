@@ -64,34 +64,6 @@ function hmacCredentials(secret: string): { keyId?: string; secretKey: string } 
   return { secretKey: secret };
 }
 
-export function validateAuthCredentials(auth: AuthSchemeConfig, secret: string): void {
-  switch (auth.scheme) {
-    case "none":
-    case "query":
-      return;
-    case "bearer":
-    case "header":
-      if (secret && !isValidHttpHeaderValue(secret)) throw invalid();
-      return;
-    case "azure_key":
-      azureCredentials(secret, auth.default_api_version);
-      return;
-    case "aws_sigv4":
-      awsCredentials(secret);
-      return;
-    case "hmac_sha256":
-      hmacCredentials(secret);
-      return;
-    case "gcp_vertex_oauth":
-      vertexCredentials(secret);
-      return;
-    default: {
-      const unreachable: never = auth;
-      return unreachable;
-    }
-  }
-}
-
 export async function applyAuthToRequest(options: {
   auth: AuthSchemeConfig;
   secret: string;
@@ -174,28 +146,6 @@ export async function applyAuthToRequest(options: {
       return unreachable;
     }
   }
-}
-
-export async function signUpstreamRequest(options: {
-  readonly auth: AuthSchemeConfig;
-  readonly secret: string;
-  readonly method?: string | undefined;
-  readonly url: URL;
-  readonly headers: Headers;
-  readonly body: Uint8Array;
-  readonly vertexTokens: VertexTokens;
-  readonly signal: AbortSignal;
-}): Promise<void> {
-  return applyAuthToRequest({
-    auth: options.auth,
-    secret: options.secret,
-    ...(options.method !== undefined ? { method: options.method } : {}),
-    url: options.url,
-    headers: options.headers,
-    body: options.body,
-    vertexTokens: options.vertexTokens,
-    signal: options.signal,
-  });
 }
 
 type ParsedVertexCredentials =

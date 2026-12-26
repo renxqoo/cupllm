@@ -1,14 +1,7 @@
 import { expect, test } from "bun:test";
 import {
-  CURRENCY_DECIMALS,
-  DomainError,
   MAX_LUA_SAFE_ATOMS,
-  calculateCompiledCostAtoms,
-  compilePricing,
   compileRatingPlan,
-  convertPointsToUsdAtoms,
-  convertUsdPricingToPoints,
-  convertUsdToPointsAtoms,
   currencyDecimals,
   evaluateMargin,
   evaluateSnapshotAtoms,
@@ -18,18 +11,15 @@ import {
   parseDecimalToAtoms,
   perMillionRateToAtomRational,
   perUnitRateToAtomRational,
-  pricingFromPerMillionRates,
-  quoteReservation,
   resolvePricingSnapshot,
-  usdToPointsAtomFxRate,
-  type Pricing,
   type RateCard,
   type SettlementCurrency,
 } from "../index.ts";
+import { flatCostAtoms } from "../../../../tests/support/snapshot-pricing.ts";
 import type { Usage } from "@gateway/ai/values";
 
-function cost(usage: Usage, pricing: Pricing): string {
-  return calculateCompiledCostAtoms(usage, compilePricing(pricing)).toString();
+function cost(usage: Usage, pricing: Parameters<typeof flatCostAtoms>[1]): string {
+  return flatCostAtoms(usage, pricing).toString();
 }
 
 test("property: fractional dimensions share a single atom ceiling across exact denominators and quantities", () => {
@@ -75,93 +65,6 @@ test("large quantities stay exact and fractional music milliseconds are rejected
   ).toBe("9007199254740993");
   expect(() => cost({ music_ms: "0.125" }, { currency: "USD", rates: {} })).toThrow();
 });
-test("music reservations enforce an explicit music ceiling and request rate", () => {
-  expect(
-    quoteReservation(
-      [
-        {
-          provider_id: "channel",
-          id: "price",
-          currency: "USD",
-          basis: "PROVIDER_USAGE",
-          rates: {
-            music_ms: { numerator: "8", denominator: "1000" },
-            requests: { numerator: "1", denominator: "3" },
-          },
-          ceilings: { music_ms: "125", requests: "1" },
-        },
-      ],
-      "USD",
-      {},
-      0,
-    ),
-  ).toMatchObject({ amount_atoms: "2", prices: { channel: "price" } });
-});
-
-test("text reservations bound estimated input by the highest priced input dimension and fall back above ceilings", () => {
-  const price = {
-    provider_id: "channel",
-    id: "price",
-    currency: "USD",
-    basis: "PROVIDER_USAGE",
-    rates: {
-      input_tokens: { numerator: "2", denominator: "1" },
-      cached_input_tokens: { numerator: "1", denominator: "1" },
-      output_tokens: { numerator: "3", denominator: "1" },
-    },
-    ceilings: { input_tokens: "1000", cached_input_tokens: "1000", output_tokens: "100" },
-  } as const;
-  expect(quoteReservation([price], "USD", { estimatedInputTokens: 100 }, 10).amount_atoms).toBe(
-    "230",
-  );
-  expect(quoteReservation([price], "USD", {}, 10).amount_atoms).toBe("3030");
-  expect(quoteReservation([price], "USD", { estimatedInputTokens: 1001 }, 10).amount_atoms).toBe(
-    "3030",
-  );
-  const premium = {
-    ...price,
-    rates: { ...price.rates, cached_input_tokens: { numerator: "5", denominator: "2" } },
-  };
-  expect(quoteReservation([premium], "USD", { estimatedInputTokens: 100 }, 10).amount_atoms).toBe(
-    "280",
-  );
-  const cacheWrite = {
-    ...price,
-    rates: {
-      ...price.rates,
-      cache_write_tokens: { numerator: "3", denominator: "1" },
-    },
-    ceilings: {
-      ...price.ceilings,
-      cache_write_tokens: "200",
-    },
-  };
-  expect(
-    quoteReservation([cacheWrite], "USD", { estimatedInputTokens: 100 }, 10).amount_atoms,
-  ).toBe("330");
-  expect(
-    quoteReservation([cacheWrite], "USD", { estimatedInputTokens: 201 }, 10).amount_atoms,
-  ).toBe("3630");
-  const ttlCacheWrite = {
-    ...price,
-    rates: {
-      ...price.rates,
-      cache_write_5m_tokens: { numerator: "5", denominator: "2" },
-      cache_write_1h_tokens: { numerator: "4", denominator: "1" },
-    },
-    ceilings: {
-      ...price.ceilings,
-      cache_write_5m_tokens: "500",
-      cache_write_1h_tokens: "500",
-    },
-  };
-  expect(
-    quoteReservation([ttlCacheWrite], "USD", { estimatedInputTokens: 100 }, 10).amount_atoms,
-  ).toBe("430");
-  expect(
-    quoteReservation([ttlCacheWrite], "USD", { estimatedInputTokens: 501 }, 10).amount_atoms,
-  ).toBe("6280");
-});
 
 test("integral tariff terms and fractional duration share one final rounding", () => {
   expect(
@@ -180,7 +83,6 @@ test("integral tariff terms and fractional duration share one final rounding", (
 });
 
 test("explicit USD (9), CNY (9), POINTS (6), and custom currency fixed-point parsing and formatting preserve exact precision without implicit defaults", () => {
-  expect(CURRENCY_DECIMALS).toEqual({ USD: 9, CNY: 9, POINTS: 6 });
   expect(currencyDecimals("USD")).toBe(9);
   expect(currencyDecimals("CNY")).toBe(9);
   expect(currencyDecimals("POINTS")).toBe(6);
@@ -273,43 +175,6 @@ test("MAX_LUA_SAFE_ATOMS defines the exact 52-bit IEEE-754 safe integer bound fo
   expect(isLuaSafeAtoms(-MAX_LUA_SAFE_ATOMS - 1n)).toBe(false);
 });
 
-test("convertUsdToPointsAtoms and convertPointsToUsdAtoms perform exact integer scaling with ceil and floor rounding", () => {
-  expect(convertUsdToPointsAtoms(0n, 1000n, "ceil")).toBe(0n);
-  expect(convertUsdToPointsAtoms(0n, 1000n, "floor")).toBe(0n);
-  expect(convertUsdToPointsAtoms(1_000_000_000n, 1000n)).toBe(1_000_000_000n);
-  expect(convertUsdToPointsAtoms(1_000_000_000n, 500n)).toBe(500_000_000n);
-  expect(convertUsdToPointsAtoms(1_000_000_000n, 1n)).toBe(1_000_000n);
-  expect(convertUsdToPointsAtoms(2_500_000_000n, 100n)).toBe(250_000_000n);
-
-  expect(convertUsdToPointsAtoms(1n, 100n, "ceil")).toBe(1n);
-  expect(convertUsdToPointsAtoms(1n, 100n, "floor")).toBe(0n);
-  expect(convertUsdToPointsAtoms(1n, 100n)).toBe(1n);
-  expect(convertUsdToPointsAtoms(10n, 100n, "ceil")).toBe(1n);
-  expect(convertUsdToPointsAtoms(10n, 100n, "floor")).toBe(1n);
-  expect(convertUsdToPointsAtoms(11n, 100n, "ceil")).toBe(2n);
-  expect(convertUsdToPointsAtoms(11n, 100n, "floor")).toBe(1n);
-
-  const largeUsdAtoms = MAX_LUA_SAFE_ATOMS;
-  expect(convertUsdToPointsAtoms(largeUsdAtoms, 500n, "floor")).toBe(
-    (largeUsdAtoms * 500n) / 1000n,
-  );
-  expect(convertUsdToPointsAtoms(largeUsdAtoms, 500n, "ceil")).toBe(
-    (largeUsdAtoms * 500n + 999n) / 1000n,
-  );
-
-  expect(convertPointsToUsdAtoms(0n, 500n)).toBe(0n);
-  expect(convertPointsToUsdAtoms(500_000_000n, 500n)).toBe(1_000_000_000n);
-  expect(convertPointsToUsdAtoms(1_000_000_000n, 1000n)).toBe(1_000_000_000n);
-  expect(convertPointsToUsdAtoms(1n, 300n, "floor")).toBe(3n);
-  expect(convertPointsToUsdAtoms(1n, 300n, "ceil")).toBe(4n);
-
-  expect(() => convertUsdToPointsAtoms(-1n, 1000n)).toThrow(RangeError);
-  expect(() => convertUsdToPointsAtoms(100n, 0n)).toThrow(RangeError);
-  expect(() => convertUsdToPointsAtoms(100n, -5n)).toThrow(RangeError);
-  expect(() => convertPointsToUsdAtoms(-1n, 1000n)).toThrow(RangeError);
-  expect(() => convertPointsToUsdAtoms(100n, 0n)).toThrow(RangeError);
-});
-
 test("sub-nanodollar per-1M-token rational pricing stays exact in USD (9) and POINTS (6) with single settlement ceil", () => {
   expect(perMillionRateToAtomRational("3", "USD")).toEqual({ numerator: "3000", denominator: "1" });
   expect(perMillionRateToAtomRational("0.001", "USD")).toEqual({
@@ -349,44 +214,36 @@ test("sub-nanodollar per-1M-token rational pricing stays exact in USD (9) and PO
     denominator: "1",
   });
 
-  const subNanoUsdPricing = pricingFromPerMillionRates("USD", {
-    input_tokens: "0.0005",
-    output_tokens: "0.0008",
-    cached_input_tokens: "0.00005",
-  });
-  const compiledUsd = compilePricing(subNanoUsdPricing);
+  const subNanoUsdPricing = {
+    currency: "USD",
+    rates: {
+      input_tokens: perMillionRateToAtomRational("0.0005", "USD"),
+      output_tokens: perMillionRateToAtomRational("0.0008", "USD"),
+      cached_input_tokens: perMillionRateToAtomRational("0.00005", "USD"),
+    },
+  };
   expect(
-    calculateCompiledCostAtoms(
+    flatCostAtoms(
       { input_tokens: "1000000", output_tokens: "0", cached_input_tokens: "0" },
-      compiledUsd,
+      subNanoUsdPricing,
     ),
   ).toBe(500_000n);
   expect(formatAtomsToDecimal(500_000n, { currency: "USD" })).toBe("0.000500000");
   expect(
-    calculateCompiledCostAtoms({ input_tokens: "1", cached_input_tokens: "1" }, compiledUsd),
+    flatCostAtoms(
+      { input_tokens: "1", output_tokens: "0", cached_input_tokens: "1" },
+      subNanoUsdPricing,
+    ),
   ).toBe(1n);
-  expect(calculateCompiledCostAtoms({ input_tokens: "1", output_tokens: "1" }, compiledUsd)).toBe(
-    2n,
-  );
+  expect(flatCostAtoms({ input_tokens: "1", output_tokens: "1" }, subNanoUsdPricing)).toBe(2n);
   expect(
-    calculateCompiledCostAtoms(
+    flatCostAtoms(
       { input_tokens: "1000", output_tokens: "500", cached_input_tokens: "2000" },
-      compiledUsd,
+      subNanoUsdPricing,
     ),
   ).toBe(1000n);
 
-  const pointsPricing = convertUsdPricingToPoints(subNanoUsdPricing, 100n);
-  expect(pointsPricing.currency).toBe("POINTS");
-  expect(pointsPricing.rates.input_tokens).toEqual({ numerator: "1", denominator: "20" });
-  const compiledPoints = compilePricing(pointsPricing);
-  expect(
-    calculateCompiledCostAtoms({ input_tokens: "1000000", output_tokens: "0" }, compiledPoints),
-  ).toBe(50_000n);
-  expect(formatAtomsToDecimal(50_000n, { currency: "POINTS" })).toBe("0.050000");
-  expect(calculateCompiledCostAtoms({ input_tokens: "1" }, compiledPoints)).toBe(1n);
-
-  const fx = usdToPointsAtomFxRate(500n);
-  expect(fx).toEqual({ numerator: "1", denominator: "2" });
+  const fx = { numerator: "1", denominator: "2" };
   const nominalFx = { numerator: "500", denominator: "1" };
   const usdCard: RateCard = {
     id: "ultra-cheap-usd",
@@ -439,7 +296,7 @@ test("sub-nanodollar per-1M-token rational pricing stays exact in USD (9) and PO
   expect(margin.gross_margin_atoms).toBe(100_000_000n);
 });
 
-test("calculateCompiledCostAtoms stays exact across fast-path, BigInt, multi-dimension, zero-rate, and NUMERIC(38,0) boundaries", () => {
+test("flat pricing stays exact across fast-path, BigInt, multi-dimension, zero-rate, and NUMERIC(38,0) boundaries", () => {
   const fastPricing = {
     currency: "USD",
     rates: {
@@ -447,14 +304,12 @@ test("calculateCompiledCostAtoms stays exact across fast-path, BigInt, multi-dim
       output_tokens: { numerator: "500000000", denominator: "1" },
     },
   } as const;
-  const compiledFast = compilePricing(fastPricing);
-  expect(compiledFast.allUnitSafe).toBe(true);
 
   const fastEdgeUsage = { input_tokens: "999999", output_tokens: "999999" };
-  expect(calculateCompiledCostAtoms(fastEdgeUsage, compiledFast)).toBe(999999000000000n);
+  expect(flatCostAtoms(fastEdgeUsage, fastPricing)).toBe(999999000000000n);
 
   const overflowFastLenUsage = { input_tokens: "1000000", output_tokens: "1" };
-  expect(calculateCompiledCostAtoms(overflowFastLenUsage, compiledFast)).toBe(500000500000000n);
+  expect(flatCostAtoms(overflowFastLenUsage, fastPricing)).toBe(500000500000000n);
 
   const slowRatePricing = {
     currency: "USD",
@@ -472,8 +327,6 @@ test("calculateCompiledCostAtoms stays exact across fast-path, BigInt, multi-dim
       requests: { numerator: "1", denominator: "7" },
     },
   } as const;
-  const compiledSlow = compilePricing(slowRatePricing);
-  expect(compiledSlow.allUnitSafe).toBe(false);
   const multiDimUsage = {
     input_tokens: "100",
     cached_input_tokens: "7",
@@ -487,7 +340,7 @@ test("calculateCompiledCostAtoms stays exact across fast-path, BigInt, multi-dim
     music_ms: "375",
     requests: "1",
   };
-  expect(calculateCompiledCostAtoms(multiDimUsage, compiledSlow)).toBe(50000000369n);
+  expect(flatCostAtoms(multiDimUsage, slowRatePricing)).toBe(50000000369n);
 
   const zeroPricing = {
     currency: "USD",
@@ -500,28 +353,24 @@ test("calculateCompiledCostAtoms stays exact across fast-path, BigInt, multi-dim
     input_tokens: "1000000000000000000000000000000",
     output_tokens: "1000000000000000000000000000000",
   };
-  expect(calculateCompiledCostAtoms(hugeUsage, compilePricing(zeroPricing))).toBe(0n);
+  expect(flatCostAtoms(hugeUsage, zeroPricing)).toBe(0n);
 
   const maxPricing = {
     currency: "USD",
     rates: { input_tokens: { numerator: "1", denominator: "1" } },
   } as const;
-  const compiledMax = compilePricing(maxPricing);
   const maxAtomsStr = "9".repeat(38);
-  expect(calculateCompiledCostAtoms({ input_tokens: maxAtomsStr }, compiledMax).toString()).toBe(
-    maxAtomsStr,
-  );
+  expect(flatCostAtoms({ input_tokens: maxAtomsStr }, maxPricing).toString()).toBe(maxAtomsStr);
 
   const overflowPricing = {
     currency: "USD",
     rates: { input_tokens: { numerator: "10", denominator: "1" } },
   } as const;
-  const compiledOverflow = compilePricing(overflowPricing);
   const justOverUsage = { input_tokens: `1${"0".repeat(37)}` };
-  expect(() => calculateCompiledCostAtoms(justOverUsage, compiledOverflow)).toThrow(RangeError);
+  expect(() => flatCostAtoms(justOverUsage, overflowPricing)).toThrow(RangeError);
 });
 
-test("symptom: kernel cost calculation accepts mismatched partial cache write partitions and reasoning_tokens above output_tokens", () => {
+test("symptom: flat pricing accepts mismatched partial cache write partitions and reasoning_tokens above output_tokens", () => {
   const pricing = {
     currency: "USD",
     rates: {
@@ -531,150 +380,52 @@ test("symptom: kernel cost calculation accepts mismatched partial cache write pa
       cache_write_1h_tokens: { numerator: "3", denominator: "1" },
     },
   } as const;
-  const compiled = compilePricing(pricing);
+
+  const charge = (usage: Usage) =>
+    flatCostAtoms({ input_tokens: "0", output_tokens: "0", ...usage }, pricing);
 
   for (const invalidCacheUsage of [
     { cache_write_tokens: "10", cache_write_5m_tokens: "11" },
     { cache_write_tokens: "10", cache_write_1h_tokens: "11" },
     { cache_write_tokens: "9007199254740992", cache_write_1h_tokens: "9007199254740993" },
   ]) {
-    expect(() => calculateCompiledCostAtoms(invalidCacheUsage, compiled)).toThrow(
-      "Provider cache write partitions disagree",
-    );
+    expect(() => charge(invalidCacheUsage)).toThrow("Provider cache write partitions disagree");
   }
 
-  expect(
-    calculateCompiledCostAtoms({ cache_write_tokens: "10", cache_write_5m_tokens: "10" }, compiled),
-  ).toBe(20n);
-  expect(
-    calculateCompiledCostAtoms({ cache_write_tokens: "10", cache_write_1h_tokens: "4" }, compiled),
-  ).toBe(12n);
+  expect(() => charge({ cache_write_tokens: "10", cache_write_1h_tokens: "4" })).toThrow(
+    "omitted cache write usage",
+  );
 
   for (const aggregate of [0n, 1n, 10n, 9007199254740992n]) {
     for (const detail of [0n, aggregate, aggregate + 1n]) {
       for (const dimension of ["cache_write_5m_tokens", "cache_write_1h_tokens"] as const) {
         const received = { cache_write_tokens: String(aggregate), [dimension]: String(detail) };
-        const price = () => calculateCompiledCostAtoms(received, compiled);
+        const other =
+          dimension === "cache_write_5m_tokens" ? "cache_write_1h_tokens" : "cache_write_5m_tokens";
+        const price = () => charge(received);
         if (detail > aggregate) expect(price).toThrow("Provider cache write partitions disagree");
-        else expect(price()).toBe(detail * (dimension === "cache_write_5m_tokens" ? 2n : 3n));
+        else if (aggregate > 0n) {
+          expect(price).toThrow("omitted cache write usage");
+          const rest = aggregate - detail;
+          const [own, remaining] = dimension === "cache_write_5m_tokens" ? [2n, 3n] : [3n, 2n];
+          expect(charge({ ...received, [other]: String(rest) })).toBe(
+            detail * own + rest * remaining,
+          );
+        } else expect(price()).toBe(0n);
       }
       const price = () =>
-        calculateCompiledCostAtoms(
-          { output_tokens: String(aggregate), reasoning_tokens: String(detail) },
-          compiled,
-        );
+        charge({ output_tokens: String(aggregate), reasoning_tokens: String(detail) });
       if (detail > aggregate) expect(price).toThrow("Reasoning usage exceeds total output");
       else expect(price()).toBe(aggregate);
     }
   }
 
   const badReasoning = { output_tokens: "5", reasoning_tokens: "6" };
-  expect(() => calculateCompiledCostAtoms(badReasoning, compiled)).toThrow(
-    "Reasoning usage exceeds total output",
-  );
-  expect(calculateCompiledCostAtoms({ output_tokens: "5", reasoning_tokens: "5" }, compiled)).toBe(
-    5n,
-  );
-  expect(calculateCompiledCostAtoms({ reasoning_tokens: "5" }, compiled)).toBe(0n);
+  expect(() => charge(badReasoning)).toThrow("Reasoning usage exceeds total output");
+  expect(charge({ output_tokens: "5", reasoning_tokens: "5" })).toBe(5n);
 });
 
-test("quoteReservation selects maximum across eligible routes, supports zero-rate models, filters output ceilings, and rejects invalid ceilings", () => {
-  const cheapRoute = {
-    provider_id: "cheap",
-    id: "p-cheap",
-    currency: "USD",
-    basis: "PROVIDER_USAGE" as const,
-    rates: {
-      input_tokens: { numerator: "1", denominator: "1" },
-      output_tokens: { numerator: "2", denominator: "1" },
-    },
-    ceilings: { input_tokens: "100", output_tokens: "50" },
-  };
-  const priceyRoute = {
-    provider_id: "pricey",
-    id: "p-pricey",
-    currency: "USD",
-    basis: "PROVIDER_USAGE" as const,
-    rates: {
-      input_tokens: { numerator: "3", denominator: "1" },
-      output_tokens: { numerator: "5", denominator: "1" },
-    },
-    ceilings: { input_tokens: "100", output_tokens: "200" },
-  };
-
-  expect(
-    quoteReservation([cheapRoute, priceyRoute], "USD", { estimatedInputTokens: 20 }, 40),
-  ).toEqual({
-    currency: "USD",
-    amount_atoms: "260",
-    input_characters: "0",
-    text_input_source: "wire",
-    worst_case_usage: { input_tokens: "20", output_tokens: "40" },
-    prices: { cheap: "p-cheap", pricey: "p-pricey" },
-  });
-
-  expect(
-    quoteReservation([cheapRoute, priceyRoute], "USD", { estimatedInputTokens: 20 }, 100),
-  ).toEqual({
-    currency: "USD",
-    amount_atoms: "560",
-    input_characters: "0",
-    text_input_source: "wire",
-    worst_case_usage: { input_tokens: "20", output_tokens: "100" },
-    prices: { pricey: "p-pricey" },
-  });
-
-  expect(() =>
-    quoteReservation([cheapRoute, priceyRoute], "USD", { estimatedInputTokens: 20 }, 201),
-  ).toThrow(expect.objectContaining({ code: "billing_ceiling" }));
-
-  const freeRoute = {
-    provider_id: "free",
-    id: "p-free",
-    currency: "USD",
-    basis: "PROVIDER_USAGE" as const,
-    rates: {
-      input_tokens: { numerator: "0", denominator: "1" },
-      output_tokens: { numerator: "0", denominator: "1" },
-    },
-    ceilings: { input_tokens: "100", output_tokens: "100" },
-  };
-  expect(quoteReservation([freeRoute], "USD", { estimatedInputTokens: 50 }, 50)).toEqual({
-    currency: "USD",
-    amount_atoms: "0",
-    input_characters: "0",
-    text_input_source: "wire",
-    worst_case_usage: { input_tokens: "50", output_tokens: "50" },
-    prices: { free: "p-free" },
-  });
-
-  const brokenRequestRoute = {
-    provider_id: "bad-req",
-    id: "p-bad",
-    currency: "USD",
-    basis: "REQUEST_COMPLETION" as const,
-    rates: { requests: { numerator: "10", denominator: "1" } },
-    ceilings: { requests: "0" },
-  };
-  expect(() => quoteReservation([brokenRequestRoute], "USD", {}, 0)).toThrow(DomainError);
-
-  const imageRoute = {
-    provider_id: "img",
-    id: "p-img",
-    currency: "USD",
-    basis: "PROVIDER_USAGE" as const,
-    rates: { images: { numerator: "25", denominator: "1" } },
-    ceilings: { images: "4" },
-  };
-  expect(quoteReservation([imageRoute], "USD", { images: 3 }, 0).amount_atoms).toBe("75");
-  for (const invalidImages of [0, -1, 1.5, 5]) {
-    expect(() => quoteReservation([imageRoute], "USD", { images: invalidImages }, 0)).toThrow(
-      expect.objectContaining({ code: "billing_ceiling" }),
-    );
-  }
-});
-
-test("symptom: calculateCompiledCostAtoms fast-path loses float64 precision across 21 unit-safe dimensions", () => {
+test("symptom: flat pricing loses float64 precision across 21 unit-safe dimensions", () => {
   const unitDims = [
     "input_tokens",
     "output_tokens",
@@ -731,41 +482,5 @@ test("symptom: calculateCompiledCostAtoms fast-path loses float64 precision acro
     }
   }
   const pricing = { currency: "USD", rates };
-  const compiled = compilePricing(pricing);
-  expect(compiled.allUnitSafe).toBe(false);
-  expect(calculateCompiledCostAtoms(usage, compiled)).toBe(9499990500000002n);
-});
-
-test("music reservations at a measured ceiling equal the exact per-millisecond plus request cost", () => {
-  for (const ms of [0n, 1n, 124n, 125n, 126n, 1000n, 9007199254740993n]) {
-    for (const rate of [1n, 8n, 17n]) {
-      const rates = {
-        music_ms: { numerator: String(rate), denominator: "1000" },
-        requests: { numerator: "1", denominator: "3" },
-      };
-      const atoms = BigInt(
-        cost({ music_ms: String(ms), requests: "1" }, { currency: "USD", rates }),
-      );
-      const numerator = 3n * ms * rate + 1000n;
-      expect(atoms * 3000n >= numerator && (atoms - 1n) * 3000n < numerator).toBe(true);
-      expect(
-        quoteReservation(
-          [
-            {
-              provider_id: "music",
-              id: "tariff",
-              currency: "USD",
-              basis: "PROVIDER_USAGE",
-              rates,
-              ceilings: { music_ms: String(ms), requests: "1" },
-            },
-          ],
-          "USD",
-          {},
-          0,
-        ),
-      ).toMatchObject({ amount_atoms: String(atoms), prices: { music: "tariff" } });
-      expect(() => cost({ music_ms: ms + ".5" }, { currency: "USD", rates })).toThrow();
-    }
-  }
+  expect(flatCostAtoms(usage, pricing)).toBe(9499990500000002n);
 });

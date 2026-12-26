@@ -47,7 +47,6 @@ async function sendSoftBudgetAlert(
   if (options.signingSecret) {
     const signature = signAlertPayload(rawBody, options.signingSecret);
     headers["x-stg-alert-signature"] = signature;
-    headers["x-stg-signature"] = signature;
   }
   const send = options.fetchImpl;
   await safeFetch(

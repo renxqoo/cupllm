@@ -10,7 +10,6 @@ const HEX_KEY_PATTERN = /^[0-9a-fA-F]{64}$/;
 const KEY_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 const ENVELOPE_VERSION = "v1";
-const DEFAULT_LEGACY_KEY_ID = "default";
 const IV_LENGTH = 12;
 const AUTH_TAG_LENGTH = 16;
 
@@ -43,13 +42,6 @@ export function parseEncryptionKeyring(raw: string): EncryptionKeyring {
   const trimmed = raw.trim();
   if (!trimmed) {
     throw new Error("Encryption keyring must not be empty");
-  }
-  if (!trimmed.includes(":") && !trimmed.includes(",")) {
-    const key = decodeHexKey(trimmed, DEFAULT_LEGACY_KEY_ID);
-    return {
-      activeKid: DEFAULT_LEGACY_KEY_ID,
-      keys: new Map([[DEFAULT_LEGACY_KEY_ID, key]]),
-    };
   }
   const entries = trimmed.split(",");
   const keys = new Map<string, Buffer>();
@@ -108,10 +100,6 @@ function parseVersionedEnvelope(envelope: string): { kid: string; data: Buffer }
   return { kid, data };
 }
 
-export function envelopeKeyId(envelope: string): string {
-  return parseVersionedEnvelope(envelope).kid;
-}
-
 export function encryptWithKeyring(
   secret: string,
   keyring: EncryptionKeyring,
@@ -149,30 +137,4 @@ export function decryptWithKeyring(
   decipher.setAAD(Buffer.from(`${ENVELOPE_VERSION}:${kid}:${aad}`, "utf8"));
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
-}
-
-export function encrypt(secret: string, keyHex: string, context: string): string {
-  const iv = randomBytes(IV_LENGTH);
-  const cipher = createCipheriv("aes-256-gcm", decodeHexKey(keyHex, "encrypt"), iv);
-  cipher.setAAD(Buffer.from(context));
-  const encrypted = Buffer.concat([cipher.update(secret, "utf8"), cipher.final()]);
-  return Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString("base64");
-}
-
-export function decrypt(value: string, keyHex: string, context: string): string {
-  const data = Buffer.from(value, "base64");
-  if (data.byteLength < IV_LENGTH + AUTH_TAG_LENGTH) {
-    throw new Error("Truncated encrypted payload");
-  }
-  const decipher = createDecipheriv(
-    "aes-256-gcm",
-    decodeHexKey(keyHex, "decrypt"),
-    data.subarray(0, IV_LENGTH),
-  );
-  decipher.setAAD(Buffer.from(context));
-  decipher.setAuthTag(data.subarray(IV_LENGTH, IV_LENGTH + AUTH_TAG_LENGTH));
-  return Buffer.concat([
-    decipher.update(data.subarray(IV_LENGTH + AUTH_TAG_LENGTH)),
-    decipher.final(),
-  ]).toString("utf8");
 }

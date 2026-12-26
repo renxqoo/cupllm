@@ -1,3 +1,4 @@
+import { loadCompiledPricingPlan } from "@gateway/db";
 import { describe, expect, test } from "bun:test";
 import { createMemoryQuotaGuard } from "@gateway/billing";
 import { GatewayError } from "@gateway/contracts";
@@ -20,9 +21,7 @@ import {
   roundNullable,
   sliceCursorPage,
 } from "../http.ts";
-import { applyConsoleUpstreamAuth, redactUrlSecrets } from "../lib/upstream-auth.ts";
 import { createOrgWithWalletInTx } from "../org-provisioning.ts";
-import { loadCompiledConsolePricing } from "../pricing-compiler.ts";
 import { previewFormulaPricing } from "../pricing-formula-preview.ts";
 import { simulatePricing } from "../pricing-simulator.ts";
 import { createConsoleRedis, type ConsoleRedisClient } from "../redis.ts";
@@ -181,87 +180,6 @@ describe("Module 5A: Redis wrapper, config, deps, and upstream-auth", () => {
     const parsed = new URLSearchParams(seenCheckoutBody);
     expect(parsed.get("success_url")).toBe(`${TEST_CLIENT_ORIGIN}/billing?stripe=success`);
     expect(parsed.get("cancel_url")).toBe(`${TEST_CLIENT_ORIGIN}/billing?stripe=cancel`);
-  });
-
-  test("applyConsoleUpstreamAuth signs all supported schemes and redactUrlSecrets strips query secrets", async () => {
-    const vertexTokens = new VertexTokens();
-    const bearerHeaders = new Headers();
-    await applyConsoleUpstreamAuth({
-      url: new URL("https://api.example.com/v1/models"),
-      headers: bearerHeaders,
-      method: "GET",
-      auth: { scheme: "bearer" },
-      secret: "sk-bearer-secret",
-      vertexTokens,
-    });
-    expect(bearerHeaders.get("authorization")).toBe("Bearer sk-bearer-secret");
-
-    const queryUrl = new URL("https://api.example.com/v1beta/models");
-    await applyConsoleUpstreamAuth({
-      url: queryUrl,
-      headers: new Headers(),
-      method: "GET",
-      auth: { scheme: "query", param_name: "key" },
-      secret: "AIzaSySecretValue999",
-      vertexTokens,
-    });
-    expect(queryUrl.searchParams.get("key")).toBe("AIzaSySecretValue999");
-
-    const awsUrl = new URL("https://bedrock-runtime.us-east-1.amazonaws.com/model/test/invoke");
-    const awsHeaders = new Headers({ "content-type": "application/json" });
-    await applyConsoleUpstreamAuth({
-      url: awsUrl,
-      headers: awsHeaders,
-      method: "POST",
-      body: '{"hello":"world"}',
-      auth: { scheme: "aws_sigv4", service: "bedrock" },
-      secret: JSON.stringify({
-        accessKeyId: "AKIAIOSFODNN7EXAMPLE",
-        secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-        region: "us-east-1",
-      }),
-      vertexTokens,
-    });
-    expect(awsHeaders.get("authorization")).toContain("AWS4-HMAC-SHA256");
-
-    const gcpHeaders = new Headers();
-    await applyConsoleUpstreamAuth({
-      url: new URL("https://us-central1-aiplatform.googleapis.com/v1/projects/p"),
-      headers: gcpHeaders,
-      method: "POST",
-      body: "{}",
-      auth: { scheme: "gcp_vertex_oauth" },
-      secret: JSON.stringify({
-        access_token: "ya29.test-gcp-token",
-        expires_at: "2099-01-01T00:00:00.000Z",
-      }),
-      vertexTokens,
-    });
-    expect(gcpHeaders.get("authorization")).toBe("Bearer ya29.test-gcp-token");
-
-    const hmacHeaders = new Headers();
-    await applyConsoleUpstreamAuth({
-      url: new URL("https://api.example.com/v1/chat"),
-      headers: hmacHeaders,
-      method: "POST",
-      body: "{}",
-      auth: {
-        scheme: "hmac_sha256",
-        signature_header: "x-sig",
-        timestamp_header: "x-ts",
-        key_id_header: "x-kid",
-        signature_prefix: "v1=",
-      },
-      secret: JSON.stringify({ keyId: "kid-1", secretKey: "super-hmac-key" }),
-      vertexTokens,
-    });
-    expect(hmacHeaders.get("x-kid")).toBe("kid-1");
-    expect(hmacHeaders.get("x-sig")).toMatch(/^v1=[0-9a-f]{64}$/);
-
-    const leaked = `GET ${queryUrl.toString()} failed: raw token AIzaSySecretValue999 rejected`;
-    const redacted = redactUrlSecrets(leaked, queryUrl, { scheme: "query", param_name: "key" });
-    expect(redacted).not.toContain("AIzaSySecretValue999");
-    expect(redacted).toContain("key=[REDACTED]");
   });
 });
 
@@ -575,7 +493,7 @@ describe("Module 5A: pricing compiler, simulator, and formula preview", () => {
       return [];
     });
 
-    await loadCompiledConsolePricing(db, "2026-06-15T12:00:00.000Z");
+    await loadCompiledPricingPlan(db, { ratedAtIso: "2026-06-15T12:00:00.000Z" });
     expect(activePriceSql).toContain("is_dedicated = false");
 
     const sim = await simulatePricing(db, {

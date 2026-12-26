@@ -11,7 +11,12 @@ import {
   resolveChannelProvider,
 } from "@gateway/providers";
 import { createTransport, Lifecycle, verifier, VertexTokens } from "@gateway/runtime";
-import { compileRatingPlan, DEFAULT_CURRENCY_DECIMALS } from "@gateway/kernel";
+import {
+  compileRatingPlan,
+  DEFAULT_CURRENCY_DECIMALS,
+  type PriceModifier,
+  type RateCard,
+} from "@gateway/kernel";
 import type { SQL } from "bun";
 import { createApiKeyUsageTracker } from "../api-key-usage-tracker.ts";
 import type { ApiKeyCache, AuthenticatedApiKey } from "../auth.ts";
@@ -45,9 +50,13 @@ export function makeGatewayUnitFixture(opts: {
   settlementTimeoutMs?: number;
   batcher?: SettlementBatcher;
   secondUpstreamBaseUrl?: string;
+  secondPreset?: string;
   operationCap?: string[];
   modelPublicId?: string;
   conversionMode?: "strict" | "compat";
+  webSearchRate?: string;
+  customerModifiers?: readonly PriceModifier[];
+  customerCard?: Partial<RateCard>;
   errorRules?: readonly {
     path: string;
     equals: string;
@@ -67,6 +76,9 @@ export function makeGatewayUnitFixture(opts: {
     maxOutputTokens: 4_096,
     enabled: true,
   };
+  const webSearchRates = opts.webSearchRate
+    ? { web_search_calls: { numerator: opts.webSearchRate, denominator: "1" } }
+    : {};
   const pricingPlan = compileRatingPlan({
     rateCards: [
       backfillCardCeilings(
@@ -80,6 +92,7 @@ export function makeGatewayUnitFixture(opts: {
           rates: {
             input_tokens: { numerator: "1000", denominator: "1" },
             output_tokens: { numerator: "2000", denominator: "1" },
+            ...webSearchRates,
           },
           ceilings: {},
         },
@@ -96,12 +109,15 @@ export function makeGatewayUnitFixture(opts: {
           rates: {
             input_tokens: { numerator: "2000", denominator: "1" },
             output_tokens: { numerator: "4000", denominator: "1" },
+            ...webSearchRates,
           },
           ceilings: {},
+          ...opts.customerCard,
         },
         model,
       ),
     ],
+    ...(opts.customerModifiers ? { modifiers: opts.customerModifiers } : {}),
     currencyDecimals: DEFAULT_CURRENCY_DECIMALS,
   });
   const pricingMeta: ModelPricingMeta = {
@@ -110,8 +126,15 @@ export function makeGatewayUnitFixture(opts: {
     sourceDigests: ["a".repeat(64), "b".repeat(64)],
   };
 
-  const makeRoute = (id: string, chId: string, name: string, baseUrl: string, priority: number) => {
-    const resolved = resolveChannelProvider(opts.preset ?? "openai", { base_url: baseUrl })!;
+  const makeRoute = (
+    id: string,
+    chId: string,
+    name: string,
+    baseUrl: string,
+    priority: number,
+    preset = opts.preset ?? "openai",
+  ) => {
+    const resolved = resolveChannelProvider(preset, { base_url: baseUrl })!;
     const key: CatalogChannelKey = {
       id: `${chId}-key`,
       channelId: chId,
@@ -127,7 +150,7 @@ export function makeGatewayUnitFixture(opts: {
     const channel: CatalogChannel = {
       id: chId,
       name,
-      providerPreset: opts.preset ?? "openai",
+      providerPreset: preset,
       baseUrl: resolved.baseUrl,
       routingPolicy: {},
       costMultiplierBps: 10_000,
@@ -183,6 +206,7 @@ export function makeGatewayUnitFixture(opts: {
       "ch-backup",
       opts.secondUpstreamBaseUrl,
       50,
+      opts.secondPreset,
     );
     channelsById.set(r2.channel.id, r2.channel);
     routes.push(r2.route);
@@ -296,7 +320,10 @@ export function makeGatewayUnitFixture(opts: {
     : null;
 
   const metrics = createGatewayMetrics();
-  const db = {} as unknown as SQL;
+  const db = Object.assign(async () => [], {
+    array: (values: unknown[]) => values,
+    json: (value: unknown) => value,
+  }) as unknown as SQL;
   const nowMs = () => Date.now();
   const requestLogWriter = createRequestLogWriter({
     db,

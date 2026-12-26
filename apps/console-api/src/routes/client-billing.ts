@@ -70,7 +70,6 @@ type RawWalletTxRow = Omit<
 };
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const USAGE_BATCH_IDEM_RE = /^ub:(\d+):/;
 
 const TX_CHARGE_SELECT_COLUMNS = `
   uc.id,
@@ -101,20 +100,6 @@ const TX_CHARGE_SELECT_COLUMNS = `
   uc.error_code
 `;
 
-export function parseUsageBatchWindow(
-  idempotencyKey: string,
-): { readonly startIso: string; readonly endIso: string } | null {
-  const match = USAGE_BATCH_IDEM_RE.exec(idempotencyKey);
-  if (!match) return null;
-  const epochMin = Number(match[1]);
-  if (!Number.isSafeInteger(epochMin) || epochMin < 0) return null;
-  const startMs = epochMin * 60_000;
-  return {
-    startIso: new Date(startMs).toISOString(),
-    endIso: new Date(startMs + 60_000).toISOString(),
-  };
-}
-
 async function queryChargesForTransaction(
   db: SQL,
   orgId: string,
@@ -131,22 +116,6 @@ async function queryChargesForTransaction(
        ORDER BY uc.created_at DESC, uc.id DESC
        LIMIT 100`,
       [orgId, [...storedReqIds]],
-    );
-  }
-  if (txRow.kind === "USAGE_BATCH") {
-    const win = parseUsageBatchWindow(txRow.idempotency_key);
-    if (!win) return [];
-    return db.unsafe<TxChargeItem[]>(
-      `SELECT ${TX_CHARGE_SELECT_COLUMNS}
-       FROM public.usage_charges uc
-       LEFT JOIN public.models m ON m.id = uc.model_id
-       WHERE uc.organization_id = $1::uuid
-         AND uc.status = 'SETTLED'
-         AND uc.created_at >= $2::timestamptz
-         AND uc.created_at < $3::timestamptz
-       ORDER BY uc.created_at DESC, uc.id DESC
-       LIMIT 100`,
-      [orgId, win.startIso, win.endIso],
     );
   }
   if (txRow.reference_id && UUID_PATTERN.test(txRow.reference_id)) {
@@ -278,106 +247,8 @@ export function registerClientBillingRoutes(app: Hono<ConsoleEnv>, deps: Console
         };
       },
     );
-    const rawItems = page.items;
-
-    const legacyWindowsByStart = new Map<
-      string,
-      { readonly startIso: string; readonly endIso: string }
-    >();
-    for (const item of rawItems) {
-      if (item.kind !== "USAGE_BATCH" || item.batch_request_ids.length > 0) continue;
-      const win = parseUsageBatchWindow(item.idempotency_key);
-      if (win && !legacyWindowsByStart.has(win.startIso)) {
-        legacyWindowsByStart.set(win.startIso, win);
-      }
-    }
-
-    const legacyByStart = new Map<
-      string,
-      { readonly totalCount: number; readonly requestIds: string[] }
-    >();
-    if (legacyWindowsByStart.size > 0) {
-      const windows = [...legacyWindowsByStart.values()];
-      const startIsos = windows.map((w) => w.startIso);
-      const endIsos = windows.map((w) => w.endIso);
-      let minStartMs = Date.parse(startIsos[0]!);
-      let maxEndMs = Date.parse(endIsos[0]!);
-      let minStartIso = startIsos[0]!;
-      let maxEndIso = endIsos[0]!;
-      for (let i = 1; i < windows.length; i++) {
-        const sMs = Date.parse(startIsos[i]!);
-        const eMs = Date.parse(endIsos[i]!);
-        if (sMs < minStartMs) {
-          minStartMs = sMs;
-          minStartIso = startIsos[i]!;
-        }
-        if (eMs > maxEndMs) {
-          maxEndMs = eMs;
-          maxEndIso = endIsos[i]!;
-        }
-      }
-      const legacyRows = await deps.db<
-        { window_start: string; total_count: number; request_ids: string[] | null }[]
-      >`
-        WITH matched AS (
-          SELECT
-            w.start_iso AS window_start,
-            uc.request_id,
-            uc.created_at,
-            uc.id,
-            row_number() OVER (
-              PARTITION BY w.start_iso
-              ORDER BY uc.created_at DESC, uc.id DESC
-            ) AS rn
-          FROM unnest(
-            ${deps.db.array(startIsos, "TEXT")},
-            ${deps.db.array(endIsos, "TEXT")}
-          ) AS w(start_iso, end_iso)
-          JOIN public.usage_charges uc
-            ON uc.organization_id = ${orgId}::uuid
-            AND uc.status = 'SETTLED'
-            AND uc.created_at >= w.start_iso::timestamptz
-            AND uc.created_at < w.end_iso::timestamptz
-          WHERE uc.created_at >= ${minStartIso}::timestamptz
-            AND uc.created_at < ${maxEndIso}::timestamptz
-        )
-        SELECT
-          window_start,
-          count(*)::int AS total_count,
-          coalesce(
-            array_agg(request_id::text ORDER BY created_at DESC, id DESC) FILTER (WHERE rn <= 50),
-            '{}'::text[]
-          ) AS request_ids
-        FROM matched
-        GROUP BY window_start
-      `;
-      for (const row of legacyRows) {
-        const totalCount = Number(row.total_count ?? 0);
-        if (totalCount > 0) {
-          legacyByStart.set(row.window_start, {
-            totalCount,
-            requestIds: Array.isArray(row.request_ids) ? row.request_ids.map(String) : [],
-          });
-        }
-      }
-    }
-
-    const items: WalletTransactionView[] = rawItems.map((item) => {
-      if (item.kind !== "USAGE_BATCH" || item.batch_request_ids.length > 0) {
-        return item;
-      }
-      const win = parseUsageBatchWindow(item.idempotency_key);
-      const legacy = win ? legacyByStart.get(win.startIso) : undefined;
-      if (!legacy) return item;
-      return {
-        ...item,
-        batch_count: legacy.totalCount,
-        batch_request_ids: legacy.requestIds,
-      };
-    });
-
     return c.json({
-      items,
+      items: page.items,
       next_cursor: page.nextCursor,
     });
   });

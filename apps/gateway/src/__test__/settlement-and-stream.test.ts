@@ -211,6 +211,7 @@ describe("Gateway settlement, failover, and stream regressions (C1, C2, H2, H3)"
           },
           estimatedInputTokens: 10,
           requestedOutputBound: 100,
+          candidates: 1,
           requiredOutputTokens: 0,
           reservationMeasurement: { estimatedInputTokens: 10 },
           startedAtMs: performance.now(),
@@ -229,6 +230,8 @@ describe("Gateway settlement, failover, and stream regressions (C1, C2, H2, H3)"
         clientSignal: new AbortController().signal,
         drainSignal: new AbortController().signal,
         handoffStreamLifecycle: () => undefined,
+        attempts: [],
+        recordRequestLog: () => undefined,
       };
       const accounting = createRequestAccounting(fx.deps, ctx);
       await expect(

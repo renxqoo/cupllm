@@ -188,7 +188,7 @@ export function registerV10P1P2Tests(getFixture: () => V10Fixture): void {
     expect(queued.accepted).toBe(true);
 
     const sentMessages: MailMessage[] = [];
-    await runAlertsAndMailJob(f.db, {
+    await runAlertsAndMailJob(f.workerDb, {
       mailSender: async (msg) => {
         sentMessages.push(msg);
       },

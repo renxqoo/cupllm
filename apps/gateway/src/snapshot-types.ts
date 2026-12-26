@@ -7,7 +7,7 @@ import type { CompiledRatingPlan, CurrencyDecimalsMap, SettlementCurrency } from
 import type { ResolvedChannelProvider } from "@gateway/providers";
 import type { EncryptionKeyring } from "@gateway/runtime";
 import type { SQL } from "bun";
-import { getPriceDigest, type ModelPricingMeta } from "./pricing.ts";
+import { type ModelPricingMeta } from "./pricing.ts";
 import type { ModelRateLimitOverride } from "./rate-limit-headers.ts";
 import type { ParsedFallbackSubsidyPolicy } from "./snapshot-parse.ts";
 
@@ -182,15 +182,4 @@ export function getRouteMetadata(route: CatalogModelRoute): RouteBaseProfile {
     routeProfileCache.set(route, profile);
   }
   return profile;
-}
-
-export function getRouteProfile(
-  route: CatalogModelRoute,
-  pricingMeta: ModelPricingMeta | undefined,
-): RouteProfile {
-  const base = getRouteMetadata(route);
-  return {
-    ...base,
-    priceDigest: pricingMeta ? getPriceDigest(pricingMeta) : null,
-  };
 }

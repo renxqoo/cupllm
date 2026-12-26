@@ -64,6 +64,7 @@ export type CompiledFormulaExpr = {
   readonly referencedDimensions: readonly string[];
   readonly referencedRequestMetrics: readonly string[];
   readonly referencedAttrs: readonly string[];
+  readonly referencedContext: readonly string[];
   readonly referencedCustom: readonly string[];
 };
 

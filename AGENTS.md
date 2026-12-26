@@ -17,15 +17,16 @@
   - `packages/db` 负责单一 PostgreSQL 17 基线迁移（`0001_v6_baseline.sql`）、Drizzle Schema、连接池/超时装配、按月分区与校验式冷月归档卸载。
   - `packages/billing` 负责客户账本、Redis Lua ZSET+HASH `QuotaGuard`（含内存回退）、自适应同步微批结算、单调 `balance_version` 校准、退款/拒付回冲与 `auditBillingConservation`（I1–I6）。
   - `packages/payments` 负责统一 Payment SPI（Stripe、支付宝 RSA2、微信支付 v3、易支付主动核单）、发票与推广返佣编排。
-  - `packages/providers` 负责 28 个内置纯 TS Provider 预设、纯 TS PII 防护脱敏、可选审核 Webhook 客户端与社区价格目录同步解析。
+  - `packages/providers` 负责 29 个内置纯 TS Provider 预设、纯 TS PII 防护脱敏、可选审核 Webhook 客户端与社区价格目录同步解析。
 - `scripts/` 存放本地开发、迁移、归档、构建、代码行数门禁、基准（`bench-prod*.ts`）和验收脚本（`verify-quickstart.ts`、`verify-artifact.ts`、`verify-durability.ts`）。
 - `tests/` 存放跨模块测试和测试夹具。
   - `tests/compatibility` 存放主流客户端与 Agent（Claude Code、Codex、Cursor/Cline、Gemini/多模态/无损切换）兼容矩阵测试。
   - `tests/integration` 存放使用真实 PostgreSQL 17、Redis 7/8 与 HTTP 服务的集成测试。
   - `tests/unit` 存放跨模块架构约束测试与前后端 API 覆盖测试。
+  - `tests/support` 存放跨包共用的测试辅助（可复现随机源、协议应答生成与读取、定价快照与供应商交换辅助）。
   - `tests/fixtures` 存放协议、供应商计费和会话回放等测试夹具。
 - `infra/` 存放三子域名 `Caddyfile` 与 systemd 部署单元；根 `Dockerfile` 与 `docker-compose.yml` 提供单预构建镜像的一键容器部署。
-- `docs/` 存放架构决策、OpenAPI、v6 架构方案和审查记录。性能与验收实测报告见 `docs/performance/v6-verification.md`。
+- `docs/` 存放架构决策、OpenAPI、v6 架构方案与协议兼容规则（`docs/protocol-compatibility.md`）。性能与验收实测报告见 `docs/performance/v6-verification.md`。
 - `.github/workflows/` 存放 CI 验证流程。
 
 ## 重要的事
@@ -40,7 +41,8 @@
 
 - **必须写在 `packages/ai`**：
   - `src/values/`：协议、操作、维度、能力枚举与 `ModelError`。
-  - `src/protocol/`：Chat / Responses / Messages / Gemini 双向编解码、SSE/流式重组、工具桥接、思维链映射、`strict`/`compat` 兼容策略、用量数量抽取、协议级文本遍历替换钩子与 Playground 客户端（`@gateway/ai/playground`）。所有协议事件名与协议体字段只允许出现在此处，严禁散落到 `apps/*`。
+  - `src/protocol/` 目录分层（由 [protocol-layers.test.ts](tests/unit/protocol-layers.test.ts) 检查）：`chat/`、`responses/`、`messages/`、`gemini/` 各自实现本协议的编解码，互不引用；`ir/` 是中立的请求、响应与流模型；`shared/` 是多个协议共用的纯规则；`convert/` 只通过 codec 表编排，不判断协议名；`native/` 处理同协议透传。协议差异写成 codec 声明的限制与特征。
+  - `src/protocol/` 职责：Chat / Responses / Messages / Gemini 双向编解码、SSE/流式重组、工具桥接、思维链映射、`strict`/`compat` 兼容策略、用量数量抽取、协议级文本遍历替换钩子与 Playground 客户端（`@gateway/ai/playground`）。所有协议事件名与协议体字段只允许出现在此处，严禁散落到 `apps/*`。
   - `src/provider/`、`binding.ts`、`plan.ts`、`metering.ts`：通用 `DeclarativeProviderConfig` 执行引擎、URL/变换/错误规则、出站请求计划（`prepareUpstreamRequest`）与输入/输出计量信号（只算“量”，不算“钱”）。
 - **禁止写在 `packages/ai`（及正确位置）**：
   - 具体厂商名、模型名、上游域名（如 `deepseek`/`minimax`/`gpt-*`/`claude-*`/`api.openai.com`）→ `packages/providers/src/presets/`。

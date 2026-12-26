@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { decodeResponse, encodeResponse } from "../response.ts";
+import { decodeResponse, encodeResponse } from "../convert/response.ts";
+import { createRandom } from "../../../../../tests/support/random.ts";
 
 type Protocol = "chat" | "messages" | "gemini" | "responses";
 type Json = Record<string, unknown>;
@@ -18,14 +19,6 @@ const kinds = {
   gemini: "gemini",
   responses: "openai",
 } as const;
-
-function makeRng(seed: number) {
-  let state = seed >>> 0;
-  return (max: number) => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    return Math.floor((state / 0x100000000) * max);
-  };
-}
 
 function randomSegments(pick: (max: number) => number): Segment[] {
   return Array.from({ length: 1 + pick(5) }, (_, index): Segment => {
@@ -239,7 +232,8 @@ const routes = protocols.flatMap((source) =>
 test.each(routes)(
   `property: $source responses converted to $target keep content, order, finish reason and usage (seed ${SEED})`,
   ({ source, target }) => {
-    const pick = makeRng(SEED);
+    const random = createRandom(SEED);
+    const pick = (size: number) => random.int(0, size - 1);
     for (let round = 0; round < ROUNDS; round++) {
       const segments = randomSegments(pick);
       const finish = (["stop", "length", "content_filter"] as const)[pick(3)]!;

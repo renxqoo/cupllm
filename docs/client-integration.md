@@ -34,7 +34,7 @@ curl -fsS http://api.localhost:8088/v1/messages \
 
 ## OpenAI Codex (OpenAI Responses)
 
-CupLLM implements the full `/v1/responses` SSE event lifecycle, `/v1/responses/input_tokens`, reasoning items (`encrypted_content`), streaming `function_call` + multi-turn `function_call_output`, and strict JSON Schema structured outputs.
+CupLLM implements `/v1/responses` generation with its SSE events ([stored conversations](./protocol-compatibility.md#stored-conversations) through `previous_response_id` and background mode work with every upstream), `/v1/responses/input_tokens`, reasoning items (`encrypted_content`, preserved on native Responses channels), streaming `function_call` + multi-turn `function_call_output`, and strict JSON Schema structured outputs.
 
 ```sh
 export OPENAI_BASE_URL="http://api.localhost:8088/v1"
@@ -151,10 +151,12 @@ curl -N "http://api.localhost:8088/v1beta/models/gemini-2.5-flash:streamGenerate
 
 ## Cross-Protocol Translation
 
-You do not need to change client SDKs when switching upstream providers. CupLLM's `@gateway/ai` engine automatically translates requests, tool definitions, reasoning/thinking blocks, streaming SSE chunks, and usage metadata between:
+You do not need to change client SDKs when switching upstream providers. CupLLM's `@gateway/ai` engine translates text, images, function tools, reasoning effort, streaming SSE chunks, and usage metadata between:
 
 - OpenAI Chat (`/v1/chat/completions`) ↔ Anthropic Messages ↔ OpenAI Responses ↔ Google Gemini
 - Cloud enterprise auth adapters (Azure OpenAI, AWS Bedrock SigV4, Google Vertex AI OAuth)
+
+See [Protocol Compatibility](./protocol-compatibility.md) for what is converted, what is adapted and reported in `x-gateway-dropped-fields`, and what is refused.
 
 Upstream HTTP `400` and `422` validation errors are preserved verbatim so coding agents can inspect and recover from tool/schema mistakes without masking.
 

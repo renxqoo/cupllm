@@ -12,9 +12,9 @@ import {
   type DeclarativeProvider,
 } from "../../index.ts";
 import { normalizeModelCapabilities } from "../../values/index.ts";
-import { encodeResponse } from "../response.ts";
-import { encodeSSE, SSEParser } from "../sse.ts";
-import { StreamTranslator } from "../stream.ts";
+import { encodeResponse } from "../convert/response.ts";
+import { encodeSSE, SSEParser } from "../wire/sse.ts";
+import { StreamTranslator } from "../convert/stream.ts";
 
 const signer = { staticHeader: () => null, sign: async () => {} };
 
@@ -26,9 +26,6 @@ function makeProvider(
   return {
     name: "fixture",
     version: "1.0.0",
-    source: "builtin",
-    plugin_id: null,
-    kind: "DECLARATIVE",
     config: {
       base_dialect: baseDialect,
       usage_dialect: usageDialect,
@@ -288,7 +285,7 @@ describe("Field-trial protocol and metering regressions", () => {
       },
       {},
     );
-    const rendered = unary.render("chat", "logical-m", unary.readUsage());
+    const rendered = unary.render("chat", "logical-m", unary.readUsage("chat"));
     expect(rendered.modified).toBe(true);
     expect(rendered.body.object).toBe("chat.completion");
     expect(typeof rendered.body.created).toBe("number");

@@ -1,33 +1,28 @@
 import { expect, test } from "bun:test";
 import { extractUsage, parseProviderJson, requestCharacters } from "@gateway/ai";
 import type { Operation, Usage } from "@gateway/ai/values";
+import { compileRatingPlan, resolvePricingSnapshot, type RateCard } from "../index.ts";
 import {
-  calculateCompiledCostAtoms,
-  compilePricing,
-  quoteReservation,
-  type Pricing,
-  type ReservationPrice,
-} from "../index.ts";
+  flatCostAtoms,
+  quoteSnapshotReservation,
+} from "../../../../tests/support/snapshot-pricing.ts";
 
-function cost(usage: Usage, pricing: Pricing): string {
-  return calculateCompiledCostAtoms(usage, compilePricing(pricing)).toString();
+function cost(usage: Usage, pricing: Parameters<typeof flatCostAtoms>[1]): string {
+  return flatCostAtoms(usage, pricing).toString();
 }
 
-function quoteForRequest(
-  rows: ReservationPrice[],
-  currency: string,
-  operation: Operation,
-  body: Record<string, unknown>,
-  output: number,
-) {
-  return quoteReservation(
-    rows,
-    currency,
-    {
-      inputCharacters: requestCharacters(operation, body)?.toString(),
-      images: operation === "images" || operation === "image_edits" ? (body.n ?? 1) : undefined,
-    },
-    output,
+function quoteForRequest(card: RateCard, operation: Operation, body: Record<string, unknown>) {
+  const snapshot = resolvePricingSnapshot(compileRatingPlan({ rateCards: [card] }), {
+    side: card.side,
+    currency: card.currency,
+    model: "text",
+    operation,
+    rated_at: "2026-06-15T12:00:00Z",
+  });
+  return quoteSnapshotReservation(
+    snapshot,
+    { inputCharacters: requestCharacters(operation, body)?.toString() },
+    0,
   );
 }
 
@@ -83,13 +78,13 @@ test("decimal durations price exactly without binary float drift or duplicate un
 });
 
 test("Anthropic cache TTL quantities contribute their own rates through one final rounding", () => {
-  const pricing = compilePricing({
+  const pricing = {
     currency: "USD",
     rates: {
       cache_write_5m_tokens: { numerator: "5", denominator: "4" },
       cache_write_1h_tokens: { numerator: "2", denominator: "1" },
     },
-  });
+  };
   for (const short of [0, 1, 3, 4, 7]) {
     for (const long of [0, 1, 4, 9]) {
       const usage = extractUsage(
@@ -106,9 +101,7 @@ test("Anthropic cache TTL quantities contribute their own rates through one fina
         cache_write_5m_tokens: String(short),
         cache_write_1h_tokens: String(long),
       });
-      expect(calculateCompiledCostAtoms(usage!, pricing)).toBe(
-        BigInt(Math.ceil((5 * short + 8 * long) / 4)),
-      );
+      expect(flatCostAtoms(usage!, pricing)).toBe(BigInt(Math.ceil((5 * short + 8 * long) / 4)));
     }
   }
 });
@@ -129,16 +122,13 @@ test("mixed cache TTLs retain separately priced quantities instead of collapsing
     cache_write_1h_tokens: "100",
   });
   expect(
-    calculateCompiledCostAtoms(
-      usage!,
-      compilePricing({
-        currency: "USD",
-        rates: {
-          cache_write_5m_tokens: { numerator: "5", denominator: "4" },
-          cache_write_1h_tokens: { numerator: "2", denominator: "1" },
-        },
-      }),
-    ),
+    flatCostAtoms(usage!, {
+      currency: "USD",
+      rates: {
+        cache_write_5m_tokens: { numerator: "5", denominator: "4" },
+        cache_write_1h_tokens: { numerator: "2", denominator: "1" },
+      },
+    }),
   ).toBe(325n);
 });
 
@@ -155,23 +145,23 @@ test("inconsistent cache partitions and duplicate aggregate pricing cannot produ
     ),
   ).toThrow("cache write");
   expect(() =>
-    calculateCompiledCostAtoms(
+    flatCostAtoms(
       { cache_write_tokens: "2", cache_write_5m_tokens: "1", cache_write_1h_tokens: "1" },
-      compilePricing({
+      {
         currency: "USD",
         rates: {
           cache_write_tokens: { numerator: "1", denominator: "1" },
           cache_write_5m_tokens: { numerator: "1", denominator: "1" },
         },
-      }),
+      },
     ),
   ).toThrow("cache write");
 });
 
 test("character quotes count direct Unicode text from each protocol without billing media URLs", () => {
-  const tariff: ReservationPrice = {
-    provider_id: "text",
+  const tariff: RateCard = {
     id: "character-price",
+    side: "CUSTOMER",
     currency: "USD",
     rates: { characters: { numerator: "7", denominator: "1" } },
     ceilings: { characters: "100" },
@@ -233,37 +223,17 @@ test("character quotes count direct Unicode text from each protocol without bill
     ["responses", { previous_response_id: "response-1", instructions: "a界😀" }],
   ];
   for (const [operation, input] of inputs) {
-    expect(quoteForRequest([tariff], "USD", operation, input, 0)).toMatchObject({
-      input_characters: "3",
-      amount_atoms: "21",
-    });
+    expect(quoteForRequest(tariff, operation, input).amount_atoms).toBe("21");
   }
 
-  expect(() => quoteForRequest([tariff], "USD", "embeddings", { input: [101, 102] }, 0)).toThrow(
-    "Input character count cannot be determined",
+  expect(() => quoteForRequest(tariff, "embeddings", { input: [101, 102] })).toThrow(
+    "valid input character count",
   );
   expect(() =>
-    quoteForRequest(
-      [tariff],
-      "USD",
-      "gemini",
-      {
-        systemInstruction: { parts: [{ text: "a" }] },
-        system_instruction: { parts: [{ text: "界😀" }] },
-        contents: [{ parts: [{ text: "x" }] }],
-      },
-      0,
-    ),
-  ).toThrow("Input character count cannot be determined");
-  const fallback: ReservationPrice = {
-    ...tariff,
-    provider_id: "per-request",
-    id: "request-price",
-    rates: { requests: { numerator: "9", denominator: "1" } },
-    ceilings: { requests: "1" },
-    basis: "REQUEST_COMPLETION",
-  };
-  expect(
-    quoteForRequest([tariff, fallback], "USD", "embeddings", { input: [101, 102] }, 0),
-  ).toMatchObject({ amount_atoms: "9", prices: { "per-request": "request-price" } });
+    quoteForRequest(tariff, "gemini", {
+      systemInstruction: { parts: [{ text: "a" }] },
+      system_instruction: { parts: [{ text: "界😀" }] },
+      contents: [{ parts: [{ text: "x" }] }],
+    }),
+  ).toThrow("valid input character count");
 });

@@ -1,3 +1,7 @@
+import {
+  convertDisplayRatesToPriceVersionPayload,
+  extractDisplayRatesFromPriceVersion,
+} from "@gateway/kernel";
 import type { Dimension } from "@gateway/ai/values";
 import {
   GatewayError,
@@ -8,7 +12,7 @@ import {
   type ModelPricingRates,
   type PriceVersionView,
 } from "@gateway/contracts";
-import { fastUuidV7 } from "@gateway/db";
+import { fastUuidV7, loadCurrencyDecimalsMap } from "@gateway/db";
 import type { PricingSpec, Rational } from "@gateway/kernel";
 import {
   computePricingSyncDiff,
@@ -30,11 +34,6 @@ import {
   validateAndPrepareRateCard,
   type ModelLockRow,
 } from "../lib/pricing-versions.ts";
-import {
-  convertLegacyRatesToPriceVersionPayload,
-  extractLegacyRatesFromPriceVersion,
-  loadCurrencyDecimalsMap,
-} from "../pricing-compiler.ts";
 import { previewFormulaPricing } from "../pricing-formula-preview.ts";
 import { simulatePricing } from "../pricing-simulator.ts";
 import { createSessionMiddleware } from "../security.ts";
@@ -106,7 +105,7 @@ export function registerAdminPricingSyncRoutes(app: Hono<ConsoleEnv>, deps: Cons
     const currentCatalog: CurrentPricingCatalogModel[] = currentRows.map((row) => ({
       model_id: row.model_id,
       public_id: row.public_id,
-      supplier_rates_usd: extractLegacyRatesFromPriceVersion(
+      supplier_rates_usd: extractDisplayRatesFromPriceVersion(
         row.rates,
         row.pricing_spec,
         "USD",
@@ -170,7 +169,7 @@ export function registerAdminPricingSyncRoutes(app: Hono<ConsoleEnv>, deps: Cons
           ];
 
         for (const [side, currency, rawRates] of bundles) {
-          const payload = convertLegacyRatesToPriceVersionPayload(rawRates, currency, decimalsMap);
+          const payload = convertDisplayRatesToPriceVersionPayload(rawRates, currency, decimalsMap);
           if (
             Object.keys(payload.rates).length === 0 &&
             payload.pricingSpec.reasoning_rate === undefined

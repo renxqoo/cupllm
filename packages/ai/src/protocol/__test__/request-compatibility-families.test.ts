@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { decodeResponse, encodeResponse } from "../response.ts";
-import { decodeRequest, encodeRequest } from "../request.ts";
+import { decodeResponse, encodeResponse } from "../convert/response.ts";
+import { decodeRequest, encodeRequest } from "../convert/request.ts";
 
 const modes = ["strict", "compat"] as const;
 const loss = expect.objectContaining({ code: "conversion_loss", status: 422 });
@@ -166,7 +166,15 @@ test("Responses image details survive compatible targets and are recorded once w
       const urls = Array.from({ length: count }, (_, i) => "https://images.example/" + i);
       const output = urls.map((image_url) => ({ type: "input_image", image_url, detail }));
       const decode = (call_id: string | undefined) =>
-        decodeRequest({ input: [{ type: "function_call_output", call_id, output }] }, "responses");
+        decodeRequest(
+          {
+            input: [
+              { type: "function_call", call_id: "image-call", name: "draw", arguments: "{}" },
+              { type: "function_call_output", call_id, output },
+            ],
+          },
+          "responses",
+        );
       for (const invalidId of [undefined, "", "   "]) expect(() => decode(invalidId)).toThrow(loss);
       const request = decode("image-call");
       const chat = encodeRequest(request, "chat", "m", { mode: "compat" }).messages as {
@@ -181,6 +189,7 @@ test("Responses image details survive compatible targets and are recorded once w
       expect(
         encodeRequest(request, "messages", "m", { mode: "compat", droppedFields }).messages,
       ).toMatchObject([
+        { role: "assistant" },
         {
           role: "user",
           content: [
@@ -269,13 +278,14 @@ test("symptom: Codex Responses include, text.verbosity, reasoning.generate_summa
   expect(dropped).toEqual([
     "tool.format",
     "include",
-    "text.verbosity",
     "reasoning.summary",
     "reasoning.generate_summary",
   ]);
   expect(decoded.reasoningEffort).toBe("medium");
   expect(decoded.tools.map((t) => t.name)).toEqual(["apply_patch"]);
-  const chat = encodeRequest(decoded, "chat", "deepseek-flash", { mode: "compat" });
+  const droppedFields: string[] = [];
+  const chat = encodeRequest(decoded, "chat", "deepseek-flash", { mode: "compat", droppedFields });
+  expect(droppedFields).toContain("text.verbosity");
   expect(chat.reasoning_effort).toBe("medium");
   expect(chat.tools).toHaveLength(1);
 });

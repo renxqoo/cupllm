@@ -152,6 +152,13 @@ function mergeUniqueIgnore(
   return out.length > 0 ? out : undefined;
 }
 
+export function requiresZeroRetention(
+  body: Record<string, unknown>,
+  orgPrefs: OrgRoutingPreference | undefined,
+): boolean {
+  return orgPrefs?.zdrOnly === true || optionalObject(body.provider).zdr === true;
+}
+
 export function parseRoutingExtensions(
   rawModel: string,
   clientBody: Record<string, unknown>,
@@ -199,7 +206,7 @@ export function parseRoutingExtensions(
     orgPrefs && orgPrefs.allowedProviders.length > 0 ? orgPrefs.allowedProviders : undefined;
   const effectiveOnly = reqOnly ?? orgAllowed;
   const accountOnly = reqOnly && orgAllowed ? orgAllowed : undefined;
-  const effectiveZdr = orgPrefs?.zdrOnly === true ? true : reqZdr;
+  const effectiveZdr = requiresZeroRetention(clientBody, orgPrefs) || reqZdr;
 
   const hasPrefs = Boolean(
     order ||
@@ -342,6 +349,11 @@ export function rankRouteOrder(
   return idx === -1 ? orderTokens.length : idx;
 }
 
+export function channelRegion({ routingPolicy }: CatalogChannel): string | undefined {
+  const { region } = routingPolicy;
+  return typeof region === "string" && region.length > 0 ? region : undefined;
+}
+
 export function rankSupplierCost(
   route: CatalogModelRoute,
   model: CatalogModel,
@@ -351,8 +363,7 @@ export function rankSupplierCost(
   nowMs: number,
 ): bigint {
   if (!pricingPlan) return BigInt(route.channel.costMultiplierBps);
-  const rawRegion = route.channel.routingPolicy.region;
-  const region = typeof rawRegion === "string" && rawRegion.length > 0 ? rawRegion : undefined;
+  const region = channelRegion(route.channel);
   const ranked = rankRouteSupplierCostUsdAtoms({
     plan: pricingPlan,
     modelPublicId: model.publicId,

@@ -39,8 +39,6 @@ const PROTECTED_HEADER_NAMES = new Set([
   "api-key",
   "x-goog-api-key",
 ]);
-
-const ALLOWED_TEMPLATE_VARS = new Set(["model", "encoded_model", "operation"]);
 const CONDITIONAL_HEADER_DENYLIST = new Set([
   ...PROTECTED_HEADER_NAMES,
   "accept",
@@ -97,18 +95,6 @@ export function assertSafeFieldPath(path: string): string[] {
     }
   }
   return parts;
-}
-
-export function assertSafeEndpointTemplate(
-  tpl: string,
-  allowed: ReadonlySet<string> = ALLOWED_TEMPLATE_VARS,
-): void {
-  assertSafeRelativePath(tpl.replace(/\$\{[a-z_]+\}/g, "x"));
-  for (const match of tpl.matchAll(/\$\{([^}]+)\}/g)) {
-    if (!allowed.has(match[1] ?? "")) {
-      throw new Error(`Unsupported endpoint template variable: ${match[1]}`);
-    }
-  }
 }
 
 export function sanitizeProviderHeaders(

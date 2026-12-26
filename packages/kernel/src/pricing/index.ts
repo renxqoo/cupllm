@@ -3,6 +3,7 @@ export * from "./rational.ts";
 export { gcdBigInt } from "../money.ts";
 export * from "./time.ts";
 export * from "./formula-ast.ts";
+export * from "./custom-metrics.ts";
 export * from "./formula-eval.ts";
 export * from "./formula-guardrails.ts";
 export * from "./validate.ts";

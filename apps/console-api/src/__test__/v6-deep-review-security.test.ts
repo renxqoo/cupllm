@@ -18,9 +18,6 @@ const USER_MEMBER = "01960000-0000-7000-8000-000000005302";
 const USER_ADMIN = "01960000-0000-7000-8000-000000005303";
 const INVITE_ID = "01960000-0000-7000-8000-000000005401";
 const TASK_ID = "01960000-0000-7000-8000-000000005501";
-const REQ_1 = "01960000-0000-7000-8000-000000005601";
-const REQ_2 = "01960000-0000-7000-8000-000000005602";
-const REQ_3 = "01960000-0000-7000-8000-000000005603";
 const MAIL_ID = "01960000-0000-7000-8000-000000005801";
 
 function mockApiKeyRecord(overrides: Record<string, unknown> = {}) {
@@ -639,7 +636,6 @@ describe("v6 deep-review security and correctness regressions", () => {
       ).status,
     ).toBe(200);
     expect(lookupSqls[0]).toContain("template = 'EMAIL_VERIFY'");
-    expect(lookupSqls[0]).toContain("template = 'ALERT'");
 
     expect(
       (
@@ -686,30 +682,7 @@ describe("v6 deep-review security and correctness regressions", () => {
     await apps.close();
   });
 
-  test("symptom 7: GET /transactions triggers N+1 legacy usage_charges queries and concurrent duplicate admin/register insert returns generic 409 conflict", async () => {
-    const mins = [29_968_000, 29_968_002, 29_968_005];
-    const starts = mins.map((m) => new Date(m * 60_000).toISOString());
-    let usageBatchQueryCount = 0;
-
-    const txRows = mins.map((m, idx) => ({
-      id: `01960000-0000-7000-8000-00000000570${idx + 1}`,
-      organization_id: ORG_ID,
-      idempotency_key: `ub:${m}:0`,
-      kind: "USAGE_BATCH",
-      currency: "USD",
-      sub_delta_atoms: "0",
-      grant_delta_atoms: "0",
-      cash_delta_atoms: `-${(idx + 1) * 100}`,
-      grant_breakdown: [],
-      subscription_id: null,
-      reference_type: "usage_batch",
-      reference_id: [REQ_1, REQ_2, REQ_3][idx]!,
-      batch_count: 1,
-      batch_request_ids: [],
-      balance_version: String(idx + 1),
-      created_at: `2026-12-24T00:0${idx + 1}:00.000Z`,
-    }));
-
+  test("symptom 7: concurrent duplicate admin/register insert returns generic 409 conflict", async () => {
     const db = createMockSql((q, vals) => {
       if (q.includes("FROM public.sessions s")) {
         const audience = vals.includes("admin") ? "admin" : "client";
@@ -727,16 +700,6 @@ describe("v6 deep-review security and correctness regressions", () => {
       if (q.includes("SELECT role, suspended FROM public.org_members")) {
         return [{ role: "OWNER", suspended: false }];
       }
-      if (q.includes("FROM public.wallet_transactions")) return txRows;
-      if (q.includes("FROM unnest(") && q.includes("JOIN public.usage_charges uc")) {
-        usageBatchQueryCount += 1;
-        expect(vals[0]).toEqual(starts);
-        return [
-          { window_start: starts[0], total_count: 2, request_ids: [REQ_1, REQ_2] },
-          { window_start: starts[1], total_count: 3, request_ids: [REQ_2] },
-          { window_start: starts[2], total_count: 1, request_ids: [REQ_3] },
-        ];
-      }
       if (q.startsWith("INSERT INTO public.users")) {
         const dupErr = new Error("duplicate key") as Error & { code: string };
         dupErr.code = "23505";
@@ -746,18 +709,6 @@ describe("v6 deep-review security and correctness regressions", () => {
     });
 
     const apps = createTestConsoleApps(db);
-    const txRes = await apps.clientApp.request(
-      `/api/v1/orgs/${ORG_ID}/transactions`,
-      clientJsonInit("GET"),
-    );
-    expect(txRes.status).toBe(200);
-    expect(usageBatchQueryCount).toBe(1);
-    const txBody = (await txRes.json()) as {
-      items: { batch_count: number; batch_request_ids: string[] }[];
-    };
-    expect(txBody.items.map((x) => x.batch_count)).toEqual([2, 3, 1]);
-    expect(txBody.items[0]?.batch_request_ids).toEqual([REQ_1, REQ_2]);
-
     const adminDup = await apps.adminApp.request(
       "/admin/v1/platform-admins",
       adminJsonInit("POST", {

@@ -2,9 +2,9 @@ import { describe, expect, test } from "bun:test";
 import {
   atomRationalToDisplayRateString,
   convertAtomsByActiveFx,
-  convertLegacyRatesToPriceVersionPayload,
+  convertDisplayRatesToPriceVersionPayload,
   convertSignedAtomsByActiveFx,
-  extractLegacyRatesFromPriceVersion,
+  extractDisplayRatesFromPriceVersion,
   resolveFxRateFromRows,
   type ActiveFxRateEntry,
 } from "../index.ts";
@@ -296,8 +296,8 @@ describe("pure FX graph conversion and legacy rate card helpers", () => {
     ).toBeNull();
   });
 
-  test("convertLegacyRatesToPriceVersionPayload and extractLegacyRatesFromPriceVersion round-trip all fields with dynamic decimals", () => {
-    const usdPayload = convertLegacyRatesToPriceVersionPayload(
+  test("convertDisplayRatesToPriceVersionPayload and extractDisplayRatesFromPriceVersion round-trip all fields with dynamic decimals", () => {
+    const usdPayload = convertDisplayRatesToPriceVersionPayload(
       {
         input: "2.5",
         output: "10",
@@ -324,7 +324,7 @@ describe("pure FX graph conversion and legacy rate card helpers", () => {
     });
 
     expect(
-      extractLegacyRatesFromPriceVersion(
+      extractDisplayRatesFromPriceVersion(
         JSON.stringify(usdPayload.rates),
         JSON.stringify(usdPayload.pricingSpec),
         "USD",
@@ -340,7 +340,7 @@ describe("pure FX graph conversion and legacy rate card helpers", () => {
       reasoning: "15",
     });
 
-    const jpyPayload = convertLegacyRatesToPriceVersionPayload(
+    const jpyPayload = convertDisplayRatesToPriceVersionPayload(
       { input: "300", image: "12" },
       "JPY",
       DECIMALS,
@@ -348,7 +348,12 @@ describe("pure FX graph conversion and legacy rate card helpers", () => {
     expect(jpyPayload.rates.input_tokens).toEqual({ numerator: "3", denominator: "10000" });
     expect(jpyPayload.rates.images).toEqual({ numerator: "12", denominator: "1" });
     expect(
-      extractLegacyRatesFromPriceVersion(jpyPayload.rates, jpyPayload.pricingSpec, "JPY", DECIMALS),
+      extractDisplayRatesFromPriceVersion(
+        jpyPayload.rates,
+        jpyPayload.pricingSpec,
+        "JPY",
+        DECIMALS,
+      ),
     ).toEqual({
       input: "300",
       image: "12",

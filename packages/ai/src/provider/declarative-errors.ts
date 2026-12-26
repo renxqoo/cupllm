@@ -1,11 +1,11 @@
-import { classifyUpstreamErrorSubcode } from "../protocol/sse.ts";
+import { classifyUpstreamErrorSubcode } from "../protocol/wire/sse.ts";
 import { ModelError, isPlainObject, optionalObject } from "../values/errors.ts";
-import { isNamedStreamFailure } from "../protocol/finish.ts";
+import { isNamedStreamFailure } from "../protocol/wire/finish.ts";
 import type { Usage } from "../values/vocabulary.ts";
-import { readUsageQuantity, validateUsageObject } from "../protocol/usage.ts";
-import { retainInputEvidence } from "../protocol/usage-input.ts";
+import { readUsageQuantity, validateUsageObject } from "../protocol/usage/usage.ts";
+import { retainInputEvidence } from "../protocol/usage/input.ts";
 import type { ErrorMatchRule, ProviderErrorDiagnostics, UsageAliasRule } from "./config.ts";
-import type { ProviderHealthScope, ProviderRetryKind } from "./resolved.ts";
+import type { ProviderHealthScope, ProviderRetryKind } from "../values/vocabulary.ts";
 import { assertSafeFieldPath } from "./guards.ts";
 import { getAtPath, literalAtPath, matchesField } from "./declarative-paths.ts";
 
@@ -86,25 +86,6 @@ export class UpstreamStreamError extends ModelError {
     );
     this.name = "UpstreamStreamError";
   }
-}
-
-export function describeProviderError(
-  config: ProviderErrorDiagnostics | undefined,
-  headerCode: unknown,
-  body: unknown,
-) {
-  if (!config?.summaries) return undefined;
-  const summaries = config.summaries;
-  const lookup = (code: string) =>
-    Object.hasOwn(summaries, code) ? { code, summary: summaries[code]! } : undefined;
-  const fromHeader = typeof headerCode === "string" ? lookup(headerCode) : undefined;
-  if (fromHeader || !config.code_path) return fromHeader;
-  const path = assertSafeFieldPath(config.code_path);
-  const value = getAtPath(body, path);
-  if (typeof value === "string") return lookup(value);
-  if (typeof value === "number" && Number.isSafeInteger(value) && !literalAtPath(body, path))
-    return lookup(String(value));
-  return undefined;
 }
 
 export function evaluateErrorRules(

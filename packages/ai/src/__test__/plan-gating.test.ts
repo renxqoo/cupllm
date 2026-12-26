@@ -5,9 +5,6 @@ import { planDeclarativeRequest } from "../plan.ts";
 const provider: DeclarativeProvider = {
   name: "fixture",
   version: "1.0.0",
-  source: "builtin",
-  plugin_id: null,
-  kind: "DECLARATIVE",
   config: {
     base_dialect: "openai_chat",
     usage_dialect: "openai",
@@ -117,7 +114,7 @@ describe("AI-3 planDeclarativeRequest hot-path gating", () => {
         alreadyValidated: false,
         includeTokenCount: false,
       }),
-    ).toThrow("Only one generation candidate is supported");
+    ).toThrow("must ask for the authorized 1 candidate");
 
     const skipped = planDeclarativeRequest({
       binding,

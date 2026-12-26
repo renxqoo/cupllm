@@ -69,6 +69,8 @@ Used by [`docker-compose.yml`](../docker-compose.yml) and [`infra/Caddyfile`](..
 | `DB_MAX_CONNECTIONS`            | `12`                       | `1–64`                                      | PostgreSQL pool size (`GATEWAY_DB_MAX_CONNECTIONS` in Docker Compose)               |
 | `MAX_IN_FLIGHT`                 | `4096`                     | `1–100000`                                  | Maximum concurrent in-flight inference requests before backpressure                 |
 | `MAX_BODY_BYTES`                | `16777216` (16 MiB)        | `4096–134217728`                            | Maximum inbound request body size in bytes                                          |
+| `RESPONSE_STORE_TTL_DAYS`       | `30`                       | `0–365`                                     | Days to keep `/v1/responses` turns for `previous_response_id`; `0` stores nothing   |
+| `CONVERSATION_STORAGE_MB`       | `1024`                     | `0–1048576`                                 | Stored `/v1/conversations` data per organization; `0` removes the limit             |
 | `UPSTREAM_MAX_CONNECTIONS`      | `max(1024, MAX_IN_FLIGHT)` | `64–65535`                                  | Outbound HTTP/1.1 connection pool capacity                                          |
 | `UPSTREAM_DIAL_CONCURRENCY`     | `256`                      | `8–4096`                                    | Concurrent upstream TCP/TLS dial limit                                              |
 | `CONNECT_TIMEOUT_MS`            | `5000`                     | `100–60000`                                 | Upstream connection timeout (ms)                                                    |
@@ -118,7 +120,7 @@ Used by [`docker-compose.yml`](../docker-compose.yml) and [`infra/Caddyfile`](..
 | `ALERT_SIGNING_SECRET`         | Derived from `KEY_PEPPER`       | HMAC signing secret for outbound alert webhooks                                                                |
 | `ALLOW_PRIVATE_UPSTREAM`       | `false`                         | SSRF override for channel probes and price catalog sync                                                        |
 | `PRIVATE_UPSTREAM_CIDRS`       | —                               | Allowed private CIDRs for probes/webhooks                                                                      |
-| `ALLOW_PRIVATE_ALERT_WEBHOOKS` | `false`                         | Alias `ALLOW_PRIVATE_WEBHOOKS`; allows alert webhooks to private IPs                                           |
+| `ALLOW_PRIVATE_WEBHOOKS`       | `false`                         | Allows alert webhooks to private IPs                                                                           |
 | `TRUSTED_PROXY_CIDRS`          | —                               | Trusted reverse proxy CIDRs for client IP resolution and org IP allowlists                                     |
 | `SMTP_HOST`                    | —                               | Enables SMTP configured fallback flag (full SMTP credentials are configured in Admin Settings)                 |
 

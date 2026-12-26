@@ -4,7 +4,7 @@ import {
   passwordResetConfirmInputSchema,
   passwordResetRequestInputSchema,
 } from "@gateway/contracts";
-import { fastUuidV7, type MailJobTemplate } from "@gateway/db";
+import { fastUuidV7 } from "@gateway/db";
 import type { SQL } from "bun";
 import type { Hono } from "hono";
 import type { ConsoleDeps, ConsoleEnv } from "../deps.ts";
@@ -75,8 +75,6 @@ export async function enqueuePasswordResetInTx(
   },
 ): Promise<{ readonly mailJobId: string; readonly expiresAt: string; readonly actionUrl: string }> {
   const purpose = params.purpose ?? "PASSWORD_RESET";
-  const template: MailJobTemplate =
-    purpose === "ACCOUNT_ACTIVATION" ? "ACCOUNT_ACTIVATION" : "PASSWORD_RESET";
   const ttlMs =
     params.ttlMs ??
     (purpose === "ACCOUNT_ACTIVATION" ? ACCOUNT_ACTIVATION_TTL_MS : PASSWORD_RESET_TTL_MS);
@@ -112,10 +110,9 @@ export async function enqueuePasswordResetInTx(
     VALUES (
       ${mailJobId}::uuid,
       ${params.email},
-      ${template},
+      ${purpose},
       ${subject},
       ${tx.json({
-        purpose,
         ...(params.organizationName ? { organization_name: params.organizationName } : {}),
         user_id: params.userId,
         token_hash: tokenHash,
@@ -328,7 +325,7 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
       await tx`
         UPDATE public.mail_jobs
         SET payload = (payload - 'verify_token' - 'verify_url') || ${tx.json({ used_at: nowIso, superseded: true })}
-        WHERE (template = 'EMAIL_VERIFY' OR (template = 'ALERT' AND payload->>'kind' = 'EMAIL_VERIFY'))
+        WHERE template = 'EMAIL_VERIFY'
           AND recipient_email = ${user.email}
           AND payload->>'used_at' IS NULL
       `;
@@ -344,7 +341,6 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
           'EMAIL_VERIFY',
           'Verify your Super Token Gateway email',
           ${tx.json({
-            kind: "EMAIL_VERIFY",
             user_id: user.id,
             token_hash: tokenHash,
             verify_token: verifyToken,
@@ -404,7 +400,7 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
       const [mailRow] = await tx<TokenMailRow[]>`
         SELECT id, recipient_email, payload
         FROM public.mail_jobs
-        WHERE (template = 'EMAIL_VERIFY' OR (template = 'ALERT' AND payload->>'kind' = 'EMAIL_VERIFY'))
+        WHERE template = 'EMAIL_VERIFY'
           AND payload->>'token_hash' = ${tokenHash}
         ORDER BY created_at DESC
         LIMIT 1
@@ -453,7 +449,7 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
       await tx`
         UPDATE public.mail_jobs
         SET payload = (payload - 'verify_token' - 'verify_url') || ${tx.json({ used_at: nowIso })}
-        WHERE (template = 'EMAIL_VERIFY' OR (template = 'ALERT' AND payload->>'kind' = 'EMAIL_VERIFY'))
+        WHERE template = 'EMAIL_VERIFY'
           AND recipient_email = ${mailRow.recipient_email}
           AND (id = ${mailRow.id}::uuid OR payload->>'used_at' IS NULL)
       `;

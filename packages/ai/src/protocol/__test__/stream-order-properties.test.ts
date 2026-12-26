@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
-import { SSEParser } from "../sse.ts";
-import { StreamTranslator } from "../stream.ts";
+import { SSEParser } from "../wire/sse.ts";
+import { StreamTranslator } from "../convert/stream.ts";
+import { createRandom } from "../../../../../tests/support/random.ts";
 
 type Protocol = "chat" | "messages" | "gemini" | "responses";
 type Segment =
@@ -18,14 +19,6 @@ const dialect = {
 } as const;
 const words = ["alpha", " beta", " 中文", " 🌍", " x", "\n", " done."];
 const names = ["lookup", "get_weather", "search_docs"];
-
-function makeRng(seed: number) {
-  let state = seed >>> 0;
-  return () => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    return state / 0x100000000;
-  };
-}
 
 function pick<T>(rng: () => number, items: readonly T[]): T {
   return items[Math.floor(rng() * items.length)]!;
@@ -375,7 +368,7 @@ const pairs = protocols.flatMap((source) => protocols.map((target) => [source, t
 test.each(pairs)(
   "property: %s stream text and tool segments arrive in %s in source order, with Chat tools buffered after text for Responses, across arbitrary frame fragmentation (seed 20261130)",
   (source, target) => {
-    const rng = makeRng(SEED + protocols.indexOf(source) * 4 + protocols.indexOf(target));
+    const rng = createRandom(SEED + protocols.indexOf(source) * 4 + protocols.indexOf(target));
     for (let i = 0; i < 200; i++) {
       const segments = randomSegments(rng);
       const frames = sourceFrames(source, segments, rng);
@@ -473,7 +466,7 @@ const releasePairs = pairs.filter(([source]) => source !== "chat");
 test.each(releasePairs)(
   "property: %s stream text and completed tools are released to %s by the source frame that completes them (seed 20261130)",
   (source, target) => {
-    const rng = makeRng(SEED + 97 + protocols.indexOf(source) * 4 + protocols.indexOf(target));
+    const rng = createRandom(SEED + 97 + protocols.indexOf(source) * 4 + protocols.indexOf(target));
     for (let i = 0; i < 200; i++) {
       const segments = randomSegments(rng);
       const frames = sourceFrames(source, segments, rng);

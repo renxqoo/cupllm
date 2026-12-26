@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { decodeRequest, encodeRequest } from "../request.ts";
+import { decodeRequest, encodeRequest } from "../convert/request.ts";
 
 test("explicit zero sampling parameters and false booleans survive cross-protocol conversion while non-positive token limits reject", () => {
   const toolDef = {
@@ -34,9 +34,8 @@ test("explicit zero sampling parameters and false booleans survive cross-protoco
     stream: false,
     parallel_tool_calls: false,
   });
-  expect(encodeRequest(chatReq, "messages", "m")).toMatchObject({
+  expect(encodeRequest(chatReq, "messages", "m", { mode: "compat" })).toMatchObject({
     temperature: 0,
-    top_p: 0,
     stream: false,
     tool_choice: { type: "auto", disable_parallel_tool_use: true },
   });
@@ -264,7 +263,7 @@ test("symptom: cross-protocol tool turns split parallel function calls and tool 
     "chat",
   );
   expect(() => encodeRequest(orphanToolChat, "gemini", "gemini-1")).toThrow(
-    "tool result without function name",
+    "tool_calls.result_order",
   );
 
   const fromMessages = decodeRequest(

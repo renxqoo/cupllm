@@ -8,8 +8,8 @@ import {
 } from "@gateway/db";
 import {
   DEFAULT_CURRENCY_DECIMALS,
-  convertLegacyRatesToPriceVersionPayload,
-  extractLegacyRatesFromPriceVersion,
+  convertDisplayRatesToPriceVersionPayload,
+  extractDisplayRatesFromPriceVersion,
   type PricingSpec,
   type Rational,
 } from "@gateway/kernel";
@@ -100,7 +100,7 @@ export async function runPricingSyncJob(
   const currentCatalog: CurrentPricingCatalogModel[] = rows.map((row) => ({
     model_id: row.model_id,
     public_id: row.public_id,
-    supplier_rates_usd: extractLegacyRatesFromPriceVersion(
+    supplier_rates_usd: extractDisplayRatesFromPriceVersion(
       row.rates,
       row.pricing_spec,
       "USD",
@@ -200,7 +200,7 @@ export async function runPricingSyncJob(
             AND currency = 'USD'
         `;
         const nextVersion = verRow?.next_version ?? 1;
-        const payload = convertLegacyRatesToPriceVersionPayload(sideRates, "USD", decimalsMap);
+        const payload = convertDisplayRatesToPriceVersionPayload(sideRates, "USD", decimalsMap);
         const versionId = fastUuidV7();
         const digest = computePriceVersionDigest({
           modelId,

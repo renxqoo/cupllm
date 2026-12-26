@@ -16,12 +16,10 @@ import {
   evaluateSnapshotCost,
   evaluateSupplierCost,
   formatFxNumericSnapshot,
-  getPriceDigest,
   quoteMaxReservationAtoms,
   quoteReservationAtoms,
   resolveCustomerPricingSnapshot,
   resolveSupplierPricingSnapshot,
-  type ModelPricingMeta,
 } from "../pricing.ts";
 import { formatErrorResponse } from "../proxy.ts";
 
@@ -248,20 +246,6 @@ describe("Gateway CompiledRatingPlan pricing, FX, and budget clamping", () => {
     });
     expect(formatFxNumericSnapshot({ numerator: "100", denominator: "725" })).toBe("0.137931");
     expect(formatFxNumericSnapshot({ numerator: "1000", denominator: "1" })).toBe("1000");
-
-    const metaA: ModelPricingMeta = {
-      modelId: "m1",
-      rateCardIds: ["rc-claude-cust"],
-      sourceDigests: ["a".repeat(64)],
-    };
-    const metaB: ModelPricingMeta = {
-      modelId: "m2",
-      rateCardIds: ["rc-pts-cust-usd"],
-      sourceDigests: ["b".repeat(64)],
-    };
-    expect(getPriceDigest(metaA)).toBe(getPriceDigest(metaA));
-    expect(getPriceDigest(metaA)).not.toBe(getPriceDigest(metaB));
-    expect(getPriceDigest(metaA)).toHaveLength(64);
   });
 
   test("H6 & C3: worst-case reservation covers 1h cache writes, reasoning, and multi-candidate clamping", () => {
@@ -567,11 +551,8 @@ describe("Gateway CompiledRatingPlan pricing, FX, and budget clamping", () => {
     ] as const) {
       const fastRes = quoteReservationAtoms(snap, { estimatedInputTokens: estIn }, outBound);
       const exactRes = BigInt(
-        quoteCompiledSnapshotReservation(
-          snap,
-          { estimatedInputTokens: estIn },
-          outBound === 0 ? "zero" : outBound,
-        ).amount_atoms,
+        quoteCompiledSnapshotReservation(snap, { estimatedInputTokens: estIn }, outBound)
+          .amount_atoms,
       );
       expect(fastRes).toBe(exactRes);
     }

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { decodeResponse, encodeResponse } from "../response.ts";
-import { decodeRequest, encodeRequest } from "../request.ts";
+import { decodeResponse, encodeResponse } from "../convert/response.ts";
+import { decodeRequest, encodeRequest } from "../convert/request.ts";
 
 test.each([true, false])(
   "Chat conversion preserves the tool turn when startsNewUserRequest is %s",
@@ -153,6 +153,7 @@ test("symptom: Responses echoed input items with id/status and text-array functi
   const imageResult = decodeRequest(
     {
       input: [
+        { type: "function_call", call_id: "call_1", name: "weather", arguments: "{}" },
         {
           type: "function_call_output",
           call_id: "call_1",
@@ -683,6 +684,7 @@ test("symptom: Responses tool image detail is rejected before choosing a protoco
   const decoded = decodeRequest(
     {
       input: [
+        { type: "function_call", call_id: "call_chart", name: "chart", arguments: "{}" },
         {
           type: "function_call_output",
           call_id: "call_chart",
@@ -693,6 +695,7 @@ test("symptom: Responses tool image detail is rejected before choosing a protoco
     "responses",
   );
   expect(encodeRequest(decoded, "chat", "model", { mode: "compat" }).messages).toMatchObject([
+    { role: "assistant" },
     { role: "tool", tool_call_id: "call_chart" },
     {
       role: "user",
@@ -709,6 +712,7 @@ test("symptom: Responses tool image detail is rejected before choosing a protoco
   expect(
     encodeRequest(decoded, "messages", "model", { mode: "compat", droppedFields }).messages,
   ).toMatchObject([
+    { role: "assistant" },
     {
       role: "user",
       content: [

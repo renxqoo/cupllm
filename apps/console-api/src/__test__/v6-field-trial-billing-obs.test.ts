@@ -12,12 +12,11 @@ const USER_OWNER = "01960000-0000-7000-8000-000000001601";
 const USER_ADMIN = "01960000-0000-7000-8000-000000001602";
 
 describe("v6 field-trial billing, wallet breakdown, observability, and allocations regressions", () => {
-  test("symptom P1-3: USAGE_BATCH transactions omit legacy batch_count/batch_request_ids and lack charge drill-down endpoint", async () => {
-    const epochMin = 29_968_000;
+  test("symptom P1-3: USAGE_BATCH transactions omit batch_count/batch_request_ids and lack charge drill-down endpoint", async () => {
     const baseTx = {
       id: TX_ID,
       organization_id: ORG_ID,
-      idempotency_key: `ub:${epochMin}:0`,
+      idempotency_key: "ub:29968000:0",
       kind: "USAGE_BATCH",
       currency: "CNY",
       sub_delta_atoms: "0",
@@ -27,12 +26,12 @@ describe("v6 field-trial billing, wallet breakdown, observability, and allocatio
       subscription_id: null,
       reference_type: "usage_batch",
       reference_id: REQ_1,
-      batch_count: 1,
-      batch_request_ids: [],
+      batch_count: 2,
+      batch_request_ids: [REQ_2, REQ_1],
       balance_version: "5",
       created_at: "2026-12-24T00:00:10.000Z",
     };
-    const db = createMockSql((q, vals) => {
+    const db = createMockSql((q) => {
       if (q.includes("FROM public.sessions s")) {
         return [
           makeSessionRow({ userId: USER_OWNER, email: "owner@example.com", audience: "client" }),
@@ -46,15 +45,6 @@ describe("v6 field-trial billing, wallet breakdown, observability, and allocatio
       }
       if (q.includes("FROM public.wallet_transactions")) {
         return [baseTx];
-      }
-      if (q.includes("FROM unnest(") && q.includes("JOIN public.usage_charges uc")) {
-        const expectedStart = new Date(epochMin * 60_000).toISOString();
-        const expectedEnd = new Date((epochMin + 1) * 60_000).toISOString();
-        expect(vals[0]).toEqual([expectedStart]);
-        expect(vals[1]).toEqual([expectedEnd]);
-        expect(vals[3]).toBe(expectedStart);
-        expect(vals[4]).toBe(expectedEnd);
-        return [{ window_start: expectedStart, total_count: 2, request_ids: [REQ_2, REQ_1] }];
       }
       if (q.includes("FROM public.usage_charges uc LEFT JOIN public.models m")) {
         return [

@@ -8,7 +8,7 @@ import {
   settleChargeBatch,
   type QuotaGuard,
 } from "@gateway/billing";
-import { createDbPool, fastUuidV7 } from "@gateway/db";
+import { fastUuidV7 } from "@gateway/db";
 import { parseEncryptionKeyring } from "@gateway/runtime";
 import type { SQL } from "bun";
 import {
@@ -64,7 +64,7 @@ export async function createOpsHealthFixture() {
     dbName: "stg_v6_t72",
   });
   const db: SQL = infra.db;
-  const workerDb: SQL = createDbPool(infra.databaseUrl, "worker");
+  const workerDb: SQL = infra.workerDb;
   const quotaGuard: QuotaGuard = createRedisQuotaGuard(infra.redisUrl, {
     keyPrefix: REDIS_PREFIX,
     defaultGwId: "gw-t72",
@@ -129,7 +129,7 @@ export async function createOpsHealthFixture() {
   const upstreamOrigin = `http://127.0.0.1:${upstreamServer.port}`;
 
   const gateway: GatewayInstance = createGatewayApp({
-    db,
+    db: infra.gatewayDb,
     quotaGuard,
     config: loadGatewayConfig({
       DATABASE_URL: infra.databaseUrl,
@@ -162,7 +162,7 @@ export async function createOpsHealthFixture() {
   const strictAdminOrigin = `http://127.0.0.1:${sPort}`;
 
   const consoleApps: ConsoleAppsInstance = createConsoleApps({
-    db,
+    db: infra.consoleDb,
     quotaGuard,
     config: loadConsoleConfig({
       DATABASE_URL: infra.databaseUrl,
@@ -190,7 +190,7 @@ export async function createOpsHealthFixture() {
   });
 
   const strictConsoleApps: ConsoleAppsInstance = createConsoleApps({
-    db,
+    db: infra.consoleDb,
     quotaGuard,
     config: loadConsoleConfig({
       DATABASE_URL: infra.databaseUrl,
@@ -485,7 +485,6 @@ export async function createOpsHealthFixture() {
       await strictConsoleApps.close().catch(() => undefined);
       await gateway.close().catch(() => undefined);
       await quotaGuard.close().catch(() => undefined);
-      await workerDb.close({ timeout: 2 }).catch(() => undefined);
       await infra.stop().catch(() => undefined);
     },
   };

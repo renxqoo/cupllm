@@ -165,7 +165,7 @@ async function assertConserved() {
 function buildService() {
   const http = { allowPrivate: true };
   return createPaymentsService({
-    db,
+    db: infra!.consoleDb,
     quotaGuard: redis,
     adapters: {
       stripe: createStripeAdapter({
@@ -214,8 +214,7 @@ beforeAll(async () => {
   db = infra.db;
   modelId = fastUuidV7();
   await db`INSERT INTO public.models (id, public_id, display_name, provider_family) VALUES (${modelId}::uuid, 'gpt-pay-test', 'GPT Pay Test', 'openai')`;
-  await db`UPDATE public.platform_settings SET value = '1000'::jsonb WHERE key = 'points_per_usd'`;
-  await db`UPDATE public.platform_settings SET value = '1000'::jsonb WHERE key = 'referral_rate_bps'`;
+  await db`UPDATE public.platform_settings SET value = '1000'::jsonb WHERE key IN ('points_per_usd', 'referral_rate_bps')`;
 
   redis = createRedisQuotaGuard(infra.redisUrl, { keyPrefix: "stg_pay", defaultGwId: "gw-pay" });
   await waitFor(async () => ((await redis.ping()) ? true : null), 3_000);
@@ -783,6 +782,7 @@ describe("v6 E3 & B5: Unified Payment SPI, Concurrency Idempotency, Growth & Con
 
   registerPaymentsR2Tests(() => ({
     db,
+    workerDb: infra!.workerDb,
     redis,
     buildService,
     seedOrg,

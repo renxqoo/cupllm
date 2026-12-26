@@ -1,7 +1,5 @@
 import type {
   ApiKeySpendWindow,
-  PaymentProvider,
-  PaymentRefundKind,
   PricingSnapshotSummary,
   UsageChargeStatus,
   UsageRollupWatermark,
@@ -83,15 +81,6 @@ export const toNum = (raw: unknown, f: string): number => {
   if (Number.isFinite(n)) return n;
   throw new BillingError("INVALID_STATE", `Invalid num for ${f}`, 500);
 };
-export function extractPgProp(err: unknown, key: "errno" | "code" | "constraint") {
-  for (let c = err; c && typeof c === "object"; c = (c as { cause?: unknown }).cause) {
-    const v = (c as Record<string, unknown>)[key];
-    if (typeof v === "string" && v.length && (key !== "code" || /^[0-9A-Z]{5}$/.test(v))) return v;
-  }
-  return undefined;
-}
-export const extractPgCode = (err: unknown) =>
-  extractPgProp(err, "errno") ?? extractPgProp(err, "code");
 
 export function computeSpendWindowKey(window: ApiKeySpendWindow, nowMs: number): SpendWindowKey {
   if (!Number.isFinite(nowMs)) throw new RangeError("nowMs must be finite");
@@ -257,6 +246,23 @@ export type RateLimitInfo = {
   readonly limitValue?: U<number>;
   readonly singleRequestExceedsLimit?: U<boolean>;
 };
+export function requestRateLimit(
+  scope: RateLimitScope,
+  limit: number,
+  retryAfterMs: number,
+): RateLimitInfo {
+  return {
+    scope,
+    limitKind: "rpm",
+    limitValue: limit,
+    retryAfterMs,
+    requests: { limit, remaining: 0, resetMs: retryAfterMs },
+  };
+}
+export type CountRequestInput = R<"organizationId" | "apiKeyId", string> &
+  R<"orgRpmLimit" | "rpmLimit", NU<number>> & { nowMs?: U<number> };
+export type CountRequestResult =
+  { readonly allowed: true } | { readonly allowed: false; readonly rateLimit: RateLimitInfo };
 export type ReserveRejectReason =
   | "KEY_REVOKED"
   | "FROZEN_DEBT"
@@ -370,6 +376,7 @@ export type RenewHoldItem = {
 
 export interface QuotaGuard {
   reserve(req: ReserveRequest): Promise<ReserveResult>;
+  countRequest(req: CountRequestInput): Promise<CountRequestResult>;
   topUpHold(
     orgId: string,
     requestId: string,
@@ -488,13 +495,6 @@ export type RevokeWalletGrantResult = {
 };
 export type RefundUsageChargeInput = R<"chargeId" | "reason" | "idempotencyKey", string> &
   PR<"actorUserId" | "ip", NU<string>> & { amountAtoms: bigint };
-export type RefundOrChargebackOrderInput = R<"paymentOrderId" | "externalRefundId", string> & {
-  provider: PaymentProvider;
-  kind: PaymentRefundKind;
-  fiatCents: number;
-  creditAtoms: bigint;
-  idempotencyKey?: U<string>;
-};
 export type SwitchOrganizationCurrencyInput = {
   organizationId: string;
   newCurrency: SettlementCurrency;

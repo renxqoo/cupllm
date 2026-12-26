@@ -1,31 +1,35 @@
 export {
-  buildAsyncTaskCancelUrl,
-  buildAsyncTaskStatusUrl,
+  buildGeneratedFileUrl,
   classifyAsyncTaskPollResponse,
   extractUpstreamAsyncTaskId,
-  normalizeInitialAsyncTaskStatus,
   type AsyncTaskPollClassification,
-  type PolledAsyncTaskFailureCategory,
-  type PolledAsyncTaskStatus,
 } from "./async-task-poll.ts";
+export {
+  buildAsyncTaskRequest,
+  openChannelUpstream,
+  pollAsyncTask,
+  sendAsyncTaskRequest,
+  signUpstreamRequest,
+  type ChannelUpstream,
+  type StoredChannelKey,
+  type UpstreamTransport,
+} from "./channel-upstream.ts";
 export {
   fetchProviderBalance,
   type UpstreamBalanceItem,
   type UpstreamBalanceSnapshot,
 } from "./balance-probe.ts";
 export {
-  buildChannelProbeSpec,
   discoverChannelModels,
+  testChannelChat,
   testChannelConnection,
   type ChannelConnectionTestResult,
-  type ChannelProbeInput,
   type DiscoveredChannelModel,
-  type ProbeRequestSpec,
 } from "./channel-probe.ts";
+export type { ChannelProbeInput } from "./probe-http.ts";
 export {
   PROVIDER_PRESETS,
   getProviderPreset,
-  getProviderPresetReadonly,
   hasProviderPreset,
   listProviderPresets,
 } from "./presets/index.ts";
@@ -36,22 +40,15 @@ export {
 } from "./presets/types.ts";
 export {
   resolveChannelProvider,
-  resolveProvider,
   type ChannelProviderConfig,
   type ResolvedChannelProvider,
 } from "./resolve.ts";
 export {
-  applyPiiGuard,
   createPiiGuard,
-  isValidLuhn,
-  scanPii,
-  type PiiBuiltinRuleName,
-  type PiiCustomRule,
-  type PiiFinding,
   type PiiGuard,
   type PiiGuardMode,
-  type PiiGuardOptions,
   type PiiGuardResult,
+  type PiiGuardStream,
 } from "./pii-guard.ts";
 export {
   createModerationWebhookClient,

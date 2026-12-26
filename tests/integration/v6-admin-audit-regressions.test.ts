@@ -237,7 +237,7 @@ describe("V6 Admin Audit Regressions (P1-1..P2-7)", () => {
       "POST",
       "/admin/v1/orgs",
       201,
-      { name: "Default Min Org", settlement_currency: "USD", owner_email: ROOT_EMAIL },
+      { name: "Default Min Org", settlement_currency: "USD", owner_email: "p1-cny@example.com" },
     );
     expect(org.organization.min_balance_atoms).toBe("123456789");
     const [orgRow] = await f.db<{ min_balance_atoms: string }[]>`

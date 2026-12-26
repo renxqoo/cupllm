@@ -25,43 +25,6 @@
         "include_usage": true
       },
       "max_completion_tokens": 512
-    },
-    "upstream_request": {
-      "model": "deepseek-flash",
-      "stream": true,
-      "stream_options": {
-        "include_usage": true
-      },
-      "max_tokens": 512
-    },
-    "path": "/chat/completions",
-    "customer_rates": {
-      "input_tokens": {
-        "numerator": "150000000000",
-        "denominator": "1"
-      },
-      "output_tokens": {
-        "numerator": "600000000000",
-        "denominator": "1"
-      },
-      "cached_input_tokens": {
-        "numerator": "3000000000",
-        "denominator": "1"
-      }
-    },
-    "supplier_rates": {
-      "input_tokens": {
-        "numerator": "1000000000000",
-        "denominator": "1"
-      },
-      "output_tokens": {
-        "numerator": "4000000000000",
-        "denominator": "1"
-      },
-      "cached_input_tokens": {
-        "numerator": "20000000000",
-        "denominator": "1"
-      }
     }
   },
   "minimax": {
@@ -72,51 +35,6 @@
         "include_usage": true
       },
       "max_completion_tokens": 512
-    },
-    "upstream_request": {
-      "model": "MiniMax-M3.1-Flash",
-      "stream": true,
-      "stream_options": {
-        "include_usage": true
-      },
-      "max_completion_tokens": 512
-    },
-    "path": "/v1/chat/completions",
-    "customer_rates": {
-      "input_tokens": {
-        "numerator": "1000000000000",
-        "denominator": "1"
-      },
-      "output_tokens": {
-        "numerator": "4000000000000",
-        "denominator": "1"
-      },
-      "cache_write_tokens": {
-        "numerator": "1000000000000",
-        "denominator": "1"
-      },
-      "cached_input_tokens": {
-        "numerator": "100000000000",
-        "denominator": "1"
-      }
-    },
-    "supplier_rates": {
-      "input_tokens": {
-        "numerator": "1000000000000",
-        "denominator": "1"
-      },
-      "output_tokens": {
-        "numerator": "4000000000000",
-        "denominator": "1"
-      },
-      "cache_write_tokens": {
-        "numerator": "1000000000000",
-        "denominator": "1"
-      },
-      "cached_input_tokens": {
-        "numerator": "100000000000",
-        "denominator": "1"
-      }
     }
   }
 }

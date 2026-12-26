@@ -272,6 +272,7 @@ describe("Module 4A core regressions: pricing store, auth cache, subsidy, async 
     const modelId = "01960000-0000-7000-8000-000000000001";
     const calibrationState: { payload: Record<string, unknown> | null } = { payload: null };
     let clock = 1_700_000_000_000;
+    let taskStatus = "QUEUED";
 
     const { db } = createRecordingSql((sql, params) => {
       if (sql.includes("FROM public.organizations")) {
@@ -322,8 +323,23 @@ describe("Module 4A core regressions: pricing store, auth cache, subsidy, async 
         calibrationState.payload = params[0] as Record<string, unknown>;
         return [];
       }
-      if (sql.includes("UPDATE public.async_tasks") && sql.includes("RETURNING")) {
-        const isSucceeded = sql.includes("status = 'SUCCEEDED'");
+      if (sql.includes("UPDATE public.async_tasks") && sql.includes("RETURNING id")) {
+        taskStatus = String(params[0]);
+        return [{ id: taskId }];
+      }
+      if (sql.includes("FROM public.async_tasks") && sql.includes("FOR UPDATE")) {
+        return [
+          {
+            id: taskId,
+            organization_id: orgId,
+            api_key_id: null,
+            charge_id: chargeId,
+            status: "SUCCEEDED",
+            result_json: pollResponse,
+          },
+        ];
+      }
+      if (sql.includes("FROM public.async_tasks") && params.includes(taskId)) {
         return [
           {
             id: taskId,
@@ -336,29 +352,17 @@ describe("Module 4A core regressions: pricing store, auth cache, subsidy, async 
             model_public_id: "gpt-4o",
             operation: "videos",
             upstream_task_id: "up-task-42",
-            status: isSucceeded ? "SUCCEEDED" : "PROCESSING",
+            status: taskStatus,
             user_cancelled: false,
             upstream_billed: false,
             failure_category: null,
-            refund_eligibility: isSucceeded ? "NOT_APPLICABLE" : "PENDING",
+            refund_eligibility: "PENDING",
             refund_tx_id: null,
-            result_json: isSucceeded ? params[0] : params[1],
+            result_json: pollResponse,
             request_pricing_context: { attrs: { quality: "hd" }, requestMetrics: {} },
             created_at: "2026-06-01T12:00:00.000000Z",
             updated_at: "2026-06-01T12:01:00.000000Z",
-            completed_at: isSucceeded ? "2026-06-01T12:01:00.000000Z" : null,
-          },
-        ];
-      }
-      if (sql.includes("FROM public.async_tasks") && sql.includes("FOR UPDATE")) {
-        return [
-          {
-            id: taskId,
-            organization_id: orgId,
-            api_key_id: null,
-            charge_id: chargeId,
-            status: "SUCCEEDED",
-            result_json: pollResponse,
+            completed_at: null,
           },
         ];
       }
@@ -423,7 +427,7 @@ describe("Module 4A core regressions: pricing store, auth cache, subsidy, async 
         completed_at: null,
       };
       await poller.poll(batchTask);
-      await sendBestEffortUpstreamCancel(deps, batchTask, new AbortController().signal);
+      await sendBestEffortUpstreamCancel(deps, batchTask);
       expect(seenPaths).toContain("GET /v1/batches/batch_99");
       expect(seenPaths).toContain("POST /v1/batches/batch_99/cancel");
 

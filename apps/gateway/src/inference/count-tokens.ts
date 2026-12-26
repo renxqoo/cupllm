@@ -1,32 +1,16 @@
 import {
   encodeTokenCount,
-  formatProtocolError,
   parseProviderJson,
   prepareUpstreamRequest,
   readProviderTokenCount,
 } from "@gateway/ai";
-import { readBounded, type FastUpstreamResult } from "@gateway/contracts";
+import { readBounded } from "@gateway/contracts";
 import { stripRoutingExtensions, type DispatchCandidate } from "../routing.ts";
 import { createKeySigner } from "./ai.ts";
-import { sanitizeUpstreamContentType, type GatewayDeps } from "./types.ts";
+import type { GatewayDeps } from "./types.ts";
+import { readUpstreamError, readUpstreamHead, relayUpstreamError } from "./upstream-result.ts";
 
 const utf8Decoder = new TextDecoder("utf-8");
-
-async function readUpstreamBytes(
-  result: FastUpstreamResult,
-  maxBytes: number,
-  signal: AbortSignal,
-): Promise<Uint8Array> {
-  if (result.fast) {
-    return result.body.byteLength > maxBytes ? result.body.subarray(0, maxBytes) : result.body;
-  }
-  try {
-    return await readBounded(result.response.body, maxBytes, signal);
-  } catch {
-    void result.response.body?.cancel().catch(() => undefined);
-    return new Uint8Array(0);
-  }
-}
 
 export async function dispatchCountTokens(input: {
   deps: GatewayDeps;
@@ -40,7 +24,6 @@ export async function dispatchCountTokens(input: {
 }): Promise<Response> {
   const { deps, protocol, requestId, clientBody, clientHeaders, estimatedTokens, candidates } =
     input;
-  const maxErrBytes = Math.min(deps.config.maxBodyBytes, 65_536);
 
   for (const candidate of candidates) {
     if (input.signal.aborted) {
@@ -86,18 +69,16 @@ export async function dispatchCountTokens(input: {
         deps.config.privateUpstreamCidrs,
       );
 
-      const status = fastResult.fast ? fastResult.status : fastResult.response.status;
-      const contentType = fastResult.fast
-        ? fastResult.contentType
-        : (fastResult.response.headers.get("content-type") ?? "application/json");
-      const bytes = await readUpstreamBytes(
-        fastResult,
-        status >= 400 ? maxErrBytes : deps.config.maxBodyBytes,
-        attemptController.signal,
-      );
-
+      const { status, contentType } = readUpstreamHead(fastResult);
       if (status >= 200 && status < 300) {
         try {
+          const bytes = fastResult.fast
+            ? fastResult.body
+            : await readBounded(
+                fastResult.response.body,
+                deps.config.maxBodyBytes,
+                attemptController.signal,
+              );
           const parsed = parseProviderJson(utf8Decoder.decode(bytes));
           const counted = readProviderTokenCount(parsed, prepared.tokenCount.inputTokensPath);
           if (counted !== undefined) {
@@ -122,34 +103,18 @@ export async function dispatchCountTokens(input: {
         status !== 403 &&
         status !== 429
       ) {
-        return new Response(
-          bytes.byteLength > 0
-            ? (bytes as BodyInit)
-            : JSON.stringify(
-                formatProtocolError(
-                  protocol,
-                  status,
-                  "upstream_client_error",
-                  `Upstream returned HTTP ${status}`,
-                  requestId,
-                ),
-              ),
-          {
-            status,
-            headers: {
-              "content-type":
-                bytes.byteLength > 0
-                  ? sanitizeUpstreamContentType(
-                      contentType,
-                      "application/json",
-                      "application/octet-stream",
-                    )
-                  : "application/json",
-              "x-request-id": requestId,
-              "x-gateway-channel": candidate.route.channel.name,
-            },
-          },
-        );
+        return relayUpstreamError({
+          operation: protocol,
+          requestId,
+          channelName: candidate.route.channel.name,
+          status,
+          contentType,
+          bytes: await readUpstreamError(
+            fastResult,
+            deps.config.maxBodyBytes,
+            attemptController.signal,
+          ),
+        });
       }
     } catch {
       continue;

@@ -81,6 +81,10 @@ export const audioInputProtocols = ["chat", "responses", "gemini"] as const;
 export type AudioInputProtocol = (typeof audioInputProtocols)[number];
 export const audioInputFormats = ["wav", "mp3"] as const;
 export type AudioInputFormat = (typeof audioInputFormats)[number];
+export const videoInputProtocols = ["chat", "gemini"] as const;
+export type VideoInputProtocol = (typeof videoInputProtocols)[number];
+export const documentSourceKinds = ["data", "url"] as const;
+export type DocumentSourceKind = (typeof documentSourceKinds)[number];
 export const operations = [
   ...protocols,
   "embeddings",
@@ -205,50 +209,6 @@ export function isConversationalOperation(op: Operation): op is Protocol {
 
 export function isImageOperation(op: Operation): boolean {
   return op === "images" || op === "image_edits";
-}
-
-export function modalitiesForOperations(modelOperations: readonly Operation[]): {
-  input: string[];
-  output: string[];
-} {
-  const input: string[] = [];
-  const output: string[] = [];
-  const isConv = modelOperations.some(isConversationalOperation);
-  if (
-    isConv ||
-    modelOperations.includes("completions") ||
-    modelOperations.includes("embeddings") ||
-    modelOperations.includes("rerank") ||
-    modelOperations.includes("moderations")
-  ) {
-    input.push("text");
-  }
-  if (isConv || modelOperations.includes("completions")) {
-    output.push("text");
-  }
-  if (isConv || modelOperations.includes("image_edits")) {
-    input.push("image");
-  }
-  if (modelOperations.includes("images")) {
-    if (!input.includes("text")) input.push("text");
-    output.push("image");
-  }
-  if (modelOperations.includes("image_edits")) {
-    if (!output.includes("image")) output.push("image");
-  }
-  if (modelOperations.includes("transcription") || modelOperations.includes("translation")) {
-    input.push("audio");
-    if (!output.includes("text")) output.push("text");
-  }
-  if (modelOperations.includes("speech") || modelOperations.includes("music")) {
-    if (!input.includes("text")) input.push("text");
-    output.push("audio");
-  }
-  if (modelOperations.includes("videos")) {
-    if (!input.includes("text")) input.push("text");
-    output.push("video");
-  }
-  return { input, output };
 }
 
 export type ParameterPolicy = {

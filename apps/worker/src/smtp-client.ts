@@ -1,3 +1,4 @@
+import { readJsonScalar } from "@gateway/db";
 import { createConnection, isIP, type Socket } from "node:net";
 import { connect as connectTls, type ConnectionOptions, type TLSSocket } from "node:tls";
 import type { MailJobTemplate } from "@gateway/db";
@@ -33,22 +34,6 @@ export type SmtpTlsOptions = {
 const MAX_SMTP_LINE_BUFFER_BYTES = 65_536;
 const SMTP_QUIT_WAIT_MS = 500;
 const STARTTLS_CAPABILITY_RE = /^250[- ]STARTTLS\b/im;
-
-function parseSettingScalar(raw: unknown): unknown {
-  if (typeof raw !== "string") return raw;
-  const trimmed = raw.trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("{") && trimmed.endsWith("}"))
-  ) {
-    try {
-      return JSON.parse(trimmed) as unknown;
-    } catch {
-      return raw;
-    }
-  }
-  return raw;
-}
 
 function sanitizeHeaderValue(value: string): string {
   return value.replace(/[\r\n]+/g, " ").trim();
@@ -103,7 +88,7 @@ export async function loadSmtpConfig(
       'smtp_secure'
     )
   `;
-  const map = new Map(rows.map((r) => [r.key, parseSettingScalar(r.value)]));
+  const map = new Map(rows.map((r) => [r.key, readJsonScalar(r.value)]));
   const envEnabled = process.env.SMTP_HOST?.trim() ? true : false;
   const rawEnabled = map.get("smtp_enabled");
   const enabled = typeof rawEnabled === "boolean" ? rawEnabled : envEnabled;

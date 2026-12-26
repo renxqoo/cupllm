@@ -25,7 +25,7 @@
 3. **停用绝不复活旧版（Zero Resurrection Invariant）**：
    - 停用当前生效版本 `v2`（写 `effective_to = T`）后，在任意时刻 `t >= T`，该四元组作用域必须进入**无活跃价卡**态（从而自然回退至自动 FX 折算、`*` 通配或未定价态），**绝不允许静默复活已被替代的 `v1`**。
 4. **全链路口径绝对一致**：
-   - Gateway 推理定价（`pricing-loader.ts`）、Console 实时试算与负毛利校验（`pricing-compiler.ts`）、开发者模型市场（`client-marketplace.ts`）、模型端点页（`client-observability.ts`）、社区价格同步（`pricing-sync-job.ts`）与管理端标准价目表（`admin-pricing.ts`）必须执行完全同一套生效判定规则。
+   - Gateway 推理定价（`pricing-loader.ts`）、Console 实时试算与负毛利校验（`@gateway/db` 的 `loadCompiledPricingPlan`）、开发者模型市场（`client-marketplace.ts`）、模型端点页（`client-observability.ts`）、社区价格同步（`pricing-sync-job.ts`）与管理端标准价目表（`admin-pricing.ts`）必须执行完全同一套生效判定规则。
 
 ---
 
@@ -201,7 +201,7 @@ CREATE INDEX IF NOT EXISTS price_versions_active_lookup_idx
 | 模块             | 文件                                                       | 改动要点                                                                                                                                                                                                                                                                |
 | ---------------- | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Gateway 定价加载 | `apps/gateway/src/pricing-loader.ts`                       | `activePriceRows` 改用 2.3 节两层 SQL；`referencedPriceRows` 增加 `AND cancelled_at IS NULL AND (effective_to IS NULL OR effective_to > now())`；记录最近一个未来 `effective_from` / `effective_to` 边界时间戳，驱动 `snapshotStore` 精确到期重载（避免等待长轮询周期） |
-| Console 定价编译 | `apps/console-api/src/pricing-compiler.ts`                 | `loadCompiledConsolePricing(db, cutoffIso)` 改用 2.3 节两层 SQL（参数为 `cutoffIso`），保障模拟器回放历史时刻与未来预约试算 100% 准确                                                                                                                                   |
+| Console 定价编译 | `@gateway/db` 的 `loadCompiledPricingPlan`                 | `loadCompiledPricingPlan(db, { ratedAtIso })` 使用 2.3 节两层 SQL（参数为 `ratedAtIso`），保障模拟器回放历史时刻与未来预约试算 100% 准确                                                                                                                                |
 | 规则绑定校验     | `apps/console-api/src/routes/admin-pricing-rules.ts`       | `loadReferencedRateCard` 拒绝绑定 `cancelled_at IS NOT NULL` 或已过期 `effective_to <= now()` 的价卡（`409 price_version_inactive`）                                                                                                                                    |
 | 开发者模型市场   | `apps/console-api/src/routes/client-marketplace.ts`        | 改用 2.3 节两层 SQL，停用后的价卡立即从模型市场消失或回退至自动 FX                                                                                                                                                                                                      |
 | 模型端点页       | `apps/console-api/src/routes/client-observability.ts`      | 改用 2.3 节两层 SQL，与模型市场保持 100% 一致                                                                                                                                                                                                                           |

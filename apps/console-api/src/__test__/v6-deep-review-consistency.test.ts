@@ -1,10 +1,10 @@
+import { loadCompiledPricingPlan } from "@gateway/db";
 import { describe, expect, test } from "bun:test";
 import { createMemoryQuotaGuard } from "@gateway/billing";
 import { DEFAULT_CURRENCY_DECIMALS, perMillionRateToAtomRational } from "@gateway/kernel";
 import { createConsoleApps } from "../app.ts";
 import { loadConsoleConfig } from "../config.ts";
 import { buildAuditChanges } from "../http.ts";
-import { loadCompiledConsolePricing } from "../pricing-compiler.ts";
 import { simulatePricing } from "../pricing-simulator.ts";
 import { buildMarketplaceDisplayRates } from "../routes/client-marketplace.ts";
 import { queryOrgMemberUsage } from "../routes/org-member-usage.ts";
@@ -32,7 +32,7 @@ const ITEM_2 = "01960000-0000-7000-8000-000000008802";
 const TS_MS = "2026-12-24T12:00:00.123Z";
 const TS_US = "2026-12-24T12:00:00.123456Z";
 
-const makeTestConfig = () =>
+const makeTestConfig = (env: Record<string, string> = {}) =>
   loadConsoleConfig({
     DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
     KEY_PEPPER: TEST_KEY_PEPPER,
@@ -42,6 +42,7 @@ const makeTestConfig = () =>
     INSECURE_LOCAL_DEV: "true",
     GATEWAY_BASE_URL: "http://127.0.0.1:8080",
     ALLOW_PRIVATE_UPSTREAM: "true",
+    ...env,
   });
 
 const jsonHeaders = (audience: "client" | "admin", withBody = true): Record<string, string> => ({
@@ -491,7 +492,7 @@ describe("v6 deep-review consistency, pricing, security, and pagination regressi
       return [];
     });
 
-    await loadCompiledConsolePricing(db, "2026-06-15T12:00:00.000Z");
+    await loadCompiledPricingPlan(db, { ratedAtIso: "2026-06-15T12:00:00.000Z" });
     expect(referencedPriceSql).toContain("AND effective_from <= ?::timestamptz");
 
     const sim = await simulatePricing(db, {
@@ -679,4 +680,11 @@ describe("v6 deep-review consistency, pricing, security, and pagination regressi
     }
     await apps.close();
   });
+});
+
+test("symptom: the console starts with a private upstream range that no address can match", () => {
+  const load = (PRIVATE_UPSTREAM_CIDRS: string) => makeTestConfig({ PRIVATE_UPSTREAM_CIDRS });
+  expect(load("10.0.0.0/8, fd00::/8").privateUpstreamCidrs).toEqual(["10.0.0.0/8", "fd00::/8"]);
+  expect(() => load("10.0.0.0/33")).toThrow(/CIDR/);
+  expect(() => load("not-a-range")).toThrow(/CIDR/);
 });

@@ -1,10 +1,10 @@
-import { numberLiteral } from "../protocol/json.ts";
-import { isKnownRequestParameter } from "../protocol/request-policy.ts";
-import { wireReasoningEffort } from "../protocol/request-reasoning.ts";
-import { optionalObject } from "../values/errors.ts";
-import type { Protocol } from "../values/vocabulary.ts";
-import type { MessagesCompatConfig } from "./config.ts";
+import { isKnownRequestParameter } from "../protocol/policy/fields.ts";
+import { wireReasoningEffort } from "../protocol/policy/reasoning.ts";
+import { numberLiteral } from "../protocol/wire/json.ts";
+import { type MessagesCompatConfig } from "./config.ts";
 import { assertSafeFieldPath } from "./guards.ts";
+import { optionalObject } from "../values/errors.ts";
+import { type Protocol } from "../values/vocabulary.ts";
 
 function isPackageInventoryEnvelope(value: unknown): boolean {
   const envelope = optionalObject(value);

@@ -227,7 +227,7 @@ test("database schema baseline has a checksummed single-owner manifest for every
   const manifest = (await Bun.file(`${root}migrations/manifest.json`).json()) as {
     migrations: { version: number; files: { path: string; checksum: string }[] }[];
   };
-  expect(manifest.migrations.length).toBe(11);
+  expect(manifest.migrations.length).toBe(13);
   const reachable = new Set<string>();
   for (const entry of manifest.migrations.flatMap((m) => m.files)) {
     expect(reachable.has(entry.path)).toBe(false);
@@ -363,7 +363,7 @@ test("provider architecture eliminates hardcoded vendor enums and channel.kind s
 
   const aiRoot = "packages/ai/src";
   const aiFiles = await Array.fromAsync(new Bun.Glob("**/*.ts").scan(aiRoot));
-  expect(aiFiles).toContain("preview.ts");
+  expect(aiFiles).toContain("plan.ts");
   for (const file of aiFiles.filter((file) => !file.includes("__test__/"))) {
     const source = await Bun.file(`${aiRoot}/${file}`).text();
     expect(source, file).not.toMatch(/switch\s*\(\s*channel\.kind\s*\)/);
@@ -466,18 +466,10 @@ test("upstream request assembly stays in the ai package while signing stays in o
 });
 
 test("provider and Playground entry points delegate to the shared request and response boundaries", async () => {
-  for (const file of [
-    "packages/ai/src/preview.ts",
-    "packages/ai/src/probe.ts",
-    "apps/gateway/src/inference/dispatch.ts",
-  ]) {
+  for (const file of ["apps/gateway/src/inference/dispatch.ts"]) {
     expect(await Bun.file(file).text(), file).toMatch(/\bprepareUpstreamRequest\s*\(/);
   }
-  for (const file of [
-    "packages/ai/src/preview.ts",
-    "packages/ai/src/probe.ts",
-    "apps/gateway/src/inference/attempt/response/unary.ts",
-  ]) {
+  for (const file of ["apps/gateway/src/inference/attempt/response/unary.ts"]) {
     const source = await Bun.file(file).text();
     expect(source, file).toMatch(/\binspectProviderUnaryResponse\s*\(/);
     expect(source, file).toMatch(/\bcreateProviderUnaryBody\s*\(/);
@@ -500,13 +492,13 @@ test("client protocol event names and body fields are handled in the ai package 
   const protocolField =
     /\.(?:reasoning_effort|output_config|thinking|thinkingConfig|thinking_config|thinkingBudget|thinking_budget|thinkingLevel|thinking_level|generationConfig|generation_config|budget_tokens|systemInstruction|choices|tool_calls)\b/;
   const aiFiles = [];
-  for await (const file of new Bun.Glob("packages/ai/src/protocol/*.ts").scan(".")) {
+  for await (const file of new Bun.Glob("packages/ai/src/protocol/**/*.ts").scan(".")) {
     if (protocolName.test(await Bun.file(file).text())) aiFiles.push(file);
   }
   expect(aiFiles).toEqual(
     expect.arrayContaining([
-      "packages/ai/src/protocol/review-stream.ts",
-      "packages/ai/src/protocol/review-responses-stream.ts",
+      "packages/ai/src/protocol/review/stream.ts",
+      "packages/ai/src/protocol/review/responses-stream.ts",
       "packages/ai/src/protocol/playground.ts",
     ]),
   );
@@ -657,7 +649,6 @@ test("DI wiring modules stay free of domain SQL and cross-service pricing hydrat
   );
 
   for (const file of [
-    "apps/console-api/src/pricing-compiler.ts",
     "apps/console-api/src/pricing-simulator.ts",
     "apps/gateway/src/pricing.ts",
     "apps/gateway/src/pricing-loader.ts",

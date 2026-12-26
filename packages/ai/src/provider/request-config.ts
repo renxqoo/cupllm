@@ -1,15 +1,15 @@
-import type {
-  DeclarativeProviderConfig,
-  ProviderAdapterOverrides,
-  ProviderModelProfile,
+import { isChatReasoningField } from "../protocol/policy/fields.ts";
+import { isCompatibleBinaryResponse } from "./binary-response.ts";
+import {
+  type DeclarativeProviderConfig,
+  type ProviderAdapterOverrides,
+  type ProviderModelProfile,
 } from "./config.ts";
-import type { ResolvedProvider } from "./resolved.ts";
 import { mergeAdapterOverrides } from "./declarative.ts";
 import { assertSafeFieldPath } from "./guards.ts";
-import { isCompatibleBinaryResponse } from "./binary-response.ts";
 import { resolveModelProfile } from "./model-profiles.ts";
 import { compileProviderRequestRules } from "./request-rules.ts";
-import { isChatReasoningField } from "../protocol/request-policy.ts";
+import { type DeclarativeProvider } from "./resolved.ts";
 import { ModelError } from "../values/errors.ts";
 
 export type MergedProviderOverrides = ReturnType<typeof mergeAdapterOverrides> & {
@@ -21,7 +21,7 @@ export type MergedProviderOverrides = ReturnType<typeof mergeAdapterOverrides> &
 };
 
 export function mergeOverridesForResolved(
-  resolved: ResolvedProvider,
+  resolved: DeclarativeProvider,
   upstreamModel: string,
   channelConfig?: ProviderAdapterOverrides,
   routeOverrides?: ProviderAdapterOverrides,

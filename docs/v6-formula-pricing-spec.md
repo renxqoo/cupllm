@@ -73,7 +73,7 @@ export type FormulaSpec = {
 - **Literals**: Exact decimals with optional `K` (`* 1_000`) / `M` (`* 1_000_000`) suffix, single/double-quoted strings, `true`/`false`.
 - **Variables**:
   - All 25 standard `Dimension`s + `reasoning_tokens`
-  - `req.n`, `req.width`, `req.height`, `req.megapixels`, `req.steps`, `req.documents`, `req.fps`, `req.seconds`, `req.est_input_tokens`, `req.output_bound`
+  - `req.n`, `req.width`, `req.height`, `req.megapixels`, `req.steps`, `req.documents`, `req.fps`, `req.seconds`, `req.est_input_tokens`, `req.output_bound` (for several candidates, the total output limit)
   - `attrs.<key>` (string/number/boolean request attributes)
   - `ctx.operation`, `ctx.service_tier`, `ctx.execution_mode`, `ctx.model`
   - `custom.<name>` (must be declared in `custom_extractors`)
@@ -89,7 +89,8 @@ export type FormulaSpec = {
 1. **Interval Arithmetic**:
    - Known request inputs (`req.*`, `attrs.*`, `ctx.*`, `request`-sourced `custom.*`, `images`, `characters`, explicit `video_seconds`) collapse to point intervals `[v, v]` → Type A deterministic resources reserve the exact cost with 0 over-hold.
    - Text input dimensions enumerate simplex corners (`estIn` assigned to each referenced input/cache dimension) so standard text formulas produce exact non-inflated bounds.
-   - `output_tokens` uses `[0, outputBound]` for safe upper-bound subtraction while evaluating positive output paths tightly at `outputBound`.
+   - `output_tokens` uses `[0, outputBound]` for safe upper-bound subtraction while evaluating positive output paths tightly at `outputBound`. A request whose output cannot be bounded reserves the card's ceilings.
+   - `req.est_input_tokens` is a point estimate, not a bound. A price that depends on it is charged from the same estimate it was reserved with. A price that depends on real token counts reserves its own upper bound.
    - `response`-sourced `custom.<name>` uses `[0, ceiling]`.
    - `if(cond, a, b)` prunes cleanly when `cond` is definite (`[true]` or `[false]`) and takes `[min(a.lo, b.lo), max(a.hi, b.hi)]` when ambiguous.
    - `supplier_cost` evaluates the baseline `SUPPLIER` card's reservation upper bound in customer currency as `[0, sup_reserve]`.
@@ -103,7 +104,8 @@ export type FormulaSpec = {
 
 1. **Async Task Final-State Calibration (`packages/billing/src/async-task-calibration.ts`)**:
    - When an async task (`videos` / `batches`) reaches `SUCCEEDED` and the active pricing card has `formula.async_calibrate === true`:
-     - Re-evaluates actual cost using actual terminal response metrics (`seconds`/`duration`/`resolution`/`usage`/`custom.*`).
+     - Re-evaluates actual cost from the terminal usage and response-sourced `custom.*` metrics. `attrs`, `req.*`, and request-sourced `custom.*` always come from `async_tasks.request_pricing_context`, recorded when the task was created. Without that record the original charge stands (`NOT_APPLICABLE`).
+     - The gateway and the worker use the same function (`calibrateSucceededAsyncTask`), so it does not matter which one sees the task finish first.
      - Locks `async_tasks` row `FOR UPDATE`; idempotent via `result_json.billing_calibration`.
      - `actual < initial`: issues partial refund via `refundUsageChargeInTx` (`idempotencyKey = "async_calibrate_refund:" + taskId`), syncs Redis.
      - `actual > initial`: inserts delta `usage_charges` row + 3-tier waterfall deduction + `USAGE_BATCH` `wallet_transactions` (`idempotencyKey = "async_calibrate_charge:" + taskId`) + key/member spend update, syncs Redis.

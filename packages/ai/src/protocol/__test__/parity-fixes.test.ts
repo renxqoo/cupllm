@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { StreamTranslator } from "../stream.ts";
+import { StreamTranslator } from "../convert/stream.ts";
 import { estimateRequestTokens, requestCharacters } from "../../index.ts";
-import { measureRequestInputTokens } from "../characters.ts";
-import { decodeRequest, encodeRequest } from "../request.ts";
+import { measureRequestInputTokens } from "../usage/characters.ts";
+import { decodeRequest, encodeRequest } from "../convert/request.ts";
 
 test("encodeRequest preserves reasoning history on Chat when reasoningField is configured", () => {
   const req = decodeRequest(
@@ -94,7 +94,11 @@ test("compat mode degrades strict json_schema and json_object for Messages and G
   expect(encodedMessages.output_config).toEqual({
     format: {
       type: "json_schema",
-      schema: { type: "object", properties: { ok: { type: "boolean" } } },
+      schema: {
+        type: "object",
+        properties: { ok: { type: "boolean" } },
+        additionalProperties: false,
+      },
     },
   });
 

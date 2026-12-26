@@ -536,6 +536,23 @@ export function createRedisQuotaGuard(
       escrow?.onKeyUnrevoked(h);
       await settleCh.send("PUBLISH", [`${p}:key:unrevoked`, h]).catch(() => undefined);
     },
+    async countRequest({ organizationId, apiKeyId, orgRpmLimit, rpmLimit }) {
+      const limits = [orgRpmLimit ?? 0, rpmLimit ?? 0].map((limit) => Math.trunc(limit));
+      if (limits.every((limit) => limit <= 0)) return { allowed: true };
+      const args = [p, organizationId, apiKeyId, ...limits.map(String)];
+      const reply = await admitCh.runLua("COUNT_REQUEST", [], args);
+      if (!Array.isArray(reply)) throw new B.QuotaUnavailableError("Bad COUNT_REQUEST reply");
+      if (reply.length === 0) return { allowed: true };
+      const [scope, limit, retryAfterMs] = reply;
+      return {
+        allowed: false,
+        rateLimit: B.requestRateLimit(
+          scope === "org" ? "org" : "api_key",
+          B.toNum(limit, "limit"),
+          B.toNum(retryAfterMs, "retry_after"),
+        ),
+      };
+    },
     isKeyRevoked: async (h) =>
       B.toNum(await admitCh.send("EXISTS", [`${p}:key:revoked:${h}`]), "rv") === 1,
     async inspectOrgState(orgId) {

@@ -1,6 +1,5 @@
 import { DomainError } from "./errors.ts";
 import { cacheWritePartitionMatches, count, dimensions, type Usage } from "@gateway/ai/values";
-import type { Pricing } from "./values.ts";
 
 const pricedDimensions = new Set<string>(dimensions);
 
@@ -95,32 +94,4 @@ export function validateUsage(usage: Usage): void {
     BigInt(usage.reasoning_tokens) > BigInt(usage.output_tokens)
   )
     throw new TypeError("Reasoning usage exceeds total output");
-}
-export function validatePricing(pricing: Pricing, derivedRates = false): void {
-  if (!/^[A-Z]{3,8}$/.test(pricing.currency)) throw new TypeError("Invalid currency");
-  const isRateComponent = derivedRates
-    ? (value: string) => /^(0|[1-9][0-9]*)$/.test(value)
-    : isExactCount;
-  for (const [key, rate] of Object.entries(pricing.rates)) {
-    if (
-      !pricedDimensions.has(key) ||
-      !rate ||
-      typeof rate.numerator !== "string" ||
-      typeof rate.denominator !== "string" ||
-      !isRateComponent(rate.numerator) ||
-      rate.denominator === "0" ||
-      !isRateComponent(rate.denominator)
-    )
-      throw new TypeError("Invalid exact rational rate");
-  }
-  if (pricing.rates.cache_write_12h_tokens && !pricing.rates.cache_write_tokens)
-    throw new TypeError("12h cache write rates require a total cache write rate");
-  if (
-    pricing.rates.cache_write_tokens &&
-    (pricing.rates.cache_write_5m_tokens || pricing.rates.cache_write_1h_tokens)
-  )
-    throw new TypeError("Choose aggregate or TTL-specific cache write rates");
-  for (const prefix of ["audio", "video"] as const)
-    if (pricing.rates[`${prefix}_ms`] && pricing.rates[`${prefix}_seconds`])
-      throw new TypeError("Choose one duration unit per media type");
 }

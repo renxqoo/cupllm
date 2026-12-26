@@ -15,6 +15,10 @@ import {
 import { RedisClient, type SQL } from "bun";
 import { runAlertsAndMailJob, type MailSender } from "./alerts-and-mail-job.ts";
 import { runAsyncTasksJob } from "./async-tasks-job.ts";
+import {
+  deleteExpiredResponseEvents,
+  deleteExpiredStoredResponses,
+} from "./stored-responses-job.ts";
 import { runBillingMaintenance } from "./billing-maintenance-job.ts";
 import { runChannelHealthJob, type ConfigInvalidator } from "./channel-health-job.ts";
 import { runOrphanHoldsSweep } from "./orphan-holds-job.ts";
@@ -480,6 +484,8 @@ export function createWorkerRunner(options: WorkerRunnerOptions): WorkerRunner {
           partitionRunwayMonths: targetRunway,
           requestLogRetentionDays: options.requestLogRetentionDays,
         });
+        await deleteExpiredStoredResponses(db);
+        await deleteExpiredResponseEvents(db);
         expiredGrantsTotal += res.expiredGrantCount;
         partitionRunwayMonths = res.partitionRunwayMonths;
         lastMaintenanceAt = new Date().toISOString();

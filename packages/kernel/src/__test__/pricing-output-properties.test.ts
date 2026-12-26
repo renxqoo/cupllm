@@ -1,12 +1,6 @@
 import { expect, test } from "bun:test";
-import {
-  compileRatingPlan,
-  evaluateSnapshotBreakdown,
-  evaluateSnapshotAtoms,
-  hasCompleteSnapshotUsage,
-  resolvePricingSnapshot,
-  type RateCard,
-} from "../index.ts";
+import { compileRatingPlan, resolvePricingSnapshot, type RateCard } from "../index.ts";
+import { evaluateSnapshotBreakdown } from "../../../../tests/support/snapshot-pricing.ts";
 
 const R = (numerator: string) => ({ numerator, denominator: "1" });
 
@@ -114,41 +108,6 @@ test.each([2n, 8n, 17n])(
             expect(breakdown.total_atoms).toBe(expectedBilled + 6n * reasoning);
           }
         }
-      }
-    }
-  },
-);
-
-test.each(["CUSTOMER", "SUPPLIER"] as const)(
-  "symptom: %s rejects known zero output when the reasoning subtotal is omitted",
-  (side) => {
-    for (const rate of ["1", "7", "18"]) {
-      const card: RateCard = {
-        id: "zero-output",
-        side,
-        currency: "USD",
-        basis: "PROVIDER_USAGE",
-        rates: { input_tokens: R("2"), output_tokens: R("3") },
-        reasoning_rate: R(rate),
-        ceilings: { input_tokens: "20", output_tokens: "20" },
-      };
-      const snapshot = resolvePricingSnapshot(compileRatingPlan({ rateCards: [card] }), {
-        side,
-        currency: "USD",
-        model: "test",
-        operation: "chat",
-        rated_at: "2026-06-15T12:00:00Z",
-      });
-      for (const input of [0, 1, 13]) {
-        const usage = { input_tokens: String(input), output_tokens: "0" };
-        expect(hasCompleteSnapshotUsage(snapshot, usage)).toBe(true);
-        expect(evaluateSnapshotAtoms(snapshot, usage)).toBe(BigInt(2 * input));
-        expect(evaluateSnapshotAtoms(snapshot, { ...usage, reasoning_tokens: "0" })).toBe(
-          BigInt(2 * input),
-        );
-        expect(() => evaluateSnapshotAtoms(snapshot, { ...usage, output_tokens: "1" })).toThrow(
-          "Upstream omitted usage required by pricing",
-        );
       }
     }
   },

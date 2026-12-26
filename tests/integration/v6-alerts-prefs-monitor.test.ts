@@ -213,7 +213,7 @@ describe("T8.1 Routing Preferences, Alerts, Usage Monitor & Account Security (V7
     };
 
     const t0 = Date.UTC(2026, 11, 22, 10, 0, 0);
-    const beforeDrop = await runAlertsAndMailJob(f.db, {
+    const beforeDrop = await runAlertsAndMailJob(f.workerDb, {
       nowMs: t0,
       allowPrivateWebhooks: true,
       webhookSigningSecret: ALERT_SIGNING_SECRET,
@@ -238,7 +238,7 @@ describe("T8.1 Routing Preferences, Alerts, Usage Monitor & Account Security (V7
     );
 
     const t1 = t0 + 10_000;
-    const fired = await runAlertsAndMailJob(f.db, {
+    const fired = await runAlertsAndMailJob(f.workerDb, {
       nowMs: t1,
       allowPrivateWebhooks: true,
       webhookSigningSecret: ALERT_SIGNING_SECRET,
@@ -273,7 +273,7 @@ describe("T8.1 Routing Preferences, Alerts, Usage Monitor & Account Security (V7
         ),
         200,
       );
-      const res = await runAlertsAndMailJob(f.db, {
+      const res = await runAlertsAndMailJob(f.workerDb, {
         nowMs: t1 + i * 60_000,
         allowPrivateWebhooks: true,
         webhookSigningSecret: ALERT_SIGNING_SECRET,
@@ -359,7 +359,7 @@ describe("T8.1 Routing Preferences, Alerts, Usage Monitor & Account Security (V7
     f.setWebhookStatus(500);
     const tBase = Date.UTC(2026, 11, 22, 12, 0, 0);
 
-    const step1 = await runAlertsAndMailJob(f.db, {
+    const step1 = await runAlertsAndMailJob(f.workerDb, {
       nowMs: tBase,
       allowPrivateWebhooks: true,
       webhookSigningSecret: ALERT_SIGNING_SECRET,
@@ -377,7 +377,7 @@ describe("T8.1 Routing Preferences, Alerts, Usage Monitor & Account Security (V7
     expect(d1!.attempts).toBe(1);
     expect(d1!.last_http_status).toBe(500);
 
-    const premature = await runAlertsAndMailJob(f.db, {
+    const premature = await runAlertsAndMailJob(f.workerDb, {
       nowMs: tBase + 15_000,
       allowPrivateWebhooks: true,
       webhookSigningSecret: ALERT_SIGNING_SECRET,
@@ -386,7 +386,7 @@ describe("T8.1 Routing Preferences, Alerts, Usage Monitor & Account Security (V7
 
     const backoffOffsetsSec = [30, 90, 210, 450];
     for (let i = 0; i < backoffOffsetsSec.length; i++) {
-      const step = await runAlertsAndMailJob(f.db, {
+      const step = await runAlertsAndMailJob(f.workerDb, {
         nowMs: tBase + backoffOffsetsSec[i]! * 1_000,
         allowPrivateWebhooks: true,
         webhookSigningSecret: ALERT_SIGNING_SECRET,
@@ -719,7 +719,7 @@ describe("T8.1 Routing Preferences, Alerts, Usage Monitor & Account Security (V7
         (${todayDay}::date, ${f.orgId}::uuid, ${NIL_UUID}::uuid, ${modelId}::uuid, ${NIL_UUID}::uuid, 'USD', 6, 156000000)
     `;
 
-    const summary = await runUsageMonitorEvaluation(f.db, {
+    const summary = await runUsageMonitorEvaluation(f.workerDb, {
       nowMs: winStartMs + 5_000,
       errorBurstThreshold: 10,
       highRejectRateBps: 5_000,

@@ -43,8 +43,6 @@ export const emailRegisterInputSchema = z
   })
   .strict();
 
-export type EmailRegisterInput = z.infer<typeof emailRegisterInputSchema>;
-
 export const emailLoginInputSchema = z
   .object({
     email: normalizedEmailSchema,
@@ -52,15 +50,11 @@ export const emailLoginInputSchema = z
   })
   .strict();
 
-export type EmailLoginInput = z.infer<typeof emailLoginInputSchema>;
-
 export const passwordResetRequestInputSchema = z
   .object({
     email: normalizedEmailSchema,
   })
   .strict();
-
-export type PasswordResetRequestInput = z.infer<typeof passwordResetRequestInputSchema>;
 
 export const passwordResetConfirmInputSchema = z
   .object({
@@ -69,15 +63,11 @@ export const passwordResetConfirmInputSchema = z
   })
   .strict();
 
-export type PasswordResetConfirmInput = z.infer<typeof passwordResetConfirmInputSchema>;
-
 export const emailVerifyConfirmInputSchema = z
   .object({
     token: z.string().trim().min(16).max(256),
   })
   .strict();
-
-export type EmailVerifyConfirmInput = z.infer<typeof emailVerifyConfirmInputSchema>;
 
 export const oauthStartQuerySchema = z
   .object({
@@ -86,14 +76,10 @@ export const oauthStartQuerySchema = z
   })
   .strict();
 
-export type OAuthStartQuery = z.infer<typeof oauthStartQuerySchema>;
-
 export const oauthCallbackQuerySchema = z.object({
   code: z.string().min(1).max(2048),
   state: z.string().min(16).max(256),
 });
-
-export type OAuthCallbackQuery = z.infer<typeof oauthCallbackQuerySchema>;
 
 export const authUserSchema = z
   .object({
@@ -156,8 +142,6 @@ export const updateProfilePasswordInputSchema = z
       });
     }
   });
-
-export type UpdateProfilePasswordInput = z.infer<typeof updateProfilePasswordInputSchema>;
 
 export const sessionViewSchema = z
   .object({

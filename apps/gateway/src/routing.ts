@@ -1,3 +1,4 @@
+import { bindingUsesSharedConversion } from "@gateway/ai";
 import type { Operation } from "@gateway/ai/values";
 import type { CompiledRatingPlan, CurrencyDecimalsMap } from "@gateway/kernel";
 import type { RoutingStrategy } from "./config.ts";
@@ -30,6 +31,7 @@ export {
   effectiveChannelWeight,
   getActiveRuntimeOverride,
   parseRoutingExtensions,
+  requiresZeroRetention,
   resolveModelSuffix,
   stripRoutingExtensions,
   type DispatchCandidate,
@@ -43,6 +45,7 @@ type RouteSelectionInput = {
   pricingPlan?: CompiledRatingPlan | undefined;
   currencyDecimals?: CurrencyDecimalsMap | undefined;
   operation?: Operation | undefined;
+  isStream?: boolean | undefined;
   strategy: RoutingStrategy;
   providerPrefs: ProviderRoutingPreferences | undefined;
   nowMs?: number | undefined;
@@ -132,6 +135,7 @@ export class GatewayRouter {
   ): CatalogModelRoute[] {
     const { model, pricingPlan, currencyDecimals, strategy, providerPrefs } = input;
     const operation = input.operation ?? "chat";
+    const isStream = input.isStream ?? false;
 
     if (model.allowedOperations.length > 0 && !model.allowedOperations.includes(operation)) {
       return [];
@@ -172,6 +176,10 @@ export class GatewayRouter {
         prioB - prioA ||
         effectiveChannelPriority(b.channel, nowMs) - effectiveChannelPriority(a.channel, nowMs);
       if (prioDiff !== 0) return prioDiff;
+      const conversionDiff =
+        Number(bindingUsesSharedConversion(a.binding, operation, isStream)) -
+        Number(bindingUsesSharedConversion(b.binding, operation, isStream));
+      if (conversionDiff !== 0) return conversionDiff;
       const weightA =
         a.weight *
         effectiveChannelWeight(a.channel, nowMs) *

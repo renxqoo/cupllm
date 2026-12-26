@@ -1,6 +1,6 @@
 import { GatewayError } from "@gateway/contracts";
 import type { SQL } from "bun";
-import { TS_ISO_FMT } from "../http.ts";
+import { TS_ISO_FMT, roundNullable } from "../http.ts";
 
 export type HealthWindow = "15m" | "1h" | "6h" | "24h" | "7d";
 export type HealthGranularity = "minute" | "hour" | "day";
@@ -70,12 +70,6 @@ type TimeseriesFailRow = {
   channel_failures: string;
   rate_limited_429: string;
 };
-
-export function roundNullable(raw: string | null): number | null {
-  if (raw === null || raw === undefined) return null;
-  const n = Number(raw);
-  return Number.isFinite(n) ? Math.round(n * 100) / 100 : null;
-}
 
 export function emptyFailureBreakdown(): FailureBreakdown {
   return {

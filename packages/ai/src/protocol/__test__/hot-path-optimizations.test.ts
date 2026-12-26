@@ -5,10 +5,10 @@ import {
   parseClientJson,
   parseProviderJson,
   stringifyExact,
-} from "../json.ts";
-import { isPlainChatMessage } from "../plaintext.ts";
-import { SSEParser } from "../sse.ts";
-import { encodeSameProtocolEvent } from "../stream-passthrough.ts";
+} from "../wire/json.ts";
+import { isPlainChatMessage } from "../usage/plaintext.ts";
+import { SSEParser } from "../wire/sse.ts";
+import { encodeSameProtocolEvent } from "../native/stream.ts";
 import { createProviderStream } from "../../provider/stream.ts";
 import { mergeAdapterOverrides } from "../../provider/declarative.ts";
 import type { DeclarativeProviderConfig } from "../../provider/config.ts";

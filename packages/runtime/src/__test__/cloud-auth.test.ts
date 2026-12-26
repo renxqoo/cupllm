@@ -1,3 +1,4 @@
+import type { AuthSchemeConfig } from "@gateway/ai/values";
 import { expect, spyOn, test } from "bun:test";
 import * as nodeCrypto from "node:crypto";
 import { generateKeyPairSync, verify } from "node:crypto";
@@ -7,8 +8,20 @@ import {
   awsAmzDate,
   awsSigningKey,
   signAwsRequest,
-  validateAuthCredentials,
 } from "../cloud-auth.ts";
+
+function signedHeaders(auth: AuthSchemeConfig, secret: string) {
+  const headers = new Headers();
+  return applyAuthToRequest({
+    auth,
+    secret,
+    url: new URL("https://fixture.example.test/invoke"),
+    headers,
+    body: new Uint8Array(),
+    vertexTokens: new VertexTokens(),
+    signal: new AbortController().signal,
+  }).then(() => headers);
+}
 
 test("Azure API version follows URL, credential and plugin precedence for every presence combination", async () => {
   for (const urlVersion of [undefined, "2025-04-01"]) {
@@ -112,19 +125,14 @@ test.each([
   },
 );
 
-test("Vertex rejects expired access tokens and malformed service-account credentials", () => {
-  expect(() =>
-    validateAuthCredentials(
-      { scheme: "gcp_vertex_oauth" },
-      JSON.stringify({ access_token: "expired", expires_at: "2000-01-01" }),
-    ),
-  ).toThrow();
-  expect(() =>
-    validateAuthCredentials(
-      { scheme: "gcp_vertex_oauth" },
-      JSON.stringify({ type: "service_account", client_email: "invalid", private_key: "invalid" }),
-    ),
-  ).toThrow();
+test("Vertex rejects expired access tokens and malformed service-account credentials", async () => {
+  for (const credentials of [
+    { access_token: "expired", expires_at: "2000-01-01" },
+    { type: "service_account", client_email: "invalid", private_key: "invalid" },
+  ])
+    await expect(
+      signedHeaders({ scheme: "gcp_vertex_oauth" }, JSON.stringify(credentials)),
+    ).rejects.toThrow();
 });
 
 test("Bedrock signing binds payload, session, region and encoded model path", () => {
@@ -362,85 +370,40 @@ test("symptom: VertexTokens.get throws raw SyntaxError instead of 503 cloud_auth
   });
 });
 
-test("symptom: hmacCredentials keyId and vertexCredentials accessToken accept invalid HTTP header characters", () => {
-  expect(() =>
-    validateAuthCredentials(
-      {
-        scheme: "hmac_sha256",
-        timestamp_header: "x-ts",
-        signature_header: "x-sig",
-        key_id_header: "x-key-id",
-      },
-      JSON.stringify({ secretKey: "super-secret", keyId: "ok-key-1" }),
-    ),
-  ).not.toThrow();
-  expect(() =>
-    validateAuthCredentials(
-      {
-        scheme: "hmac_sha256",
-        timestamp_header: "x-ts",
-        signature_header: "x-sig",
-        key_id_header: "x-key-id",
-      },
-      JSON.stringify({ secretKey: "super-secret", keyId: "bad-key\r\nX-Injected: yes" }),
-    ),
-  ).toThrow();
-  expect(() =>
-    validateAuthCredentials(
-      {
-        scheme: "hmac_sha256",
-        timestamp_header: "x-ts",
-        signature_header: "x-sig",
-        key_id_header: "x-key-id",
-      },
-      JSON.stringify({ secretKey: "super-secret", keyId: "bad-key\u010d\u010aInjected: 1" }),
-    ),
-  ).toThrow();
+test("symptom: hmacCredentials keyId and vertexCredentials accessToken accept invalid HTTP header characters", async () => {
+  const hmac: AuthSchemeConfig = {
+    scheme: "hmac_sha256",
+    timestamp_header: "x-ts",
+    signature_header: "x-sig",
+    key_id_header: "x-key-id",
+  };
+  const vertex: AuthSchemeConfig = { scheme: "gcp_vertex_oauth" };
+  const hmacSecret = (keyId: string) => JSON.stringify({ secretKey: "super-secret", keyId });
+  const vertexSecret = (access_token: string) =>
+    JSON.stringify({ access_token, expires_at: new Date(Date.now() + 300_000).toISOString() });
 
-  const futureIso = new Date(Date.now() + 300_000).toISOString();
-  expect(() =>
-    validateAuthCredentials(
-      { scheme: "gcp_vertex_oauth" },
-      JSON.stringify({ access_token: "ya29.valid-token", expires_at: futureIso }),
-    ),
-  ).not.toThrow();
-  expect(() =>
-    validateAuthCredentials(
-      { scheme: "gcp_vertex_oauth" },
-      JSON.stringify({ access_token: "ya29.bad\r\nX-Injected: 1", expires_at: futureIso }),
-    ),
-  ).toThrow();
-  expect(() =>
-    validateAuthCredentials(
-      { scheme: "gcp_vertex_oauth" },
-      JSON.stringify({ access_token: "ya29.bad\u010d\u010aX-Injected: 1", expires_at: futureIso }),
-    ),
-  ).toThrow();
+  const signed = await signedHeaders(hmac, hmacSecret("ok-key-1"));
+  expect(signed.get("x-key-id")).toBe("ok-key-1");
+  const authorized = await signedHeaders(vertex, vertexSecret("ya29.valid-token"));
+  expect(authorized.get("authorization")).toBe("Bearer ya29.valid-token");
+  for (const injected of ["bad\r\nX-Injected: 1", "bad\u010d\u010aX-Injected: 1"]) {
+    await expect(signedHeaders(hmac, hmacSecret(injected))).rejects.toThrow();
+    await expect(signedHeaders(vertex, vertexSecret(injected))).rejects.toThrow();
+  }
 });
 
-test("symptom: awsCredentials rejects valid multi-digit AWS region suffixes", () => {
-  for (const region of ["us-east-1", "us-east-10", "ap-southeast-12", "eu-central-20"]) {
-    expect(() =>
-      validateAuthCredentials(
-        { scheme: "aws_sigv4", service: "bedrock" },
-        JSON.stringify({
-          accessKeyId: "AKIAIOSFODNN7EXAMPLE",
-          secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-          region,
-        }),
-      ),
-    ).not.toThrow();
-  }
-  for (const badRegion of ["us-east-", "us-east-1a", "1-east-1", "us_east_1"]) {
-    expect(() =>
-      validateAuthCredentials(
-        { scheme: "aws_sigv4", service: "bedrock" },
-        JSON.stringify({
-          accessKeyId: "AKIAIOSFODNN7EXAMPLE",
-          secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-          region: badRegion,
-        }),
-      ),
-    ).toThrow();
-  }
+test("symptom: awsCredentials rejects valid multi-digit AWS region suffixes", async () => {
+  const sign = (region: string) =>
+    signedHeaders(
+      { scheme: "aws_sigv4", service: "bedrock" },
+      JSON.stringify({
+        accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+        secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        region,
+      }),
+    );
+  for (const region of ["us-east-1", "us-east-10", "ap-southeast-12", "eu-central-20"])
+    expect((await sign(region)).get("authorization")).toContain(`/${region}/bedrock/`);
+  for (const region of ["us-east-", "us-east-1a", "1-east-1", "us_east_1"])
+    await expect(sign(region)).rejects.toThrow();
 });

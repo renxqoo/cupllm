@@ -2,18 +2,19 @@ import { expect, test } from "bun:test";
 
 import {
   DomainError,
-  calculateCompiledCostAtoms,
-  compilePricing,
   compileRatingPlan,
   evaluateSnapshotAtoms,
-  evaluateSnapshotBreakdown,
-  quoteSnapshotReservation,
   resolvePricingSnapshot,
   type FxRateVersion,
   type PriceModifier,
   type PricingContext,
   type RateCard,
 } from "../index.ts";
+import {
+  evaluateSnapshotBreakdown,
+  quoteSnapshotReservation,
+  flatCostAtoms,
+} from "../../../../tests/support/snapshot-pricing.ts";
 
 const R = (numerator: string, denominator = "1") => ({ numerator, denominator });
 
@@ -222,9 +223,7 @@ test("all 24 standardized dimensions price accurately with single final ceiling 
   };
   const expected = 5879n;
   expect(evaluateSnapshotAtoms(snap, usage)).toBe(expected);
-  expect(
-    calculateCompiledCostAtoms(usage, compilePricing({ currency: "USD", rates: card.rates })),
-  ).toBe(expected);
+  expect(flatCostAtoms(usage, { currency: "USD", rates: card.rates })).toBe(expected);
 });
 
 test("long-context CLIFF tiering switches entire request above 200K without double-counting cache write TTLs", () => {

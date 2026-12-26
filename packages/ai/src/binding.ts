@@ -1,33 +1,21 @@
-import { joinBase } from "./provider/endpoint-url.ts";
-import type {
-  DeclarativeProviderConfig,
-  ParameterPolicy,
-  ProviderAdapterOverrides,
-  RequestPolicy,
-} from "./provider/config.ts";
-import { ModelError } from "./values/errors.ts";
+import { multipartPaths } from "./payload.ts";
 import {
-  isConversationalOperation,
-  type HostedToolDimension,
-  type Operation,
-  type Protocol,
-} from "./values/vocabulary.ts";
-import { getProviderStreamFraming, type ProviderStreamFraming } from "./provider/stream-framing.ts";
+  type DeclarativeProviderConfig,
+  type ProviderAdapterOverrides,
+  type RequestPolicy,
+} from "./provider/config.ts";
+import { renderEndpointUrl, selectEndpointPath } from "./provider/declarative.ts";
+import { joinBase } from "./provider/endpoint-url.ts";
+import { sanitizeProviderHeaders } from "./provider/guards.ts";
 import {
   mergeOverridesForResolved,
   type MergedProviderOverrides,
 } from "./provider/request-config.ts";
-import {
-  knownOutputLimitPath,
-  normalizeProviderRequestParameters,
-  prepareProviderPayload,
-  upstreamProtocolFor,
-} from "./provider/request.ts";
-import { renderEndpointUrl, selectEndpointPath } from "./provider/declarative.ts";
-import { sanitizeProviderHeaders } from "./provider/guards.ts";
-import type { ResolvedProvider } from "./provider/resolved.ts";
-import { requestsExplicitReasoning } from "./protocol/request-reasoning.ts";
-import { multipartPaths } from "./payload.ts";
+import { upstreamProtocolFor } from "./provider/request.ts";
+import { type DeclarativeProvider } from "./provider/resolved.ts";
+import { getProviderStreamFraming, type ProviderStreamFraming } from "./provider/stream-framing.ts";
+import { ModelError } from "./values/errors.ts";
+import { type HostedToolDimension, type Operation, type Protocol } from "./values/vocabulary.ts";
 
 export type ProviderTarget = {
   readonly baseUrl: string;
@@ -37,10 +25,10 @@ export type ProviderTarget = {
   readonly requestPolicy: RequestPolicy | undefined;
 };
 
-export type ProviderBinding<P extends ResolvedProvider = ResolvedProvider> = {
+export type ProviderBinding = {
   readonly baseUrl: string;
   readonly upstreamModel: string;
-  readonly resolved: P;
+  readonly resolved: DeclarativeProvider;
   readonly overrides: MergedProviderOverrides;
   readonly streamFraming: ProviderStreamFraming;
   readonly extraHeaderEntries: readonly [string, string][];
@@ -50,10 +38,10 @@ export type ProviderBinding<P extends ResolvedProvider = ResolvedProvider> = {
   readonly payloadPreservesMetering: boolean;
 };
 
-export function compileProviderBinding<P extends ResolvedProvider>(
-  resolved: P,
+export function compileProviderBinding(
+  resolved: DeclarativeProvider,
   target: ProviderTarget,
-): ProviderBinding<P> {
+): ProviderBinding {
   const overrides = mergeOverridesForResolved(
     resolved,
     target.upstreamModel,
@@ -88,7 +76,7 @@ export function compileProviderBinding<P extends ResolvedProvider>(
 }
 
 export function plannedProtocol(
-  plan: ProviderBinding<ResolvedProvider>,
+  plan: ProviderBinding,
   operation: Operation,
   isStream: boolean,
 ): Protocol | null {
@@ -119,7 +107,7 @@ export function assertProviderDestination(baseUrl: string, url: URL): void {
 }
 
 function declarativeEndpointUrl(
-  binding: ProviderBinding<ResolvedProvider>,
+  binding: ProviderBinding,
   config: DeclarativeProviderConfig,
   operation: Operation,
   isStream: boolean,
@@ -136,7 +124,7 @@ function declarativeEndpointUrl(
 }
 
 export function renderDeclarativeEndpoint(
-  binding: ProviderBinding<ResolvedProvider>,
+  binding: ProviderBinding,
   config: DeclarativeProviderConfig,
   operation: Operation,
   isStream: boolean,
@@ -153,7 +141,7 @@ export function renderDeclarativeEndpoint(
 }
 
 export function renderMultipartEndpoint(
-  binding: ProviderBinding<ResolvedProvider>,
+  binding: ProviderBinding,
   operation: keyof typeof multipartPaths,
   isStream: boolean,
 ): URL {
@@ -172,7 +160,7 @@ export function renderMultipartEndpoint(
 }
 
 function tryPlannedProtocol(
-  binding: ProviderBinding<ResolvedProvider>,
+  binding: ProviderBinding,
   operation: Operation,
   isStream: boolean,
 ): Protocol | null {
@@ -183,94 +171,8 @@ function tryPlannedProtocol(
   }
 }
 
-function outputRangeMinimum(policy: ParameterPolicy | undefined, path: string): number {
-  const bound = policy?.parameter_ranges?.[path]?.minimum;
-  return typeof bound === "number" && Number.isFinite(bound) && bound > 0 ? Math.ceil(bound) : 0;
-}
-
-export function bindingEnforcesOutputBound(
-  binding: ProviderBinding<ResolvedProvider>,
-  operation: Operation,
-  isStream: boolean,
-): boolean {
-  if (operation === "completions") {
-    return binding.resolved.config.base_dialect !== "passthrough";
-  }
-  if (!isConversationalOperation(operation)) return false;
-  return tryPlannedProtocol(binding, operation, isStream) !== null;
-}
-
-export function bindingMinOutputTokens(
-  binding: ProviderBinding<ResolvedProvider>,
-  operation: Operation,
-  isStream: boolean,
-  body: Record<string, unknown>,
-  outputBound = Number.MAX_SAFE_INTEGER,
-): number {
-  if (!isConversationalOperation(operation)) return 0;
-  const upstreamProtocol = tryPlannedProtocol(binding, operation, isStream);
-  if (!upstreamProtocol) return 0;
-  const { resolved, overrides: merged, requestPolicy } = binding;
-  const { modelProfile } = merged;
-  const routePolicy = requestPolicy?.upstream?.[upstreamProtocol];
-  const providerPolicy = modelProfile?.parameters?.[upstreamProtocol];
-  const hasRanges =
-    routePolicy?.parameter_ranges !== undefined || providerPolicy?.parameter_ranges !== undefined;
-  const reasoningProfile =
-    modelProfile?.reasoning_by_protocol?.[upstreamProtocol] ?? modelProfile?.reasoning;
-  const needsReasoning =
-    reasoningProfile?.kind === "budget" &&
-    reasoningProfile.minimum > 0 &&
-    (upstreamProtocol === "gemini" || upstreamProtocol === "messages");
-  if (!hasRanges && !needsReasoning) return 0;
-  let effectiveBody = body;
-  if (modelProfile?.request_aliases?.[operation]?.length) {
-    try {
-      effectiveBody =
-        normalizeProviderRequestParameters(
-          resolved,
-          modelProfile,
-          operation,
-          upstreamProtocol,
-          body,
-          requestPolicy,
-        )?.body ?? body;
-    } catch {}
-  }
-  let min = 0;
-  if (hasRanges) {
-    let wire = operation === upstreamProtocol ? effectiveBody : {};
-    if (
-      merged.request_transforms.length ||
-      merged.requestRules?.some((rule) => rule.body_transforms?.length)
-    ) {
-      wire = prepareProviderPayload({
-        resolved,
-        merged,
-        operation,
-        upstreamProtocol,
-        upstreamModel: binding.upstreamModel,
-        clientBody: body,
-        isStream,
-        outputBound,
-        conversionMode: requestPolicy?.conversion_mode ?? "strict",
-        ...(requestPolicy && { requestPolicy }),
-      }).payload;
-    }
-    const outputPath = knownOutputLimitPath(wire, upstreamProtocol);
-    min = Math.max(
-      outputRangeMinimum(routePolicy, outputPath),
-      outputRangeMinimum(providerPolicy, outputPath),
-    );
-  }
-  if (needsReasoning && requestsExplicitReasoning(operation, effectiveBody)) {
-    min = Math.max(min, reasoningProfile.minimum + 1);
-  }
-  return min;
-}
-
 export function bindingExtractsHostedTool(
-  binding: ProviderBinding<ResolvedProvider>,
+  binding: ProviderBinding,
   operation: Operation,
   toolDim: HostedToolDimension,
   isStream?: boolean,
@@ -290,16 +192,8 @@ export function bindingExtractsHostedTool(
   return false;
 }
 
-export function bindingPartitionsCacheWrites(binding: ProviderBinding<ResolvedProvider>): boolean {
-  const dialect = binding.resolved.config.usage_dialect;
-  return (
-    dialect === "anthropic" ||
-    (dialect === "openai" && binding.overrides.usage_cache_partition?.writes !== undefined)
-  );
-}
-
 export function bindingUsesSharedConversion(
-  binding: ProviderBinding<ResolvedProvider>,
+  binding: ProviderBinding,
   operation: Operation,
   isStream: boolean,
 ): boolean {

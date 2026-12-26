@@ -20,7 +20,6 @@ export {
   type OAuthStateStore,
   type StoredOAuthState,
 } from "./oauth.ts";
-export { isAllowedPlaygroundPath } from "./routes/client-playground.ts";
 export { RateLimitExceededError } from "./http.ts";
 export {
   createConsoleRedis,

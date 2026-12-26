@@ -180,7 +180,7 @@ function buildGwConfig(extra: Record<string, string>) {
 
 async function startExtraGateway(piiMode: "redact" | "block"): Promise<string> {
   const cfg = buildGwConfig({ PII_GUARD_MODE: piiMode, GATEWAY_INSTANCE_ID: `gw-pii-${piiMode}` });
-  const instance = createGatewayApp({ db, config: cfg, quotaGuard });
+  const instance = createGatewayApp({ db: infra!.gatewayDb, config: cfg, quotaGuard });
   await instance.start();
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: instance.app.fetch });
   extraGateways.push({ instance, server });
@@ -196,8 +196,8 @@ beforeAll(async () => {
   databaseUrl = infra.databaseUrl;
   redisUrl = infra.redisUrl;
   db = infra.db;
-  workerDb1 = createDbPool(databaseUrl, "worker");
-  workerDb2 = createDbPool(databaseUrl, "worker");
+  workerDb1 = createDbPool(infra.workerUrl, "worker");
+  workerDb2 = createDbPool(infra.workerUrl, "worker");
 
   quotaGuard = createRedisQuotaGuard(redisUrl, {
     keyPrefix: REDIS_PREFIX,
@@ -229,7 +229,7 @@ beforeAll(async () => {
     SNAPSHOT_REFRESH_MS: "10000",
     GATEWAY_INSTANCE_ID: "gw-e2e-main",
   });
-  gateway = createGatewayApp({ db, config: gwConfig, quotaGuard });
+  gateway = createGatewayApp({ db: infra.gatewayDb, config: gwConfig, quotaGuard });
   await gateway.start();
   gatewayServer = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: gateway.app.fetch });
   gatewayBaseUrl = `http://127.0.0.1:${gatewayServer.port}`;
@@ -626,7 +626,7 @@ describe("v6 Gateway + Worker real PG17 + Redis8.4 integration", () => {
 
     const drainOrg = await seedOrgAndKey("USD", 10_000_000_000n);
     const drainGwCfg = buildGwConfig({ GATEWAY_INSTANCE_ID: "gw-c5-drain" });
-    const drainGw = createGatewayApp({ db, config: drainGwCfg, quotaGuard });
+    const drainGw = createGatewayApp({ db: infra!.gatewayDb, config: drainGwCfg, quotaGuard });
     await drainGw.start();
     const drainSrv = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: drainGw.app.fetch });
     mock.scenarios.set("gpt-4o", {

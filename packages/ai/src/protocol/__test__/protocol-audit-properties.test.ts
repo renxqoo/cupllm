@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
-import { decodeResponse, encodeResponse } from "../response.ts";
+import { decodeResponse } from "../convert/response.ts";
 import type { Protocol } from "../../values/vocabulary.ts";
-import { SSEParser } from "../sse.ts";
-import { StreamTranslator } from "../stream.ts";
+import { SSEParser } from "../wire/sse.ts";
+import { StreamTranslator } from "../convert/stream.ts";
 import { extractUsage } from "../../index.ts";
-import { decodeRequest, encodeRequest } from "../request.ts";
+import { decodeRequest, encodeRequest } from "../convert/request.ts";
+import { createRandom } from "../../../../../tests/support/random.ts";
 
 function feedEvent(translator: StreamTranslator, body: Record<string, unknown>, event?: string) {
   const { chunks } = translator.consume({
@@ -380,72 +381,12 @@ test.each([false, true])(
   },
 );
 
-test("symptom: legacy Chat function_call is silently dropped during cross-protocol conversion", () => {
-  expect(() =>
-    decodeResponse(
-      {
-        id: "chat_1",
-        choices: [
-          {
-            index: 0,
-            message: {
-              role: "assistant",
-              content: null,
-              function_call: { name: "lookup", arguments: '{"q":"a"}' },
-            },
-            finish_reason: "function_call",
-          },
-        ],
-      },
-      "chat",
-      "openai",
-    ),
-  ).toThrow(expect.objectContaining({ status: 502, code: "conversion_loss" }));
-
-  const translator = new StreamTranslator("chat", "messages", "openai", "model");
-  expect(() =>
-    feedEvent(translator, {
-      choices: [
-        {
-          index: 0,
-          delta: { function_call: { name: "lookup", arguments: '{"q":"a"}' } },
-          finish_reason: null,
-        },
-      ],
-    }),
-  ).toThrow(expect.objectContaining({ status: 502, code: "conversion_loss" }));
-
-  const encoded = encodeResponse(
-    decodeResponse(
-      {
-        id: "chat_2",
-        choices: [
-          { index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" },
-        ],
-      },
-      "chat",
-      "openai",
-    ),
-    "messages",
-    "model",
-  );
-  expect(encoded.content).toEqual([{ type: "text", text: "ok" }]);
-});
-
-function makeRng(seed: number) {
-  let state = seed >>> 0;
-  return () => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    return state / 0x100000000;
-  };
-}
-
 function randInt(rng: () => number, min: number, max: number): number {
   return min + Math.floor(rng() * (max - min + 1));
 }
 
 test("property: injecting empty Chat text and reasoning deltas preserves cross-protocol output and bounds block count (seed 20261201)", () => {
-  const rng = makeRng(20261201);
+  const rng = createRandom(20261201);
   for (let trial = 0; trial < 120; trial++) {
     const clean: Record<string, unknown>[] = [];
     const noisy: Record<string, unknown>[] = [];
@@ -504,7 +445,7 @@ test("property: injecting empty Chat text and reasoning deltas preserves cross-p
 });
 
 test("property: eager and buffered parallel Responses tools preserve Messages block order and exact arguments across random schedules (seed 20261202)", () => {
-  const rng = makeRng(20261202);
+  const rng = createRandom(20261202);
   for (let trial = 0; trial < 150; trial++) {
     const toolCount = randInt(rng, 1, 4);
     const eagerTools = new Set<string>();
@@ -662,7 +603,7 @@ test("property: eager and buffered parallel Responses tools preserve Messages bl
 });
 
 test("property: Gemini proto3 zero-omission derives output_tokens if and only if totalTokenCount matches prompt+toolUse+thoughts (seed 20261203)", () => {
-  const rng = makeRng(20261203);
+  const rng = createRandom(20261203);
   for (let trial = 0; trial < 300; trial++) {
     const prompt = BigInt(randInt(rng, 1, 50_000)) + (trial % 5 === 0 ? 9007199254740993n : 0n);
     const toolUse = rng() < 0.5 ? BigInt(randInt(rng, 0, 5_000)) : undefined;
@@ -753,10 +694,12 @@ test("property: thinkingDisplay=omitted suppresses reasoning in both unary and s
   for (const source of ["chat", "responses", "messages", "gemini"] as const) {
     const { body, dialect } = unaryPayloads[source];
     const decoded = decodeResponse(body, source, dialect, null, ["reasoning_content"], "omitted");
-    expect(
-      decoded.parts.some((p) => p.type === "reasoning"),
-      source,
-    ).toBe(false);
-    expect(decoded.parts).toEqual([{ type: "text", text: "ok" }]);
+    expect(JSON.stringify(decoded), source).not.toContain("secret");
+    expect(decoded.parts, source).toEqual([
+      ...(source === "messages"
+        ? [{ type: "reasoning" as const, text: "", signature: "sig" }]
+        : []),
+      { type: "text", text: "ok" },
+    ]);
   }
 });

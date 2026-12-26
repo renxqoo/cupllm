@@ -1,46 +1,5 @@
 import { expect, test } from "bun:test";
-import { createOutputBudgetClamper, quoteReservation } from "../index.ts";
-
-test.each([
-  [2, 3, 5, 7],
-  [5, 7, 2, 3],
-  [3, 7, 3, 7],
-  [1, 1, 0, 1],
-] as const)(
-  "a certified prompt reservation is the least upper bound of all cache splits for miss %i/%i and hit %i/%i",
-  (a, b, c, d) => {
-    const price = {
-      id: "customer",
-      provider_id: "chat",
-      currency: "USD",
-      basis: "PROVIDER_USAGE" as const,
-      rates: {
-        input_tokens: { numerator: String(a), denominator: String(b) },
-        cached_input_tokens: { numerator: String(c), denominator: String(d) },
-        output_tokens: { numerator: "4", denominator: "3" },
-      },
-      ceilings: { input_tokens: "16", cached_input_tokens: "16", output_tokens: "8" },
-    };
-    for (let prompt = 1; prompt <= 16; prompt++)
-      for (let output = 0; output <= 8; output++) {
-        const quote = quoteReservation(
-          [price],
-          "USD",
-          { estimatedInputTokens: prompt, tokenizerBoundApplied: true },
-          output || "zero",
-        );
-        const costs = [];
-        for (let hit = 0; hit <= prompt; hit++) {
-          const numerator = 3 * a * (prompt - hit) * d + 3 * c * hit * b + 4 * output * b * d;
-          costs.push(Math.ceil(numerator / (3 * b * d)));
-        }
-        expect(Number(quote.amount_atoms), JSON.stringify({ prompt, output, costs })).toBe(
-          Math.max(...costs),
-        );
-        expect(quote.text_input_source).toBe("tokenizer");
-      }
-  },
-);
+import { createOutputBudgetClamper } from "../index.ts";
 
 test("the selected output is the largest jointly affordable limit across rounding plateaus, minimums and both funding limits", () => {
   for (const requested of [1, 2, 7, 17])

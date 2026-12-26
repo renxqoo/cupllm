@@ -1,11 +1,22 @@
 import { expect, test } from "bun:test";
 import type { Protocol } from "../values/vocabulary.ts";
-import { estimateTextInputForProtocol } from "../input-estimate.ts";
+import { measureOutboundInput } from "../input-measurement.ts";
 import { estimateRequestTokens, stringifyExact } from "../index.ts";
+import { createRandom } from "../../../../tests/support/random.ts";
 
 const SEED = 20261206;
 const alphabet = ["a", "Z", " ", "。", "中", "한", "か", "€", "😀", "\n"];
 const dialects = { chat: "openai", responses: "openai", messages: "anthropic", gemini: "gemini" };
+
+function reservedInput(protocol: Protocol, payload: Record<string, unknown>) {
+  const measured = measureOutboundInput(payload, stringifyExact(payload), {
+    operation: protocol,
+    upstreamProtocol: protocol,
+    usageDialect: dialects[protocol],
+    allowReservation: true,
+  });
+  return measured?.reservationBasis === "wire" ? measured.wireTokens : undefined;
+}
 
 test("property: increasing the declared output schema cannot leave the visible input count unchanged", () => {
   for (const protocol of ["chat", "responses", "messages", "gemini"] as const) {
@@ -25,14 +36,6 @@ test("property: increasing the declared output schema cannot leave the visible i
     }
   }
 });
-
-function rng(seed: number) {
-  let state = seed >>> 0;
-  return () => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    return state / 0x100000000;
-  };
-}
 
 function textRequest(protocol: Protocol, system: string, turns: string[]) {
   if (protocol === "responses")
@@ -67,8 +70,7 @@ test.each(["chat", "responses", "messages", "gemini"] as const)(
   (protocol) => {
     const payload = textRequest(protocol, "", ["hello"]);
     const turn = (payload.messages ?? payload.contents ?? payload.input)!.at(-1)!;
-    const estimate = () =>
-      estimateTextInputForProtocol(protocol, dialects[protocol], payload, JSON.stringify(payload));
+    const estimate = () => reservedInput(protocol, payload);
     const initial = estimate();
     expect(initial).toBeGreaterThan(0);
     const bytes = Buffer.byteLength(JSON.stringify(payload));
@@ -101,7 +103,7 @@ test.each(["chat", "responses", "messages", "gemini"] as const)(
 test.each(["chat", "responses", "messages", "gemini"] as const)(
   `property: the %s reservation bound covers the published token count (seed ${SEED})`,
   (protocol) => {
-    const random = rng(SEED);
+    const random = createRandom(SEED);
     const text = () =>
       Array.from(
         { length: Math.floor(random() * 400) },
@@ -113,12 +115,7 @@ test.each(["chat", "responses", "messages", "gemini"] as const)(
         text(),
         Array.from({ length: 1 + Math.floor(random() * 4) }, text),
       );
-      const bound = estimateTextInputForProtocol(
-        protocol,
-        dialects[protocol],
-        body,
-        stringifyExact(body),
-      );
+      const bound = reservedInput(protocol, body);
       expect(bound, `${protocol} sample ${sample}`).toBeNumber();
       expect(bound!, `${protocol} sample ${sample}`).toBeGreaterThanOrEqual(
         estimateRequestTokens(protocol, body),
@@ -176,14 +173,7 @@ test.each(["chat", "responses", "messages", "gemini"] as const)(
         expect(counted, `${type}, ${count}`).toBeGreaterThan(
           estimateRequestTokens(protocol, body(0)),
         );
-        expect(
-          estimateTextInputForProtocol(
-            protocol,
-            dialects[protocol],
-            payload,
-            stringifyExact(payload),
-          )!,
-        ).toBeGreaterThanOrEqual(counted);
+        expect(reservedInput(protocol, payload)!).toBeGreaterThanOrEqual(counted);
       }
     }
   },
@@ -245,3 +235,42 @@ test.each([
     );
   },
 );
+
+test("symptom: prompts and embeddings given as token IDs are estimated as empty", () => {
+  for (const [operation, field] of [
+    ["completions", "prompt"],
+    ["embeddings", "input"],
+  ] as const) {
+    const count = (value: unknown) =>
+      estimateRequestTokens(operation, { model: "m", [field]: value });
+    expect(count([101, 7, 99_999]), operation).toBe(3);
+    expect(count([[101, 7], [5], [6, 7, 8]]), operation).toBe(6);
+  }
+});
+
+test("property: every CJK character of a prompt counts as at least one token", () => {
+  const random = createRandom(SEED);
+  for (let sample = 0; sample < 200; sample++) {
+    const characters = random.times(1, 60, () => random.pick([..."中文字符한국어かなカナ"]));
+    const text = characters.join("");
+    for (const [operation, body] of [
+      ["images", { prompt: text }],
+      ["speech", { input: text }],
+      ["completions", { prompt: text }],
+      ["chat", textRequest("chat", "", [text])],
+    ] as const) {
+      expect(
+        estimateRequestTokens(operation, body),
+        `${operation}: ${text}`,
+      ).toBeGreaterThanOrEqual(characters.length);
+    }
+  }
+});
+
+test("symptom: music lyrics are missing from the input estimate", () => {
+  const prompt = "a calm song";
+  const lyrics = "words to sing ".repeat(100);
+  expect(estimateRequestTokens("music", { prompt, lyrics })).toBeGreaterThan(
+    estimateRequestTokens("music", { prompt }) + 300,
+  );
+});

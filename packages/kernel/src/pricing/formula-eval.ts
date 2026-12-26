@@ -157,7 +157,7 @@ export function readCtxString(ctx: FormulaRuntimeContext | undefined, key: strin
 }
 
 function readReqMetric(env: FormulaEvalEnv, key: string): ExactRational {
-  if (key === "est_input_tokens") {
+  if (key === "est_input_tokens" && env.requestMetrics?.est_input_tokens === undefined) {
     return env.estimatedInputTokens !== undefined && env.estimatedInputTokens > 0
       ? { numerator: BigInt(Math.trunc(env.estimatedInputTokens)), denominator: 1n }
       : parseQtyString(env.usage.input_tokens);

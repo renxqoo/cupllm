@@ -135,7 +135,6 @@ export function createRequestLogWriter(options: RequestLogWriterOptions): Reques
 
   async function writeBatch(batch: readonly InferenceRequestLogEntry[]): Promise<void> {
     if (batch.length === 0) return;
-    if (typeof (db as unknown) !== "function") return;
     await db`
       INSERT INTO public.inference_request_logs (
         request_id, started_at, charge_id, organization_id, api_key_id,

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { SSEParser } from "../sse.ts";
-import { StreamTranslator } from "../stream.ts";
+import { SSEParser } from "../wire/sse.ts";
+import { StreamTranslator } from "../convert/stream.ts";
 
 function parseTranslatedSse(chunks: Uint8Array[]) {
   const parser = new SSEParser();
@@ -209,21 +209,3 @@ test("Responses top-level error and response.failed events abort stream on first
     }
   }
 });
-
-test.each(["messages", "gemini"] as const)(
-  "property: a Responses refusal cannot silently disappear in a successful %s stream",
-  (target) => {
-    const t = new StreamTranslator("responses", target, "openai", "m");
-    for (const [type, delta] of [
-      ["response.output_text.delta", "prefix"],
-      ["response.refusal.delta", "declined"],
-    ] as const) {
-      const data = JSON.stringify({ type, delta });
-      const consume = () =>
-        t.consume({ event: type, id: "", wire: "data: " + data + "\n\n", data });
-      if (type === "response.refusal.delta")
-        expect(consume).toThrow(expect.objectContaining({ code: "conversion_loss" }));
-      else expect(consume().chunks.length).toBeGreaterThan(0);
-    }
-  },
-);

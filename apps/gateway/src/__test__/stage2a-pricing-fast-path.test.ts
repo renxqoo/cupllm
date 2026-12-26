@@ -14,6 +14,7 @@ import {
   resolveCustomerPricingSnapshot,
 } from "../pricing.ts";
 import { planUsesCharacterPricing, tryEvaluateFastLinearAtoms } from "../pricing-cache.ts";
+import { createRandom } from "../../../../tests/support/random.ts";
 
 const RATED_AT = "2026-06-01T12:00:00.000Z";
 
@@ -245,11 +246,8 @@ describe("Stage 2A: GW-3 FastLinearPlan equivalence for reasoning_tokens and cac
     expect(fastPlain).not.toBeNull();
     expect(fastPlain).toBe(evaluateSnapshotCost(plainSnap, plainUsage).total_atoms);
 
-    let seed = 0x12345678;
-    const nextInt = (max: number): number => {
-      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-      return seed % (max + 1);
-    };
+    const random = createRandom(20261226);
+    const nextInt = (max: number) => random.int(0, max);
     for (let i = 0; i < 200; i++) {
       const inp = nextInt(50_000);
       const out = nextInt(20_000);

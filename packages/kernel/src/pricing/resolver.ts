@@ -13,6 +13,7 @@ import {
 } from "./modifier-match.ts";
 import { formatRational, multiplyRational } from "./rational.ts";
 import { matchesEffectiveRange, parseIsoTimestampMs } from "./time.ts";
+import type { CompiledSnapshot } from "./compile-snapshot.ts";
 import type { CompiledFxRate, CompiledModifier, CompiledRatingPlan } from "./compiler.ts";
 import type { PricingContext, PricingSnapshot, RateCard } from "./types.ts";
 
@@ -298,4 +299,35 @@ export function resolvePricingSnapshotForCard(
     ratedAtMs,
     options?.requireUniformRates,
   );
+}
+
+export function pricedRequestOptions(
+  plan: CompiledRatingPlan,
+  model: string,
+  { snapshot, card }: CompiledSnapshot,
+): ReadonlySet<string> {
+  const { side, applied_modifiers, rate_card_id, matched_matrix_index } = snapshot;
+  const appliedIds = new Set(applied_modifiers.map((modifier) => modifier.id));
+  const applied = [
+    ...(plan.modifiersBySideModel[side].get(model) ?? []),
+    ...plan.wildcardModifiersBySide[side],
+  ].filter((modifier) => appliedIds.has(modifier.raw.id));
+  const options = new Set<string>([
+    ...(card.formula?.expr.referencedAttrs ?? []),
+    ...(card.formula?.expr.referencedContext ?? []),
+  ]);
+  for (const { raw, attrEntries } of applied) {
+    if (raw.match.service_tier !== undefined) options.add("service_tier");
+    for (const [key] of attrEntries) options.add(key);
+  }
+  if (matched_matrix_index !== null) {
+    const source = [
+      ...applied.flatMap(({ raw }) => raw.rate_card ?? []),
+      ...(plan.cardsBySideModel[side].get(model) ?? []),
+      ...plan.wildcardCardsBySide[side],
+    ].find(({ id }) => id === rate_card_id);
+    for (const key of Object.keys(source?.matrix?.[matched_matrix_index]?.match ?? {}))
+      options.add(key);
+  }
+  return options;
 }

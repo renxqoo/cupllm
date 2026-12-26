@@ -6,7 +6,7 @@ import type { SQL } from "bun";
 import { createGatewayApp } from "../app.ts";
 import { authenticateRequest, createApiKeyCache, extractRawApiKey } from "../auth.ts";
 import { loadGatewayConfig } from "../config.ts";
-import { registerSharedHoldRenewal } from "../inference/admission.ts";
+import { registerSharedHoldRenewal } from "../inference/hold-renewer.ts";
 import { getCachedKeySigner } from "../inference/ai.ts";
 import {
   createSharedIdleTimeoutWheel,

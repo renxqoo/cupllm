@@ -16,6 +16,7 @@ export type StripeRefundMockMode = "succeeded" | "pending" | "fail" | "slow_succ
 
 export type PaymentsR2Context = {
   readonly db: SQL;
+  readonly workerDb: SQL;
   readonly redis: QuotaGuard;
   readonly buildService: () => PaymentsService;
   readonly seedOrg: (
@@ -585,7 +586,7 @@ export function registerPaymentsR2Tests(getCtx: () => PaymentsR2Context): void {
   });
 
   test("R2b-3: compensateFailedRefund skips resurrecting grants expired in flight so expireDueGrants never hits 23505 and I1-I6 stay 0", async () => {
-    const { db, redis, buildService, seedOrg, stripeEvent, assertConserved } = getCtx();
+    const { db, workerDb, redis, buildService, seedOrg, stripeEvent, assertConserved } = getCtx();
     const svc = buildService();
     const referrer = await seedOrg("USD");
     const referee = await seedOrg("USD", referrer.orgId);
@@ -625,7 +626,7 @@ export function registerPaymentsR2Tests(getCtx: () => PaymentsR2Context): void {
       http: {
         fetchFn: async () => {
           await db`UPDATE public.wallet_grants SET expires_at = now() - interval '1 second' WHERE id IN (${bonusGrant!.id}::uuid, ${refGrant!.id}::uuid)`;
-          const expRes = await expireDueGrants(db, redis);
+          const expRes = await expireDueGrants(workerDb, redis);
           expect(expRes.expiredGrantCount).toBe(2);
           return new Response("psp rejection", { status: 400 });
         },
@@ -654,7 +655,7 @@ export function registerPaymentsR2Tests(getCtx: () => PaymentsR2Context): void {
     expect((await redis.inspectOrgState(referee.orgId))?.availAtoms).toBe(10_000_000_000n);
     expect((await redis.inspectOrgState(referrer.orgId))?.availAtoms).toBe(0n);
 
-    const secondExpire = await expireDueGrants(db, redis);
+    const secondExpire = await expireDueGrants(workerDb, redis);
     expect(secondExpire.expiredGrantCount).toBe(0);
     await assertConserved();
   });

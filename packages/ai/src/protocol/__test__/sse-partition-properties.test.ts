@@ -1,17 +1,10 @@
 import { expect, test } from "bun:test";
-import { SSEParser } from "../sse.ts";
+import { SSEParser } from "../wire/sse.ts";
 import { type SSEEvent } from "../../index.ts";
+import { createRandom } from "../../../../../tests/support/random.ts";
 
 const SEED = 20261130;
 const encoder = new TextEncoder();
-
-function makeRng(seed: number) {
-  let state = seed >>> 0;
-  return () => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    return state / 0x100000000;
-  };
-}
 
 type Expected = { event: string; id: string; data: string; wire: string };
 
@@ -91,7 +84,7 @@ function randomPartition(bytes: Uint8Array, rng: () => number): Uint8Array[] {
 }
 
 test("property: SSE events and the byte limit are independent of transport partition and match the reference (seed 20261130)", () => {
-  const rng = makeRng(SEED);
+  const rng = createRandom(SEED);
   let limited = 0;
   for (let i = 0; i < 3000; i++) {
     const { bytes, blocks, maxBlock } = randomStream(rng);

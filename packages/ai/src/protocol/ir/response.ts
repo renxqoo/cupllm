@@ -1,0 +1,61 @@
+import type { Usage } from "../../values/vocabulary.ts";
+import type { ResponsesToolBindings } from "./request.ts";
+import type {
+  CodeRun,
+  GeneratedFile,
+  GeneratedAudio,
+  GeneratedImage,
+  TokenLogprob,
+} from "./output-details.ts";
+import type { Finish } from "./finish.ts";
+import type { Part, ThinkingDisplay } from "./request.ts";
+
+export type TextOutputPart = Extract<Part, { type: "text" }> & {
+  annotations?: unknown[];
+  logprobs?: TokenLogprob[];
+};
+
+export type OutputPart =
+  | Extract<Part, { type: "reasoning" | "call" | "refusal" }>
+  | TextOutputPart
+  | { type: "search"; id: string; query: string }
+  | ({ type: "code" } & CodeRun)
+  | { type: "files"; files: GeneratedFile[] }
+  | ({ type: "image" } & GeneratedImage)
+  | ({ type: "audio" } & GeneratedAudio);
+
+export interface CompletionCandidate {
+  parts: OutputPart[];
+  finish: Finish;
+}
+
+export interface Completion extends CompletionCandidate {
+  id: string;
+  alternatives?: CompletionCandidate[];
+  usage: Usage | undefined;
+}
+
+export interface ResponseDecodeOptions {
+  readonly reasoningPath?: readonly string[] | undefined;
+  readonly thinkingDisplay?: ThinkingDisplay | undefined;
+}
+
+export interface ResponseEncodeContext {
+  readonly model: string;
+  readonly created: number;
+  readonly audioFormat?: string | undefined;
+  readonly responsesToolBindings?: ResponsesToolBindings | undefined;
+}
+
+export interface ResponseCodec {
+  decode(
+    body: Record<string, unknown>,
+    items: readonly unknown[],
+    options: ResponseDecodeOptions,
+  ): { parts: OutputPart[]; finish?: Finish | undefined };
+  encode(completion: Completion, ctx: ResponseEncodeContext): Record<string, unknown>;
+}
+
+export function newCallId(): string {
+  return `call_${crypto.randomUUID()}`;
+}

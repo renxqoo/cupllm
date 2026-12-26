@@ -10,7 +10,6 @@ import {
   type SettlementCurrency,
 } from "@gateway/kernel";
 import type { SQL } from "bun";
-import type { ConsoleDeps } from "./deps.ts";
 import { parsePlatformSettingValue } from "./http.ts";
 
 export function generateReferralCode(): string {
@@ -321,15 +320,4 @@ export async function syncSignupBonusBalanceBestEffort(
       }),
     );
   }
-}
-
-export async function maybeApplySignupBonus(
-  deps: ConsoleDeps,
-  organizationId: string,
-  currency: SettlementCurrency,
-): Promise<void> {
-  const snapshot = await deps.db.begin("isolation level read committed", (tx) =>
-    maybeApplySignupBonusInTx(tx, organizationId, currency),
-  );
-  await syncSignupBonusBalanceBestEffort(deps.quotaGuard, snapshot);
 }

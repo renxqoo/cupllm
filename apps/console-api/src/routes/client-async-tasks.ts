@@ -5,9 +5,12 @@ import {
   customerAsyncTaskResult,
   GatewayError,
 } from "@gateway/contracts";
-import type { ChannelRoutingPolicy } from "@gateway/db";
-import { buildAsyncTaskCancelUrl, resolveChannelProvider } from "@gateway/providers";
-import { decryptWithKeyring, safeFetch } from "@gateway/runtime";
+import {
+  buildAsyncTaskRequest,
+  openChannelUpstream,
+  type StoredChannelKey,
+} from "@gateway/providers";
+import { safeFetch } from "@gateway/runtime";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { ConsoleDeps, ConsoleEnv } from "../deps.ts";
@@ -21,9 +24,10 @@ import {
   TS_ISO_US_FMT,
   writeAuditLog,
 } from "../http.ts";
-import { applyConsoleUpstreamAuth } from "../lib/upstream-auth.ts";
 import { createSessionMiddleware } from "../security.ts";
 import { requireOrgMember } from "./client-orgs.ts";
+
+const CANCEL_TIMEOUT_MS = 5_000;
 
 const clientAsyncTasksQuerySchema = z
   .object({
@@ -85,81 +89,41 @@ function mapClientAsyncTask(row: RawClientAsyncTaskRow) {
   };
 }
 
-async function sendBestEffortConsoleUpstreamCancel(
+async function sendBestEffortUpstreamCancel(
   deps: ConsoleDeps,
   target: {
     channelId: string;
     channelKeyId: string;
-    upstreamTaskId: string;
-    operation: "videos" | "batches";
+    task: { id: string; operation: "videos" | "batches" };
   },
 ): Promise<void> {
-  const [chan] = await deps.db<
-    {
-      provider_preset: string;
-      base_url: string;
-      routing_policy: ChannelRoutingPolicy | string | null;
-      encrypted_secret: string;
-    }[]
-  >`
-    SELECT c.provider_preset, c.base_url, c.routing_policy, k.encrypted_secret
+  const [key] = await deps.db<StoredChannelKey[]>`
+    SELECT
+      k.channel_id, k.id AS channel_key_id, c.provider_preset, c.base_url, c.routing_policy,
+      k.encrypted_secret
     FROM public.channels c
     JOIN public.channel_keys k ON k.channel_id = c.id
     WHERE c.id = ${target.channelId}::uuid
       AND k.id = ${target.channelKeyId}::uuid
     LIMIT 1
   `;
-  if (!chan) return;
-  const resolved = resolveChannelProvider(chan.provider_preset, {
-    base_url: chan.base_url,
-    routing_policy: parseJsonField<ChannelRoutingPolicy>(chan.routing_policy, {}),
-  });
-  if (!resolved) return;
-  let secret: string;
+  const upstream = key && openChannelUpstream(key, deps.config.encryptionKeyring);
+  if (!upstream) return;
+  const signal = AbortSignal.timeout(CANCEL_TIMEOUT_MS);
   try {
-    secret = decryptWithKeyring(
-      chan.encrypted_secret,
-      deps.config.encryptionKeyring,
-      `channel_key:${target.channelId}:${target.channelKeyId}`,
-    );
-  } catch {
-    return;
-  }
-  const url = buildAsyncTaskCancelUrl(
-    resolved.baseUrl,
-    resolved.provider.config,
-    target.upstreamTaskId,
-    target.operation,
-  );
-  if (url.origin !== new URL(resolved.baseUrl).origin) return;
-  const headers = new Headers({
-    accept: "application/json",
-    ...resolved.provider.config.extra_headers,
-  });
-  try {
-    await applyConsoleUpstreamAuth({
-      url,
-      headers,
-      method: "POST",
-      auth: resolved.provider.config.auth,
-      secret,
-      vertexTokens: deps.vertexTokens,
-      signal: AbortSignal.timeout(5_000),
-    });
-  } catch {
-    return;
-  }
-  try {
-    const res = await safeFetch(
-      url,
-      { method: "POST", headers, signal: AbortSignal.timeout(5_000) },
+    const { vertexTokens } = deps;
+    const options = { vertexTokens, signal };
+    const request = await buildAsyncTaskRequest(upstream, target.task, "cancel", options);
+    const response = await safeFetch(
+      request.url,
+      { method: request.method, headers: request.headers, signal },
       deps.config.allowPrivateUpstream,
       deps.config.privateUpstreamCidrs,
       deps.upstreamFetch ?? fetch,
     );
-    await res.body?.cancel().catch(() => undefined);
+    await response.body?.cancel();
   } catch {
-    void 0;
+    return;
   }
 }
 
@@ -322,15 +286,14 @@ export function registerClientAsyncTaskRoutes(app: Hono<ConsoleEnv>, deps: Conso
             ? {
                 channelId: existing.channel_id,
                 channelKeyId: existing.channel_key_id,
-                upstreamTaskId: existing.upstream_task_id,
-                operation: updated.operation,
+                task: { id: existing.upstream_task_id, operation: updated.operation },
               }
             : null,
       };
     });
 
     if (outcome.upstream) {
-      await sendBestEffortConsoleUpstreamCancel(deps, outcome.upstream);
+      await sendBestEffortUpstreamCancel(deps, outcome.upstream);
     }
     return c.json({ task: outcome.task });
   });

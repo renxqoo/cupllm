@@ -218,30 +218,6 @@ describe("Deep review worker and billing regressions", () => {
             },
             attempts: 0,
           },
-          {
-            id: "01960000-0000-7000-8000-000000000303",
-            recipient_email: "c@example.com",
-            template: "ALERT",
-            subject: "Legacy verify",
-            payload: {
-              kind: "EMAIL_VERIFY",
-              verify_url: "https://app.example.com/verify?token=tok3",
-              verify_token: "tok3",
-            },
-            attempts: 0,
-          },
-          {
-            id: "01960000-0000-7000-8000-000000000304",
-            recipient_email: "d@example.com",
-            template: "PASSWORD_RESET",
-            subject: "Legacy activate",
-            payload: {
-              purpose: "ACCOUNT_ACTIVATION",
-              reset_url: "https://app.example.com/reset?token=tok4&mode=activate",
-              reset_token: "tok4",
-            },
-            attempts: 0,
-          },
         ];
       }
       return [];
@@ -257,7 +233,7 @@ describe("Deep review worker and billing regressions", () => {
         sent.push(msg);
       },
     });
-    expect(summary.mailJobsSent).toBe(4);
+    expect(summary.mailJobsSent).toBe(2);
     expect(sent[0]?.text).toContain("Please verify your email address for Super Token Gateway.");
     expect(sent[0]?.text).toContain("Verification link: https://app.example.com/verify?token=tok1");
     expect(sent[0]?.text).not.toContain("{");
@@ -267,11 +243,6 @@ describe("Deep review worker and billing regressions", () => {
       "Activation link: https://app.example.com/reset?token=tok2&mode=activate",
     );
     expect(sent[1]?.text).not.toContain("{");
-
-    expect(sent[2]?.text).toContain("Verification link: https://app.example.com/verify?token=tok3");
-    expect(sent[3]?.text).toContain(
-      "Activation link: https://app.example.com/reset?token=tok4&mode=activate",
-    );
   });
 
   test("symptom: checkChannelSoftBudgets compares raw USD atoms on missing FX, leaks allowPrivateUpstream into webhooks, and omits X-STG-Signature", async () => {
@@ -352,7 +323,7 @@ describe("Deep review worker and billing regressions", () => {
     expect(chargeQueries[0]?.sql).toContain("created_at < ?::timestamptz");
     expect(chargeQueries[0]?.sql).not.toContain("AT TIME ZONE");
 
-    const signedDeliveries: { rawBody: string; sig: string | null; alertSig: string | null }[] = [];
+    const signedDeliveries: { rawBody: string; alertSig: string | null }[] = [];
     await checkChannelSoftBudgets(mockSql, {
       keyring: null,
       quotaGuard: null,
@@ -364,7 +335,6 @@ describe("Deep review worker and billing regressions", () => {
           const headers = new Headers(init?.headers);
           signedDeliveries.push({
             rawBody: String(init?.body ?? ""),
-            sig: headers.get("x-stg-signature"),
             alertSig: headers.get("x-stg-alert-signature"),
           });
           return new Response("ok", { status: 200 });
@@ -374,7 +344,6 @@ describe("Deep review worker and billing regressions", () => {
     });
     expect(signedDeliveries).toHaveLength(1);
     const expectedSig = signAlertPayload(signedDeliveries[0]!.rawBody, "wh-secret-test");
-    expect(signedDeliveries[0]?.sig).toBe(expectedSig);
     expect(signedDeliveries[0]?.alertSig).toBe(expectedSig);
   });
 

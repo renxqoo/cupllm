@@ -1,13 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
-  BUILTIN_CURRENCIES,
   DEFAULT_CURRENCY_DECIMALS,
   compileRatingPlan,
   convertAtomsWithFx,
   currencyDecimals,
   evaluateMargin,
   evaluateSnapshotAtoms,
-  evaluateSnapshotBreakdown,
   formatAtomsToDecimal,
   isCurrencyCode,
   parseDecimalToAtoms,
@@ -19,6 +17,7 @@ import {
   type PriceModifier,
   type RateCard,
 } from "../index.ts";
+import { evaluateSnapshotBreakdown } from "../../../../tests/support/snapshot-pricing.ts";
 
 const R = (numerator: string, denominator = "1") => ({ numerator, denominator });
 
@@ -81,7 +80,6 @@ const DEEPSEEK_CNY_CARD: RateCard = {
 
 describe("V1: dynamic multi-currency decimals and hetero-decimal FX atom scaling", () => {
   test("built-in and custom currencies resolve decimals and format/parse cleanly", () => {
-    expect(BUILTIN_CURRENCIES).toEqual(["USD", "CNY", "POINTS"]);
     expect(DEFAULT_CURRENCY_DECIMALS).toEqual({ USD: 9, CNY: 9, POINTS: 6 });
     expect(isCurrencyCode("CNY")).toBe(true);
     expect(isCurrencyCode("EUR")).toBe(true);
@@ -395,7 +393,7 @@ describe("V2: 26-dimension multimodal pricing, matrix, quantizers, cliff, bounds
       currency: "CNY",
       rated_at: "2026-06-15T12:00:00Z",
     });
-    expect(evaluateSnapshotAtoms(snap, {}, "1250")).toBe(18_750_000n);
+    expect(evaluateSnapshotAtoms(snap, {}, { inputCharacters: "1250" })).toBe(18_750_000n);
   });
 
   test("V2-5: long-context cliff switches cleanly at 200,000 vs 200,001 tokens", () => {

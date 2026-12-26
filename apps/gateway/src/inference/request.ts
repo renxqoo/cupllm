@@ -7,6 +7,7 @@ import {
   parseClientJson,
   requestCharacters,
   resolveOutputReservationBounds,
+  validateMeterableRequest,
   transformRequestTexts,
   validateProtocolRequest,
 } from "@gateway/ai";
@@ -18,12 +19,22 @@ import {
 } from "@gateway/ai/values";
 import { GatewayError, readBounded } from "@gateway/contracts";
 import { fastUuidV7 } from "@gateway/db";
-import type { SnapshotReservationMeasurement } from "@gateway/kernel";
-import type { AuthenticatedApiKey } from "../auth.ts";
+import type { ReservationOutputBound } from "@gateway/kernel";
+import { assertModelAllowed, type AuthenticatedApiKey } from "../auth.ts";
+import type { RequestMeasurement } from "../pricing.ts";
 import { planUsesCharacterPricing } from "../pricing-cache.ts";
-import { parseRoutingExtensions, resolveModelSuffix } from "../routing.ts";
-import type { GatewaySnapshot } from "../snapshot.ts";
+import {
+  parseRoutingExtensions,
+  requiresZeroRetention,
+  resolveModelSuffix,
+  type ParsedRoutingRequest,
+} from "../routing.ts";
+import type { CatalogModel, GatewaySnapshot } from "../snapshot.ts";
+import { resolveReferencedFiles, type FilePin } from "../provider-files.ts";
+import { prepareStoredTurn } from "../stored-responses.ts";
 import type { DecodedInferenceRequest, GatewayDeps } from "./types.ts";
+
+const outputlessOperations = new Set<Operation>(["embeddings", "rerank", "moderations"]);
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -172,40 +183,56 @@ async function applyRequestContentPolicies(input: {
   return body;
 }
 
-export async function decodeInferenceRequest(
-  input: DecodeRequestInput,
-): Promise<DecodedInferenceRequest> {
-  const startedAtMs = performance.now();
-  const requestId = input.requestId ?? fastUuidV7();
-  const { deps, request, operation, apiKey, snapshot, modelFromPath, streamFromPath } = input;
-  const { clientBody: rawBody, multipartEntries } = await parseRequestPayload(
+type OpenRequestInput = {
+  readonly deps: GatewayDeps;
+  readonly request: Request;
+  readonly operation: Operation;
+  readonly apiKey: AuthenticatedApiKey;
+  readonly snapshot: GatewaySnapshot;
+  readonly requestId: string;
+  readonly modelFromPath?: string | undefined;
+  readonly countsTokens?: boolean;
+};
+
+async function openRequest(input: OpenRequestInput) {
+  const { deps, request, operation, apiKey, snapshot, requestId, modelFromPath } = input;
+  const { clientBody: sentBody, multipartEntries } = await parseRequestPayload(
     request,
     operation,
     deps.config.maxBodyBytes,
   );
-  const rawModel =
-    modelFromPath ??
-    (typeof rawBody.model === "string" && rawBody.model.trim().length > 0
-      ? rawBody.model.trim()
-      : "");
+  const orgPrefs = snapshot.routingPrefsByOrgId.get(apiKey.organizationId);
+  const { body: rawBody, plan: storedTurn } =
+    operation === "responses"
+      ? await prepareStoredTurn(deps, apiKey, sentBody, {
+          requestId,
+          zeroRetention: requiresZeroRetention(sentBody, orgPrefs),
+        })
+      : { body: sentBody, plan: undefined };
+  const rawModel = modelFromPath ?? (typeof rawBody.model === "string" ? rawBody.model.trim() : "");
   if (!rawModel) {
     throw new GatewayError(400, "invalid_request", "Missing required model field");
   }
-
   const routing = parseRoutingExtensions(
     rawModel,
     rawBody,
     snapshot.modelsByPublicId,
     deps.config.defaultRoutingStrategy,
-    snapshot.routingPrefsByOrgId.get(apiKey.organizationId),
+    orgPrefs,
   );
   const model = snapshot.modelsByPublicId.get(routing.primaryModel);
   if (!model) {
     throw new GatewayError(404, "model_not_found", `Unknown or disabled model: ${rawModel}`);
   }
-
-  validateProtocolRequest(operation, rawBody);
-
+  assertModelAllowed(apiKey, model.publicId);
+  if (model.allowedOperations.length > 0 && !model.allowedOperations.includes(operation)) {
+    throw new GatewayError(
+      400,
+      "operation_not_supported",
+      `Model ${model.publicId} does not support operation ${operation}`,
+    );
+  }
+  if (!input.countsTokens) validateProtocolRequest(operation, rawBody);
   const clientBody = await applyRequestContentPolicies({
     deps,
     requestId,
@@ -214,6 +241,30 @@ export async function decodeInferenceRequest(
     modelName: model.publicId,
     body: rawBody,
     signal: request.signal,
+  });
+  return { clientBody, multipartEntries, storedTurn, rawModel, routing, model };
+}
+
+function estimateInputTokens(
+  operation: Operation,
+  body: Record<string, unknown>,
+  filePin: FilePin | undefined,
+  { contextWindow }: CatalogModel,
+): number {
+  return (
+    estimateRequestTokens(operation, body) + Math.min(filePin?.inputTokens ?? 0, contextWindow)
+  );
+}
+
+export async function decodeInferenceRequest(
+  input: DecodeRequestInput,
+): Promise<DecodedInferenceRequest> {
+  const startedAtMs = performance.now();
+  const { deps, request, operation, apiKey, snapshot, streamFromPath } = input;
+  const requestId = input.requestId ?? fastUuidV7();
+  const { clientBody, multipartEntries, storedTurn, rawModel, routing, model } = await openRequest({
+    ...input,
+    requestId,
   });
 
   let syncedMultipartEntries: [string, string | File][] | undefined;
@@ -242,12 +293,14 @@ export async function decodeInferenceRequest(
   const geminiStreamJsonArray =
     operation === "gemini" && isStream && new URL(request.url).searchParams.get("alt") !== "sse";
 
-  const estimatedInputTokens = estimateRequestTokens(operation, clientBody);
+  const candidates = validateMeterableRequest(clientBody, operation);
+  const filePin = await resolveReferencedFiles(deps, apiKey, clientBody);
+  const estimatedInputTokens = estimateInputTokens(operation, clientBody, filePin, model);
   const effectiveModelOutputLimit =
     snapshot.settings.reservationOutputCapTokens !== null
       ? Math.min(model.maxOutputTokens, snapshot.settings.reservationOutputCapTokens)
       : model.maxOutputTokens;
-  const { outputBound: requestedOutputBound } =
+  const requestedOutputBound: ReservationOutputBound =
     isConversationalOperation(operation) || operation === "completions"
       ? resolveOutputReservationBounds(
           clientBody,
@@ -255,11 +308,16 @@ export async function decodeInferenceRequest(
           effectiveModelOutputLimit,
           0,
           model.maxOutputTokens,
-        )
-      : { outputBound: 0 };
+        ).outputBound
+      : outputlessOperations.has(operation)
+        ? 0
+        : "ceiling";
   const requiredOutputTokens = explicitThinkingMinOutputTokens(operation, clientBody);
   const signals = inspectMeteredRequestSignals(clientBody, operation);
-  const requestMetrics = extractRequestPricingMetrics(operation, clientBody);
+  const requestMetrics = {
+    ...extractRequestPricingMetrics(operation, clientBody),
+    est_input_tokens: String(estimatedInputTokens),
+  };
   let needsInputCharacters =
     operation === "speech" ||
     operation === "music" ||
@@ -285,6 +343,7 @@ export async function decodeInferenceRequest(
     inputCharacters,
     signals,
     requestMetrics,
+    candidates,
   });
 
   return {
@@ -293,29 +352,24 @@ export async function decodeInferenceRequest(
     isStream,
     ...(geminiStreamJsonArray ? { geminiStreamJsonArray: true } : {}),
     clientBody,
+    ...(storedTurn ? { storedTurn } : {}),
+    ...(filePin ? { filePin } : {}),
     clientHeaders: request.headers,
     ...(syncedMultipartEntries ? { multipartEntries: syncedMultipartEntries } : {}),
     rawModel,
     routing,
     estimatedInputTokens,
     requestedOutputBound,
+    candidates,
     requiredOutputTokens,
     ...(inputCharacters !== undefined ? { inputCharacters } : {}),
     ...(signals.serviceTier !== undefined ? { serviceTier: signals.serviceTier } : {}),
     ...(signals.attrs !== undefined ? { pricingAttrs: signals.attrs } : {}),
+    ...(signals.pricedAttributes ? { pricedAttributes: signals.pricedAttributes } : {}),
     requestMetrics,
     reservationMeasurement,
     startedAtMs,
   };
-}
-
-function parsePositiveDecimal(raw: unknown): string | undefined {
-  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return String(raw);
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (/^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/.test(trimmed) && Number(trimmed) > 0) return trimmed;
-  }
-  return undefined;
 }
 
 function buildReservationMeasurement(input: {
@@ -324,20 +378,21 @@ function buildReservationMeasurement(input: {
   readonly estimatedInputTokens: number;
   readonly inputCharacters: string | undefined;
   readonly signals: ReturnType<typeof inspectMeteredRequestSignals>;
-  readonly requestMetrics: Record<string, string>;
-}): SnapshotReservationMeasurement {
+  readonly requestMetrics: ReturnType<typeof extractRequestPricingMetrics>;
+  readonly candidates: number;
+}): RequestMeasurement {
   const { operation, clientBody, estimatedInputTokens, inputCharacters, signals, requestMetrics } =
     input;
-  const measurement: SnapshotReservationMeasurement = {
+  const measurement: RequestMeasurement = {
+    requestBody: clientBody,
     requestMetrics,
+    ...(input.candidates > 1 ? { candidates: input.candidates } : {}),
     ...(signals.attrs !== undefined ? { attrs: signals.attrs } : {}),
   };
   if (
     isConversationalOperation(operation) ||
     operation === "completions" ||
-    operation === "embeddings" ||
-    operation === "rerank" ||
-    operation === "moderations"
+    outputlessOperations.has(operation)
   ) {
     measurement.estimatedInputTokens = Math.max(1, estimatedInputTokens);
   }
@@ -348,11 +403,8 @@ function buildReservationMeasurement(input: {
     const rawN = Number(clientBody.n ?? 1);
     measurement.images = Number.isSafeInteger(rawN) && rawN >= 1 ? rawN : 1;
   }
-  if (operation === "videos") {
-    const videoSeconds = parsePositiveDecimal(clientBody.seconds ?? clientBody.duration);
-    if (videoSeconds !== undefined) {
-      measurement.durationSeconds = { video_seconds: videoSeconds };
-    }
+  if (operation === "videos" && requestMetrics.seconds !== "0") {
+    measurement.durationSeconds = { video_seconds: requestMetrics.seconds };
   }
   if (signals.hostedTools.size > 0) {
     measurement.authorizedHostedTools = signals.hostedTools;
@@ -368,28 +420,22 @@ function buildReservationMeasurement(input: {
   return measurement;
 }
 
-export async function decodeCountTokensRequest(input: {
-  request: Request;
-  operation: "messages" | "responses" | "gemini";
-  maxBodyBytes: number;
-  modelFromPath?: string | undefined;
-}): Promise<{ model: string; clientBody: Record<string, unknown>; estimatedTokens: number }> {
-  const { clientBody } = await parseRequestPayload(
-    input.request,
-    input.operation,
-    input.maxBodyBytes,
-  );
-  const model =
-    input.modelFromPath ??
-    (typeof clientBody.model === "string" && clientBody.model.trim().length > 0
-      ? clientBody.model.trim()
-      : "");
-  if (!model) {
-    throw new GatewayError(400, "invalid_request", "Missing required model field");
-  }
+export async function decodeCountTokensRequest(
+  input: Omit<OpenRequestInput, "countsTokens">,
+): Promise<{
+  model: CatalogModel;
+  routing: ParsedRoutingRequest;
+  clientBody: Record<string, unknown>;
+  estimatedTokens: number;
+  filePin: FilePin | undefined;
+}> {
+  const { model, routing, clientBody } = await openRequest({ ...input, countsTokens: true });
+  const filePin = await resolveReferencedFiles(input.deps, input.apiKey, clientBody);
   return {
     model,
+    routing,
     clientBody,
-    estimatedTokens: estimateRequestTokens(input.operation, clientBody),
+    estimatedTokens: estimateInputTokens(input.operation, clientBody, filePin, model),
+    filePin,
   };
 }

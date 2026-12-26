@@ -1,21 +1,14 @@
 import { expect, test } from "bun:test";
-import { decodeResponse, encodeResponse } from "../response.ts";
+import { decodeResponse, encodeResponse } from "../convert/response.ts";
 import { parseClientJson, parseProviderJson, stringifyExact } from "../../index.ts";
-import { decodeRequest, encodeRequest } from "../request.ts";
+import { decodeRequest, encodeRequest } from "../convert/request.ts";
+import { createRandom } from "../../../../../tests/support/random.ts";
 
 type Exact = { negative: boolean; coefficient: bigint; exponent: number };
 type Protocol = "chat" | "messages" | "gemini" | "responses";
 
 const TAG = "\u0000number:";
 const SEED = 20261130;
-
-function makeRng(seed: number) {
-  let state = seed >>> 0;
-  return () => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    return state / 0x100000000;
-  };
-}
 
 function exactOf(literal: string): Exact {
   const match = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(literal);
@@ -185,7 +178,7 @@ const responseCases: [Protocol, (args: string) => Record<string, unknown>, strin
 test.each(requestCases)(
   "property: %s request tool arguments keep every exact number in each target protocol (seed 20261130)",
   (source, build, targets) => {
-    const rng = makeRng(SEED + source.length);
+    const rng = createRandom(SEED + source.length);
     for (let i = 0; i < 300; i++) {
       const args = randomArgumentsText(rng);
       const decoded = decodeRequest(build(args), source);
@@ -240,7 +233,7 @@ test.each(["chat", "responses"] as const)(
 test.each(responseCases)(
   "property: %s response tool arguments keep every exact number in each target protocol (seed 20261130)",
   (source, build, dialect, targets) => {
-    const rng = makeRng(SEED + 7 * source.length);
+    const rng = createRandom(SEED + 7 * source.length);
     for (let i = 0; i < 300; i++) {
       const args = randomArgumentsText(rng);
       const decoded = decodeResponse(build(args), source, dialect as never);

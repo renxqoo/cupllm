@@ -1,7 +1,6 @@
-import { isConversationalOperation } from "./values/vocabulary.ts";
+import { isKnownRequestParameter } from "./protocol/policy/fields.ts";
 import { ModelError } from "./values/errors.ts";
-import type { Operation, Protocol } from "./values/vocabulary.ts";
-import { isKnownRequestParameter } from "./protocol/request-policy.ts";
+import { isConversationalOperation, type Operation, type Protocol } from "./values/vocabulary.ts";
 
 export class ProviderParameterError extends ModelError {
   constructor(

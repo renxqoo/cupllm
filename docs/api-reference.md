@@ -57,18 +57,34 @@ All public inference paths are defined in `packages/contracts/src/public-inferen
 
 ### Ecosystem Metadata & Async Video Tasks
 
-| Method | Path                        | Description                                                                        |
-| ------ | --------------------------- | ---------------------------------------------------------------------------------- |
-| `GET`  | `/v1/models`                | List models permitted for the API key with real-time pricing in org currency       |
-| `GET`  | `/v1/models/:id`            | Single model metadata and pricing summary                                          |
-| `GET`  | `/v1/models/:id/endpoints`  | Active routes for a model with EWMA latency, throughput, ZDR/region, and pricing   |
-| `GET`  | `/v1/key` / `/v1/auth/key`  | API key limits, active spend window usage, remaining budget, and member sub-quota  |
-| `GET`  | `/v1/credits`               | Organization wallet balances and total usage (org owners and admins only)          |
-| `GET`  | `/v1/generation?id=<id>`    | Billed usage, latency, TTFT, and cost by `request_id`, charge ID, or `response_id` |
-| `GET`  | `/v1/generations/:id`       | Path-parameter alias for `/v1/generation`                                          |
-| `GET`  | `/v1/videos`                | List async video tasks (`status`, `model`, `limit`, `offset`)                      |
-| `GET`  | `/v1/videos/:taskId`        | Poll/fetch async video task status and sanitized result (auto-refunds on failure)  |
-| `POST` | `/v1/videos/:taskId/cancel` | Cancel a queued or processing async video task                                     |
+| Method   | Path                                        | Description                                                                          |
+| -------- | ------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `GET`    | `/v1/models`                                | List models permitted for the API key with real-time pricing in org currency         |
+| `GET`    | `/v1/models/:id`                            | Single model metadata and pricing summary                                            |
+| `GET`    | `/v1/models/:id/endpoints`                  | Active routes for a model with EWMA latency, throughput, ZDR/region, and pricing     |
+| `GET`    | `/v1/key` / `/v1/auth/key`                  | API key limits, active spend window usage, remaining budget, and member sub-quota    |
+| `GET`    | `/v1/credits`                               | Organization wallet balances and total usage (org owners and admins only)            |
+| `GET`    | `/v1/generation?id=<id>`                    | Billed usage, latency, TTFT, and cost by `request_id`, charge ID, or `response_id`   |
+| `GET`    | `/v1/generations/:id`                       | Path-parameter alias for `/v1/generation`                                            |
+| `GET`    | `/v1/responses/:id`                         | Read a stored response; `stream=true&starting_after=<n>` resumes a background stream |
+| `DELETE` | `/v1/responses/:id`                         | Delete a stored response; later turns can no longer be continued                     |
+| `POST`   | `/v1/responses/:id/cancel`                  | Cancel a background response                                                         |
+| `GET`    | `/v1/responses/:id/input_items`             | List a stored response's input (`limit`, `order`, `after`)                           |
+| `POST`   | `/v1/conversations`                         | Create a conversation (`items`, `metadata`)                                          |
+| `GET`    | `/v1/conversations/:id`                     | Read a conversation                                                                  |
+| `POST`   | `/v1/conversations/:id`                     | Replace its `metadata`                                                               |
+| `DELETE` | `/v1/conversations/:id`                     | Delete a conversation and its items                                                  |
+| `GET`    | `/v1/conversations/:id/items`               | List items (`limit`, `order`, `after`)                                               |
+| `POST`   | `/v1/conversations/:id/items`               | Add up to 20 items                                                                   |
+| `GET`    | `/v1/conversations/:id/items/:itemId`       | Read one item                                                                        |
+| `DELETE` | `/v1/conversations/:id/items/:itemId`       | Delete one item                                                                      |
+| `GET`    | `/v1/containers/:containerId/files/:fileId` | Details of a file written by hosted code; add `/content` to download it              |
+| `DELETE` | `/v1/containers/:containerId/files/:fileId` | Delete the file at the provider                                                      |
+| `GET`    | `/v1/files/:fileId`                         | Details of an uploaded or generated file, in OpenAI or Claude format; add `/content` |
+| `DELETE` | `/v1/files/:fileId`                         | Delete the file at the provider                                                      |
+| `GET`    | `/v1/videos`                                | List async video tasks (`status`, `model`, `limit`, `offset`)                        |
+| `GET`    | `/v1/videos/:taskId`                        | Poll/fetch async video task status and sanitized result (auto-refunds on failure)    |
+| `POST`   | `/v1/videos/:taskId/cancel`                 | Cancel a queued or processing async video task                                       |
 
 ### Response & Rate-Limit Headers
 
@@ -82,20 +98,20 @@ Inference responses include standard security headers (`Cache-Control: no-store`
 
 Machine-readable errors follow a structured contract keyed by `error.code` (plus optional `details`); `error.message` is an English diagnostic description. Upstream `400` and `422` errors are preserved verbatim for protocol fidelity.
 
-| HTTP Status | Meaning                                                                                     |
-| ----------- | ------------------------------------------------------------------------------------------- |
-| `400`       | Invalid request body, malformed parameter, or upstream validation failure                   |
-| `401`       | Missing, invalid, expired, or revoked API key / session                                     |
-| `402`       | Insufficient wallet balance, frozen debt, key cap exceeded, or `member_allocation_exceeded` |
-| `403`       | Model/operation unauthorized, IP not in allowlist (`ip_not_allowed`), or CSRF rejected      |
-| `404`       | Model, route, generation, or async task not found                                           |
-| `409`       | Resource or idempotency conflict                                                            |
-| `413`       | Payload exceeds `MAX_BODY_BYTES`                                                            |
-| `422`       | Unprocessable entity / unsupported capability                                               |
-| `429`       | IP, org, key, or model RPM/TPM/concurrency rate limit exceeded                              |
-| `502`       | Upstream provider failure or invalid upstream payload                                       |
-| `503`       | Service draining, capacity limit (`MAX_IN_FLIGHT`), or database/Redis unavailable           |
-| `504`       | Upstream connect, first-content, or stream-idle timeout                                     |
+| HTTP Status | Meaning                                                                                                                                            |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `400`       | Invalid request body, malformed parameter, or upstream validation failure                                                                          |
+| `401`       | Missing, invalid, expired, or revoked API key / session                                                                                            |
+| `402`       | Insufficient wallet balance, frozen debt, key cap exceeded, or `member_allocation_exceeded`                                                        |
+| `403`       | Model/operation unauthorized, IP not in allowlist (`ip_not_allowed`), conversation storage used up (`conversation_storage_full`), or CSRF rejected |
+| `404`       | Model, route, generation, or async task not found                                                                                                  |
+| `409`       | Resource or idempotency conflict                                                                                                                   |
+| `413`       | Payload exceeds `MAX_BODY_BYTES`, or a stored conversation is too large (`conversation_too_large`)                                                 |
+| `422`       | Unprocessable entity / unsupported capability                                                                                                      |
+| `429`       | IP, org, key, or model RPM/TPM/concurrency rate limit exceeded                                                                                     |
+| `502`       | Upstream provider failure or invalid upstream payload                                                                                              |
+| `503`       | Service draining, capacity limit (`MAX_IN_FLIGHT`), or database/Redis unavailable                                                                  |
+| `504`       | Upstream connect, first-content, or stream-idle timeout                                                                                            |
 
 ---
 

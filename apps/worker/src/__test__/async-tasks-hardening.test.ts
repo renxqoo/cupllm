@@ -271,7 +271,7 @@ describe("Worker async-tasks starvation, timeout sweep, and batch-once calibrati
     expect(refundApplied).toBe(true);
   });
 
-  test("calibration loads pricing plan once per tick across multiple candidates and reads request_pricing_context", async () => {
+  test("symptom: worker calibration ignores request custom metrics recorded by the gateway and guesses missing request context from the upstream result", async () => {
     const orgId = "01960000-0000-7000-8000-000000000991";
     const modelId = "01960000-0000-7000-8000-000000000992";
     const task1 = "01960000-0000-7000-8000-000000000993";
@@ -284,6 +284,9 @@ describe("Worker async-tasks starvation, timeout sweep, and batch-once calibrati
 
     const queryFn = async (strings: TemplateStringsArray, ...values: unknown[]) => {
       const q = strings.join("?").replace(/\s+/g, " ").trim();
+      if (q.includes("FROM public.organizations") && q.includes("customer_group_id")) {
+        return [{ settlement_currency: "USD", customer_group_id: null }];
+      }
       if (q.includes("WHERE t.status = 'SUCCEEDED'") && q.includes("billing_calibration")) {
         return [
           {
@@ -298,10 +301,9 @@ describe("Worker async-tasks starvation, timeout sweep, and batch-once calibrati
             request_pricing_context: {
               attrs: { resolution: "1080p" },
               requestMetrics: { n: "1", width: "1920", height: "1080", megapixels: "2" },
+              requestCustomMetrics: { gpu_units: "4" },
             },
             created_at: "2026-06-01T12:00:00.000000Z",
-            settlement_currency: "USD",
-            customer_group_id: null,
             cost_multiplier_bps: 10_000,
             routing_policy: {},
           },
@@ -316,8 +318,6 @@ describe("Worker async-tasks starvation, timeout sweep, and batch-once calibrati
             result_json: { seconds: 5, size: "1025x1025" },
             request_pricing_context: null,
             created_at: "2026-06-01T12:00:00.000000Z",
-            settlement_currency: "USD",
-            customer_group_id: null,
             cost_multiplier_bps: 10_000,
             routing_policy: {},
           },
@@ -346,7 +346,8 @@ describe("Worker async-tasks starvation, timeout sweep, and batch-once calibrati
               formula: {
                 version: 1,
                 mode: "expression",
-                expr: 'video_seconds * if(attrs.resolution == "1080p", 0.30, 0.10) + req.megapixels * 0.10',
+                expr: 'video_seconds * if(attrs.resolution == "1080p", 0.30, 0.10) + req.megapixels * 0.10 + custom.gpu_units * 0.05',
+                custom_extractors: [{ name: "gpu_units", source: "request", path: "gpu.units" }],
                 async_calibrate: true,
               },
             },
@@ -445,18 +446,16 @@ describe("Worker async-tasks starvation, timeout sweep, and batch-once calibrati
       nowMs: () => Date.parse("2026-06-05T12:00:00.000Z"),
     });
 
-    expect(summary.tasksCalibrated).toBe(2);
+    expect(summary.tasksCalibrated).toBe(1);
     expect(modelLoadQueries).toBe(1);
     expect(priceLoadQueries).toBe(1);
     expect(calibratedByTask.get(task1)?.billing_calibration).toMatchObject({
       status: "SURCHARGED",
-      actual_atoms: "1700000000",
-      delta_atoms: "200000000",
+      actual_atoms: "1900000000",
+      delta_atoms: "400000000",
     });
     expect(calibratedByTask.get(task2)?.billing_calibration).toMatchObject({
-      status: "REFUNDED",
-      actual_atoms: "600195408",
-      delta_atoms: "-899804592",
+      status: "NOT_APPLICABLE",
     });
   });
 });

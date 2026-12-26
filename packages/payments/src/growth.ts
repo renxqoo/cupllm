@@ -1,3 +1,5 @@
+import { sha256 } from "@gateway/runtime";
+import { extractPgCode } from "@gateway/db";
 import { randomBytes } from "node:crypto";
 import {
   type HydratedOrgBalance,
@@ -7,7 +9,6 @@ import {
   applyWalletDeltaInTx,
   assertLuaSafeAtoms,
   createWalletGrantInTx,
-  extractPgCode,
   singleGrantBreakdown,
   toBigInt,
 } from "@gateway/billing";
@@ -36,10 +37,6 @@ type ExistingReferralRewardRow = {
   currency: SettlementCurrency;
   reward_atoms: string;
 };
-
-function sha256Hex(value: string): string {
-  return new Bun.CryptoHasher("sha256").update(value).digest("hex");
-}
 
 function normalizeRedeemCode(rawCode: string): string {
   const normalized = rawCode.trim().toUpperCase();
@@ -120,7 +117,7 @@ export async function createRedeemCode(db: SQL, input: CreateRedeemCodeParams) {
   const code = input.code ? normalizeRedeemCode(input.code) : generateRedeemCode();
   try {
     const [record]: RedeemCodeView[] =
-      await db`INSERT INTO public.redeem_codes (code_hash, code_prefix, currency, grant_atoms, expires_at, max_uses) VALUES (${sha256Hex(code)}, ${code.slice(0, Math.min(8, code.length))}, ${input.currency}, ${`${input.grantAtoms}`}::bigint, ${input.expiresAt ?? null}::timestamptz, ${maxUses}) RETURNING id, code_prefix, currency, grant_atoms::text, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS expires_at, max_uses, used_count, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at`;
+      await db`INSERT INTO public.redeem_codes (code_hash, code_prefix, currency, grant_atoms, expires_at, max_uses) VALUES (${sha256(code)}, ${code.slice(0, Math.min(8, code.length))}, ${input.currency}, ${`${input.grantAtoms}`}::bigint, ${input.expiresAt ?? null}::timestamptz, ${maxUses}) RETURNING id, code_prefix, currency, grant_atoms::text, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS expires_at, max_uses, used_count, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at`;
     return { code, record: record! };
   } catch (error) {
     if (extractPgCode(error) === "23505") {
@@ -145,7 +142,7 @@ export async function claimRedeemCode(
   quotaGuard: QuotaGuard | null,
   input: { organizationId: string; code: string },
 ): Promise<ClaimRedeemCodeResult> {
-  const codeHash = sha256Hex(normalizeRedeemCode(input.code));
+  const codeHash = sha256(normalizeRedeemCode(input.code));
   const { value, snapshots } = await withLockedWallets(
     db,
     quotaGuard,

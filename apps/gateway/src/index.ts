@@ -47,7 +47,6 @@ export {
   evaluateSnapshotCost,
   evaluateSupplierCost,
   formatFxNumericSnapshot,
-  getPriceDigest,
   quoteMaxReservationAtoms,
   quoteReservationAtoms,
   rankRouteSupplierCostUsdAtoms,
@@ -70,7 +69,6 @@ export {
 } from "./routing.ts";
 export {
   createSnapshotStore,
-  getRouteProfile,
   loadGatewaySnapshot,
   type CatalogChannel,
   type CatalogChannelKey,

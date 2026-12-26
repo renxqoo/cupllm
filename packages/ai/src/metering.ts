@@ -1,7 +1,8 @@
 import { ModelError, optionalObject } from "./values/errors.ts";
 import type { HostedToolDimension, Operation } from "./values/vocabulary.ts";
-import { numberLiteral } from "./protocol/json.ts";
-import { responsesToolLists } from "./protocol/responses-tools.ts";
+import { numberLiteral } from "./protocol/wire/json.ts";
+import { isConvertedInterpreterCall } from "./protocol/responses/code-interpreter.ts";
+import { responsesToolLists } from "./protocol/responses/tools.ts";
 import { hasValue } from "./metering-bounds.ts";
 import {
   hostedToolCallLimit,
@@ -12,12 +13,8 @@ import {
 
 export {
   explicitThinkingMinOutputTokens,
-  hasMessagePricingMismatch,
-  missingPartitionEvidence,
   observedOutputLimit,
   resolveOutputReservationBounds,
-  usageAuthorizationViolation,
-  type UsageAuthorization,
 } from "./metering-bounds.ts";
 export {
   hostedToolCallLimit,
@@ -35,37 +32,43 @@ export type MeteredValidationOptions = {
   requiredPricingAttributes?: Record<string, string>;
   allowedHostedTools?: ReadonlySet<HostedToolDimension>;
   hostedToolLimits?: HostedToolLimits;
+  candidates?: number;
 };
 
-function requestsMultipleCandidates(body: Record<string, unknown>, key: string): boolean {
-  return hasValue(body[key]) && (body[key] !== 1 || numberLiteral(body, key) !== undefined);
-}
+const candidateFields: Partial<Record<Operation, { limit: number; fields: readonly string[] }>> = {
+  chat: { limit: 128, fields: ["n"] },
+  completions: { limit: 128, fields: ["n", "best_of"] },
+  gemini: { limit: 8, fields: ["candidateCount", "candidate_count"] },
+};
 
-export function measureReservationInput(
-  operation: Operation,
-  body: Record<string, unknown>,
-  chars: number | undefined,
-) {
-  let images: number | undefined;
-  if (operation === "images" || operation === "image_edits") {
-    if (body.n === undefined || body.n === null) {
-      images = 1;
-    } else if (
-      typeof body.n === "number" &&
-      Number.isInteger(body.n) &&
-      Number.isSafeInteger(body.n) &&
-      body.n > 0 &&
-      numberLiteral(body, "n") === undefined
-    ) {
-      images = body.n;
-    } else {
-      throw new ModelError(400, "invalid_request", "n must be a positive integer");
+function countCandidates(body: Record<string, unknown>, operation: Operation): number {
+  const declared = candidateFields[operation];
+  if (!declared) return 1;
+  const { limit, fields } = declared;
+  const sources =
+    operation === "gemini"
+      ? [optionalObject(body.generationConfig), optionalObject(body.generation_config)]
+      : [body];
+  let candidates = 1;
+  for (const source of sources)
+    for (const field of fields) {
+      const value = source[field];
+      if (!hasValue(value)) continue;
+      if (
+        typeof value !== "number" ||
+        !Number.isInteger(value) ||
+        value < 1 ||
+        value > limit ||
+        numberLiteral(source, field) !== undefined
+      )
+        throw new ModelError(
+          400,
+          "invalid_request",
+          `${field} must be an integer from 1 to ${limit}`,
+        );
+      candidates = Math.max(candidates, value);
     }
-  }
-  return {
-    inputCharacters: chars === undefined ? undefined : String(chars),
-    images,
-  };
+  return candidates;
 }
 
 function reusesInterpreterContainer(body: Record<string, unknown>): boolean {
@@ -77,7 +80,11 @@ function reusesInterpreterContainer(body: Record<string, unknown>): boolean {
       if (
         typeof tool.container === "string" ||
         (Array.isArray(body.input) &&
-          body.input.some((item) => optionalObject(item).type === "code_interpreter_call"))
+          body.input.some(
+            (item) =>
+              optionalObject(item).type === "code_interpreter_call" &&
+              !isConvertedInterpreterCall(item),
+          ))
       )
         return true;
     }
@@ -124,11 +131,10 @@ export function validateMeterableContext(
   }
 }
 
-export function validateMeteredRequest(
+export function validateMeterableRequest(
   body: Record<string, unknown>,
   operation: Operation,
-  options?: MeteredValidationOptions,
-): void {
+): number {
   if (operation === "responses" && hasValue(body.background)) {
     if (typeof body.background !== "boolean") {
       throw new ModelError(400, "invalid_request", "background must be a boolean");
@@ -142,27 +148,41 @@ export function validateMeteredRequest(
     }
   }
   if (
-    ((operation === "chat" || operation === "completions") &&
-      requestsMultipleCandidates(body, "n")) ||
-    (operation === "completions" &&
-      (requestsMultipleCandidates(body, "best_of") ||
-        (Array.isArray(body.prompt) &&
-          body.prompt.length > 1 &&
-          body.prompt.some((prompt) => typeof prompt !== "number")))) ||
-    (operation === "gemini" &&
-      [body.generationConfig, body.generation_config].some((value) => {
-        const config = optionalObject(value);
-        return (
-          requestsMultipleCandidates(config, "candidateCount") ||
-          requestsMultipleCandidates(config, "candidate_count")
-        );
-      }))
-  ) {
-    throw new MeteredRequestError("billing_ceiling", "Only one generation candidate is supported");
-  }
-
+    operation === "completions" &&
+    Array.isArray(body.prompt) &&
+    body.prompt.length > 1 &&
+    body.prompt.some((prompt) => typeof prompt !== "number")
+  )
+    throw new MeteredRequestError("billing_ceiling", "Only one prompt per request is supported");
   validateMeterableContext(body, operation);
+  const candidates = countCandidates(body, operation);
+  if (candidates > 1 && inspectMeteredRequestSignals(body, operation).hostedTools.size > 0)
+    throw new MeteredRequestError(
+      "billing_ceiling",
+      "Server-executed tools cannot be combined with several candidates",
+    );
+  return candidates;
+}
 
+export function validateMeteredRequest(
+  body: Record<string, unknown>,
+  operation: Operation,
+  options?: MeteredValidationOptions,
+): void {
+  const authorized = options?.candidates ?? 1;
+  if (validateMeterableRequest(body, operation) !== authorized)
+    throw new MeteredRequestError(
+      "billing_ceiling",
+      `The provider request must ask for the authorized ${authorized} candidate(s)`,
+    );
+  validatePricedOptions(body, operation, options);
+}
+
+export function validatePricedOptions(
+  body: Record<string, unknown>,
+  operation: Operation,
+  options?: MeteredValidationOptions,
+): void {
   const signals = inspectMeteredRequestSignals(body, operation);
   const sentAttributes = Object.entries(signals.pricedAttributes ?? {});
   const requiredAttributes = Object.entries(options?.requiredPricingAttributes ?? {});
@@ -173,7 +193,9 @@ export function validateMeteredRequest(
   )
     throw new MeteredRequestError(
       "billing_ceiling",
-      "Provider request cannot preserve the priced options",
+      requiredAttributes.length === 0
+        ? `Request options without a billing dimension are not supported: ${sentAttributes.map(([key]) => key).join(", ")}`
+        : "Provider request cannot preserve the priced options",
     );
   if (
     options?.requiredServiceTier !== undefined &&

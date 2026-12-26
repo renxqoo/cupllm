@@ -1,21 +1,23 @@
 import { expect, test } from "bun:test";
-import { SSEParser } from "../sse.ts";
-import { StreamTranslator } from "../stream.ts";
+import { SSEParser } from "../wire/sse.ts";
+import { StreamTranslator } from "../convert/stream.ts";
 import { type ReasoningProfile, extractUsage } from "../../index.ts";
-import { decodeRequest, encodeRequest } from "../request.ts";
+import { decodeRequest, encodeRequest } from "../convert/request.ts";
 
 test("property: cross-protocol decoding cannot silently erase encrypted reasoning history", () => {
-  for (const mode of ["strict", "compat"] as const) {
-    for (const size of [1, 17, 256]) {
-      for (const summary of [[], [{ type: "summary_text", text: "prior reasoning" }]]) {
-        expect(() =>
-          decodeRequest(
-            { input: [{ type: "reasoning", summary, encrypted_content: "x".repeat(size) }] },
-            "responses",
-            { mode },
-          ),
-        ).toThrow(expect.objectContaining({ status: 422, code: "conversion_loss" }));
-      }
+  for (const size of [1, 17, 256]) {
+    for (const summary of [[], [{ type: "summary_text", text: "prior reasoning" }]]) {
+      const body = {
+        input: [{ type: "reasoning", summary, encrypted_content: "x".repeat(size) }],
+      };
+      expect(() => decodeRequest(body, "responses", { mode: "strict" })).toThrow(
+        expect.objectContaining({ status: 422, code: "conversion_loss" }),
+      );
+      const compat = decodeRequest(body, "responses", { mode: "compat" });
+      expect(compat.droppedFields).toEqual(["input.encrypted_content"]);
+      expect(compat.messages.flatMap((message) => message.parts)).toEqual(
+        summary.map(({ text }) => ({ type: "reasoning", text })),
+      );
     }
   }
 });

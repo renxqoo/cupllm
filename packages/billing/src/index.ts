@@ -3,6 +3,12 @@ export {
   type CalibrateAsyncTaskChargeInput,
   type CalibrateAsyncTaskChargeResult,
 } from "./async-task-calibration.ts";
+export { recordAsyncTaskPoll, type AsyncTaskPollOutcome } from "./async-task-poll.ts";
+export {
+  calibrateSucceededAsyncTask,
+  type AsyncTaskPricing,
+  type SucceededAsyncTask,
+} from "./async-task-pricing.ts";
 export {
   parseAsyncTaskUuid,
   reconcileAsyncTaskRefund,
@@ -125,7 +131,6 @@ export {
   grantCredit,
   grantCreditInTx,
   refundUsageCharge,
-  switchOrganizationCurrency,
   switchOrganizationCurrencyInTx,
 } from "./wallet-mutations.ts";
 export {
@@ -135,7 +140,6 @@ export {
   ceilProportion,
   cmpAsc,
   createWalletGrantInTx,
-  extractPgCode,
   lockWalletsAsc,
   minBig,
   singleGrantBreakdown,

@@ -362,6 +362,7 @@ describe("v6 deep-review pricing, cooldown persistence, and deployment config re
         },
         estimatedInputTokens: 100,
         requestedOutputBound: 100,
+        candidates: 1,
         requiredOutputTokens: 0,
         reservationMeasurement: { estimatedInputTokens: 100 },
         startedAtMs: performance.now(),
@@ -388,6 +389,8 @@ describe("v6 deep-review pricing, cooldown persistence, and deployment config re
         clientSignal: new AbortController().signal,
         drainSignal: new AbortController().signal,
         handoffStreamLifecycle: () => undefined,
+        attempts: [],
+        recordRequestLog: () => undefined,
       });
       const out = await accounting.settleSuccess({
         candidate: euCandidate,

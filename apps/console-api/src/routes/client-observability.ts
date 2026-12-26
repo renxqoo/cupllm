@@ -5,7 +5,7 @@ import {
   type InferenceLogAttemptContract,
   type PricingSpecContract,
 } from "@gateway/contracts";
-import { loadCurrencyDecimalsMap } from "@gateway/db";
+import { loadCurrencyDecimalsMap, type FxRateRow } from "@gateway/db";
 import type { Rational } from "@gateway/kernel";
 import type { Hono } from "hono";
 import { z } from "zod";
@@ -20,7 +20,6 @@ import {
   TS_ISO_FMT,
   TS_ISO_US_FMT,
 } from "../http.ts";
-import type { ActiveFxRow } from "../pricing-compiler.ts";
 import { createSessionMiddleware } from "../security.ts";
 import { registerClientAsyncTaskRoutes } from "./client-async-tasks.ts";
 import { buildMarketplaceDisplayRates, normalizeModelCapabilities } from "./client-marketplace.ts";
@@ -285,7 +284,7 @@ export function registerClientObservabilityRoutes(app: Hono<ConsoleEnv>, deps: C
         WHERE latest.effective_to IS NULL OR latest.effective_to > now()
       `,
       loadCurrencyDecimalsMap(deps.db),
-      deps.db<ActiveFxRow[]>`
+      deps.db<FxRateRow[]>`
         SELECT
           id, base_currency, quote_currency,
           rate_numerator::text, rate_denominator::text,

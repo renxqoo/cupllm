@@ -2,6 +2,7 @@ import type { ProviderModelProfile } from "@gateway/ai";
 import {
   MAX_COMPLETION_TO_MAX_TOKENS_TRANSFORMS,
   OPENAI_STANDARD_ENDPOINTS,
+  anthropicModelProfiles,
   geminiModelProfiles,
   type ProviderPresetDefinition,
 } from "./types.ts";
@@ -27,6 +28,7 @@ const o3: ProviderModelProfile = {
 const gpt41: ProviderModelProfile = { reasoning: { kind: "unsupported" } };
 
 const openaiModelProfiles: Record<string, ProviderModelProfile> = {
+  "*": { input_documents: { chat: ["data"], responses: ["data", "url"] } },
   "gpt-5.2": gpt52,
   "gpt-5.2-2025-12-11": gpt52,
   o3,
@@ -35,29 +37,11 @@ const openaiModelProfiles: Record<string, ProviderModelProfile> = {
   "gpt-4.1-2025-04-14": gpt41,
 };
 
-const claude46: ProviderModelProfile = {
-  reasoning: { kind: "effort", adaptive: true, values: ["none", "low", "medium", "high", "max"] },
-};
-
-const anthropicModelProfiles: Record<string, ProviderModelProfile> = {
-  "claude-sonnet-4-6": claude46,
-  "claude-opus-4-6": claude46,
-  "claude-opus-5-5": {
-    reasoning: { kind: "effort", values: ["low", "medium", "high", "xhigh", "max"] },
-    parameters: {
-      messages: {
-        blocked_parameters: ["temperature", "top_p", "top_k"],
-        parameter_values: { "tool_choice.type": ["auto", "none"], "thinking.type": ["adaptive"] },
-      },
-    },
-  },
-};
-
 export const openaiPreset = {
   key: "openai",
   display_name: "OpenAI",
   category: "global_frontier",
-  version: "1.1.0",
+  version: "1.2.0",
   description:
     "OpenAI official API provider supporting Chat, Responses, Embeddings, Images, Audio, and Moderations.",
   default_base_url: "https://api.openai.com",
@@ -83,13 +67,14 @@ export const anthropicPreset = {
   key: "anthropic",
   display_name: "Anthropic",
   category: "global_frontier",
-  version: "1.1.0",
+  version: "1.2.0",
   description: "Anthropic Messages API provider with anthropic-version header.",
   default_base_url: "https://api.anthropic.com",
   config: {
     base_dialect: "anthropic_messages",
+    requires_signed_thinking: true,
     usage_dialect: "anthropic",
-    model_profiles: anthropicModelProfiles,
+    model_profiles: anthropicModelProfiles(["data", "url"]),
     stream_framing: "sse",
     auth: { scheme: "header", header_name: "x-api-key" },
     extra_headers: { "anthropic-version": "2023-06-01" },
@@ -108,6 +93,7 @@ export const anthropicPreset = {
       chat: { path: "/v1/messages" },
       responses: { path: "/v1/messages" },
       gemini: { path: "/v1/messages" },
+      files: { path: "/v1/files" },
       default: { path: "/v1/messages" },
     },
   },
@@ -117,7 +103,7 @@ export const geminiPreset = {
   key: "gemini",
   display_name: "Google Gemini",
   category: "global_frontier",
-  version: "1.1.0",
+  version: "1.2.0",
   description: "Google Gemini Developer API provider with URL-bound model and SSE query.",
   default_base_url: "https://generativelanguage.googleapis.com",
   config: {

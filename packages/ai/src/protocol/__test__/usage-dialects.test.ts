@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { extractFinalUsage } from "../usage.ts";
+import { extractFinalUsage } from "../usage/usage.ts";
 import { extractUsage } from "../../index.ts";
 
 test("property: transcription audio and text are disjoint parts of the declared input", () => {

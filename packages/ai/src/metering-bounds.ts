@@ -1,11 +1,6 @@
 import { ModelError, optionalObject } from "./values/errors.ts";
-import {
-  hostedToolDimensions,
-  type HostedToolDimension,
-  type Operation,
-  type Usage,
-} from "./values/vocabulary.ts";
-import { numberLiteral } from "./protocol/json.ts";
+import { type Operation } from "./values/vocabulary.ts";
+import { numberLiteral } from "./protocol/wire/json.ts";
 
 export function hasValue(value: unknown): boolean {
   return value !== undefined && value !== null;
@@ -200,57 +195,4 @@ export function resolveOutputReservationBounds(
     return { outputBound: Math.min(floor, modelOutputLimit), maxOutputBound: modelOutputLimit };
   }
   return { outputBound: modelOutputLimit, maxOutputBound: modelOutputLimit };
-}
-
-export type UsageAuthorization = {
-  output_tokens?: string;
-  pricing_attributes?: Record<string, string>;
-  hosted_tools: Partial<Record<HostedToolDimension, string | null>>;
-  total_tool_calls?: number;
-};
-
-export function missingPartitionEvidence(usage: Usage | undefined): string[] {
-  return (["input_tokens", "cached_input_tokens", "output_tokens"] as const).filter(
-    (dimension) => usage?.[dimension] === undefined,
-  );
-}
-
-export function hasMessagePricingMismatch(
-  reported: Record<string, string> | undefined,
-  expected: Record<string, string> | undefined,
-): boolean {
-  return Object.entries(reported ?? {}).some(
-    ([field, value]) =>
-      value !== (expected?.[field] ?? (field === "speed" ? "standard" : "global")),
-  );
-}
-
-export function usageAuthorizationViolation(
-  usage: Usage,
-  authorization: UsageAuthorization,
-  checkOutput = true,
-): string | undefined {
-  const output = usage.output_tokens;
-  if (
-    checkOutput &&
-    output !== undefined &&
-    authorization.output_tokens !== undefined &&
-    BigInt(output) > BigInt(authorization.output_tokens)
-  )
-    return `Output usage ${output} exceeds sent limit ${authorization.output_tokens}`;
-  let totalToolCalls = 0n;
-  for (const dimension of hostedToolDimensions) {
-    const quantity = usage[dimension];
-    if (quantity === undefined || quantity === "0") continue;
-    const count = BigInt(quantity);
-    totalToolCalls += count;
-    const limit = authorization.hosted_tools[dimension];
-    if (limit === undefined || (limit !== null && count > BigInt(limit)))
-      return `Usage ${quantity} for ${dimension} exceeds request authorization`;
-  }
-  if (
-    authorization.total_tool_calls !== undefined &&
-    totalToolCalls > BigInt(authorization.total_tool_calls)
-  )
-    return `Hosted tool usage ${totalToolCalls} exceeds total request limit ${authorization.total_tool_calls}`;
 }

@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
-import { bindingMinOutputTokens, compileProviderBinding } from "../binding.ts";
+import { compileProviderBinding } from "../binding.ts";
 import { filterAnthropicBetaHeader } from "../provider/guards.ts";
 import { planDeclarativeRequest } from "../plan.ts";
-import { previewProviderRequest } from "../preview.ts";
-import { planChannelProbe } from "../probe.ts";
-import { parseClientJson, stringifyExact } from "../protocol/json.ts";
+import {
+  answerProviderExchange,
+  prepareProviderExchange,
+} from "../../../../tests/support/provider-exchange.ts";
+import { parseClientJson, stringifyExact } from "../protocol/wire/json.ts";
 import type { ProviderAdapterOverrides } from "../provider/config.ts";
 import type { DeclarativeProvider } from "../provider/resolved.ts";
 import type { RequestSigner } from "../signer.ts";
@@ -14,9 +16,9 @@ const upstreamModel = "gpt-4o-2026";
 const clientBody = { model: "gpt-4o", messages: [{ role: "user", content: "hi" }] };
 
 test.each([false, true])(
-  "Chat to Responses previews messageId and new client extensions (stream=%s)",
+  "Chat to Responses reports dropped messageId and new client extensions (stream=%s)",
   async (stream) => {
-    const request = await previewProviderRequest({
+    const { request, body } = await prepareProviderExchange({
       resolved: {
         ...provider,
         config: {
@@ -50,11 +52,8 @@ test.each([false, true])(
       },
       requestPolicy: { conversion_mode: "compat" },
     });
-    expect(request.parameter_compatibility?.dropped_fields).toEqual([
-      "message.messageId",
-      "message.stepSeq",
-    ]);
-    expect(request.prepared_request.body?.input).toEqual([
+    expect(request.droppedFields).toEqual(["message.messageId", "message.stepSeq"]);
+    expect(body.input).toEqual([
       {
         type: "message",
         role: "user",
@@ -69,9 +68,6 @@ test.each([false, true])(
 const provider: DeclarativeProvider = {
   name: "openai-like",
   version: "1.0.0",
-  source: "builtin",
-  plugin_id: null,
-  kind: "DECLARATIVE",
   config: {
     base_dialect: "openai_chat",
     usage_dialect: "openai",
@@ -82,12 +78,12 @@ const provider: DeclarativeProvider = {
   },
 };
 
-test("Chat native provider preview forwards message extensions in compat", async () => {
+test("a native Chat provider receives message extensions in compat", async () => {
   const messages = [
     { role: "user", content: "hi", stepSeq: 3, clientNotes: { label: "draft" } },
     { role: "assistant", content: "Hello", model: "historical-model" },
   ];
-  const request = await previewProviderRequest({
+  const { request, body } = await prepareProviderExchange({
     resolved: provider,
     baseUrl,
     operation: "chat",
@@ -96,74 +92,14 @@ test("Chat native provider preview forwards message extensions in compat", async
     clientBody: { messages },
     requestPolicy: { conversion_mode: "compat" },
   });
-  expect(request.prepared_request.body?.messages).toEqual(messages);
-  expect(request.parameter_compatibility?.dropped_fields).toEqual([]);
+  expect(body.messages).toEqual(messages);
+  expect(request.droppedFields).toEqual([]);
 });
 
 const signer: RequestSigner = {
   staticHeader: () => ({ name: "authorization", value: "Bearer sk-live", valid: true }),
   sign: async () => {},
 };
-
-test("reservation minimum follows the final output field after conditional renames", () => {
-  for (const operation of ["chat", "messages"] as const) {
-    for (const stream of [false, true]) {
-      for (const match of [true, false]) {
-        const binding = compileProviderBinding(
-          {
-            ...provider,
-            config: {
-              ...provider.config,
-              endpoints: { default: { path: "/v1/chat/completions" } },
-            },
-          },
-          {
-            baseUrl,
-            upstreamModel,
-            channelAdapterConfig: undefined,
-            routeAdapterOverrides: {
-              request_rules: [
-                {
-                  match: { operation, fields: { model: match ? upstreamModel : "other" } },
-                  body_transforms: [
-                    { op: "rename", from: "max_completion_tokens", to: "max_tokens" },
-                  ],
-                },
-              ],
-            },
-            requestPolicy: {
-              upstream: {
-                chat: {
-                  parameter_ranges: {
-                    max_tokens: { minimum: 1024 },
-                    max_completion_tokens: { minimum: 256 },
-                  },
-                },
-              },
-            },
-          },
-        );
-        const body = { ...clientBody, stream };
-        const floor = match ? 1024 : 256;
-        const plan = (outputBound: number) =>
-          planDeclarativeRequest({
-            binding,
-            signer,
-            operation,
-            isStream: stream,
-            clientBody: body,
-            outputBound,
-          });
-        const planned = plan(floor);
-        expect(planned?.outputLimit).toBe(String(floor));
-        expect(() => plan(floor - 1)).toThrow(
-          expect.objectContaining({ code: "unsupported_capability" }),
-        );
-        expect(bindingMinOutputTokens(binding, operation, stream, body)).toBe(floor);
-      }
-    }
-  }
-});
 
 test("property: request rules match the outbound model and parameters before signing", () => {
   for (const upstream of ["route-a", "route-b"]) {
@@ -247,7 +183,7 @@ test("property: conditional body edits are checked against metering authorizatio
         alreadyValidated: true,
       });
     if (value === 1) expect(JSON.parse(String(request()!.body)).n).toBe(1);
-    else expect(request).toThrow("Only one generation candidate is supported");
+    else expect(request).toThrow("must ask for the authorized 1 candidate");
   }
 });
 
@@ -488,55 +424,15 @@ function executionRequest(adapterConfig: ProviderAdapterOverrides, isStream: boo
   };
 }
 
-async function previewRequest(
-  adapterConfig: ProviderAdapterOverrides,
-  stream: boolean,
-  body = clientBody,
-) {
-  const preview = await previewProviderRequest({
-    resolved: provider,
-    baseUrl,
-    operation: "chat",
-    upstreamModel,
-    stream,
-    clientBody: body,
-    channelAdapterConfig: adapterConfig,
-  });
-  const { authorization, ...headers } = preview.prepared_request.headers;
-  return { ...preview.prepared_request, headers, authorization };
-}
-
-test("symptom: preview shows a channel content-type header that execution never sends", async () => {
+test("symptom: a channel content-type header replaces the JSON content type", async () => {
   const adapterConfig = { extra_headers: { "Content-Type": "text/plain", "X-Tenant": "blue" } };
-  const preview = await previewRequest(adapterConfig, false);
   const sent = executionRequest(adapterConfig, false);
   expect(sent.headers["content-type"]).toBe("application/json");
-  expect(preview.headers["content-type"]).toBe("application/json");
-  expect(preview.headers["x-tenant"]).toBe("blue");
-  expect(preview.headers).toEqual(sent.headers);
+  expect(sent.headers["x-tenant"]).toBe("blue");
 });
 
-test.each(["X-Provider-Key", "x-provider-key"])(
-  "symptom: preview duplicates a redacted credential when the header is named %s",
-  async (headerName) => {
-    const preview = await previewProviderRequest({
-      resolved: {
-        ...provider,
-        config: { ...provider.config, auth: { scheme: "header", header_name: headerName } },
-      },
-      baseUrl,
-      upstreamModel,
-      clientBody,
-      operation: "chat",
-      stream: false,
-      channelAdapterConfig: { extra_headers: { "x-provider-key": "placeholder" } },
-    });
-    expect(preview.prepared_request.headers["x-provider-key"]).toBe("<REDACTED>");
-  },
-);
-
 test.each(["set_default", "force_set"])(
-  "property: %s previews every input depth through the JSON limit even when the transform makes the outbound body deeper",
+  "property: %s keeps a value of every depth when the transform nests it deeper",
   async (op) => {
     const path = "a.b.c.d.e.f";
     for (let depth = 0; depth <= 60; depth++) {
@@ -544,70 +440,40 @@ test.each(["set_default", "force_set"])(
       const { channel } = parseClientJson(
         `{"channel":{"request_transforms":[{"op":"${op}","path":"${path}","value":${nested}}]}}`,
       ) as { channel: ProviderAdapterOverrides };
-      const preview = await previewRequest(channel, false).catch((cause: unknown) => {
-        throw new Error(`Preview failed for ${op} with input depth ${depth}`, { cause });
-      });
-      const witness = `${op} with input depth ${depth}`;
-      expect(preview.body, witness).toEqual(executionRequest(channel, false).body);
-      expect(stringifyExact(preview.body), witness).toContain(`"f":${nested}`);
+      const { body } = executionRequest(channel, false);
+      expect(stringifyExact(body), `${op} with depth ${depth}`).toContain(`"f":${nested}`);
     }
   },
 );
 
 test.each(["0.123456789012345678901", "0.9999999999999999999"])(
-  "preview keeps the precise numeric token %s from the client payload",
+  "the upstream body keeps the precise numeric token %s from the client payload",
   async (literal) => {
     const body = parseClientJson(
       `${JSON.stringify(clientBody).slice(0, -1)},"vendor_ratio":${literal}}`,
     ) as typeof clientBody;
-    const preview = await previewRequest({}, false, body);
-    expect(stringifyExact(preview.body)).toContain(`"vendor_ratio":${literal}`);
-  },
-);
-
-test.each([
-  ["unary", false],
-  ["streaming", true],
-] as const)(
-  "%s preview matches the planned execution request apart from redacted credentials",
-  async (_label, stream) => {
-    const adapterConfig = { extra_headers: { "X-Tenant": "blue" }, query_params: { region: "eu" } };
-    const preview = await previewRequest(adapterConfig, stream);
-    const sent = executionRequest(adapterConfig, stream);
-    expect(new URL(preview.url).searchParams.get("region")).toBe("eu");
-    expect(preview.url).toBe(sent.url);
-    expect(preview.headers).toEqual(sent.headers);
-    expect(preview.body).toEqual(sent.body);
-    expect(preview.body.model).toBe(upstreamModel);
-    expect(sent.authorization).toBe("Bearer sk-live");
-    expect(preview.authorization).toBe("Bearer <REDACTED>");
-  },
-);
-
-test.each([
-  ["client_error", 400],
-  ["rate_limit", 429],
-] as const)(
-  "symptom: preview of a matched %s rule reported the mock upstream status instead of %d",
-  async (retry_kind, expected) => {
-    const preview = await previewProviderRequest({
+    const { body: sent } = await prepareProviderExchange({
       resolved: provider,
       baseUrl,
       operation: "chat",
       upstreamModel,
       stream: false,
-      clientBody,
-      routeAdapterOverrides: {
-        error_rules: [{ path: "vendor_code", equals: "rejected", retry_kind }],
-      },
-      mockUpstreamResponse: { status: 200, body: { vendor_code: "rejected" } },
+      clientBody: body,
     });
-    expect(preview.decoded_response).toMatchObject({ status: expected, retry_kind });
+    expect(stringifyExact(sent)).toContain(`"vendor_ratio":${literal}`);
   },
 );
 
+test("symptom: a unary answer without choices is accepted", async () => {
+  await expect(
+    answerProviderExchange(
+      { resolved: provider, baseUrl, operation: "chat", upstreamModel, stream: false, clientBody },
+      { status: 200, body: { id: "chat-1" } },
+    ),
+  ).rejects.toMatchObject({ code: "invalid_upstream" });
+});
+
 test.each([
-  ["missing completion data", { id: "chat-1" }, {}, "invalid_upstream"],
   [
     "visible output at zero tokens",
     {
@@ -615,23 +481,23 @@ test.each([
       usage: { prompt_tokens: 4, completion_tokens: 0 },
     },
     {},
-    "usage_alias_conflict",
+    { input_tokens: "4" },
   ],
   [
-    "contradictory usage aliases",
+    "a declared total below the aliased components",
     {
       choices: [{ message: { content: "answer" } }],
       usage: { prompt_tokens: 4, total_tokens: 8 },
       vendor: { output: 5 },
     },
     { usage_aliases: [{ source_path: "vendor.output", target: "output_tokens" }] },
-    "usage_alias_conflict",
+    { input_tokens: "4", output_tokens: "5" },
   ],
-] satisfies [string, Record<string, unknown>, ProviderAdapterOverrides, string][])(
-  "symptom: preview accepts %s while Gateway rejects the unary response",
-  async (_scenario, body, routeAdapterOverrides, code) => {
-    await expect(
-      previewProviderRequest({
+] satisfies [string, Record<string, unknown>, ProviderAdapterOverrides, Record<string, string>][])(
+  "an answer with %s keeps its text and reports only the reliable counts",
+  async (_scenario, body, routeAdapterOverrides, expected) => {
+    const answer = await answerProviderExchange(
+      {
         resolved: provider,
         baseUrl,
         operation: "chat",
@@ -639,21 +505,20 @@ test.each([
         stream: false,
         clientBody,
         routeAdapterOverrides,
-        mockUpstreamResponse: { status: 200, body },
-      }),
-    ).rejects.toMatchObject({ code });
+      },
+      { status: 200, body },
+    );
+    expect(answer).toMatchObject({
+      body: { choices: [{ message: { content: "answer" } }] },
+      usage: expected,
+    });
   },
 );
 
-test("symptom: native preview exposes the provider model ID", async () => {
-  const preview = await previewProviderRequest({
-    resolved: provider,
-    baseUrl,
-    operation: "chat",
-    upstreamModel,
-    stream: false,
-    clientBody,
-    mockUpstreamResponse: {
+test("symptom: a native answer exposes the provider model ID", async () => {
+  const answer = await answerProviderExchange(
+    { resolved: provider, baseUrl, operation: "chat", upstreamModel, stream: false, clientBody },
+    {
       status: 200,
       body: {
         model: upstreamModel,
@@ -661,16 +526,16 @@ test("symptom: native preview exposes the provider model ID", async () => {
         usage: { prompt_tokens: 4, completion_tokens: 1 },
       },
     },
-  });
-  expect(preview.decoded_response).toMatchObject({
+  );
+  expect(answer).toMatchObject({
     body: { model: "gpt-4o" },
-    extracted_usage: { input_tokens: "4", output_tokens: "1" },
+    usage: { input_tokens: "4", output_tokens: "1" },
   });
 });
 
-test("symptom: preview prepares video creation for an adapter without task lookup", async () => {
+test("symptom: a request prepares video creation for an adapter without task lookup", async () => {
   await expect(
-    previewProviderRequest({
+    prepareProviderExchange({
       resolved: {
         ...provider,
         config: { ...provider.config, endpoints: { videos: { path: "/v1/videos" } } },
@@ -682,16 +547,6 @@ test("symptom: preview prepares video creation for an adapter without task looku
       clientBody: { model: upstreamModel, prompt: "a still scene" },
     }),
   ).rejects.toMatchObject({ code: "unsupported_capability" });
-});
-
-test("symptom: a connectivity probe sends a transformed request that serving rejects", async () => {
-  const channel = {
-    base_url: baseUrl,
-    adapter_config: { request_transforms: [{ op: "force_set", path: "n", value: 2 }] },
-  } satisfies { base_url: string; adapter_config: ProviderAdapterOverrides };
-  await expect(planChannelProbe(channel, provider, upstreamModel, "chat")).rejects.toMatchObject({
-    code: "billing_ceiling",
-  });
 });
 
 test.each([
@@ -718,16 +573,7 @@ test.each([
       isStream: false,
     });
     if (!planned || "authorize" in planned) throw new Error("Expected bearer request plan");
-    const preview = await previewProviderRequest({
-      resolved: provider,
-      baseUrl: baseUrl + prefix,
-      operation: "chat",
-      upstreamModel,
-      stream: false,
-      clientBody,
-    });
     expect(planned.url.toString()).toBe(baseUrl + expectedPath);
-    expect(preview.prepared_request.url).toBe(baseUrl + expectedPath);
   },
 );
 
