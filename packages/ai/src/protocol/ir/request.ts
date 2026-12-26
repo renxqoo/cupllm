@@ -1,11 +1,12 @@
 import { type ReasoningProfile } from "../../provider/config.ts";
 import { type AudioInputFormat, type DocumentSourceKind } from "../../values/vocabulary.ts";
 
-export type ResponsesToolIdentity =
+export type ToolIdentity =
   | { type: "function_call" | "custom_tool_call"; name: string; namespace?: string }
+  | { type: "legacy_function_call"; name: string }
   | { type: "tool_search_call" };
 
-export type ResponsesToolBindings = ReadonlyMap<string, ResponsesToolIdentity>;
+export type ToolBindings = ReadonlyMap<string, ToolIdentity>;
 
 export type ConversionMode = "strict" | "compat";
 
@@ -81,7 +82,7 @@ type OutputFormat =
 
 export interface NormalRequest {
   prefixReasoningHistory?: true;
-  responsesToolBindings?: ResponsesToolBindings;
+  toolBindings?: ToolBindings;
   messages: Message[];
   tools: Tool[];
   webSearch?: WebSearch;

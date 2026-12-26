@@ -2,7 +2,7 @@ import { type ThinkingDisplay } from "../protocol/ir/request.ts";
 import { type StreamNonTextOutput } from "../protocol/ir/stream.ts";
 import { StreamTranslator } from "../protocol/convert/stream.ts";
 import { type ToolNames } from "../protocol/ir/request.ts";
-import { type ResponsesToolBindings } from "../protocol/ir/request.ts";
+import { type ToolBindings } from "../protocol/ir/request.ts";
 import {
   hasPositivePromptCache,
   observedOutputUsageFloor,
@@ -47,7 +47,7 @@ export type ProviderStreamOptions = {
   overrides: MergedProviderOverrides;
   upstreamStatus: number;
   eagerInputTools?: ReadonlySet<string> | undefined;
-  responsesToolBindings?: ResponsesToolBindings | undefined;
+  toolBindings?: ToolBindings | undefined;
   toolNames?: ToolNames | undefined;
   thinkingDisplay?: ThinkingDisplay | undefined;
   includeChatUsage: boolean;
@@ -338,7 +338,7 @@ export function createProviderStream(options: ProviderStreamOptions) {
       cachePartition: overrides.usage_cache_partition,
       reasoningPath: overrides.chatReasoningPath,
       eagerInputTools: options.eagerInputTools,
-      responsesToolBindings: options.responsesToolBindings,
+      toolBindings: options.toolBindings,
       toolNames: options.toolNames,
       thinkingDisplay: options.thinkingDisplay,
       includeChatUsage: options.includeChatUsage,

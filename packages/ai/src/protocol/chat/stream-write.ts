@@ -3,16 +3,18 @@ import type { TokenLogprob } from "../ir/output-details.ts";
 import { requireChatPcm } from "../shared/audio-output.ts";
 import { encodeOpenAILogprobs } from "../shared/logprobs.ts";
 import type { StreamWriter, StreamWriterContext } from "../ir/stream.ts";
-import { StreamBlocks, ThinkingHistory } from "../shared/stream-blocks.ts";
+import { ThinkingHistory } from "../shared/stream-blocks.ts";
 import { encodeThinkingBlock } from "../shared/thinking.ts";
 import { publicUsage } from "../usage/public.ts";
 import { encodeSSE } from "../wire/sse.ts";
 import { chatImage } from "./images.ts";
 import { chatCitation } from "./citations.ts";
+import { chatFinishReason } from "./finish.ts";
+import { createChatToolWriter } from "./stream-tools.ts";
 
 export function createChatStreamWriter(ctx: StreamWriterContext): StreamWriter {
   const { id, model, created, includeChatUsage, output, candidate } = ctx;
-  const blocks = new StreamBlocks(ctx, { positional: false });
+  const tools = createChatToolWriter(ctx);
   const thinking = new ThinkingHistory(ctx);
   let images = 0;
   let audioId: string | undefined;
@@ -31,14 +33,15 @@ export function createChatStreamWriter(ctx: StreamWriterContext): StreamWriter {
           ...(logprobs
             ? { logprobs: { content: encodeOpenAILogprobs(logprobs), refusal: null } }
             : {}),
-          finish_reason: finish,
+          finish_reason: finish && chatFinishReason(finish, tools.legacy),
         },
       ],
       ...(includeChatUsage ? { usage: null } : {}),
     });
   return {
     start: () => [chunk({ role: "assistant" })],
-    tool: (index) => blocks.tool(index),
+    tool: (index) => tools.tool(index),
+    closeTool: (index) => tools.close(index).map((part) => chunk(part)),
     write(delta) {
       switch (delta.type) {
         case "search":
@@ -70,29 +73,14 @@ export function createChatStreamWriter(ctx: StreamWriterContext): StreamWriter {
             ),
           ];
         }
-        case "tool": {
-          const { block, first } = blocks.openTool(delta);
-          output.toolDelta(block.tool, delta.name, delta.text);
-          return [
-            chunk({
-              tool_calls: [
-                {
-                  index: block.index,
-                  ...(first ? { id: block.tool.id, type: "function" } : {}),
-                  function: {
-                    ...(delta.name ? { name: delta.name } : {}),
-                    arguments: delta.text,
-                  },
-                },
-              ],
-            }),
-          ];
-        }
+        case "tool":
+          return tools.write(delta).map((part) => chunk(part));
       }
     },
     complete: (finish, usage, citations, endsStream) => [
       ...(citations.length ? [chunk({ annotations: citations.map(chatCitation) })] : []),
       ...(audioId ? [chunk({ audio: { id: audioId, expires_at: created } })] : []),
+      ...tools.finish(finish).map((part) => chunk(part)),
       chunk({}, finish),
       ...(endsStream && usage && includeChatUsage
         ? [encodeSSE({ ...envelope, choices: [], usage: publicUsage(usage, "chat") })]

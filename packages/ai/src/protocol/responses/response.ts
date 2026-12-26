@@ -122,20 +122,13 @@ export const responsesResponseCodec: ResponseCodec = {
       finish: body.status === "incomplete" ? responsesIncompleteFinish(body) : undefined,
     };
   },
-  encode({ id, parts, finish, usage }, { created, model, responsesToolBindings }) {
+  encode({ id, parts, finish, usage }, { created, model, toolBindings }) {
     const { status, incomplete_details } = responsesOutcome(finish);
     const { parts: placed, files, target } = placeFiles(parts);
     const output = placed.map((part, index): JsonObject => {
       switch (part.type) {
         case "call":
-          return responsesToolItem(
-            part.name,
-            part.id,
-            part.arguments,
-            index,
-            responsesToolBindings,
-            status,
-          );
+          return responsesToolItem(part.name, part.id, part.arguments, index, toolBindings, status);
         case "reasoning":
           return {
             id: `rs_${index}`,
@@ -174,7 +167,7 @@ export const responsesResponseCodec: ResponseCodec = {
       metadata: {},
       ...(usage ? { usage: publicUsage(usage, "responses") } : {}),
     };
-    if (responsesToolBindings) for (const item of output) trackExactChild(response, item);
+    if (toolBindings) for (const item of output) trackExactChild(response, item);
     return response;
   },
 };

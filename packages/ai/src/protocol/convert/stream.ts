@@ -12,7 +12,7 @@ import {
 } from "../ir/stream.ts";
 import { StreamOutput } from "../shared/stream-output.ts";
 import { NativeRelay } from "../native/relay.ts";
-import { type ResponsesToolBindings } from "../ir/request.ts";
+import { type ToolBindings } from "../ir/request.ts";
 import { hasMediaUsage } from "../usage/modalities.ts";
 import { type PlaintextStats } from "../usage/plaintext.ts";
 import { StreamUsage } from "../usage/stream.ts";
@@ -78,7 +78,7 @@ export class StreamTranslator {
       cachePartition?: UsageCachePartition | undefined;
       reasoningPath?: readonly string[] | undefined;
       eagerInputTools?: ReadonlySet<string> | undefined;
-      responsesToolBindings?: ResponsesToolBindings | undefined;
+      toolBindings?: ToolBindings | undefined;
       toolNames?: ToolNames | undefined;
       thinkingDisplay?: ThinkingDisplay | undefined;
       includeChatUsage?: boolean;
@@ -111,7 +111,7 @@ export class StreamTranslator {
           includeChatUsage,
           estimatedInputTokens: options.estimatedInputTokens,
           eagerInputTools: options.eagerInputTools,
-          responsesToolBindings: options.responsesToolBindings,
+          toolBindings: options.toolBindings,
         });
       const decoder = this.codec.createDecoder({
         candidate,

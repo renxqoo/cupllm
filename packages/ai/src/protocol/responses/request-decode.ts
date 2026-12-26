@@ -268,7 +268,7 @@ export function decodeResponsesRequest(source: JsonObject, ctx: RequestDecodeCon
   checkRequestFields(body, "responses", ctx, { diagnostic: "client_metadata" });
   decodeText(body, ctx);
   readOpenAIOptions(body, ctx);
-  if (bindings) result.responsesToolBindings = bindings;
+  if (bindings) result.toolBindings = bindings;
   decodeReasoning(body, ctx);
   decodeInput(body, ctx);
   readOutputLimit(body.max_output_tokens, ctx);

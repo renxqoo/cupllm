@@ -1,10 +1,12 @@
 import { ModelError, object, optionalObject } from "../../values/errors.ts";
 import { copyExact, parseProviderJson, stringifyExact, trackExactChild } from "../wire/json.ts";
-import type {
-  ConversionMode,
-  ResponsesToolBindings,
-  ResponsesToolIdentity,
-} from "../ir/request.ts";
+import {
+  customToolSchema,
+  describeCustomTool,
+  readCustomInput,
+  wrapCustomInput,
+} from "../shared/custom-tools.ts";
+import type { ConversionMode, ToolBindings, ToolIdentity } from "../ir/request.ts";
 
 const toolNamePattern = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -96,7 +98,7 @@ export function bridgeResponsesTools(
   unsupported: (field: string) => never,
   mode: ConversionMode = "strict",
   recordDrop?: (field: string) => void,
-): { body: Record<string, unknown>; bindings?: ResponsesToolBindings } {
+): { body: Record<string, unknown>; bindings?: ToolBindings } {
   const tools = Array.isArray(body.tools) ? body.tools : [];
   const input = Array.isArray(body.input) ? body.input : [];
   const hasExtensions =
@@ -127,17 +129,17 @@ export function bridgeResponsesTools(
   };
   const name = (value: unknown, path: string): string =>
     typeof value === "string" && toolNamePattern.test(value) ? value : unsupported(path);
-  const bindings = new Map<string, ResponsesToolIdentity>();
+  const bindings = new Map<string, ToolIdentity>();
   const declarations = new Map<string, Record<string, unknown>>();
   const { toolSearchName, deferredRoot, resolveAlias } = planAliases(body, input);
   const searchEnabled = tools.some((tool) => isClientToolSearch(optionalObject(tool)));
-  const bind = (alias: string, identity: ResponsesToolIdentity) => {
+  const bind = (alias: string, identity: ToolIdentity) => {
     const existing = bindings.get(alias);
     if (existing && JSON.stringify(existing) !== JSON.stringify(identity))
       unsupported("tool name collision");
     bindings.set(alias, identity);
   };
-  const declare = (alias: string, identity: ResponsesToolIdentity, fn: Record<string, unknown>) => {
+  const declare = (alias: string, identity: ToolIdentity, fn: Record<string, unknown>) => {
     bind(alias, identity);
     if (fn.parameters && typeof fn.parameters === "object") trackExactChild(fn, fn.parameters);
     const existing = declarations.get(alias);
@@ -211,7 +213,7 @@ export function bridgeResponsesTools(
     const alias = namespace ? resolveAlias(namespace, member) : member;
     if (namespace === member && deferredRoot.has(member)) unsupported("tool name collision");
     const clientNamespace = namespace ?? (deferredRoot.has(member) ? member : undefined);
-    const identity: ResponsesToolIdentity = {
+    const identity: ToolIdentity = {
       type: custom ? "custom_tool_call" : "function_call",
       name: member,
       ...(clientNamespace && { namespace: clientNamespace }),
@@ -221,19 +223,14 @@ export function bridgeResponsesTools(
       bind(alias, identity);
       return [];
     }
-    const text = typeof tool.description === "string" ? tool.description : "";
+    const text = describeCustomTool(tool.description, custom && tool.format);
     declare(alias, identity, {
       type: "function",
       name: alias,
       description: [description, text].filter(Boolean).join("\n"),
       ...(custom
         ? {
-            parameters: {
-              type: "object",
-              properties: { input: { type: "string" } },
-              required: ["input"],
-              additionalProperties: false,
-            },
+            parameters: customToolSchema(),
           }
         : {
             parameters: tool.parameters,
@@ -342,7 +339,7 @@ export function bridgeResponsesTools(
         ...rest,
         type: "function_call",
         name: alias,
-        arguments: JSON.stringify({ input: value }),
+        arguments: wrapCustomInput(value as string),
       });
     } else {
       const { namespace: _namespace, ...rest } = item;
@@ -354,7 +351,8 @@ export function bridgeResponsesTools(
   if (choice.type === "tool_search" && searchEnabled) {
     only(choice, ["type"], "tool_choice");
     toolChoice = { type: "function", name: toolSearchName };
-  } else if (choice.type === "function" || choice.type === "tool") {
+  } else if (["function", "tool", "custom"].includes(String(choice.type))) {
+    const custom = choice.type === "custom";
     const namespace =
       choice.namespace === undefined ? undefined : name(choice.namespace, "tool_choice.namespace");
     if (namespace) only(choice, ["type", "namespace", "name"], "tool_choice");
@@ -363,12 +361,12 @@ export function bridgeResponsesTools(
     const declared = bindings.get(alias);
     if (
       !declarations.has(alias) ||
-      declared?.type !== "function_call" ||
+      declared?.type !== (custom ? "custom_tool_call" : "function_call") ||
       declared.name !== member ||
       (declared.namespace !== namespace && !(namespace === undefined && deferredRoot.has(member)))
     )
       unsupported("tool_choice.name");
-    if (namespace) toolChoice = { type: "function", name: alias };
+    if (namespace || custom) toolChoice = { type: "function", name: alias };
   }
   return {
     body: copyExact(body, {
@@ -398,14 +396,24 @@ export function responsesToolItem(
   callId: string,
   args: string,
   index: number,
-  bindings?: ResponsesToolBindings,
+  bindings?: ToolBindings,
   status: "in_progress" | "completed" | "incomplete" = "completed",
 ): Record<string, unknown> {
   const tool = bindings?.get(name);
   if (bindings && !tool)
     throw new ModelError(502, "conversion_loss", "Upstream called an undeclared Responses tool");
   const done = status === "completed";
-  if (tool?.type === "tool_search_call" || tool?.type === "custom_tool_call") {
+  if (tool?.type === "custom_tool_call")
+    return {
+      id: `ct_${index}`,
+      type: tool.type,
+      call_id: callId,
+      name: tool.name,
+      ...(tool.namespace && { namespace: tool.namespace }),
+      input: done ? readCustomInput(args) : "",
+      status,
+    };
+  if (tool?.type === "tool_search_call") {
     let value: Record<string, unknown> = {};
     if (done) {
       try {
@@ -418,40 +426,24 @@ export function responsesToolItem(
         );
       }
     }
-    if (tool.type === "tool_search_call")
-      return trackExactChild(
-        {
-          id: `tsc_${index}`,
-          type: tool.type,
-          call_id: callId,
-          execution: "client",
-          arguments: value,
-          status,
-        },
-        value,
-      );
-    if (done && typeof value.input !== "string")
-      throw new ModelError(
-        502,
-        "conversion_loss",
-        "Invalid input for a bridged Responses custom tool",
-      );
-    return {
-      id: `ct_${index}`,
-      type: tool.type,
-      call_id: callId,
-      name: tool.name,
-      ...(tool.namespace && { namespace: tool.namespace }),
-      input: value.input ?? "",
-      status,
-    };
+    return trackExactChild(
+      {
+        id: `tsc_${index}`,
+        type: tool.type,
+        call_id: callId,
+        execution: "client",
+        arguments: value,
+        status,
+      },
+      value,
+    );
   }
   return {
     id: `fc_${index}`,
     type: "function_call",
     call_id: callId,
     name: tool?.name ?? name,
-    ...(tool?.namespace && { namespace: tool.namespace }),
+    ...(tool?.type === "function_call" && tool.namespace && { namespace: tool.namespace }),
     arguments: status === "in_progress" ? "" : args,
     status,
   };

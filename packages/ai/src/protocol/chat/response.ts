@@ -1,6 +1,12 @@
 import { ModelError, optionalObject, providerObject as object, text } from "../../values/errors.ts";
-import { readFinish } from "../ir/finish.ts";
-import type { CompletionCandidate, ResponseCodec, ResponseEncodeContext } from "../ir/response.ts";
+import { readFinish, type Finish } from "../ir/finish.ts";
+import type { ToolBindings } from "../ir/request.ts";
+import type {
+  CompletionCandidate,
+  OutputPart,
+  ResponseCodec,
+  ResponseEncodeContext,
+} from "../ir/response.ts";
 import { characterCount, offsetCitation } from "../shared/citations.ts";
 import { chatPcmMime, encodeChatAudio } from "../shared/audio-output.ts";
 import { encodeOpenAILogprobs, readOpenAILogprobs } from "../shared/logprobs.ts";
@@ -15,7 +21,8 @@ import { publicUsage } from "../usage/public.ts";
 import { readChatContent, readChatReasoning } from "../wire/conversation-text.ts";
 import { chatCitation, readChatCitations } from "./citations.ts";
 import { chatImage, readChatImages } from "./images.ts";
-import { chatFinishes } from "./finish.ts";
+import { isLegacyRequest, readFinishedInput } from "./client-tools.ts";
+import { chatFinishes, chatFinishReason } from "./finish.ts";
 
 function readCalls(message: Record<string, unknown>, output: OutputParts): void {
   if (Array.isArray(message.tool_calls) && message.tool_calls.length)
@@ -30,11 +37,23 @@ function readCalls(message: Record<string, unknown>, output: OutputParts): void 
   }
 }
 
+function encodeCall(
+  { id, name, arguments: args }: Extract<OutputPart, { type: "call" }>,
+  finish: Finish,
+  bindings: ToolBindings | undefined,
+): Record<string, unknown>[] {
+  if (bindings?.get(name)?.type !== "custom_tool_call")
+    return [{ id, type: "function", function: { name, arguments: args } }];
+  const input = readFinishedInput(args, finish);
+  return input === undefined ? [] : [{ id, type: "custom", custom: { name, input } }];
+}
+
 function encodeChoice(
   { parts, finish }: CompletionCandidate,
   index: number,
-  { created, audioFormat = "pcm16" }: ResponseEncodeContext,
+  { created, audioFormat = "pcm16", toolBindings }: ResponseEncodeContext,
 ) {
+  const legacy = isLegacyRequest(toolBindings);
   const refusal = joinedText(parts, "refusal");
   const reasoning = joinedText(parts, "reasoning");
   const citations = collectCitations(parts);
@@ -42,15 +61,7 @@ function encodeChoice(
   const images = parts.flatMap((part) => (part.type === "image" ? [part] : []));
   const sound = parts.flatMap((part) => (part.type === "audio" ? [part] : []));
   const calls = parts.flatMap((part) =>
-    part.type === "call"
-      ? [
-          {
-            id: part.id,
-            type: "function",
-            function: { name: part.name, arguments: part.arguments },
-          },
-        ]
-      : [],
+    part.type === "call" ? encodeCall(part, finish, toolBindings) : [],
   );
   const thinkingBlocks = parts.flatMap((part) =>
     part.type === "reasoning" && (part.signature || part.redacted)
@@ -77,12 +88,16 @@ function encodeChoice(
             },
           }
         : {}),
-      ...(calls.length ? { tool_calls: calls } : {}),
+      ...(calls.length
+        ? legacy
+          ? { function_call: calls[0]!.function }
+          : { tool_calls: calls }
+        : {}),
     },
     ...(logprobs.length
       ? { logprobs: { content: encodeOpenAILogprobs(logprobs), refusal: null } }
       : {}),
-    finish_reason: finish,
+    finish_reason: chatFinishReason(finish, legacy),
   };
 }
 

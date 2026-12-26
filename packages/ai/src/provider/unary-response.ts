@@ -140,7 +140,7 @@ export function createProviderUnaryBody(
           operation,
           model,
           undefined,
-          prepared.responsesToolBindings,
+          prepared.toolBindings,
           prepared.audioFormat,
         );
         modified = true;

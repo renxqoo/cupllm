@@ -62,7 +62,10 @@ export function hasChatToolDelta(delta: Record<string, unknown>): boolean {
     delta.tool_calls.some((raw: unknown) => {
       const call = optionalObject(raw);
       const fn = optionalObject(call.function);
+      const custom = optionalObject(call.custom);
       return (
+        nonempty(custom.name) ||
+        nonempty(custom.input) ||
         (typeof call.id === "string" && call.id.length > 0) ||
         (typeof fn.name === "string" && fn.name.length > 0) ||
         (typeof fn.arguments === "string" && fn.arguments.length > 0)

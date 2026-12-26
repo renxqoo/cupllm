@@ -1,4 +1,4 @@
-import { finishVocabulary } from "../ir/finish.ts";
+import { finishVocabulary, type Finish } from "../ir/finish.ts";
 
 export const chatFinishes = finishVocabulary(
   {
@@ -9,3 +9,7 @@ export const chatFinishes = finishVocabulary(
   },
   ["error", "network_error", "insufficient_system_resource"],
 );
+
+export function chatFinishReason(finish: Finish, legacy: boolean): string {
+  return legacy && finish === "tool_calls" ? "function_call" : finish;
+}

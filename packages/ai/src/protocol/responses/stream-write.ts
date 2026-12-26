@@ -26,7 +26,7 @@ type OutputBlock = ContentBlock & { seal?: Seal; search?: { id: string; query: s
   >;
 
 export function createResponsesStreamWriter(ctx: StreamWriterContext): StreamWriter {
-  const { id, model, created, output, responsesToolBindings: bindings } = ctx;
+  const { id, model, created, output, toolBindings: bindings } = ctx;
   const defersTools = ctx.delivery === "interleaved";
   const blocks = new StreamBlocks(ctx, { positional: !defersTools, defersTools });
   const written: (OutputBlock | ToolBlock)[] = [];
@@ -339,7 +339,7 @@ export function createResponsesStreamWriter(ctx: StreamWriterContext): StreamWri
       if (files.length) parts.push({ type: "files", files });
       const response = responsesResponseCodec.encode(
         { id, parts, finish, usage },
-        { model, created, responsesToolBindings: bindings },
+        { model, created, toolBindings: bindings },
       );
       const items = Array.isArray(response.output) ? response.output : [];
       return [

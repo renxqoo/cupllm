@@ -63,7 +63,12 @@ test("null fields carry no meaning in strict mode, while real values still fail"
   );
   for (const mode of ["strict", "compat"] as const)
     expect(() =>
-      convert("chat", "messages", turn({ function_call: { name: "f", arguments: "{}" } }), mode),
+      convert(
+        "chat",
+        "messages",
+        turn({ function_call: { name: "f", arguments: "{}", extra: 1 } }),
+        mode,
+      ),
     ).toThrow(loss);
 });
 

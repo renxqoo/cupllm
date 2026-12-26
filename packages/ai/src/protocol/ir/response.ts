@@ -1,5 +1,5 @@
 import type { Usage } from "../../values/vocabulary.ts";
-import type { ResponsesToolBindings } from "./request.ts";
+import type { ToolBindings } from "./request.ts";
 import type {
   CodeRun,
   GeneratedFile,
@@ -44,7 +44,7 @@ export interface ResponseEncodeContext {
   readonly model: string;
   readonly created: number;
   readonly audioFormat?: string | undefined;
-  readonly responsesToolBindings?: ResponsesToolBindings | undefined;
+  readonly toolBindings?: ToolBindings | undefined;
 }
 
 export interface ResponseCodec {

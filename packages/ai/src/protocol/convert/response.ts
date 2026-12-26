@@ -4,7 +4,7 @@ import { settleFinish } from "../ir/finish.ts";
 import type { ThinkingDisplay } from "../ir/request.ts";
 import type { Completion, CompletionCandidate } from "../ir/response.ts";
 import { assertSuccessfulResponse } from "../native/unary.ts";
-import type { ResponsesToolBindings } from "../ir/request.ts";
+import type { ToolBindings } from "../ir/request.ts";
 import { extractFinalUsage } from "../usage/usage.ts";
 import { splitCandidates } from "../wire/candidates.ts";
 import { responseCodecs } from "./codecs.ts";
@@ -47,13 +47,13 @@ export function encodeResponse(
   target: Protocol,
   model: string,
   created = Math.floor(Date.now() / 1000),
-  responsesToolBindings?: ResponsesToolBindings,
+  toolBindings?: ToolBindings,
   audioFormat?: string,
 ): Record<string, unknown> {
   return responseCodecs[target].encode(completion, {
     model,
     created,
-    responsesToolBindings,
+    toolBindings,
     audioFormat,
   });
 }

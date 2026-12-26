@@ -86,6 +86,11 @@ A request that one route cannot serve moves to the next route without contacting
 - **Files written by hosted code**: files from Claude reach Responses clients as `container_file_citation` annotations at the end of the last message, and files from a Responses upstream reach Claude clients as code execution output. Chat and Gemini have no field for them. Download them from `/v1/containers/:containerId/files/:fileId/content` or `/v1/files/:fileId/content`. Only the organization that generated a file can access it, until it is deleted or the provider removes it. The gateway does not delete files at the provider by itself; use the `DELETE` route.
 - **Priced options**: on native and converted routes alike, options that cost extra are refused with `422` until the operator prices them. Hosted web search, file search, and code execution need a rate for their call count; otherwise the error is `unmetered_tool`. A non-default `service_tier`, Claude `speed: "fast"`, and a non-global `inference_geo` need a matching price rule; otherwise the error is `billing_ceiling`. A rate of `0` counts as a price.
 
+### Custom tools and legacy functions
+
+- **Custom tools** in Chat and Responses requests reach other protocols as a function with one `input` string, and calls return to the client as custom calls with the original text. Because the input can only be checked when it is complete, a streamed custom call arrives in one piece. A `grammar` format becomes an instruction in the tool description, so the upstream does not enforce it. It is reported as `tool.format`, and `strict` mode refuses it.
+- **Legacy `functions`**, `function_call`, and `role: "function"` messages in Chat requests are converted like tools. The client receives `function_call` and the `function_call` finish reason. That format holds one call per answer, so the upstream is asked not to call tools in parallel. Gemini has no such setting: this is reported as `parallel_tool_calls`, only the first call is delivered, and `strict` mode refuses the request. `functions` and `tools` cannot be combined.
+
 ## Responses
 
 A complete upstream answer is always delivered, even when the client's protocol cannot express every detail:
@@ -110,7 +115,6 @@ These requests return `422` when conversion is needed. A route that speaks the c
 - Hosted file search, because a vector store exists only at the provider that created it
 - Code execution for Chat upstreams, which have no such tool
 - Video input for Responses and Claude upstreams, and audio output for Responses and Claude
-- Chat `custom` tools and the legacy `functions` request field
 
 These are refused on every route because their cost cannot be bounded or metered:
 

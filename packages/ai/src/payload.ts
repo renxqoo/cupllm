@@ -1,6 +1,6 @@
 import { type InputMeasurement } from "./input-measurement.ts";
 import { type ThinkingDisplay, type ToolNames } from "./protocol/ir/request.ts";
-import { type ResponsesToolBindings } from "./protocol/ir/request.ts";
+import { type ToolBindings } from "./protocol/ir/request.ts";
 import { type MergedProviderOverrides } from "./provider/request-config.ts";
 import { type DeclarativeProvider } from "./provider/resolved.ts";
 import { type ProviderStreamFraming } from "./provider/stream-framing.ts";
@@ -37,7 +37,7 @@ export type PreparedUpstreamRequest = {
   droppedFields: string[];
   parameterAliases?: { source: string; target: string }[];
   eagerInputTools?: ReadonlySet<string>;
-  responsesToolBindings?: ResponsesToolBindings;
+  toolBindings?: ToolBindings;
   toolNames?: ToolNames;
   thinkingDisplay?: ThinkingDisplay;
   audioFormat?: string;

@@ -25,6 +25,7 @@ import {
   readUserLocation,
   type SearchOptions,
 } from "../shared/web-search.ts";
+import { bridgeChatTools } from "./client-tools.ts";
 import { copyExact } from "../wire/json.ts";
 import { isPlainObject, object, optionalObject, text } from "../../values/errors.ts";
 
@@ -69,7 +70,6 @@ function decodeTools(body: JsonObject, ctx: RequestDecodeContext): void {
   if (body.tools)
     for (const raw of list(body.tools)) {
       const tool = dropToolHints(object(raw), ctx);
-      if (tool.type === "custom") unsupported("custom tools");
       const fn = object(tool.function);
       onlyKeys(tool, ["type", "function", "cache_control"], "tool");
       if (tool.type !== "function") unsupported("hosted tools");
@@ -187,7 +187,7 @@ function decodeMessages(body: Record<string, unknown>, ctx: RequestDecodeContext
 }
 
 export function decodeChatRequest(source: JsonObject, ctx: RequestDecodeContext): void {
-  const body = takeSearch(source, ctx);
+  const body = bridgeChatTools(takeSearch(source, ctx), ctx);
   checkRequestFields(body, "chat", ctx, { accepted: ["thinking"] });
   readOpenAIOptions(body, ctx);
   readLogprobsRequest(body.logprobs, body.top_logprobs, ctx);

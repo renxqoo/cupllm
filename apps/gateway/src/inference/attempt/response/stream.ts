@@ -34,7 +34,7 @@ function openConversationProviderStream(input: {
   overrides: PreparedUpstreamRequest["mergedOverrides"];
   upstreamStatus: number;
   eagerInputTools: PreparedUpstreamRequest["eagerInputTools"];
-  responsesToolBindings: PreparedUpstreamRequest["responsesToolBindings"];
+  toolBindings: PreparedUpstreamRequest["toolBindings"];
   toolNames: PreparedUpstreamRequest["toolNames"];
   thinkingDisplay: PreparedUpstreamRequest["thinkingDisplay"];
   includeChatUsage: boolean;
@@ -53,7 +53,7 @@ function openConversationProviderStream(input: {
     overrides: input.overrides,
     upstreamStatus: input.upstreamStatus,
     eagerInputTools: input.eagerInputTools,
-    responsesToolBindings: input.responsesToolBindings,
+    toolBindings: input.toolBindings,
     toolNames: input.toolNames,
     thinkingDisplay: input.thinkingDisplay,
     includeChatUsage: input.includeChatUsage,
@@ -114,7 +114,7 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
     overrides: prepared.mergedOverrides,
     upstreamStatus,
     eagerInputTools: prepared.eagerInputTools,
-    responsesToolBindings: prepared.responsesToolBindings,
+    toolBindings: prepared.toolBindings,
     toolNames: prepared.toolNames,
     thinkingDisplay: prepared.thinkingDisplay,
     includeChatUsage,

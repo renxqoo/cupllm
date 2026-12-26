@@ -1,6 +1,6 @@
 import type { ModelError } from "../../values/errors.ts";
 import type { Usage } from "../../values/vocabulary.ts";
-import type { ResponsesToolBindings } from "./request.ts";
+import type { ToolBindings } from "./request.ts";
 import type { UrlCitation } from "../shared/citations.ts";
 import type { StreamOutput } from "../shared/stream-output.ts";
 import type { PlaintextStats } from "../usage/plaintext.ts";
@@ -96,7 +96,7 @@ export interface StreamWriterContext {
   readonly includeChatUsage: boolean;
   readonly estimatedInputTokens: number | undefined;
   readonly eagerInputTools: ReadonlySet<string> | undefined;
-  readonly responsesToolBindings: ResponsesToolBindings | undefined;
+  readonly toolBindings: ToolBindings | undefined;
 }
 
 export interface StreamWriter {

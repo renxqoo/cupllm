@@ -344,7 +344,9 @@ export function hasGeneratedResponseOutput(
       const data = optionalObject(message.audio).data;
       return (
         named(optionalObject(message.function_call).name) ||
-        has(message.tool_calls, (call) => named(optionalObject(call.function).name)) ||
+        has(message.tool_calls, (call) =>
+          named(optionalObject(call.function ?? call.custom).name),
+        ) ||
         Boolean(readChatReasoning(message, reasoningPath)) ||
         (typeof data === "string" && data.length > 0 && !hasMediaUsage("audio", usage))
       );

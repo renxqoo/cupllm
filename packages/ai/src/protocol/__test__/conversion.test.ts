@@ -468,12 +468,12 @@ test("compat reports dropped cache hints and preserves parallel tool choices whi
 
   const rejected: string[] = [];
   expect(() =>
-    decodeRequest({ messages: [{ role: "user", content: "x" }], functions: [] }, "chat", {
+    decodeRequest({ messages: [{ role: "user", content: "x" }], unknown_option: 1 }, "chat", {
       mode: "compat",
       onFieldRejected: (field) => rejected.push(field),
     }),
-  ).toThrow("functions");
-  expect(rejected).toEqual(["functions"]);
+  ).toThrow("unknown_option");
+  expect(rejected).toEqual(["unknown_option"]);
 
   expect(formatProtocolError("messages", 429, "rate_limit_rpm", "Too many", "req-1")).toEqual({
     type: "error",

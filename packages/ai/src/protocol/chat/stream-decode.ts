@@ -102,8 +102,10 @@ export function createChatStreamDecoder({
             for (const rawCall of d.tool_calls) {
               const call = optionalObject(rawCall);
               const fn = optionalObject(call.function);
-              hasNamedTool ||= Boolean(text(fn.name).trim());
+              const custom = optionalObject(call.custom);
+              hasNamedTool ||= Boolean(text(fn.name ?? custom.name).trim());
               observeToolPlaintext(observed, fn);
+              observeToolPlaintext(observed, { name: custom.name, arguments: custom.input });
             }
           }
         }

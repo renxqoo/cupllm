@@ -474,8 +474,3 @@ test("symptom: an earlier refusal blocks the conversation from moving to Claude 
   expect(convert("chat", "gemini", body).payload.contents[1].parts).toEqual([{ text: "No." }]);
   expect(() => convert("chat", "messages", body, "strict")).toThrow(loss);
 });
-
-test("a Chat custom tool reports a conversion loss instead of a malformed request", () => {
-  const body = { messages: [hi], tools: [{ type: "custom", custom: { name: "patch" } }] };
-  expect(() => convert("chat", "messages", body)).toThrow(loss);
-});

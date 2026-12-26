@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Background responses for every upstream, with polling, cancellation, and streams that resume after a disconnect. Requires migration `0013_v6_conversations_and_background.sql` and the updated `infra/postgres/roles.sql`.
 - Files written by hosted code can be listed in the answer, downloaded, and deleted, also across protocols.
 - Video input and audio output between Chat and Gemini.
+- Cross-protocol support for Chat `custom` tools and the legacy `functions`, `function_call`, and `role: "function"` fields, including history, tool choice, and streamed answers. Responses `tool_choice` can name a custom tool.
 - Several answers per request (`n`, `candidateCount`) for Chat, text completions, and Gemini, including conversion between Chat and Gemini, streaming, and per-candidate content review.
 - Cross-protocol support for token log probabilities, hosted code execution, Gemini image output, and Chat `verbosity`.
 - Reasoning and sampling profiles for the current Claude models.

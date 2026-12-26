@@ -21,7 +21,7 @@ type ConvertedStreamOptions = Pick<
   | "includeChatUsage"
   | "estimatedInputTokens"
   | "eagerInputTools"
-  | "responsesToolBindings"
+  | "toolBindings"
 >;
 
 export class ConvertedStream implements StreamSink {

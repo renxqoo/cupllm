@@ -8,7 +8,7 @@ import {
   type ToolNames,
 } from "../protocol/ir/request.ts";
 import { removeBlockedSampling, validateRequestPolicy } from "../protocol/policy/parameters.ts";
-import { type ResponsesToolBindings } from "../protocol/ir/request.ts";
+import { type ToolBindings } from "../protocol/ir/request.ts";
 import { clearExactProperty, copyExact } from "../protocol/wire/json.ts";
 import { prepareProviderBinaryRequest } from "./binary-response.ts";
 import {
@@ -257,7 +257,7 @@ export function prepareProviderPayload(options: {
   pricingInput?: Record<string, unknown>;
   droppedFields: string[];
   eagerInputTools?: ReadonlySet<string>;
-  responsesToolBindings?: ResponsesToolBindings;
+  toolBindings?: ToolBindings;
   toolNames?: ToolNames;
   thinkingDisplay?: ThinkingDisplay;
   audioFormat?: string;
@@ -267,7 +267,7 @@ export function prepareProviderPayload(options: {
   const { resolved, merged, operation, upstreamProtocol, upstreamModel, isStream } = options;
   const droppedFields: string[] = [];
   let eagerInputTools: Set<string> | undefined;
-  let responsesToolBindings: ResponsesToolBindings | undefined;
+  let toolBindings: ToolBindings | undefined;
   let toolNames: ToolNames | undefined;
   let thinkingDisplay: ThinkingDisplay | undefined;
   let audioFormat: string | undefined;
@@ -353,7 +353,7 @@ export function prepareProviderPayload(options: {
         messagesCompat ? { ...conversion, ...messagesCompat } : conversion,
       );
       normalized.stream = isStream;
-      responsesToolBindings = normalized.responsesToolBindings;
+      toolBindings = normalized.toolBindings;
       conversion.onToolNames = (names) => (toolNames = names);
       payload = encodeRequest(normalized, upstreamProtocol, upstreamModel, conversion);
       if (conversion.mode === "compat")
@@ -493,7 +493,7 @@ export function prepareProviderPayload(options: {
     ...(pricingInput && { pricingInput }),
     droppedFields,
     ...(eagerInputTools && { eagerInputTools }),
-    ...(responsesToolBindings && { responsesToolBindings }),
+    ...(toolBindings && { toolBindings }),
     ...(toolNames && { toolNames }),
     ...(thinkingDisplay && { thinkingDisplay }),
     ...(audioFormat && { audioFormat }),
