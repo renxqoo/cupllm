@@ -227,7 +227,7 @@ test("database schema baseline has a checksummed single-owner manifest for every
   const manifest = (await Bun.file(`${root}migrations/manifest.json`).json()) as {
     migrations: { version: number; files: { path: string; checksum: string }[] }[];
   };
-  expect(manifest.migrations.length).toBe(14);
+  expect(manifest.migrations.length).toBe(21);
   const reachable = new Set<string>();
   for (const entry of manifest.migrations.flatMap((m) => m.files)) {
     expect(reachable.has(entry.path)).toBe(false);
@@ -782,4 +782,18 @@ test("console-api route error codes stay aligned across frontends and shared stg
     expect(source, eslintFile).toContain("'stg/no-comments': 'error'");
     expect(source, eslintFile).toContain("'stg/no-error-message-sniffing': 'error'");
   }
+});
+
+test("services never fall back to an in-memory quota guard", async () => {
+  const users: string[] = [];
+  let scanned = 0;
+  for await (const file of new Bun.Glob("apps/{gateway,worker,console-api}/src/**/*.ts").scan(
+    ".",
+  )) {
+    if (file.includes("/__test__/")) continue;
+    scanned += 1;
+    if ((await Bun.file(file).text()).includes("createMemoryQuotaGuard")) users.push(file);
+  }
+  expect(scanned).toBeGreaterThan(100);
+  expect(users).toEqual([]);
 });

@@ -1,4 +1,3 @@
-import { ModelError } from "../../values/errors.ts";
 import { isIncomplete, type Finish } from "../ir/finish.ts";
 import { newCallId } from "../ir/response.ts";
 import {
@@ -57,7 +56,7 @@ export class OrderedStream {
     const { open } = this;
     if (!first && open?.block === block) {
       if (delta.name || (delta.id && delta.id !== open.id))
-        throw new ModelError(502, "conversion_loss", "Tool identity changed after streaming began");
+        this.ctx.output.adaptations.add("tool_identity");
       if (!delta.text) return [];
       this.ctx.output.reasoning(delta.text);
       return this.live!.append(block.index, delta.text);

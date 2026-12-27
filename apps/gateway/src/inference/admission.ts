@@ -1,14 +1,19 @@
 import { channelRegion } from "../routing-policy.ts";
-import { admitWithHydration, QuotaUnavailableError, type ReserveRequest } from "@gateway/billing";
+import { admitWithHydration, type ReserveRequest } from "@gateway/billing";
 import { GatewayError } from "@gateway/contracts";
-import type { CompiledSnapshot, ReservationOutputBound } from "@gateway/kernel";
+import {
+  pricesServiceCall,
+  type CompiledSnapshot,
+  type ReservationOutputBound,
+} from "@gateway/kernel";
 import type { AuthenticatedApiKey } from "../auth.ts";
 import {
   quoteMaxReservationAtoms,
   quoteReservationAtoms,
   resolveCustomerPricingSnapshot,
 } from "../pricing.ts";
-import { getPlanResolutionCache } from "../pricing-cache.ts";
+import { resolveOverdraftLimitAtoms } from "../overdraft.ts";
+import { accountPricingKey, getPlanResolutionCache } from "../pricing-cache.ts";
 import { resolveEffectiveRateLimits } from "../rate-limit-headers.ts";
 import type { DispatchCandidate } from "../routing.ts";
 import type { CatalogModel, GatewaySnapshot } from "../snapshot.ts";
@@ -19,14 +24,22 @@ import {
   isModelAffordableWithinBudget,
   mapRejectReason,
   resolveGlobalMinBalanceAtoms,
+  resolveOrgMaxConcurrency,
 } from "./admission-budget.ts";
+import { expectedCacheSavingAtoms } from "./cache-expectation.ts";
 import { registerSharedHoldRenewal } from "./hold-renewer.ts";
-import {
-  candidateRouteKey,
-  type AdmittedRequest,
-  type DecodedInferenceRequest,
-  type GatewayDeps,
-} from "./types.ts";
+import { firstHeldOutput, reservationMeasurementFor } from "./reservation.ts";
+import { readSessionInput } from "./session-input.ts";
+import { type AdmittedRequest, type DecodedInferenceRequest, type GatewayDeps } from "./types.ts";
+
+export type AdmittedDispatch = AdmittedRequest & {
+  readonly candidates: readonly DispatchCandidate[];
+  readonly primaryCandidate: DispatchCandidate | undefined;
+};
+
+function isBillable(decoded: DecodedInferenceRequest, publicId: string, price: CompiledSnapshot) {
+  return !decoded.service || pricesServiceCall(price.card.raw, publicId);
+}
 
 export async function admitInferenceRequest(input: {
   deps: GatewayDeps;
@@ -37,8 +50,15 @@ export async function admitInferenceRequest(input: {
   candidates?: readonly DispatchCandidate[] | undefined;
   primaryCandidate?: DispatchCandidate | undefined;
   decoded: DecodedInferenceRequest;
-}): Promise<AdmittedRequest> {
-  const { deps, apiKey, snapshot, model, decoded } = input;
+}): Promise<AdmittedDispatch> {
+  const { deps, apiKey, snapshot, model } = input;
+  let { decoded } = input;
+  if (!(await deps.settlementBatcher.databaseReady()))
+    throw new GatewayError(
+      503,
+      "database_unavailable",
+      "Billing database is temporarily unavailable",
+    );
   const admittedAtMs = deps.nowMs();
   const planCache = getPlanResolutionCache(snapshot.pricingPlan);
   const admittedAtIso =
@@ -46,19 +66,19 @@ export async function admitInferenceRequest(input: {
       ? ""
       : new Date(admittedAtMs).toISOString();
 
-  const distinctModels: CatalogModel[] = [];
+  const requestedModels: CatalogModel[] = [];
   const seenModelIds = new Set<string>();
   for (const m of input.candidateModels && input.candidateModels.length > 0
     ? input.candidateModels
     : [model]) {
     if (seenModelIds.has(m.id)) continue;
     seenModelIds.add(m.id);
-    distinctModels.push(m);
+    requestedModels.push(m);
   }
 
   const executionMode = decoded.operation === "batches" ? "BATCH" : "SYNC";
   const customerSnapshotsByModelId = new Map<string, CompiledSnapshot | null>();
-  for (const m of distinctModels) {
+  for (const m of requestedModels) {
     customerSnapshotsByModelId.set(
       m.id,
       resolveCustomerPricingSnapshot({
@@ -77,9 +97,9 @@ export async function admitInferenceRequest(input: {
     );
   }
 
-  const customerSnapshotsByRouteKey = new Map<string, CompiledSnapshot | null>();
+  const customerSnapshotsByCandidate = new Map<DispatchCandidate, CompiledSnapshot | null>();
+  const routeSnapshots = new Map<string, CompiledSnapshot | null>();
   const distinctRouteCandidates: DispatchCandidate[] = [];
-  const extraTargetedKeySnapshots: CompiledSnapshot[] = [];
   const planHasRouteSpecificTargets =
     planCache.targetedChannelIds.size > 0 ||
     planCache.hasRegionModifiers ||
@@ -101,53 +121,71 @@ export async function admitInferenceRequest(input: {
       upstreamAccountId: cand.channelKey.id,
       attrs: decoded.pricingAttrs,
     });
-  const registerRouteSnapshot = (cand: DispatchCandidate) => {
-    const rKey = candidateRouteKey(cand.model.id, cand.route.channelId);
-    if (customerSnapshotsByRouteKey.has(rKey)) return;
-    if (!planHasRouteSpecificTargets && customerSnapshotsByModelId.has(cand.model.id)) {
-      customerSnapshotsByRouteKey.set(rKey, customerSnapshotsByModelId.get(cand.model.id) ?? null);
-      return;
+  const registerPrice = (cand: DispatchCandidate, dispatchable: boolean) => {
+    const key = `${cand.model.id}:${cand.route.channelId}:${accountPricingKey(planCache, cand.channelKey.id)}`;
+    const unseen = !routeSnapshots.has(key);
+    if (unseen) {
+      const price =
+        planHasRouteSpecificTargets || !customerSnapshotsByModelId.has(cand.model.id)
+          ? resolveCandidateSnapshot(cand)
+          : (customerSnapshotsByModelId.get(cand.model.id) ?? null);
+      routeSnapshots.set(key, price);
     }
-    customerSnapshotsByRouteKey.set(rKey, resolveCandidateSnapshot(cand));
+    const price = routeSnapshots.get(key) ?? null;
+    if (
+      decoded.operation !== "files" &&
+      (!price || !isBillable(decoded, cand.model.publicId, price))
+    )
+      return false;
+    customerSnapshotsByCandidate.set(cand, price);
+    if (unseen && dispatchable) distinctRouteCandidates.push(cand);
+    return true;
   };
-  if (input.primaryCandidate) {
-    registerRouteSnapshot(input.primaryCandidate);
-  }
-  if (input.candidates && input.candidates.length > 0) {
-    const seenRouteKeys = new Set<string>();
-    const seenKeySnaps = new Set<string>();
-    for (const cand of input.candidates) {
-      const rKey = candidateRouteKey(cand.model.id, cand.route.channelId);
-      if (!seenRouteKeys.has(rKey)) {
-        seenRouteKeys.add(rKey);
-        distinctRouteCandidates.push(cand);
-        registerRouteSnapshot(cand);
-        seenKeySnaps.add(`${rKey}:${cand.channelKey.id}`);
-      } else if (
-        planCache.targetedUpstreamAccountIds.size > 0 &&
-        planCache.targetedUpstreamAccountIds.has(cand.channelKey.id.toLowerCase()) &&
-        !seenKeySnaps.has(`${rKey}:${cand.channelKey.id}`)
-      ) {
-        seenKeySnaps.add(`${rKey}:${cand.channelKey.id}`);
-        const extraSnap = resolveCandidateSnapshot(cand);
-        if (extraSnap) extraTargetedKeySnapshots.push(extraSnap);
-      }
-    }
-  }
-
-  const primaryCandidate = input.primaryCandidate ?? distinctRouteCandidates[0];
+  const candidates = (input.candidates ?? []).filter((cand) => registerPrice(cand, true));
+  const primaryCandidate =
+    input.primaryCandidate &&
+    (customerSnapshotsByCandidate.has(input.primaryCandidate) ||
+      registerPrice(input.primaryCandidate, false))
+      ? input.primaryCandidate
+      : candidates[0];
+  if (input.candidates?.length && candidates.length === 0)
+    throw decoded.service
+      ? new GatewayError(422, "service_not_priced", "This service endpoint has no price")
+      : new GatewayError(
+          422,
+          "model_not_priced",
+          `Model ${model.publicId} has no price for ${decoded.operation}`,
+        );
+  const session = await readSessionInput({
+    deps,
+    apiKey,
+    decoded,
+    candidates,
+    primary: primaryCandidate,
+    settings: snapshot.settings,
+  });
+  decoded = {
+    ...decoded,
+    reservationMeasurement: reservationMeasurementFor(decoded, candidates, {
+      inputSafetyBps: snapshot.settings.reservationInputSafetyBps,
+      strictInput: snapshot.settings.unpaidOrgStrictInput && !apiKey.orgHasPaid,
+      ...(session?.enforced
+        ? { sessionInputTokens: session.expectedInputTokens ?? undefined }
+        : {}),
+    }),
+  };
+  const pricedModelIds = new Set(candidates.map((cand) => cand.model.id));
+  const distinctModels = input.candidates?.length
+    ? requestedModels.filter((m) => pricedModelIds.has(m.id))
+    : requestedModels;
   const primaryRouteSnap = primaryCandidate
-    ? (customerSnapshotsByRouteKey.get(
-        candidateRouteKey(primaryCandidate.model.id, primaryCandidate.route.channelId),
-      ) ?? null)
+    ? (customerSnapshotsByCandidate.get(primaryCandidate) ?? null)
     : (customerSnapshotsByModelId.get(model.id) ?? null);
 
   const effectiveCandidateSnapshots: CompiledSnapshot[] = [];
-  if (distinctRouteCandidates.length === 1) {
+  if (distinctRouteCandidates.length === 1 && distinctRouteCandidates[0] === primaryCandidate) {
     const only = distinctRouteCandidates[0]!;
-    const onlySnap =
-      customerSnapshotsByRouteKey.get(candidateRouteKey(only.model.id, only.route.channelId)) ??
-      null;
+    const onlySnap = customerSnapshotsByCandidate.get(only) ?? null;
     if (onlySnap) effectiveCandidateSnapshots.push(onlySnap);
   } else if (distinctRouteCandidates.length > 1) {
     const primaryEstAtRequested = primaryRouteSnap
@@ -159,9 +197,7 @@ export async function admitInferenceRequest(input: {
       : 0n;
     for (let idx = 0; idx < distinctRouteCandidates.length; idx++) {
       const cand = distinctRouteCandidates[idx]!;
-      const snap =
-        customerSnapshotsByRouteKey.get(candidateRouteKey(cand.model.id, cand.route.channelId)) ??
-        null;
+      const snap = customerSnapshotsByCandidate.get(cand) ?? null;
       if (!snap) continue;
       if (primaryCandidate && primaryRouteSnap && cand.route.id !== primaryCandidate.route.id) {
         const sub = resolveActiveFallbackSubsidy(
@@ -178,7 +214,7 @@ export async function admitInferenceRequest(input: {
           const diff = candEst > primaryEstAtRequested ? candEst - primaryEstAtRequested : 0n;
           if (
             diff > 0n &&
-            deps.subsidyTracker.canAbsorb(sub.policy, sub.budgetKey, diff, admittedAtMs)
+            (await deps.subsidyTracker.canAbsorb(sub.policy, sub.budgetKey, diff, admittedAtMs))
           ) {
             effectiveCandidateSnapshots.push(primaryRouteSnap);
             continue;
@@ -193,9 +229,6 @@ export async function admitInferenceRequest(input: {
       if (snap) effectiveCandidateSnapshots.push(snap);
     }
   }
-  for (const extraSnap of extraTargetedKeySnapshots) {
-    effectiveCandidateSnapshots.push(extraSnap);
-  }
   const allPricedSnapshots = effectiveCandidateSnapshots;
 
   const globalMin = resolveGlobalMinBalanceAtoms(
@@ -207,14 +240,37 @@ export async function admitInferenceRequest(input: {
     apiKey.orgMinBalanceAtoms > globalMin ? apiKey.orgMinBalanceAtoms : globalMin;
 
   let effectiveOutputBound = decoded.requestedOutputBound;
+  let heldOutputBound = firstHeldOutput({
+    decoded,
+    candidates,
+    prices: allPricedSnapshots,
+    segmentTokens: snapshot.settings.reservationOutputSegmentTokens,
+  });
   let maxEstAtoms = quoteMaxReservationAtoms(
     allPricedSnapshots,
     decoded.reservationMeasurement,
-    effectiveOutputBound,
+    heldOutputBound,
   );
   let admittedModels: readonly CatalogModel[] = distinctModels;
 
   const effectiveLimits = resolveEffectiveRateLimits(apiKey, model, snapshot);
+
+  const overdraftLimitAtoms = session?.cacheEnforced
+    ? resolveOverdraftLimitAtoms(apiKey, snapshot, admittedAtMs)
+    : 0n;
+  const overdraftFor = (estAtoms: bigint) => {
+    if (!session || overdraftLimitAtoms === 0n) return undefined;
+    const savingAtoms = expectedCacheSavingAtoms({
+      prices: allPricedSnapshots,
+      measurement: decoded.reservationMeasurement,
+      outputBound: heldOutputBound,
+      cachedTokens: session.expectedCacheTokens,
+    });
+    return {
+      gapAtoms: savingAtoms < estAtoms ? savingAtoms : estAtoms,
+      limitAtoms: overdraftLimitAtoms,
+    };
+  };
 
   const buildReserveReq = (estAtoms: bigint, outBound: ReservationOutputBound): ReserveRequest => ({
     organizationId: apiKey.organizationId,
@@ -223,9 +279,10 @@ export async function admitInferenceRequest(input: {
     keyHash: apiKey.keyHash,
     gwId: deps.config.instanceId,
     maxEstAtoms: estAtoms,
+    overdraft: overdraftFor(estAtoms),
     minBalanceAtoms,
     ttlMs: deps.config.holdTtlMs,
-    orgMaxConcurrency: apiKey.orgMaxConcurrency,
+    orgMaxConcurrency: resolveOrgMaxConcurrency(apiKey, snapshot),
     keyMaxConcurrency: apiKey.maxConcurrency,
     rpmLimit: apiKey.rpmLimit,
     tpmLimit: apiKey.tpmLimit,
@@ -253,77 +310,71 @@ export async function admitInferenceRequest(input: {
   });
 
   const canClampOutput =
-    allPricedSnapshots.length > 0 && effectiveOutputBound !== "ceiling" && effectiveOutputBound > 0;
+    allPricedSnapshots.length > 0 && heldOutputBound !== "ceiling" && heldOutputBound > 0;
 
-  let result;
-  try {
-    result = await admitWithHydration(
-      deps.db,
-      deps.quotaGuard,
-      buildReserveReq(maxEstAtoms, effectiveOutputBound),
-    );
-    if (result.configEpoch > snapshot.configEpoch) {
-      deps.snapshotStore.notifyEpoch(result.configEpoch);
-    }
+  let result = await admitWithHydration(
+    deps.db,
+    deps.quotaGuard,
+    buildReserveReq(maxEstAtoms, effectiveOutputBound),
+  );
+  if (result.configEpoch > snapshot.configEpoch) {
+    deps.snapshotStore.notifyEpoch(result.configEpoch);
+  }
 
-    if (
-      result.status === "REJECT" &&
-      (result.reason === "INSUFFICIENT_BALANCE" ||
-        result.reason === "KEY_SPEND_LIMIT_EXCEEDED" ||
-        result.reason === "MEMBER_ALLOCATION_EXCEEDED") &&
-      (canClampOutput || distinctModels.length > 1 || distinctRouteCandidates.length > 1)
-    ) {
-      const availableBudgetAtoms = await computeAvailableBudgetAtoms({
-        deps,
-        apiKey,
-        minBalanceAtoms,
-        nowMs: result.nowMs,
-      });
-      const plan = computeRetryBudgetPlan({
-        deps,
-        decoded,
-        availableBudgetAtoms,
-        effectiveOutputBound,
-        allPricedSnapshots,
-        distinctModels,
-        distinctRouteCandidates,
-        primaryCandidate,
-        primaryRouteSnap,
-        customerSnapshotsByRouteKey,
-        customerSnapshotsByModelId,
-      });
+  if (
+    result.status === "REJECT" &&
+    (result.reason === "INSUFFICIENT_BALANCE" ||
+      result.reason === "KEY_SPEND_LIMIT_EXCEEDED" ||
+      result.reason === "MEMBER_ALLOCATION_EXCEEDED") &&
+    (canClampOutput || distinctModels.length > 1 || distinctRouteCandidates.length > 1)
+  ) {
+    const availableBudgetAtoms = await computeAvailableBudgetAtoms({
+      deps,
+      apiKey,
+      minBalanceAtoms,
+      overdraft: overdraftFor(maxEstAtoms),
+      nowMs: result.nowMs,
+    });
+    const plan = computeRetryBudgetPlan({
+      minOutputTokens: snapshot.settings.reservationMinOutputTokens,
+      decoded,
+      availableBudgetAtoms,
+      heldOutputBound,
+      allPricedSnapshots,
+      distinctModels,
+      distinctRouteCandidates,
+      primaryCandidate,
+      primaryRouteSnap,
+      customerSnapshotsByCandidate,
+      customerSnapshotsByModelId,
+    });
 
-      if (plan.retryEstAtoms !== null) {
-        effectiveOutputBound = plan.retryOutputBound;
-        maxEstAtoms = plan.retryEstAtoms;
-        admittedModels = plan.retryModels.filter((m) =>
-          isModelAffordableWithinBudget({
-            modelId: m.id,
-            budgetAtoms: maxEstAtoms,
-            outputBound: effectiveOutputBound,
-            decoded,
-            primaryCandidate,
-            primaryRouteSnap,
-            distinctRouteCandidates,
-            customerSnapshotsByRouteKey,
-            customerSnapshotsByModelId,
-          }),
-        );
-        result = await admitWithHydration(
-          deps.db,
-          deps.quotaGuard,
-          buildReserveReq(maxEstAtoms, effectiveOutputBound),
-        );
-        if (result.configEpoch > snapshot.configEpoch) {
-          deps.snapshotStore.notifyEpoch(result.configEpoch);
-        }
+    if (plan.retryEstAtoms !== null) {
+      if (plan.retryOutputBound !== heldOutputBound) effectiveOutputBound = plan.retryOutputBound;
+      heldOutputBound = plan.retryOutputBound;
+      maxEstAtoms = plan.retryEstAtoms;
+      admittedModels = plan.retryModels.filter((m) =>
+        isModelAffordableWithinBudget({
+          modelId: m.id,
+          budgetAtoms: maxEstAtoms,
+          outputBound: heldOutputBound,
+          decoded,
+          primaryCandidate,
+          primaryRouteSnap,
+          distinctRouteCandidates,
+          customerSnapshotsByCandidate,
+          customerSnapshotsByModelId,
+        }),
+      );
+      result = await admitWithHydration(
+        deps.db,
+        deps.quotaGuard,
+        buildReserveReq(maxEstAtoms, effectiveOutputBound),
+      );
+      if (result.configEpoch > snapshot.configEpoch) {
+        deps.snapshotStore.notifyEpoch(result.configEpoch);
       }
     }
-  } catch (error) {
-    if (error instanceof QuotaUnavailableError) {
-      throw new GatewayError(503, "quota_unavailable", "Quota service is temporarily unavailable");
-    }
-    throw error;
   }
 
   if (result.status === "REJECT") {
@@ -342,12 +393,12 @@ export async function admitInferenceRequest(input: {
         isModelAffordableWithinBudget({
           modelId: m.id,
           budgetAtoms: maxEstAtoms,
-          outputBound: effectiveOutputBound,
+          outputBound: heldOutputBound,
           decoded,
           primaryCandidate,
           primaryRouteSnap,
           distinctRouteCandidates,
-          customerSnapshotsByRouteKey,
+          customerSnapshotsByCandidate,
           customerSnapshotsByModelId,
         })
       ) {
@@ -369,11 +420,16 @@ export async function admitInferenceRequest(input: {
     admittedAtMs,
     admittedAtIso,
     effectiveOutputBound,
+    heldOutputBound,
     maxEstAtoms,
+    reservationMeasurement: decoded.reservationMeasurement,
     minBalanceAtoms,
+    session,
     customerSnapshotsByModelId,
-    customerSnapshotsByRouteKey,
+    customerSnapshotsByCandidate,
     admittedModelIds,
+    candidates,
+    primaryCandidate,
     ...(result.rateLimit ? { rateLimit: result.rateLimit } : {}),
     stopRenew,
   };

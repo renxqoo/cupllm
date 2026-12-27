@@ -70,10 +70,20 @@ type GenerationRow = {
 
 function sanitizeCustomerPricingSnapshot(
   raw: PricingSnapshotSummary | string | null,
-): Omit<PricingSnapshotSummary, "sc"> | null {
+): Omit<
+  PricingSnapshotSummary,
+  "sc" | "sc_error" | "rc_error" | "usage_conflict" | "reported_usage"
+> | null {
   const parsed = readJsonObject(raw) as PricingSnapshotSummary | null;
   if (!parsed) return null;
-  const { sc: _supplierRateCardId, ...customerFields } = parsed;
+  const {
+    sc: _supplierRateCardId,
+    sc_error: _supplierPriceError,
+    rc_error: _customerPriceError,
+    usage_conflict: _usageConflict,
+    reported_usage: _reportedUsage,
+    ...customerFields
+  } = parsed;
   return customerFields;
 }
 

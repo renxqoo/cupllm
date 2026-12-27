@@ -31,6 +31,7 @@ import { Route as AuthenticatedPlaygroundRouteImport } from './routes/_authentic
 import { Route as AuthenticatedPricingRouteImport } from './routes/_authenticated/pricing'
 import { Route as AuthenticatedRequestLogsRouteImport } from './routes/_authenticated/request-logs'
 import { Route as AuthenticatedServicesRouteImport } from './routes/_authenticated/services'
+import { Route as AuthenticatedSystemEventsRouteImport } from './routes/_authenticated/system-events'
 import { Route as AuthenticatedUsageMonitorRouteImport } from './routes/_authenticated/usage-monitor'
 import { Route as AuthenticatedUsersRouteImport } from './routes/_authenticated/users'
 import { Route as AuthenticatedSettingsIndexRouteImport } from './routes/_authenticated/settings/index'
@@ -151,6 +152,12 @@ const AuthenticatedServicesRoute = AuthenticatedServicesRouteImport.update({
   path: '/services',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedSystemEventsRoute =
+  AuthenticatedSystemEventsRouteImport.update({
+    id: '/system-events',
+    path: '/system-events',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedUsageMonitorRoute =
   AuthenticatedUsageMonitorRouteImport.update({
     id: '/usage-monitor',
@@ -215,6 +222,7 @@ export interface FileRoutesByFullPath {
   '/pricing': typeof AuthenticatedPricingRoute
   '/request-logs': typeof AuthenticatedRequestLogsRoute
   '/services': typeof AuthenticatedServicesRoute
+  '/system-events': typeof AuthenticatedSystemEventsRoute
   '/usage-monitor': typeof AuthenticatedUsageMonitorRoute
   '/users': typeof AuthenticatedUsersRoute
   '/settings/general': typeof AuthenticatedSettingsGeneralRoute
@@ -244,6 +252,7 @@ export interface FileRoutesByTo {
   '/pricing': typeof AuthenticatedPricingRoute
   '/request-logs': typeof AuthenticatedRequestLogsRoute
   '/services': typeof AuthenticatedServicesRoute
+  '/system-events': typeof AuthenticatedSystemEventsRoute
   '/usage-monitor': typeof AuthenticatedUsageMonitorRoute
   '/users': typeof AuthenticatedUsersRoute
   '/': typeof AuthenticatedIndexRoute
@@ -276,6 +285,7 @@ export interface FileRoutesById {
   '/_authenticated/pricing': typeof AuthenticatedPricingRoute
   '/_authenticated/request-logs': typeof AuthenticatedRequestLogsRoute
   '/_authenticated/services': typeof AuthenticatedServicesRoute
+  '/_authenticated/system-events': typeof AuthenticatedSystemEventsRoute
   '/_authenticated/usage-monitor': typeof AuthenticatedUsageMonitorRoute
   '/_authenticated/users': typeof AuthenticatedUsersRoute
   '/_authenticated/': typeof AuthenticatedIndexRoute
@@ -309,6 +319,7 @@ export interface FileRouteTypes {
     | '/pricing'
     | '/request-logs'
     | '/services'
+    | '/system-events'
     | '/usage-monitor'
     | '/users'
     | '/settings/general'
@@ -338,6 +349,7 @@ export interface FileRouteTypes {
     | '/pricing'
     | '/request-logs'
     | '/services'
+    | '/system-events'
     | '/usage-monitor'
     | '/users'
     | '/'
@@ -369,6 +381,7 @@ export interface FileRouteTypes {
     | '/_authenticated/pricing'
     | '/_authenticated/request-logs'
     | '/_authenticated/services'
+    | '/_authenticated/system-events'
     | '/_authenticated/usage-monitor'
     | '/_authenticated/users'
     | '/_authenticated/'
@@ -541,6 +554,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedServicesRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/system-events': {
+      id: '/_authenticated/system-events'
+      path: '/system-events'
+      fullPath: '/system-events'
+      preLoaderRoute: typeof AuthenticatedSystemEventsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/usage-monitor': {
       id: '/_authenticated/usage-monitor'
       path: '/usage-monitor'
@@ -612,6 +632,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedPricingRoute: typeof AuthenticatedPricingRoute
   AuthenticatedRequestLogsRoute: typeof AuthenticatedRequestLogsRoute
   AuthenticatedServicesRoute: typeof AuthenticatedServicesRoute
+  AuthenticatedSystemEventsRoute: typeof AuthenticatedSystemEventsRoute
   AuthenticatedUsageMonitorRoute: typeof AuthenticatedUsageMonitorRoute
   AuthenticatedUsersRoute: typeof AuthenticatedUsersRoute
   AuthenticatedIndexRoute: typeof AuthenticatedIndexRoute
@@ -642,6 +663,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedPricingRoute: AuthenticatedPricingRoute,
   AuthenticatedRequestLogsRoute: AuthenticatedRequestLogsRoute,
   AuthenticatedServicesRoute: AuthenticatedServicesRoute,
+  AuthenticatedSystemEventsRoute: AuthenticatedSystemEventsRoute,
   AuthenticatedUsageMonitorRoute: AuthenticatedUsageMonitorRoute,
   AuthenticatedUsersRoute: AuthenticatedUsersRoute,
   AuthenticatedIndexRoute: AuthenticatedIndexRoute,

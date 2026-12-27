@@ -67,6 +67,7 @@ GRANT SELECT ON
   public.wallet_transactions,
   public.wallets
   TO stg_gateway;
+GRANT SELECT (id, organization_id, kind, status, refunded_credit_atoms) ON public.payment_orders TO stg_gateway;
 GRANT UPDATE (last_used_at) ON public.api_keys TO stg_gateway;
 GRANT UPDATE (cooldown_until, consecutive_failures, last_error_code) ON public.channel_keys TO stg_gateway;
 GRANT UPDATE (cash_atoms, balance_version, updated_at) ON public.wallets TO stg_gateway;
@@ -74,14 +75,17 @@ GRANT INSERT, UPDATE (remaining_atoms) ON public.wallet_grants TO stg_gateway;
 GRANT UPDATE (remaining_atoms, updated_at) ON public.subscriptions TO stg_gateway;
 GRANT UPDATE (spent_atoms, allocation_version) ON public.enterprise_member_allocations TO stg_gateway;
 GRANT INSERT ON public.admin_audit_logs, public.inference_request_logs TO stg_gateway;
-GRANT INSERT, UPDATE (refunded_atoms) ON public.usage_charges TO stg_gateway;
+GRANT SELECT (request_id, started_at) ON public.inference_request_logs TO stg_gateway;
+GRANT INSERT, UPDATE (refunded_atoms, subsidy_atoms, supplier_currency, supplier_cost_atoms, supplier_cost_usd_atoms)
+  ON public.usage_charges TO stg_gateway;
 GRANT INSERT, UPDATE (
   balance_version, batch_count, batch_request_ids, cash_delta_atoms,
   grant_breakdown, grant_delta_atoms, sub_delta_atoms
 ) ON public.wallet_transactions TO stg_gateway;
 GRANT INSERT, UPDATE (spent_atoms, spend_version, updated_at) ON public.api_key_spend_buckets TO stg_gateway;
 GRANT INSERT, UPDATE (snapshot) ON public.pricing_snapshots TO stg_gateway;
-GRANT SELECT, INSERT, UPDATE (refunded_atoms) ON public.usage_daily_rollups TO stg_gateway;
+GRANT SELECT, INSERT, UPDATE (refunded_atoms, subsidy_atoms, supplier_cost_usd_atoms)
+  ON public.usage_daily_rollups TO stg_gateway;
 GRANT INSERT, UPDATE (
   charge_id, completed_at, failure_category, refund_eligibility, refund_tx_id,
   result_json, status, updated_at, upstream_billed, user_cancelled
@@ -91,6 +95,11 @@ GRANT SELECT, INSERT, DELETE, UPDATE (expires_at, payload, status, heartbeat_at)
 GRANT SELECT, INSERT ON public.stored_response_events TO stg_gateway;
 GRANT SELECT, INSERT, DELETE, UPDATE (metadata, bytes) ON public.conversations TO stg_gateway;
 GRANT SELECT, INSERT, DELETE ON public.conversation_items, public.provider_files TO stg_gateway;
+GRANT SELECT, INSERT, UPDATE ON public.system_events TO stg_gateway;
+GRANT SELECT (request_id, organization_id) ON public.pending_settlements TO stg_console;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.pending_settlements TO stg_gateway, stg_worker;
+GRANT SELECT, INSERT ON public.system_event_receipts TO stg_gateway, stg_console, stg_worker;
+GRANT DELETE ON public.system_event_receipts TO stg_worker;
 
 GRANT SELECT ON
   public.alert_deliveries,
@@ -132,6 +141,7 @@ GRANT INSERT ON
   public.usage_monitor_findings
   TO stg_worker;
 GRANT INSERT, UPDATE (value, updated_at) ON public.platform_settings TO stg_worker;
+GRANT SELECT, INSERT, UPDATE (snapshot) ON public.pricing_snapshots TO stg_worker;
 GRANT UPDATE (id) ON public.models TO stg_worker;
 GRANT UPDATE (enabled, auto_disabled_reason, upstream_balance_snapshot) ON public.channels TO stg_worker;
 GRANT UPDATE (cooldown_until, consecutive_failures, last_error_code) ON public.channel_keys TO stg_worker;
@@ -142,7 +152,8 @@ GRANT INSERT, UPDATE (status, allowance_atoms, remaining_atoms, period_start, pe
 GRANT UPDATE (cash_atoms, balance_version, updated_at) ON public.wallets TO stg_worker;
 GRANT INSERT, UPDATE (remaining_atoms, expired_at) ON public.wallet_grants TO stg_worker;
 GRANT UPDATE (spent_atoms, allocation_version) ON public.enterprise_member_allocations TO stg_worker;
-GRANT INSERT, UPDATE (refunded_atoms) ON public.usage_charges TO stg_worker;
+GRANT INSERT, UPDATE (refunded_atoms, subsidy_atoms, supplier_currency, supplier_cost_atoms, supplier_cost_usd_atoms)
+  ON public.usage_charges TO stg_worker;
 GRANT INSERT, UPDATE (
   balance_version, batch_count, batch_request_ids, cash_delta_atoms,
   grant_breakdown, grant_delta_atoms, sub_delta_atoms
@@ -160,6 +171,7 @@ GRANT INSERT, UPDATE (attempts, last_error, next_attempt_at, payload, sent_at, s
 GRANT INSERT, UPDATE ON public.usage_daily_rollups TO stg_worker;
 GRANT SELECT, UPDATE (expires_at), DELETE ON public.stored_responses TO stg_worker;
 GRANT SELECT, DELETE ON public.stored_response_events TO stg_worker;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.system_events TO stg_worker;
 GRANT EXECUTE ON FUNCTION
   public.prepare_usage_charges_month(date),
   public.prepare_inference_request_logs_month(date),
@@ -196,6 +208,7 @@ GRANT SELECT, INSERT, UPDATE ON
   public.redeem_codes,
   public.referral_rewards,
   public.subscriptions,
+  public.system_events,
   public.usage_daily_rollups,
   public.users,
   public.wallet_grants,
@@ -206,6 +219,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
   public.api_service_channels,
   public.api_service_endpoints,
   public.api_services,
+  public.auth_fallback_states,
   public.channel_keys,
   public.channel_runtime_overrides,
   public.channels,

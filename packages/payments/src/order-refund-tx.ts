@@ -36,9 +36,10 @@ export type ReferralRewardRow = {
   wallet_grant_id: string;
 };
 
-export type LockedGrantRow = {
+type LockedGrantRow = {
   id: string;
   remaining_atoms: string;
+  expired: boolean;
 };
 
 export type BonusClawbackEntry = {
@@ -50,7 +51,8 @@ export type ReferralClawbackEntry = {
   rewardId: string;
   referrerOrgId: string;
   grantId: string;
-  atoms: bigint;
+  grantAtoms: bigint;
+  cashAtoms: bigint;
 };
 
 export type SubscriptionRevertState = {
@@ -61,12 +63,22 @@ export type SubscriptionRevertState = {
 
 export type PendingRefundCompensation = {
   refundId: string;
-  order: OrderRow;
+  order: Pick<
+    OrderRow,
+    | "id"
+    | "kind"
+    | "provider"
+    | "organization_id"
+    | "external_id"
+    | "fiat_currency"
+    | "fiat_amount_cents"
+  >;
+  reason: string;
   fiatCents: number;
   kind: PaymentRefundKind;
   idempotencyKey: string;
   creditAtoms: bigint;
-  bonusClawbackAtoms: bigint;
+  bonusCashClawbackAtoms: bigint;
   bonusClawbacks: readonly BonusClawbackEntry[];
   referralClawbacks: readonly ReferralClawbackEntry[];
   subscriptionRevertState?: SubscriptionRevertState | undefined;
@@ -96,25 +108,148 @@ async function isLiveGrantInTx(tx: SQL, grantId: string): Promise<boolean> {
 async function adjustReferralClawbackInTx(
   tx: SQL,
   referrerWallet: LockedWallet,
-  rewardId: string,
-  grantId: string,
+  entry: Pick<ReferralClawbackEntry, "rewardId" | "grantId">,
   idempotencyKey: string,
-  deltaAtoms: bigint,
+  grantDeltaAtoms: bigint,
+  cashDeltaAtoms: bigint,
 ): Promise<void> {
-  await adjustGrantRemainingInTx(tx, grantId, deltaAtoms);
-  await tx`UPDATE public.referral_rewards SET clawed_back_atoms = clawed_back_atoms - ${`${deltaAtoms}`}::bigint WHERE id = ${rewardId}::uuid`;
-  const deltaOptions: WalletDeltaOptions = {
-    grantBreakdown: singleGrantBreakdown(grantId, deltaAtoms),
-    reference: ["referral_reward", rewardId],
-  };
+  if (grantDeltaAtoms !== 0n) await adjustGrantRemainingInTx(tx, entry.grantId, grantDeltaAtoms);
+  await tx`UPDATE public.referral_rewards SET clawed_back_atoms = clawed_back_atoms - ${`${grantDeltaAtoms + cashDeltaAtoms}`}::bigint WHERE id = ${entry.rewardId}::uuid`;
   await applyWalletDeltaInTx(
     tx,
     referrerWallet,
     idempotencyKey,
     "REFERRAL_CLAWBACK",
-    [0n, deltaAtoms, 0n],
-    deltaOptions,
+    [0n, grantDeltaAtoms, cashDeltaAtoms],
+    {
+      grantBreakdown:
+        grantDeltaAtoms !== 0n ? singleGrantBreakdown(entry.grantId, grantDeltaAtoms) : [],
+      reference: ["referral_reward", entry.rewardId],
+    },
   );
+}
+
+function remainingClawback(
+  creditedAtoms: bigint,
+  alreadyClawedAtoms: bigint,
+  refundedCreditAtoms: bigint,
+  orderCreditAtoms: bigint,
+): bigint {
+  const due = ceilProportion(creditedAtoms, refundedCreditAtoms, orderCreditAtoms);
+  return due > alreadyClawedAtoms ? due - alreadyClawedAtoms : 0n;
+}
+
+async function planGrantRecovery(
+  tx: SQL,
+  organizationId: string,
+  grants: readonly LockedGrantRow[],
+  dueAtoms: bigint,
+): Promise<{ clawbacks: BonusClawbackEntry[]; grantAtoms: bigint; cashAtoms: bigint }> {
+  const clawbacks: BonusClawbackEntry[] = [];
+  if (!grants.length || dueAtoms === 0n) return { clawbacks, grantAtoms: 0n, cashAtoms: 0n };
+  const expired = grants.filter((grant) => grant.expired);
+  if (expired.length) {
+    const [removed] = await tx<{ atoms: string }[]>`
+      SELECT coalesce(-sum((entry->>'delta_atoms')::bigint), 0)::text AS atoms
+      FROM public.wallet_transactions t
+      CROSS JOIN LATERAL jsonb_array_elements(t.grant_breakdown) entry
+      WHERE t.organization_id = ${organizationId}::uuid
+        AND entry->>'grant_id' = ANY(${tx.array(
+          expired.map(({ id }) => id),
+          "TEXT",
+        )})
+        AND (t.kind = 'GRANT_EXPIRE' OR (
+          t.kind = 'REFUND' AND t.reference_type IN ('payment_refund', 'payment_refund_revert')
+          AND EXISTS (
+            SELECT 1 FROM public.payment_refunds r WHERE r.id::text = t.reference_id AND r.status = 'FAILED'
+          )
+        ))
+    `;
+    const unused = expired.reduce(
+      (sum, grant) => sum + toBigInt(grant.remaining_atoms, "remaining_atoms"),
+      toBigInt(removed!.atoms, "expired_atoms"),
+    );
+    dueAtoms -= minBig(dueAtoms, unused);
+  }
+  let grantAtoms = 0n;
+  for (const grant of grants) {
+    if (grant.expired) continue;
+    const atoms = minBig(toBigInt(grant.remaining_atoms, "remaining_atoms"), dueAtoms);
+    if (atoms <= 0n) continue;
+    dueAtoms -= atoms;
+    grantAtoms += atoms;
+    clawbacks.push({ grantId: grant.id, atoms });
+  }
+  return { clawbacks, grantAtoms, cashAtoms: dueAtoms };
+}
+
+async function planBonusClawbackInTx(
+  tx: SQL,
+  order: OrderRow,
+  nextRefundedCreditAtoms: bigint,
+): Promise<{ clawbacks: BonusClawbackEntry[]; grantAtoms: bigint; cashAtoms: bigint }> {
+  const bonusAtoms = toBigInt(order.bonus_atoms, "bonus_atoms");
+  if (bonusAtoms <= 0n) return { clawbacks: [], grantAtoms: 0n, cashAtoms: 0n };
+  const [clawed]: { atoms: string }[] =
+    await tx`SELECT coalesce(sum(bonus_clawback_atoms), 0)::text AS atoms FROM public.payment_refunds WHERE payment_order_id = ${order.id}::uuid AND status <> 'FAILED'`;
+  const dueAtoms = remainingClawback(
+    bonusAtoms,
+    toBigInt(clawed!.atoms, "bonus_clawback_atoms"),
+    nextRefundedCreditAtoms,
+    toBigInt(order.credit_atoms, "credit_atoms"),
+  );
+  const grants: LockedGrantRow[] =
+    await tx`SELECT id, remaining_atoms::text, (expired_at IS NOT NULL OR (expires_at IS NOT NULL AND expires_at <= now())) AS expired FROM public.wallet_grants WHERE organization_id = ${order.organization_id}::uuid AND source = 'TOPUP_BONUS' AND reference_id = ${order.id} ORDER BY id ASC FOR UPDATE`;
+  return planGrantRecovery(tx, order.organization_id, grants, dueAtoms);
+}
+
+async function clawBackReferralsInTx(
+  tx: SQL,
+  params: {
+    referralRewards: readonly ReferralRewardRow[];
+    lockedWallets: Map<string, LockedWallet>;
+    transactionKey: string;
+    nextRefundedCreditAtoms: bigint;
+    orderCreditAtoms: bigint;
+  },
+): Promise<ReferralClawbackEntry[]> {
+  const entries: ReferralClawbackEntry[] = [];
+  for (const reward of params.referralRewards) {
+    const dueAtoms = remainingClawback(
+      toBigInt(reward.reward_atoms, "reward_atoms"),
+      toBigInt(reward.clawed_back_atoms, "clawed_back_atoms"),
+      params.nextRefundedCreditAtoms,
+      params.orderCreditAtoms,
+    );
+    if (dueAtoms <= 0n) continue;
+    const [grant]: LockedGrantRow[] =
+      await tx`SELECT id, remaining_atoms::text, (expired_at IS NOT NULL OR (expires_at IS NOT NULL AND expires_at <= now())) AS expired FROM public.wallet_grants WHERE id = ${reward.wallet_grant_id}::uuid FOR UPDATE`;
+    if (!grant) continue;
+    const { grantAtoms, cashAtoms } = await planGrantRecovery(
+      tx,
+      reward.referrer_org_id,
+      [grant],
+      dueAtoms,
+    );
+    if (grantAtoms + cashAtoms <= 0n) continue;
+    const entry: ReferralClawbackEntry = {
+      rewardId: reward.id,
+      referrerOrgId: reward.referrer_org_id,
+      grantId: grant.id,
+      grantAtoms,
+      cashAtoms,
+    };
+    await adjustReferralClawbackInTx(
+      tx,
+      params.lockedWallets.get(reward.referrer_org_id)!,
+      entry,
+      `${params.transactionKey}:ref:${reward.id}`,
+      -grantAtoms,
+      -cashAtoms,
+    );
+    entries.push(entry);
+  }
+  return entries;
 }
 
 export async function applyTopupRefundInTx(
@@ -123,104 +258,60 @@ export async function applyTopupRefundInTx(
     order: OrderRow;
     fiatCents: number;
     kind: PaymentRefundKind;
+    requireFunds: boolean;
     transactionKey: string;
     refundReference: readonly [string, string];
     previousRefundedCreditAtoms: bigint;
     refereeWallet: LockedWallet;
     lockedWallets: Map<string, LockedWallet>;
     referralRewards: readonly ReferralRewardRow[];
-    touchedOrgIds: Set<string>;
   },
 ): Promise<{
   creditAtoms: bigint;
   bonusClawbackAtoms: bigint;
-  referralClawbackAtoms: bigint;
+  bonusCashClawbackAtoms: bigint;
   nextRefundedCreditAtoms: bigint;
   bonusClawbacks: BonusClawbackEntry[];
   referralClawbacks: ReferralClawbackEntry[];
 }> {
-  const { order, refereeWallet, lockedWallets, referralRewards, touchedOrgIds } = params;
+  const { order, refereeWallet } = params;
   const orderCreditAtoms = toBigInt(order.credit_atoms, "credit_atoms");
-  const orderBonusAtoms = toBigInt(order.bonus_atoms, "bonus_atoms");
   const creditAtoms = computeProportionalCreditAtoms(order, params.fiatCents);
-  if (params.previousRefundedCreditAtoms + creditAtoms > orderCreditAtoms) {
+  const nextRefundedCreditAtoms = params.previousRefundedCreditAtoms + creditAtoms;
+  if (nextRefundedCreditAtoms > orderCreditAtoms) {
     failPayment("REFUND_EXCEEDS_ORDER", "Refund exceeds order", 409);
   }
-  if (params.kind === "REFUND" && refereeWallet.cashAtoms < creditAtoms) {
+  const bonus = await planBonusClawbackInTx(tx, order, nextRefundedCreditAtoms);
+  const cashAtoms = creditAtoms + bonus.cashAtoms;
+  if (params.requireFunds && refereeWallet.cashAtoms < cashAtoms) {
     failPayment("INSUFFICIENT_CASH_FOR_REFUND", "Insufficient cash balance", 409);
   }
-
-  let bonusClawbackAtoms = 0n;
-  let targetBonusClawback = ceilProportion(orderBonusAtoms, creditAtoms, orderCreditAtoms);
-  const bonusClawbacks: BonusClawbackEntry[] = [];
   const grantBreakdown: WalletTransactionGrantBreakdownItem[] = [];
-  if (targetBonusClawback > 0n) {
-    const bonusGrants: LockedGrantRow[] =
-      await tx`SELECT id, remaining_atoms::text FROM public.wallet_grants WHERE organization_id = ${order.organization_id}::uuid AND source = 'TOPUP_BONUS' AND reference_id = ${order.id} AND remaining_atoms > 0 ORDER BY id ASC FOR UPDATE`;
-    for (const grant of bonusGrants) {
-      const takeAtoms = minBig(
-        toBigInt(grant.remaining_atoms, "remaining_atoms"),
-        targetBonusClawback,
-      );
-      if (takeAtoms <= 0n) continue;
-      await adjustGrantRemainingInTx(tx, grant.id, -takeAtoms);
-      targetBonusClawback -= takeAtoms;
-      bonusClawbackAtoms += takeAtoms;
-      bonusClawbacks.push({ grantId: grant.id, atoms: takeAtoms });
-      grantBreakdown.push({ grant_id: grant.id, delta_atoms: `${-takeAtoms}` });
-      if (targetBonusClawback <= 0n) break;
-    }
+  for (const { grantId, atoms } of bonus.clawbacks) {
+    await adjustGrantRemainingInTx(tx, grantId, -atoms);
+    grantBreakdown.push({ grant_id: grantId, delta_atoms: `${-atoms}` });
   }
   await applyWalletDeltaInTx(
     tx,
     refereeWallet,
     params.transactionKey,
     params.kind,
-    [0n, -bonusClawbackAtoms, -creditAtoms],
+    [0n, -bonus.grantAtoms, -cashAtoms],
     { grantBreakdown, reference: params.refundReference },
   );
-
-  let referralClawbackAtoms = 0n;
-  const referralClawbacks: ReferralClawbackEntry[] = [];
-  for (const rewardRow of referralRewards) {
-    const totalRewardAtoms = toBigInt(rewardRow.reward_atoms, "reward_atoms");
-    const alreadyClawedAtoms = toBigInt(rewardRow.clawed_back_atoms, "clawed_back_atoms");
-    const desiredClawback = minBig(
-      ceilProportion(totalRewardAtoms, creditAtoms, orderCreditAtoms),
-      totalRewardAtoms - alreadyClawedAtoms,
-    );
-    if (desiredClawback <= 0n) continue;
-    const [rewardGrant]: LockedGrantRow[] =
-      await tx`SELECT id, remaining_atoms::text FROM public.wallet_grants WHERE id = ${rewardRow.wallet_grant_id}::uuid FOR UPDATE`;
-    const actualClawback = rewardGrant
-      ? minBig(toBigInt(rewardGrant.remaining_atoms, "remaining_atoms"), desiredClawback)
-      : 0n;
-    if (!rewardGrant || actualClawback <= 0n) continue;
-    const referrerWallet = lockedWallets.get(rewardRow.referrer_org_id)!;
-    await adjustReferralClawbackInTx(
-      tx,
-      referrerWallet,
-      rewardRow.id,
-      rewardGrant.id,
-      `${params.transactionKey}:ref:${rewardRow.id}`,
-      -actualClawback,
-    );
-    referralClawbackAtoms += actualClawback;
-    referralClawbacks.push({
-      rewardId: rewardRow.id,
-      referrerOrgId: rewardRow.referrer_org_id,
-      grantId: rewardGrant.id,
-      atoms: actualClawback,
-    });
-    touchedOrgIds.add(rewardRow.referrer_org_id);
-  }
   return {
     creditAtoms,
-    bonusClawbackAtoms,
-    referralClawbackAtoms,
-    nextRefundedCreditAtoms: params.previousRefundedCreditAtoms + creditAtoms,
-    bonusClawbacks,
-    referralClawbacks,
+    bonusClawbackAtoms: bonus.grantAtoms + bonus.cashAtoms,
+    bonusCashClawbackAtoms: bonus.cashAtoms,
+    nextRefundedCreditAtoms,
+    bonusClawbacks: bonus.clawbacks,
+    referralClawbacks: await clawBackReferralsInTx(tx, {
+      referralRewards: params.referralRewards,
+      lockedWallets: params.lockedWallets,
+      transactionKey: params.transactionKey,
+      nextRefundedCreditAtoms,
+      orderCreditAtoms,
+    }),
   };
 }
 
@@ -230,6 +321,7 @@ export async function applySubscriptionRefundInTx(
     order: OrderRow;
     fiatCents: number;
     kind: PaymentRefundKind;
+    requireFunds: boolean;
     transactionKey: string;
     refundReference: readonly [string, string];
     refereeWallet: LockedWallet;
@@ -255,7 +347,7 @@ export async function applySubscriptionRefundInTx(
   const consumedAtoms = subscription
     ? toBigInt(subscription.allowance_atoms, "allowance_atoms") - priorRemainingAtoms
     : 0n;
-  if (params.kind === "REFUND" && refereeWallet.cashAtoms < consumedAtoms) {
+  if (params.requireFunds && refereeWallet.cashAtoms < consumedAtoms) {
     failPayment("INSUFFICIENT_CASH_FOR_REFUND", "Insufficient cash balance", 409);
   }
   let subscriptionRevertState: SubscriptionRevertState | undefined;
@@ -310,7 +402,7 @@ export async function compensateFailedRefund(
     if (!currentRefund || currentRefund.status !== "PENDING") {
       return { value: undefined, touchedOrgIds: [] as string[] };
     }
-    await tx`UPDATE public.payment_refunds SET status = 'FAILED' WHERE id = ${compensation.refundId}::uuid`;
+    await tx`UPDATE public.payment_refunds SET status = 'FAILED', dispatch_payload = NULL WHERE id = ${compensation.refundId}::uuid`;
     const [currentOrder]: {
       status: PaymentOrderStatus;
       refunded_fiat_cents: number;
@@ -361,18 +453,19 @@ export async function compensateFailedRefund(
         refereeWallet,
         `${transactionKey}:revert`,
         compensation.kind,
-        [0n, restoredBonusAtoms, compensation.creditAtoms],
+        [0n, restoredBonusAtoms, compensation.creditAtoms + compensation.bonusCashClawbackAtoms],
         { grantBreakdown, reference: revertReference },
       );
       for (const entry of compensation.referralClawbacks) {
-        if (!(await isLiveGrantInTx(tx, entry.grantId))) continue;
+        const grantAtoms = (await isLiveGrantInTx(tx, entry.grantId)) ? entry.grantAtoms : 0n;
+        if (grantAtoms + entry.cashAtoms <= 0n) continue;
         await adjustReferralClawbackInTx(
           tx,
           locked.get(entry.referrerOrgId)!,
-          entry.rewardId,
-          entry.grantId,
+          entry,
           `${transactionKey}:ref:${entry.rewardId}:revert`,
-          entry.atoms,
+          grantAtoms,
+          entry.cashAtoms,
         );
         touchedOrgIds.add(entry.referrerOrgId);
       }

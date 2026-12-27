@@ -1,4 +1,5 @@
 import { ModelError } from "@gateway/ai/values";
+import { QuotaUnavailableError } from "@gateway/billing";
 import { GatewayError } from "@gateway/contracts";
 import { quoteReservationAtoms } from "../../pricing.ts";
 import type { DispatchCandidate } from "../../routing.ts";
@@ -39,21 +40,19 @@ async function prepareFallbackAttempt(input: {
   accounting: RequestAccounting;
   primaryCandidate: DispatchCandidate;
   candidate: DispatchCandidate;
-  currentHoldAtoms: bigint;
-}): Promise<{ newHoldAtoms: bigint; subsidyToken: SubsidyReservationToken | null }> {
-  const { deps, ctx, accounting, primaryCandidate, candidate, currentHoldAtoms } = input;
+}): Promise<SubsidyReservationToken | null> {
+  const { deps, ctx, accounting, primaryCandidate, candidate } = input;
+  const coveredAtoms = accounting.coveredAtoms;
   const candSnap = accounting.getCustomerSnapshot(candidate);
-  if (!candSnap) return { newHoldAtoms: currentHoldAtoms, subsidyToken: null };
+  if (!candSnap) return null;
   const candEst = quoteReservationAtoms(
     candSnap,
-    ctx.decoded.reservationMeasurement,
-    ctx.admitted.effectiveOutputBound,
+    ctx.admitted.reservationMeasurement,
+    ctx.admitted.heldOutputBound,
   );
-  if (candEst <= currentHoldAtoms) {
-    return { newHoldAtoms: currentHoldAtoms, subsidyToken: null };
-  }
+  if (candEst <= coveredAtoms) return null;
 
-  const delta = candEst - currentHoldAtoms;
+  const delta = candEst - coveredAtoms;
   const activeSubsidy = resolveActiveFallbackSubsidy(
     primaryCandidate.route,
     candidate.route,
@@ -66,13 +65,13 @@ async function prepareFallbackAttempt(input: {
     const primaryEst = primarySnap
       ? quoteReservationAtoms(
           primarySnap,
-          ctx.decoded.reservationMeasurement,
-          ctx.admitted.effectiveOutputBound,
+          ctx.admitted.reservationMeasurement,
+          ctx.admitted.heldOutputBound,
         )
       : ctx.admitted.maxEstAtoms;
     const estDiff = candEst > primaryEst ? candEst - primaryEst : 0n;
     if (estDiff > 0n) {
-      subsidyToken = deps.subsidyTracker.tryReserve(
+      subsidyToken = await deps.subsidyTracker.tryReserve(
         activeSubsidy.budgetKey,
         estDiff,
         activeSubsidy.policy,
@@ -85,30 +84,20 @@ async function prepareFallbackAttempt(input: {
   }
 
   const uncoveredDelta = delta > subsidyCovered ? delta - subsidyCovered : 0n;
-  if (uncoveredDelta <= 0n) {
-    return { newHoldAtoms: currentHoldAtoms, subsidyToken };
-  }
+  if (uncoveredDelta <= 0n) return subsidyToken;
 
   let topUp;
   try {
-    topUp = await deps.quotaGuard.topUpHold(
-      ctx.apiKey.organizationId,
-      ctx.requestId,
-      uncoveredDelta,
-      {
-        minBalanceAtoms: ctx.admitted.minBalanceAtoms ?? 0n,
-        spendLimitAtoms: ctx.apiKey.spendLimitAtoms,
-      },
-    );
+    topUp = await accounting.growHold(uncoveredDelta, ctx.admitted.minBalanceAtoms);
   } catch (error) {
-    if (subsidyToken) deps.subsidyTracker.release(subsidyToken);
+    if (subsidyToken) await deps.subsidyTracker.release(subsidyToken);
     throw error;
   }
   if (topUp.status !== "OK") {
-    if (subsidyToken) deps.subsidyTracker.release(subsidyToken);
+    if (subsidyToken) await deps.subsidyTracker.release(subsidyToken);
     throw mapTopUpRejectError(topUp.reason);
   }
-  return { newHoldAtoms: topUp.newHoldAtoms, subsidyToken };
+  return subsidyToken;
 }
 
 export function createAttemptBudget(
@@ -117,7 +106,6 @@ export function createAttemptBudget(
   accounting: RequestAccounting,
   primaryCandidate: DispatchCandidate | undefined,
 ) {
-  let currentHoldAtoms = ctx.admitted.lease.holdAtoms;
   let rejection: GatewayError | undefined;
   return {
     get rejection() {
@@ -127,16 +115,14 @@ export function createAttemptBudget(
       if (!primaryCandidate) return true;
       accounting.releaseSubsidyReservation();
       try {
-        const preparedFallback = await prepareFallbackAttempt({
+        const subsidyToken = await prepareFallbackAttempt({
           deps,
           ctx,
           accounting,
           primaryCandidate,
           candidate,
-          currentHoldAtoms,
         });
-        currentHoldAtoms = preparedFallback.newHoldAtoms;
-        accounting.setSubsidyReservation(preparedFallback.subsidyToken);
+        accounting.setSubsidyReservation(subsidyToken);
         rejection = undefined;
         return true;
       } catch (error) {
@@ -153,7 +139,12 @@ export function createAttemptBudget(
         await accounting.releaseOnFailure({
           candidate,
           latencyMs: performance.now() - ctx.decoded.startedAtMs,
-          errorCode: error instanceof ModelError ? error.code : "insufficient_balance",
+          errorCode:
+            error instanceof ModelError
+              ? error.code
+              : error instanceof QuotaUnavailableError
+                ? "quota_unavailable"
+                : "insufficient_balance",
         });
         throw error;
       }

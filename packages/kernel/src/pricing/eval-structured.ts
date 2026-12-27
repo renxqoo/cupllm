@@ -1,5 +1,9 @@
 import { DomainError } from "../errors.ts";
-import { partitionLongCacheWrites, validateUsage } from "../validation.ts";
+import {
+  partitionLongCacheWrites,
+  rateUnpricedCacheAsInput,
+  validateUsage,
+} from "../validation.ts";
 import type { Dimension, Usage } from "@gateway/ai/values";
 import type { CompiledProgressiveBand } from "./compiler.ts";
 import type { CompiledSnapshot } from "./compile-snapshot.ts";
@@ -115,6 +119,9 @@ export function evaluateStructuredSnapshot(
     : card.rates;
   const activeReasoningRate = cliffTier?.reasoningRate ?? card.reasoningRate;
 
+  const isPriced = (dim: Dimension) =>
+    activeRates[dim] !== undefined || card.progressive[dim] !== undefined;
+
   if (snapshot.basis === "PROVIDER_USAGE" && !options?.skipRequiredTokenCheck) {
     if (!hasRequiredTokenCounts(effectiveUsage, card, cliffTier)) {
       throw new DomainError(
@@ -135,14 +142,13 @@ export function evaluateStructuredSnapshot(
       throw new DomainError("invalid_upstream_usage", "Upstream omitted usage required by pricing");
     }
     if (card.raw.media_pricing === "partitioned") {
-      effectiveUsage = partitionMediaUsage(
-        effectiveUsage,
-        (dim) => activeRates[dim] !== undefined || card.progressive[dim] !== undefined,
-        activeReasoningRate !== null,
-      );
+      effectiveUsage = partitionMediaUsage(effectiveUsage, isPriced, activeReasoningRate !== null);
     }
   }
 
+  if (snapshot.basis === "PROVIDER_USAGE" && options?.forcedCliffTierIndex === undefined) {
+    effectiveUsage = rateUnpricedCacheAsInput(effectiveUsage, isPriced);
+  }
   if (activeRates.cache_write_12h_tokens !== undefined) {
     effectiveUsage = partitionLongCacheWrites(effectiveUsage);
   }

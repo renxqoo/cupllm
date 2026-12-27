@@ -1,3 +1,4 @@
+import { reportSystemEvent } from "@gateway/db";
 import type { SQL } from "bun";
 
 export type ApiKeyUsageTrackerOptions = {
@@ -80,14 +81,12 @@ export function createApiKeyUsageTracker(
       if (options.onFlushError) {
         options.onFlushError(error, batch.length);
       } else {
-        console.error(
-          JSON.stringify({
-            service: "gateway",
-            event: "api_key_usage_flush_failed",
-            count: batch.length,
-            error: error instanceof Error ? error.message : String(error),
-          }),
-        );
+        reportSystemEvent(db, {
+          service: "gateway",
+          code: "api_key_usage_flush_failed",
+          error,
+          detail: { count: batch.length },
+        });
       }
       return false;
     }

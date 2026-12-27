@@ -1,4 +1,5 @@
 import type { Usage } from "../../values/vocabulary.ts";
+import type { Adaptations } from "./adaptations.ts";
 import type { ToolBindings } from "./request.ts";
 import type {
   CodeRun,
@@ -37,11 +38,13 @@ export interface Completion extends CompletionCandidate {
 }
 
 export interface ResponseDecodeOptions {
+  readonly adaptations: Adaptations;
   readonly reasoningPath?: readonly string[] | undefined;
   readonly thinkingDisplay?: ThinkingDisplay | undefined;
 }
 
 export interface ResponseEncodeContext {
+  readonly adaptations: Adaptations;
   readonly model: string;
   readonly created: number;
   readonly audioFormat?: string | undefined;

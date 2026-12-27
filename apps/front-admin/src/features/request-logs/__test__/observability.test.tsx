@@ -63,6 +63,10 @@ describe('Global Request Logs, Charges CSV/Refund & Async Tasks Manual Review', 
           ttft_ms: 240,
         },
       ],
+      notices: [
+        { code: 'repaired_event' },
+        { code: 'usage_conflict', detail: 'total_tokens 999 != 70' },
+      ],
     }
 
     const sampleCharge = {
@@ -133,7 +137,15 @@ describe('Global Request Logs, Charges CSV/Refund & Async Tasks Manual Review', 
     const { screen } = await renderApp('/request-logs')
 
     await expect.element(screen.getByText('openai/gpt-4o')).toBeVisible()
+    await expect
+      .element(screen.getByText('流式数据不完整，已自动拼接 等 2 项'))
+      .toBeVisible()
     await userEvent.click(screen.getByRole('button', { name: '诊断详情' }))
+    const notices = screen.getByRole('region', { name: '网关处理说明' })
+    await expect.element(notices.getByText('上游用量不可信')).toBeVisible()
+    await expect
+      .element(notices.getByText('total_tokens 999 != 70'))
+      .toBeVisible()
     await expect.element(screen.getByText('gpt-4o-backup')).toBeVisible()
     await expect
       .element(screen.getByText(/"matched_modifier": "off_peak"/))
@@ -445,7 +457,7 @@ describe('Global Request Logs, Charges CSV/Refund & Async Tasks Manual Review', 
     await expect
       .element(
         screen.getByText(
-          '网关默认仅记录异常/失败请求的排障诊断日志（4xx/5xx），全部成功调用与计费明细请查看「全局账单明细」。'
+          '网关默认记录失败请求（4xx/5xx），以及内容被修正、用量或计价异常的成功请求；全部成功调用与计费明细请查看「全局账单明细」。'
         )
       )
       .toBeVisible()
@@ -465,6 +477,28 @@ describe('Global Request Logs, Charges CSV/Refund & Async Tasks Manual Review', 
           .requestsTo('GET /charges')
           .some((req) => req.params.organization_id === orgId)
       ).toBe(true)
+    )
+  })
+
+  it('asks the server for noticed requests when that quick view is chosen', async () => {
+    adminServer.on('GET /channels', () => ({ body: { items: [] } }))
+    adminServer.on('GET /request-logs', () => ({
+      body: { items: [], next_cursor: null },
+    }))
+    const { screen } = await renderApp('/request-logs')
+    await userEvent.click(screen.getByRole('button', { name: '有处理说明' }))
+    await vi.waitFor(() =>
+      expect(
+        adminServer.requestsTo('GET /request-logs').at(-1)?.params.notice
+      ).toBe('any')
+    )
+    await userEvent.click(
+      screen.getByRole('button', { name: '全部', exact: true })
+    )
+    await vi.waitFor(() =>
+      expect(
+        adminServer.requestsTo('GET /request-logs').at(-1)?.params.notice
+      ).toBeUndefined()
     )
   })
 })

@@ -98,8 +98,20 @@ test("decodeProviderBinaryResponse validates hex, base64, and reported_format_pa
     ),
   ).toEqual({ bytes: Buffer.from("49443303", "hex"), contentType: "audio/mpeg" });
 
+  for (const [reported, contentType] of [
+    ["wav", "audio/wav"],
+    ["unheard_of", "application/octet-stream"],
+  ] as const)
+    expect(
+      decodeProviderBinaryResponse(
+        binaryConfig,
+        "speech",
+        { input: "hi", response_format: "mp3" },
+        { data: { audio: "49443303" }, extra_info: { audio_format: reported } },
+      ),
+    ).toEqual({ bytes: Buffer.from("49443303", "hex"), contentType });
+
   for (const invalidResponse of [
-    { data: { audio: "49443303" }, extra_info: { audio_format: "wav" } },
     { data: { audio: "494" } },
     { data: { audio: "zzzz" } },
     { data: { audio: "   " } },
@@ -112,7 +124,7 @@ test("decodeProviderBinaryResponse validates hex, base64, and reported_format_pa
         { input: "hi", response_format: "mp3" },
         invalidResponse,
       ),
-    ).toThrow("Upstream returned invalid or mismatched binary response");
+    ).toThrow("Upstream returned an unreadable binary response");
   }
 
   const b64Config: BinaryResponseConfig = {
@@ -132,10 +144,10 @@ test("decodeProviderBinaryResponse validates hex, base64, and reported_format_pa
     ),
   ).toEqual({ bytes: Buffer.from("RIFF"), contentType: "audio/wav" });
 
-  for (const invalidBase64 of ["abc", "!!!!", "", "===="]) {
+  for (const invalidBase64 of ["a!c", "!!!!", "", "===="]) {
     expect(() =>
       decodeProviderBinaryResponse(b64Config, "speech", { input: "hi" }, { audio: invalidBase64 }),
-    ).toThrow("Upstream returned invalid or mismatched binary response");
+    ).toThrow("Upstream returned an unreadable binary response");
   }
 });
 

@@ -229,11 +229,12 @@ export class StreamUsage {
     nonText?: StreamNonTextOutput,
   ): void {
     if (chatWasCompleted && (this.openAITotals?.total || this.outputUsageFinality === "explicit")) {
-      this.usageFailed = true;
-      throw new ModelError(
-        502,
-        "unexpected_trailing_event",
-        "Provider sent output after the final Chat usage",
+      this.reportUsageConflict(
+        new ModelError(
+          502,
+          "usage_alias_conflict",
+          "Provider sent output after the final Chat usage",
+        ),
       );
     }
     this.outputUsageFinality = undefined;

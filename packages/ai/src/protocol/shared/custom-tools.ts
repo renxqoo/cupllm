@@ -1,4 +1,4 @@
-import { ModelError, object, optionalObject, text } from "../../values/errors.ts";
+import { optionalObject, text } from "../../values/errors.ts";
 import { parseProviderJson } from "../wire/json.ts";
 
 type JsonObject = Record<string, unknown>;
@@ -23,10 +23,11 @@ export function wrapCustomInput(input: string): string {
   return JSON.stringify({ input });
 }
 
-export function readCustomInput(args: string): string {
+export function readCustomInput(args: string): string | undefined {
   try {
-    const { input } = object(parseProviderJson(args));
-    if (typeof input === "string") return input;
-  } catch {}
-  throw new ModelError(502, "conversion_loss", "Invalid input for a bridged custom tool");
+    const { input } = optionalObject(parseProviderJson(args));
+    return typeof input === "string" ? input : undefined;
+  } catch {
+    return undefined;
+  }
 }

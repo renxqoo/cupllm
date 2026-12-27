@@ -20,11 +20,10 @@ import { registerOAuthRoutes } from "../oauth.ts";
 import {
   createOrgWithWalletInTx,
   defaultPersonalOrgName,
-  maybeApplySignupBonusInTx,
   readDefaultSettlementCurrency,
   resolveReferralOrgId,
-  syncSignupBonusBalanceBestEffort,
 } from "../org-provisioning.ts";
+import { awardSignupBonusInTx, syncSignupBonusBalanceBestEffort } from "../signup-bonus.ts";
 import {
   appendSetCookie,
   clearHostOnlyCookie,
@@ -110,7 +109,10 @@ export function registerClientAuthRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDep
         settlementCurrency: currency,
         referredByOrgId,
       });
-      const signupBonusSnapshot = await maybeApplySignupBonusInTx(tx, createdOrg.id, currency);
+      const signupBonusSnapshot = await awardSignupBonusInTx(tx, {
+        userId: userRow!.id,
+        ip,
+      });
       const [orgRow] = await tx<OrganizationView[]>`
         SELECT
           id,
@@ -151,7 +153,7 @@ export function registerClientAuthRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDep
       };
     });
 
-    await syncSignupBonusBalanceBestEffort(deps.quotaGuard, result.signupBonusSnapshot);
+    await syncSignupBonusBalanceBestEffort(deps.db, deps.quotaGuard, result.signupBonusSnapshot);
     appendSetCookie(c, result.cookieHeader);
     return c.json(
       {

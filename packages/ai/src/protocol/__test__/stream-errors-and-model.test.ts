@@ -7,7 +7,7 @@ function parseTranslatedSse(chunks: Uint8Array[]) {
   return parser.feed(Buffer.concat(chunks), true);
 }
 
-test("incomplete stream terminations never synthesize completion across protocols", () => {
+test("a Chat stream closed by DONE completes, a stream cut off mid-answer does not", () => {
   const doneWithoutFinish = new StreamTranslator("chat", "messages", "openai", "m1");
   const partial = doneWithoutFinish.consume({
     event: "message",
@@ -18,13 +18,12 @@ test("incomplete stream terminations never synthesize completion across protocol
     }),
   });
   expect(new TextDecoder().decode(Buffer.concat(partial.chunks))).not.toContain("message_stop");
-  expect(() =>
-    doneWithoutFinish.consume({ event: "message", id: "", wire: "", data: "[DONE]" }),
-  ).toThrow(expect.objectContaining({ status: 502, code: "stream_truncated" }));
-  expect(doneWithoutFinish.terminal).toBe(false);
-  expect(() => doneWithoutFinish.finalize()).toThrow(
-    expect.objectContaining({ status: 502, code: "stream_truncated" }),
+  doneWithoutFinish.consume({ event: "message", id: "", wire: "", data: "[DONE]" });
+  const ending = parseTranslatedSse(doneWithoutFinish.finalize()).map(({ data }) =>
+    JSON.parse(data),
   );
+  expect(ending.find(({ type }) => type === "message_delta").delta.stop_reason).toBe("end_turn");
+  expect(ending.at(-1).type).toBe("message_stop");
 
   const doneOnly = new StreamTranslator("chat", "chat", "openai", "m1");
   expect(() => doneOnly.consume({ event: "message", id: "", wire: "", data: "[DONE]" })).toThrow(

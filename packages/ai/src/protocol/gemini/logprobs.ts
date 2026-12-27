@@ -1,21 +1,23 @@
-import { isPlainObject } from "../../values/errors.ts";
+import { optionalObject } from "../../values/errors.ts";
 import type { LogprobCandidate, TokenLogprob } from "../ir/output-details.ts";
-import { readLogprobCandidate } from "../shared/logprobs.ts";
+import type { Adaptations } from "../ir/adaptations.ts";
+import { readTokenLogprobs } from "../shared/logprobs.ts";
 
-const field = "logProbability";
-
-export function readGeminiLogprobs(raw: unknown): TokenLogprob[] | undefined {
-  if (!isPlainObject(raw) || !Array.isArray(raw.chosenCandidates) || !raw.chosenCandidates.length)
-    return undefined;
-  const steps = Array.isArray(raw.topCandidates) ? raw.topCandidates : [];
-  return raw.chosenCandidates.map((chosen, index) => {
-    const step: unknown = steps[index];
-    const top = isPlainObject(step) && Array.isArray(step.candidates) ? step.candidates : [];
-    return {
-      ...readLogprobCandidate(chosen, field),
-      top: top.map((entry) => readLogprobCandidate(entry, field)),
-    };
-  });
+export function readGeminiLogprobs(
+  raw: unknown,
+  adaptations: Adaptations,
+): TokenLogprob[] | undefined {
+  const { chosenCandidates, topCandidates } = optionalObject(raw);
+  if (!Array.isArray(chosenCandidates)) return undefined;
+  const steps = Array.isArray(topCandidates) ? topCandidates : [];
+  return readTokenLogprobs(
+    chosenCandidates.map((chosen, index) => ({
+      chosen,
+      top: optionalObject(steps[index]).candidates,
+    })),
+    adaptations,
+    "logProbability",
+  );
 }
 
 function encodeCandidate({ token, logprob }: LogprobCandidate) {

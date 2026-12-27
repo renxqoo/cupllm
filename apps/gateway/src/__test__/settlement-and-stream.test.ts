@@ -1,11 +1,65 @@
 import { describe, expect, test } from "bun:test";
-import { BillingError, type SettlementBatcher, type SettlementItemResult } from "@gateway/billing";
-import { createRequestAccounting } from "../inference/accounting.ts";
-import type { RequestContext } from "../inference/types.ts";
+import {
+  BillingError,
+  type SettlementBatcher,
+  type SettlementItem,
+  type SettlementItemResult,
+} from "@gateway/billing";
 import { formatErrorResponse, proxyInferenceRequest } from "../proxy.ts";
 import { makeGatewayUnitFixture, TEST_RAW_KEY } from "./test-fixture.ts";
 
 describe("Gateway settlement, failover, and stream regressions (C1, C2, H2, H3)", () => {
+  test("a charge handed to the worker still delivers the answer", async () => {
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () =>
+        Response.json({
+          id: "c",
+          object: "chat.completion",
+          created: 1,
+          model: "gpt-4o",
+          choices: [
+            { index: 0, message: { role: "assistant", content: "Hello" }, finish_reason: "stop" },
+          ],
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }),
+    });
+    const fx = makeGatewayUnitFixture({
+      upstreamBaseUrl: `http://127.0.0.1:${upstream.port}/v1`,
+      batcher: {
+        submit: async (item) => ({
+          requestId: item.requestId,
+          chargeId: item.id ?? null,
+          organizationId: item.organizationId,
+          status: "DEFERRED",
+          subDeductedAtoms: 0n,
+          grantDeductedAtoms: 0n,
+          cashDeductedAtoms: 0n,
+        }),
+        databaseReady: async () => true,
+        checkpoint: async () => true,
+        drain: async () => undefined,
+      },
+    });
+    try {
+      const res = await proxyInferenceRequest({
+        deps: fx.deps,
+        operation: "chat",
+        request: new Request("http://gw.local/v1/chat/completions", {
+          method: "POST",
+          headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
+          body: JSON.stringify({ model: "gpt-4o", messages: [{ role: "user", content: "hi" }] }),
+        }),
+      });
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain("Hello");
+    } finally {
+      fx.close();
+      upstream.stop(true);
+    }
+  });
+
   test("C1 & C2: PG settlement ERROR returns 503 (never 200 OK) and NEVER dispatches 2nd upstream candidate", async () => {
     let primaryHits = 0;
     let backupHits = 0;
@@ -56,6 +110,8 @@ describe("Gateway settlement, failover, and stream regressions (C1, C2, H2, H3)"
         errorCode: "PG_PARTITION_MISSING",
         error: "No partition found for usage_charges",
       }),
+      databaseReady: async () => true,
+      checkpoint: async () => true,
       drain: async () => undefined,
     };
 
@@ -125,6 +181,8 @@ describe("Gateway settlement, failover, and stream regressions (C1, C2, H2, H3)"
         errorCode: "PG_WRITE_FAILED",
         error: "Disk full",
       }),
+      databaseReady: async () => true,
+      checkpoint: async () => true,
       drain: async () => undefined,
     };
 
@@ -156,104 +214,99 @@ describe("Gateway settlement, failover, and stream regressions (C1, C2, H2, H3)"
     }
   });
 
-  test("C2: settlement_timeout does NOT prematurely release Redis hold while batcher is still in-flight", async () => {
-    let releaseBatcher!: () => void;
-    const hangingBatcher: SettlementBatcher = {
-      submit: () =>
-        new Promise<SettlementItemResult>((resolve) => {
-          releaseBatcher = () =>
-            resolve({
-              requestId: "r-to",
-              chargeId: "chg-to",
-              organizationId: "01960000-0000-7000-8000-000000000041",
-              status: "COMMITTED",
-              subDeductedAtoms: 0n,
-              grantDeductedAtoms: 0n,
-              cashDeductedAtoms: 100n,
-            });
-        }),
-      drain: async () => undefined,
-    };
-
-    const fx = makeGatewayUnitFixture({
-      upstreamBaseUrl: "http://127.0.0.1:1/v1",
-      settlementTimeoutMs: 500,
-      batcher: hangingBatcher,
-    });
-    try {
-      const reqId = "01960000-0000-7000-8000-000000000077";
-      const resv = await fx.quotaGuard.reserve({
-        organizationId: fx.apiKeyRecord.organizationId,
-        requestId: reqId,
-        maxEstAtoms: 500n,
+  test.each([false, true])(
+    "C2: a slow settlement withheld the paid answer and dropped its hold (stream %p)",
+    async (stream) => {
+      const chunk = (choice: object, usage?: object) =>
+        `data: ${JSON.stringify({ id: "c", object: "chat.completion.chunk", created: 1, model: "gpt-4o", choices: [{ index: 0, finish_reason: null, ...choice }], ...(usage ? { usage } : {}) })}\n\n`;
+      const usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
+      const srv = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: () =>
+          stream
+            ? new Response(
+                `${chunk({ delta: { role: "assistant", content: "Hello" } })}${chunk({ delta: {}, finish_reason: "stop" }, usage)}data: [DONE]\n\n`,
+                { headers: { "content-type": "text/event-stream" } },
+              )
+            : Response.json({
+                id: "c",
+                object: "chat.completion",
+                created: 1,
+                model: "gpt-4o",
+                choices: [
+                  {
+                    index: 0,
+                    message: { role: "assistant", content: "Hello" },
+                    finish_reason: "stop",
+                  },
+                ],
+                usage,
+              }),
       });
-      expect(resv.status).toBe("OK");
-      if (resv.status !== "OK") return;
-
-      const route = fx.snapshot.routesByModelId.get(fx.model.id)![0]!;
-      const ctx: RequestContext = {
-        requestId: reqId,
-        apiKey: fx.apiKeyRecord,
-        snapshot: fx.snapshot,
-        decoded: {
-          requestId: reqId,
+      const submitted: SettlementItem[] = [];
+      const { promise, resolve } = Promise.withResolvers<SettlementItemResult>();
+      const fx = makeGatewayUnitFixture({
+        upstreamBaseUrl: `http://127.0.0.1:${srv.port}/v1`,
+        settlementTimeoutMs: 500,
+        batcher: {
+          submit: (item, onRecorded) => {
+            submitted.push(item);
+            onRecorded?.();
+            return promise;
+          },
+          databaseReady: async () => true,
+          checkpoint: async () => true,
+          drain: async () => undefined,
+        },
+      });
+      Object.assign(fx.deps.config, { holdTtlMs: 300, holdRenewIntervalMs: 50 });
+      const organizationId = fx.apiKeyRecord.organizationId;
+      const holds = async () => (await fx.quotaGuard.inspectOrgState(organizationId))?.holdsCount;
+      try {
+        const res = await proxyInferenceRequest({
+          deps: fx.deps,
           operation: "chat",
-          isStream: false,
-          clientBody: {},
-          clientHeaders: new Headers(),
-          rawModel: "gpt-4o",
-          routing: {
-            primaryModel: "gpt-4o",
-            fallbackModels: [],
-            strategy: "priority",
-            enableThinking: false,
-            providerPrefs: undefined,
-          },
-          estimatedInputTokens: 10,
-          requestedOutputBound: 100,
-          candidates: 1,
-          requiredOutputTokens: 0,
-          reservationMeasurement: { estimatedInputTokens: 10 },
-          startedAtMs: performance.now(),
-        },
-        primaryModel: fx.model,
-        admitted: {
-          lease: resv.lease,
-          admittedAtMs: Date.now(),
-          admittedAtIso: new Date().toISOString(),
-          effectiveOutputBound: 100,
-          maxEstAtoms: 500n,
-          customerSnapshotsByModelId: new Map(),
-          admittedModelIds: new Set([fx.model.id]),
-          stopRenew: () => undefined,
-        },
-        clientSignal: new AbortController().signal,
-        drainSignal: new AbortController().signal,
-        handoffStreamLifecycle: () => undefined,
-        attempts: [],
-        recordRequestLog: () => undefined,
-      };
-      const accounting = createRequestAccounting(fx.deps, ctx);
-      await expect(
-        accounting.settleSuccess({
-          candidate: {
-            model: fx.model,
-            route,
-            channelKey: route.channel.keys[0]!,
-          },
-          usage: { input_tokens: "10", output_tokens: "5" },
-          latencyMs: 10,
-        }),
-      ).rejects.toThrow(BillingError);
+          request: new Request("http://gw.local/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${TEST_RAW_KEY}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              model: "gpt-4o",
+              stream,
+              messages: [{ role: "user", content: "hi" }],
+            }),
+          }),
+        });
+        const body = await res.text();
+        expect(res.status).toBe(200);
+        expect(body).toContain("Hello");
+        if (stream) expect(body).toContain("data: [DONE]");
+        expect(submitted.map((item) => item.customerCostAtoms)).toEqual([40_000n]);
+        await Bun.sleep(600);
+        await fx.quotaGuard.sweepOrphanHolds();
+        expect(await holds()).toBe(1);
 
-      const st = await fx.quotaGuard.inspectOrgState(fx.apiKeyRecord.organizationId);
-      expect(st?.reservedAtoms).toBe(500n);
-      expect(st?.holdsCount).toBe(1);
-      releaseBatcher();
-    } finally {
-      fx.close();
-    }
-  });
+        resolve({
+          requestId: submitted[0]!.requestId,
+          chargeId: null,
+          organizationId,
+          status: "ERROR",
+          subDeductedAtoms: 0n,
+          grantDeductedAtoms: 0n,
+          cashDeductedAtoms: 0n,
+        });
+        for (let i = 0; i < 100 && (await holds()) !== 0; i++) await Bun.sleep(5);
+        expect(await holds()).toBe(0);
+        expect(fx.deps.metrics.renderPrometheus()).toMatch(/settlement_\w*errors?\w* 1\b/);
+      } finally {
+        fx.close();
+        srv.stop(true);
+      }
+    },
+  );
 
   test("H2 & H3: relay stream enforces maxBodyBytes/client abort and in-stream client_error returns 400 without retry", async () => {
     const encoder = new TextEncoder();
@@ -519,6 +572,8 @@ describe("Gateway settlement, failover, and stream regressions (C1, C2, H2, H3)"
         settledCount += 1;
         return baseSubmit(item);
       },
+      databaseReady: async () => true,
+      checkpoint: async () => true,
       drain: () => fxMid.deps.settlementBatcher.drain(),
     };
     const depsWithTracker = { ...fxMid.deps, settlementBatcher: trackingBatcher };

@@ -66,7 +66,7 @@ A request that one route cannot serve moves to the next route without contacting
 - A `conversation` is created and managed under `/v1/conversations`. Each completed turn adds its input and output, also with `store: false`. A failed or cancelled turn adds nothing. Conversations do not expire; delete them when they are no longer needed.
 - Creating or changing a conversation counts toward the organization and API key RPM limits. Each organization can store `CONVERSATION_STORAGE_MB` (1024 by default, measured encrypted). When it is full, new conversations, new items, and `/v1/responses` requests with `conversation` return `403 conversation_storage_full` before any upstream call. Metadata growth is checked against the same limit. Shrinking metadata remains possible when full. A turn that was already running is still saved, so usage can pass the limit slightly.
 - `previous_response_id` and `conversation` cannot be combined, and a response made inside a conversation can only be continued through that conversation.
-- If storing fails, the answer is still delivered with `store: false`, and the gateway logs `response_store_failed`.
+- If storing fails, the answer is still delivered with `store: false`, and the gateway reports `response_store_failed` under **System Events** in the admin console. A background response has no other way to deliver its answer, so the gateway keeps trying to store it for 5 minutes during a database outage.
 
 ### Background responses
 
@@ -79,6 +79,8 @@ A request that one route cannot serve moves to the next route without contacting
 - `provider.zdr: true` and completion windows other than `soonest` are refused. Background mode and conversations need response storage to be on.
 
 ### Caching, search, and priced options
+
+Cache markers on request envelopes, messages, content blocks and tool declarations do not change a conversation's measured text. Fields with the same names inside a tool schema or argument remain part of that text and cannot request a cache write.
 
 - **Prompt caching**: `cache_control`, or an explicit `prompt_cache_breakpoint`, is forwarded to Claude as `cache_control`. Other targets drop it, so the prompt is billed without explicit caching.
 - **Web search**: Responses `web_search`, Claude `web_search_*`, Gemini `googleSearch`, and Chat `web_search_options` convert to each other. A converted search runs only when the model has a `web_search_calls` price and the upstream reports search counts. Chat and Gemini upstreams also need a `usage_aliases` rule for `web_search_calls`. Call limits and domain filters are never widened: a target that cannot express them is skipped.
@@ -97,19 +99,33 @@ A request that one route cannot serve moves to the next route without contacting
 
 ## Responses
 
-A complete upstream answer is always delivered, even when the client's protocol cannot express every detail:
+The Gateway buffers role-only frames until it sees generated content, measured input or a valid end. An upstream failure with only role metadata has no billable answer. A pre-content disconnect still allows the upstream to supply measured input within the disconnect window. Once a protocol has ended, its final usage remains authoritative even if HTTP has not closed.
+
+The Gateway releases metered text after the cumulative checkpoint or settlement is acknowledged. If final storage fails, it withholds the unsaved tail and reports the billing failure. The following rules apply to content the client protocol can represent.
 
 - **Refusals** reach Messages and Gemini clients as text with the `refusal` or `SAFETY` finish reason.
-- **Unknown finish reasons** are treated as a normal stop. Reasons that mean the provider failed return `502 provider_failed`.
+- **Unknown finish reasons** are treated as a normal stop. A reason that means the provider failed ends the answer with the length reason if it has content. Without content the attempt fails with `provider_failed`.
+- **Unreadable or unknown parts**, such as a new content type, a malformed citation, or a stream event that is not JSON, are left out. The rest is delivered. Same-protocol answers keep fields the gateway does not know.
+- **Stream events that are not whole JSON** are put back together when nothing is missing: events separated by a single line break, one object spread over several lines or events, unescaped line breaks and tabs inside text, and objects without the `data:` prefix. An object whose remainder never arrives is left out, because its text and counts cannot be trusted.
+- **Unexpected candidate numbers** are renumbered. The first accepted source index keeps its slot across frames, including when only one candidate was requested. Candidates beyond the requested count are left out.
+- **Tool arguments that are not valid JSON**: a non-streaming Messages or Gemini answer omits the call and keeps the text. Messages streams forward the arguments as sent.
+- **Damaged characters** (invalid UTF-8) are replaced with `U+FFFD`.
 - **Answers cut off inside tool arguments** end with the length reason. The incomplete call is omitted, except in Messages streams, where the partial JSON has already been sent.
 - **Missing tool call IDs** are generated.
-- **Conflicting usage numbers**: if the total an upstream reports does not match its parts, the answer is delivered and billed by its input and output counts. The gateway logs `upstream_usage_conflict` and increments `stg_gateway_usage_conflicts_total`.
+- **Conflicting usage numbers**: if the total an upstream reports does not match its parts, the answer is delivered and billed by its input and output counts. The request log carries the notice `usage_conflict`, and the gateway increments `stg_gateway_usage_conflicts_total`.
 - **Generated images** from Gemini reach Responses clients as `image_generation_call` items and Chat clients in `message.images`, an extension also used by OpenRouter and LiteLLM. Chat clients request them with `modalities: ["text", "image"]`. Claude's protocol cannot carry them.
 - **Claude server tool steps** without an equivalent, such as tool search, are left out of converted answers.
 - **Chat reasoning text** is read from `reasoning_content` or `reasoning`. Set `reasoning_field` on the provider if it uses another name.
 - **Interleaved parallel tool calls** are reordered into valid block sequences for Messages and Gemini clients.
 
-A stream that ends without a finish signal, or that carries an upstream error, ends with an error event. It is never presented as complete.
+When the gateway had to adjust an answer in one of these ways, it adds a notice for each kind of change to the request log and increments `stg_gateway_upstream_output_adaptations_total`. The admin console explains each notice in **Request Logs**, and channel health counts the affected requests.
+
+An answer fails only if nothing in it can be delivered: the response is not JSON, the upstream reported an error without content, or the client's protocol cannot carry any of it.
+
+For streams:
+
+- Once the answer has finished, or the upstream sent `[DONE]` after content, the gateway adds any missing closing events. Errors and stray data after that point are ignored.
+- A stream that breaks off earlier, or that carries an upstream error, delivers the content received so far and ends with an error event. It is never presented as complete, and the delivered content is billed.
 
 ## Unsupported
 

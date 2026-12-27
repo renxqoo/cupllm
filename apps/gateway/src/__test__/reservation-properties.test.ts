@@ -41,6 +41,8 @@ async function run(call: Call) {
           cashDeductedAtoms: item.customerCostAtoms,
         };
       },
+      databaseReady: async () => true,
+      checkpoint: async () => true,
       drain: async () => undefined,
     },
   });

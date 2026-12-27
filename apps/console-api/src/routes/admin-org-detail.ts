@@ -24,8 +24,8 @@ import {
 } from "../lib/org-members.ts";
 import {
   loadDefaultOrgRateLimits,
+  adminOrgSelectColumns,
   mapOrgRow,
-  orgSelectColumns,
   type RawOrgRow,
 } from "../lib/org-queries.ts";
 import { createSessionMiddleware } from "../security.ts";
@@ -50,7 +50,7 @@ type RawOrgPrefRow = Omit<OrgRoutingPreferencesView, "playground_presets"> & {
   playground_presets: Record<string, unknown> | string;
 };
 
-const ORG_COLUMNS = orgSelectColumns("o");
+const ORG_COLUMNS = adminOrgSelectColumns("o");
 
 export function registerAdminOrgDetailRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
   const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");

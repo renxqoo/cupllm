@@ -1,6 +1,6 @@
 import type { Finish } from "../ir/finish.ts";
 import type { TokenLogprob } from "../ir/output-details.ts";
-import { requireChatPcm } from "../shared/audio-output.ts";
+import { isChatPcm } from "../shared/audio-output.ts";
 import { encodeOpenAILogprobs } from "../shared/logprobs.ts";
 import type { StreamWriter, StreamWriterContext } from "../ir/stream.ts";
 import { ThinkingHistory } from "../shared/stream-blocks.ts";
@@ -52,7 +52,8 @@ export function createChatStreamWriter(ctx: StreamWriterContext): StreamWriter {
           return delta.image ? [chunk({ images: [chatImage(delta.image, images++)] })] : [];
         case "audio": {
           if (!delta.audio) return [];
-          const data = requireChatPcm(delta.audio);
+          if (!isChatPcm(delta.audio)) return output.omit("audio");
+          const { data } = delta.audio;
           audioId ??= `audio_${crypto.randomUUID()}`;
           return [chunk({ audio: { id: audioId, data } })];
         }

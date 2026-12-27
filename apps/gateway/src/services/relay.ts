@@ -1,14 +1,16 @@
+import { reportSystemEvent } from "@gateway/db";
 import { ModelError, type Usage } from "@gateway/ai/values";
 import { GatewayError, readBounded, type FastUpstreamResult } from "@gateway/contracts";
 import { formatAtomsToDecimal } from "@gateway/kernel";
 import type { RequestFailure } from "../error-response.ts";
 import type { openAttempt } from "../inference/attempt/lifecycle.ts";
 import {
-  GATEWAY_DRAINING,
   recordFinalAttempt,
   settleAnswer,
   type AttemptScope,
 } from "../inference/attempt/outcome.ts";
+import { CLIENT_ABORTED, GATEWAY_DRAINING } from "../inference/failures.ts";
+import { createStreamCheckpoints } from "../inference/attempt/response/stream-checkpoint.ts";
 import { createStreamReadGuard } from "../inference/attempt/response/stream-idle-wheel.ts";
 import { sanitizeUpstreamContentType, type GatewayDeps } from "../inference/types.ts";
 import { readUpstreamHead, type UpstreamHeaders } from "../inference/upstream-result.ts";
@@ -23,11 +25,6 @@ const RELAYED_HEADERS = [
   "etag",
   "last-modified",
 ] as const;
-
-const disconnected = {
-  charge: true,
-  failure: { status: 499, code: "client_aborted", message: "Client disconnected" },
-};
 
 const ONE_CALL: Usage = { requests: "1", input_tokens: "0", output_tokens: "0" };
 
@@ -69,7 +66,7 @@ export async function relayServiceAnswer(input: RelayInput): Promise<Response> {
   const { customerCostAtoms } = await settleAnswer({
     ...input,
     usage: ONE_CALL,
-    ...(ctx.clientSignal.aborted ? { failure: disconnected.failure } : {}),
+    ...(ctx.clientSignal.aborted ? { failure: CLIENT_ABORTED } : {}),
     responseBody: json ? parseJsonBody(contentType, bytes) : undefined,
     latencyMs: performance.now() - attemptStartedAtMs,
     status,
@@ -105,17 +102,25 @@ function streamAnswer(
   deps.metrics.incrementActiveStreams();
 
   let closing: Promise<void> | undefined;
-  const close = (outcome: { charge: boolean; failure?: RequestFailure }): Promise<void> => {
+  let answered = false;
+  const close = (failure?: RequestFailure): Promise<void> => {
+    const saved = checkpoints.close();
     closing ??= (async () => {
       const latencyMs = performance.now() - attemptStartedAtMs;
-      const { charge, failure } = outcome;
       try {
         interruption.removeEventListener("abort", interrupt);
         guard.dispose();
-        await reader.cancel().catch(() => undefined);
+        await Promise.all([saved, reader.cancel().catch(() => undefined)]);
         reader.releaseLock();
-        if (charge) {
-          await settleAnswer({ ...input, usage: ONE_CALL, latencyMs, ttftMs, status, failure });
+        if (answered || !failure || failure === CLIENT_ABORTED) {
+          await settleAnswer({
+            ...input,
+            usage: ONE_CALL,
+            latencyMs,
+            ttftMs,
+            status,
+            failure,
+          });
           return;
         }
         if (failure !== GATEWAY_DRAINING)
@@ -123,7 +128,7 @@ function streamAnswer(
         await accounting.releaseOnFailure({
           candidate,
           latencyMs,
-          errorCode: failure?.code ?? "upstream_stream_error",
+          errorCode: failure.code,
         });
         recordFinalAttempt(ctx, candidate, { failure, latencyMs, ttftMs });
       } finally {
@@ -136,14 +141,29 @@ function streamAnswer(
 
   const interruption = AbortSignal.any([ctx.clientSignal, ctx.drainSignal]);
   let interrupt: () => void;
+  let stop: (failure: RequestFailure) => void;
+  const checkpoints = createStreamCheckpoints({
+    deps,
+    accounting,
+    answer: () => ({
+      candidate,
+      usage: ONE_CALL,
+      latencyMs: performance.now() - attemptStartedAtMs,
+      ttftMs,
+    }),
+    stop: (failure) => stop(failure),
+  });
   const readable = new ReadableStream<Uint8Array>({
     start(controller) {
+      stop = (failure) => {
+        if (closing) return;
+        void close(failure).catch(reportSettlement);
+        controller.error(new GatewayError(failure.status, failure.code, failure.message));
+      };
       interrupt = () => {
         if (closing) return;
-        const outcome = ctx.clientSignal.aborted
-          ? disconnected
-          : { charge: false, failure: GATEWAY_DRAINING };
-        void close(outcome).catch(reportSettlement);
+        const failure = ctx.clientSignal.aborted ? CLIENT_ABORTED : GATEWAY_DRAINING;
+        void close(failure).catch(reportSettlement);
         controller.error(interruption.reason);
       };
       if (interruption.aborted) interrupt();
@@ -152,11 +172,18 @@ function streamAnswer(
     async pull(controller) {
       if (closing) return;
       try {
-        const { done, value } = await guard.read(deps.config.streamIdleTimeoutMs);
+        const { done, value } = answered
+          ? await guard.read(deps.config.streamIdleTimeoutMs)
+          : await guard.readFirst(attemptStartedAtMs + deps.config.firstContentTimeoutMs);
         if (closing) return;
         if (!done) {
+          if (!answered) {
+            answered = true;
+            const failure = await checkpoints.save();
+            if (closing) return;
+            if (failure) return stop(failure);
+          }
           controller.enqueue(value);
-          guard.pause();
           return;
         }
       } catch (error) {
@@ -167,14 +194,12 @@ function streamAnswer(
           code: known ? error.code : "upstream_stream_error",
           message: error instanceof Error ? error.message : "Upstream stream error",
         };
-        await close(ctx.clientSignal.aborted ? disconnected : { charge: false, failure }).catch(
-          reportSettlement,
-        );
+        await close(ctx.clientSignal.aborted ? CLIENT_ABORTED : failure).catch(reportSettlement);
         controller.error(error);
         return;
       }
       try {
-        await close({ charge: true });
+        await close();
         controller.close();
       } catch (error) {
         reportSettlement(error);
@@ -182,20 +207,18 @@ function streamAnswer(
       }
     },
     async cancel() {
-      await close(disconnected).catch(reportSettlement);
+      await close(CLIENT_ABORTED).catch(reportSettlement);
     },
   });
 
   function reportSettlement(error: unknown): void {
-    console.error(
-      JSON.stringify({
-        service: "gateway",
-        event: "stream_settlement_failed",
-        requestId: ctx.requestId,
-        organizationId: ctx.apiKey.organizationId,
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    );
+    reportSystemEvent(deps.db, {
+      service: "gateway",
+      code: "stream_settlement_failed",
+      subject: ctx.apiKey.organizationId,
+      error,
+      detail: { request_id: ctx.requestId },
+    });
   }
   return new Response(readable, { status, headers });
 }

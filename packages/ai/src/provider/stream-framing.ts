@@ -1,8 +1,9 @@
 import { ModelError } from "../values/errors.ts";
 import type { StreamFraming } from "./config.ts";
-import { SSEParser, type SSEEvent, type StreamFrames } from "../protocol/wire/sse.ts";
+import { MAX_SSE_EVENT_BYTES, type SSEEvent, type StreamFrames } from "../protocol/wire/sse.ts";
+import { RepairingSseDecoder } from "./sse-repair.ts";
 
-const decoder = new TextDecoder("utf-8", { fatal: true });
+const decoder = new TextDecoder("utf-8");
 const base64Pattern = /^[A-Za-z0-9+/]*={0,2}$/;
 const crcTable = Uint32Array.from({ length: 256 }, (_, index) => {
   let value = index;
@@ -105,7 +106,7 @@ class BedrockEventStreamDecoder {
       const view = new DataView(merged.buffer, merged.byteOffset + offset, merged.length - offset);
       const totalLen = view.getUint32(0, false);
       const headersLen = view.getUint32(4, false);
-      if (totalLen < 16 || totalLen > 4 * 1024 * 1024 || headersLen > totalLen - 16) {
+      if (totalLen < 16 || totalLen > MAX_SSE_EVENT_BYTES || headersLen > totalLen - 16) {
         return this.fail(events, "Invalid Bedrock event stream frame");
       }
       if (eventCrc32(merged.subarray(offset, offset + 8)) !== view.getUint32(8, false)) {
@@ -167,7 +168,7 @@ class BedrockEventStreamDecoder {
           );
         }
       } catch {
-        return this.fail(events, "Malformed Bedrock event payload");
+        continue;
       }
     }
 
@@ -194,13 +195,11 @@ export type ProviderStreamFraming = {
   createDecoder(): StreamDecoder;
 };
 
-const maxProviderEventBytes = 32 * 1024 * 1024;
-
 const streamFramings: Record<StreamFraming, ProviderStreamFraming> = {
   sse: {
     accept: "text/event-stream",
     binary: false,
-    createDecoder: () => new SSEParser(maxProviderEventBytes),
+    createDecoder: () => new RepairingSseDecoder(MAX_SSE_EVENT_BYTES),
   },
   bedrock_eventstream: {
     accept: "application/vnd.amazon.eventstream",

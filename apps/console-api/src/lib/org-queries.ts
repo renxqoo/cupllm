@@ -88,6 +88,11 @@ export function orgSelectColumns(alias = "o"): string {
 `;
 }
 
+export function adminOrgSelectColumns(alias = "o"): string {
+  const prefix = alias ? `${alias}.` : "";
+  return `${orgSelectColumns(alias)}, ${prefix}overdraft_limit_atoms::text AS overdraft_limit_atoms`;
+}
+
 export function parseNullablePositiveInt(raw: unknown): number | null {
   if (raw === null || raw === undefined) return null;
   if (typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0) return raw;
@@ -159,6 +164,9 @@ export function mapOrgRow(
     allow_member_key_creation: row.allow_member_key_creation !== false,
     rpm_limit: row.rpm_limit ?? null,
     tpm_limit: tpmLimit,
+    ...(row.overdraft_limit_atoms !== undefined
+      ? { overdraft_limit_atoms: row.overdraft_limit_atoms }
+      : {}),
     is_internal: Boolean(row.is_internal),
     disabled: Boolean(row.disabled),
     created_at: row.created_at,
@@ -257,6 +265,7 @@ export function buildOrgAuditDiffEntries(
     readonly allow_member_key_creation: boolean;
     readonly rpm_limit?: number | null | undefined;
     readonly tpm_limit?: string | null | undefined;
+    readonly overdraft_limit_atoms?: string | null | undefined;
     readonly disabled?: boolean | undefined;
   },
   input: {
@@ -268,6 +277,7 @@ export function buildOrgAuditDiffEntries(
     readonly allow_member_key_creation?: boolean | undefined;
     readonly rpm_limit?: number | null | undefined;
     readonly tpm_limit?: number | null | undefined;
+    readonly overdraft_limit_atoms?: string | null | undefined;
     readonly disabled?: boolean | undefined;
   },
   extra: {
@@ -322,6 +332,13 @@ export function buildOrgAuditDiffEntries(
         ? Number(existing.tpm_limit)
         : null,
       input.tpm_limit,
+    ]);
+  }
+  if (input.overdraft_limit_atoms !== undefined) {
+    entries.push([
+      "overdraft_limit_atoms",
+      existing.overdraft_limit_atoms ?? null,
+      input.overdraft_limit_atoms,
     ]);
   }
   if (input.disabled !== undefined) {

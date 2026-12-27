@@ -1,6 +1,8 @@
+import { reportSystemEvent } from "@gateway/db";
 import {
   collectFileReferences,
   createGeneratedFileStream,
+  estimateFileTokens,
   parseProviderJson,
   registerUnaryFiles,
   type GeneratedFileReference,
@@ -194,13 +196,11 @@ export async function registerResponseFiles(
     try {
       return await registerFiles(input, files);
     } catch (error) {
-      console.error(
-        JSON.stringify({
-          service: "gateway",
-          event: "generated_file_register_failed",
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
+      reportSystemEvent(input.deps.db, {
+        service: "gateway",
+        code: "generated_file_register_failed",
+        error,
+      });
       return new Map<string, string>();
     }
   };
@@ -223,23 +223,6 @@ export type FilePin = {
   readonly channelKeyId: string;
   readonly inputTokens: number;
 };
-
-const UNKNOWN_FILE_TOKENS = 4_096;
-const MEDIA_TOKENS = 2_048;
-const MEDIA_BYTES_PER_TOKEN = 512;
-const BYTES_PER_TOKEN = 4;
-const PDF_BYTES_PER_TOKEN = 32;
-
-function estimateFileTokens({ bytes, mime }: Pick<ReferenceRow, "bytes" | "mime">): number {
-  if (bytes === null) return UNKNOWN_FILE_TOKENS;
-  const estimate = (divisor: number) => Math.ceil(Number(bytes) / divisor);
-  if (/^(?:image|audio|video)\//.test(mime ?? ""))
-    return Math.max(MEDIA_TOKENS, estimate(MEDIA_BYTES_PER_TOKEN));
-  return Math.max(
-    256,
-    estimate(mime === "application/pdf" ? PDF_BYTES_PER_TOKEN : BYTES_PER_TOKEN),
-  );
-}
 
 type ReferenceRow = {
   file_id: string;
@@ -271,7 +254,11 @@ export async function resolveReferencedFiles(
   for (const { id, readByModel } of references) {
     const row = owned.get(id);
     if (!row) throw fileNotFound(id);
-    if (readByModel) inputTokens += estimateFileTokens(row);
+    if (readByModel)
+      inputTokens += estimateFileTokens(
+        row.bytes === null ? undefined : Number(row.bytes),
+        row.mime ?? undefined,
+      );
   }
   const [first] = rows;
   if (rows.some((row) => row.channel_key_id !== first!.channel_key_id))

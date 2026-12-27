@@ -552,6 +552,9 @@ describe("Gateway content policies and malformed path regressions (H1, L3)", () 
             min_balance_atoms: "0",
             org_max_concurrency: 100,
             org_disabled: false,
+            org_overdraft_limit_atoms: null,
+            org_matured_topup_atoms: "0",
+            org_charged_back: false,
           },
         ];
       }
@@ -563,6 +566,7 @@ describe("Gateway content policies and malformed path regressions (H1, L3)", () 
       quotaGuard: createMemoryQuotaGuard(),
       config: loadGatewayConfig({
         DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+        REDIS_URL: "redis://127.0.0.1:1",
         ENCRYPTION_KEYS: TEST_KEYRING,
         KEY_PEPPER: TEST_KEY_PEPPER,
       }),

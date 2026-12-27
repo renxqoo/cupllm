@@ -1,7 +1,7 @@
 import type { QuotaGuard } from "@gateway/billing";
 import { GatewayError } from "@gateway/contracts";
 import type { ApiKeySpendWindow, OrgMemberRole } from "@gateway/db";
-import type { SettlementCurrency } from "@gateway/kernel";
+import { BILLING_POLICY_RANGES, type SettlementCurrency } from "@gateway/kernel";
 import { inCidrs, verifier } from "@gateway/runtime";
 import type { SQL } from "bun";
 import { buildIpAllowlistError } from "./rate-limit-headers.ts";
@@ -34,6 +34,12 @@ export type AuthenticatedApiKey = {
   readonly orgTpmLimit?: bigint | null | undefined;
   readonly orgAllowedIpCidrs?: readonly string[] | undefined;
   readonly orgDisabled: boolean;
+  readonly orgHasPaid: boolean;
+  readonly orgOverdraft: {
+    readonly limitAtoms: bigint | null;
+    readonly maturedTopupAtoms: bigint;
+    readonly chargedBack: boolean;
+  };
 };
 
 type ApiKeyRow = {
@@ -64,6 +70,10 @@ type ApiKeyRow = {
   org_tpm_limit?: string | null;
   org_allowed_ip_cidrs?: string[] | null;
   org_disabled: boolean;
+  org_has_paid: boolean;
+  org_overdraft_limit_atoms: string | null;
+  org_matured_topup_atoms: string;
+  org_charged_back: boolean;
 };
 
 type CacheEntry = {
@@ -123,13 +133,22 @@ function parseBearerToken(authorization: string): string | null {
   return authorization.slice(i);
 }
 
-export function createApiKeyCache(
-  db: SQL,
-  ttlMs = 30_000,
-  maxEntries = 10_000,
-  negativeTtlMs = 5_000,
-  maxNegativeEntries = 1_000,
-): ApiKeyCache {
+export type ApiKeyCacheOptions = {
+  readonly ttlMs?: number | undefined;
+  readonly maxEntries?: number | undefined;
+  readonly negativeTtlMs?: number | undefined;
+  readonly maxNegativeEntries?: number | undefined;
+  readonly topupHoldDays?: (() => number) | undefined;
+};
+
+export function createApiKeyCache(db: SQL, options: ApiKeyCacheOptions = {}): ApiKeyCache {
+  const {
+    ttlMs = 30_000,
+    maxEntries = 10_000,
+    negativeTtlMs = 5_000,
+    maxNegativeEntries = 1_000,
+    topupHoldDays = () => BILLING_POLICY_RANGES.overdraft_topup_hold_days.max,
+  } = options;
   const entries = new Map<string, CacheEntry>();
   const rawEntries = new Map<string, RawCacheEntry>();
   const rawKeyByHash = new Map<string, string>();
@@ -281,9 +300,42 @@ export function createApiKeyCache(
             o.rpm_limit AS org_rpm_limit,
             o.tpm_limit::text AS org_tpm_limit,
             o.allowed_ip_cidrs AS org_allowed_ip_cidrs,
-            o.disabled AS org_disabled
+            o.disabled AS org_disabled,
+            (
+              EXISTS (
+                SELECT 1 FROM public.payment_orders p
+                WHERE p.organization_id = o.id
+                  AND p.kind = 'SUBSCRIPTION'
+                  AND p.status IN ('PAID', 'PARTIALLY_REFUNDED')
+              )
+              OR received.total_atoms > 0
+            ) AS org_has_paid,
+            o.overdraft_limit_atoms::text AS org_overdraft_limit_atoms,
+            received.matured_topup_atoms::text AS org_matured_topup_atoms,
+            received.charged_back AS org_charged_back
           FROM public.api_keys k
           JOIN public.organizations o ON o.id = k.organization_id
+          CROSS JOIN LATERAL (
+            SELECT
+              coalesce(sum(t.cash_delta_atoms - coalesce(p.refunded_credit_atoms, 0)) FILTER (
+                WHERE t.kind <> 'CHARGEBACK' OR coalesce(t.reference_type, '') <> 'payment_refund'
+              ), 0) AS total_atoms,
+              coalesce(sum(t.cash_delta_atoms - coalesce(p.refunded_credit_atoms, 0)) FILTER (
+                WHERE t.currency = o.settlement_currency
+                  AND (
+                    t.kind = 'REFUND'
+                    OR (t.kind = 'TOPUP' AND t.created_at <= now() - make_interval(days => ${topupHoldDays()}::integer))
+                  )
+              ), 0) AS matured_topup_atoms,
+              coalesce(bool_or(t.kind = 'CHARGEBACK'), false) AS charged_back
+            FROM public.wallet_transactions t
+            LEFT JOIN public.payment_orders p
+              ON t.kind = 'TOPUP' AND t.reference_type = 'payment_order'
+              AND p.organization_id = t.organization_id AND p.kind = 'TOPUP' AND p.id::text = t.reference_id
+            WHERE t.organization_id = o.id
+              AND (t.kind <> 'REFUND' OR coalesce(t.reference_type, '') NOT IN ('payment_refund', 'payment_refund_revert'))
+              AND t.kind IN ('TOPUP', 'ADMIN_ADJUST', 'REFUND', 'CHARGEBACK')
+          ) received
           LEFT JOIN public.org_members m
             ON m.organization_id = k.organization_id
             AND m.user_id = k.member_user_id
@@ -336,6 +388,13 @@ export function createApiKeyCache(
             ? row.org_allowed_ip_cidrs.filter((item): item is string => typeof item === "string")
             : [],
           orgDisabled: row.org_disabled,
+          orgHasPaid: row.org_has_paid === true,
+          orgOverdraft: {
+            limitAtoms:
+              row.org_overdraft_limit_atoms === null ? null : BigInt(row.org_overdraft_limit_atoms),
+            maturedTopupAtoms: BigInt(row.org_matured_topup_atoms),
+            chargedBack: row.org_charged_back,
+          },
         };
         if (inFlight.get(keyHash) === flight) {
           setPositive(keyHash, record, completedAtMs);

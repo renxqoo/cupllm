@@ -1,7 +1,5 @@
 import { parseGeminiActionPath, parseGeminiCountTokensModel } from "@gateway/ai";
 import {
-  createMemoryEdgeIpGuard,
-  createMemoryQuotaGuard,
   createRedisEdgeIpGuard,
   createRedisQuotaGuard,
   createSettlementBatcher,
@@ -15,7 +13,14 @@ import {
   publicInferencePaths,
   publicServicesPath,
 } from "@gateway/contracts";
-import { checkDbReadiness, getPartitionRunwayMonths } from "@gateway/db";
+import {
+  createSystemEventSpool,
+  flushSystemEvents,
+  useSystemEventSpool,
+  reportSystemEvent,
+  checkDbReadiness,
+  getPartitionRunwayMonths,
+} from "@gateway/db";
 import { createModerationWebhookClient, createPiiGuard } from "@gateway/providers";
 import {
   applyApiSecurityHeaders,
@@ -30,21 +35,26 @@ import { registerAsyncTaskRoutes } from "./async-tasks.ts";
 import { createApiKeyCache } from "./auth.ts";
 import type { GatewayConfig } from "./config.ts";
 import type { GatewayDeps } from "./inference/types.ts";
+import { createKeyCooldownPersister } from "./key-cooldown-persister.ts";
 import { createGatewayMetrics } from "./metrics.ts";
 import { formatErrorResponse, proxyCountTokensRequest, proxyInferenceRequest } from "./proxy.ts";
 import { registerPublicMetadataRoutes } from "./public-metadata.ts";
+import { createRequestLogSpool } from "./request-log-spool.ts";
 import { createRequestLogWriter } from "./request-log-writer.ts";
-import { GatewayRouter, type KeyCooldownChangeEvent } from "./routing.ts";
+import { GatewayRouter } from "./routing.ts";
 import { createSnapshotStore } from "./snapshot.ts";
 import { registerConversationRoutes } from "./conversation-routes.ts";
 import { registerProviderFileRoutes } from "./provider-file-routes.ts";
 import { registerStoredResponseRoutes } from "./stored-response-routes.ts";
 import { readServiceTarget } from "./services/call.ts";
+import { createRequestBodyBudget } from "./inference/request-body.ts";
+import { createSessionEvidenceStore } from "./session-evidence.ts";
 import { createSubsidyBudgetTracker } from "./subsidy.ts";
 
 export type GatewayHonoEnv = {
   Bindings: {
     peerIp?: string | undefined;
+    onDispatch?: (() => void) | undefined;
   };
 };
 
@@ -71,16 +81,11 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
   const ownsQuotaGuard = !options.quotaGuard;
   const quotaGuard =
     options.quotaGuard ??
-    (config.redisUrl
-      ? createRedisQuotaGuard(config.redisUrl, {
-          keyPrefix: config.redisKeyPrefix,
-          defaultHoldTtlMs: config.holdTtlMs,
-          defaultGwId: config.instanceId,
-        })
-      : createMemoryQuotaGuard({
-          defaultHoldTtlMs: config.holdTtlMs,
-          defaultGwId: config.instanceId,
-        }));
+    createRedisQuotaGuard(config.redisUrl, {
+      keyPrefix: config.redisKeyPrefix,
+      defaultHoldTtlMs: config.holdTtlMs,
+      defaultGwId: config.instanceId,
+    });
 
   const settlementBatcher = createSettlementBatcher(db, quotaGuard, {
     lanes: config.settlementLanes,
@@ -93,88 +98,24 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
   const ownsEdgeIpGuard = !options.edgeIpGuard;
   const edgeIpGuard =
     options.edgeIpGuard ??
-    (config.redisUrl
-      ? createRedisEdgeIpGuard(config.redisUrl, {
-          keyPrefix: config.redisKeyPrefix,
-        })
-      : createMemoryEdgeIpGuard({ now: nowMs }));
-  const pendingKeyCooldowns = new Map<string, KeyCooldownChangeEvent>();
-  let cooldownFlushInFlight: Promise<void> | null = null;
-  let cooldownPersisterClosed = false;
-  const maxPendingCooldowns = 4_096;
-
-  const flushKeyCooldowns = async (): Promise<void> => {
-    while (pendingKeyCooldowns.size > 0) {
-      const batch = Array.from(pendingKeyCooldowns.values());
-      pendingKeyCooldowns.clear();
-      for (const event of batch) {
-        const cooldownIso =
-          event.cooldownUntilMs !== null && Number.isFinite(event.cooldownUntilMs)
-            ? new Date(event.cooldownUntilMs).toISOString()
-            : null;
-        try {
-          await db`
-            UPDATE public.channel_keys
-            SET
-              cooldown_until = ${cooldownIso}::timestamptz,
-              consecutive_failures = ${event.consecutiveFailures},
-              last_error_code = ${event.lastErrorCode}
-            WHERE id = ${event.channelKeyId}::uuid
-          `;
-        } catch (error) {
-          console.error(
-            JSON.stringify({
-              service: "gateway",
-              event: "channel_key_cooldown_persist_failed",
-              channel_key_id: event.channelKeyId,
-              error: error instanceof Error ? error.message : String(error),
-            }),
-          );
-        }
-      }
-    }
-  };
-
-  const scheduleKeyCooldownFlush = (): void => {
-    if (cooldownFlushInFlight) return;
-    const run = flushKeyCooldowns().finally(() => {
-      if (cooldownFlushInFlight === run) {
-        cooldownFlushInFlight = null;
-      }
-      if (!cooldownPersisterClosed && pendingKeyCooldowns.size > 0) {
-        scheduleKeyCooldownFlush();
-      }
-    });
-    cooldownFlushInFlight = run;
-  };
-
-  const enqueueKeyCooldownPersist = (event: KeyCooldownChangeEvent): void => {
-    if (cooldownPersisterClosed) return;
-    if (
-      !pendingKeyCooldowns.has(event.channelKeyId) &&
-      pendingKeyCooldowns.size >= maxPendingCooldowns
-    ) {
-      const oldest = pendingKeyCooldowns.keys().next().value;
-      if (oldest !== undefined) pendingKeyCooldowns.delete(oldest);
-    }
-    pendingKeyCooldowns.set(event.channelKeyId, event);
-    if (!cooldownFlushInFlight) {
-      queueMicrotask(() => {
-        if (!cooldownPersisterClosed && pendingKeyCooldowns.size > 0) {
-          scheduleKeyCooldownFlush();
-        }
-      });
-    }
-  };
+    createRedisEdgeIpGuard(config.redisUrl, { keyPrefix: config.redisKeyPrefix });
+  const keyCooldowns = createKeyCooldownPersister(db, nowMs);
+  const systemEventSpool = createSystemEventSpool(config.redisUrl, config.redisKeyPrefix);
+  useSystemEventSpool(db, systemEventSpool);
 
   const router =
     options.router ??
     new GatewayRouter({
       now: nowMs,
-      onKeyCooldownChange: enqueueKeyCooldownPersist,
+      onKeyCooldownChange: keyCooldowns.enqueue,
     });
-  const apiKeyCache = createApiKeyCache(db, config.apiKeyCacheTtlMs);
+  const metrics = createGatewayMetrics();
+  const apiKeyCache = createApiKeyCache(db, {
+    ttlMs: config.apiKeyCacheTtlMs,
+    topupHoldDays: () => snapshotStore.get().settings.overdraft.topupHoldDays,
+  });
   const apiKeyUsageTracker = createApiKeyUsageTracker(db, { nowMs });
+  let overdraftSuspended = false;
   const snapshotStore = createSnapshotStore({
     db,
     keyring: config.encryptionKeyring,
@@ -184,19 +125,28 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
     refreshIntervalMs: config.snapshotRefreshMs,
     onReload: (snapshot, meta) => {
       router.syncSnapshotCooldowns(snapshot);
+      const suspended =
+        snapshot.settings.reservationCacheMode === "on" && snapshot.overdraftSuspended;
+      metrics.setOverdraftSuspended(suspended);
+      if (suspended && !overdraftSuspended)
+        reportSystemEvent(db, { service: "gateway", code: "overdraft_suspended" });
+      overdraftSuspended = suspended;
       if (meta.epochChanged || meta.reason === "epoch" || meta.reason === "manual") {
         apiKeyCache.clear();
-        void quotaGuard.releaseAllEscrowLeases?.().catch(() => undefined);
       }
     },
   });
-  const metrics = createGatewayMetrics();
   const requestLogWriter = createRequestLogWriter({
     db,
+    spool:
+      config.inferenceLogMode === "off"
+        ? undefined
+        : createRequestLogSpool(config.redisUrl, config.redisKeyPrefix),
     mode: config.inferenceLogMode,
     metrics,
   });
-  const subsidyTracker = createSubsidyBudgetTracker(nowMs);
+  const subsidyTracker = createSubsidyBudgetTracker(quotaGuard);
+  const sessionEvidence = createSessionEvidenceStore(config.redisUrl, config.redisKeyPrefix);
   const transport = createTransport(config.upstreamMaxConnections, {
     dialConcurrency: config.upstreamDialConcurrency,
   });
@@ -214,6 +164,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
     : null;
 
   const deps: GatewayDeps = {
+    bodyBudget: createRequestBodyBudget(config.maxInFlightBodyBytes),
     db,
     quotaGuard,
     edgeIpGuard,
@@ -230,6 +181,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
     moderationWebhook,
     requestLogWriter,
     subsidyTracker,
+    sessionEvidence,
     config,
     nowMs,
   };
@@ -260,7 +212,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
     const [dbReady, runwayMonths, redisOk] = await Promise.all([
       checkDbReadiness(db),
       getPartitionRunwayMonths(db).catch(() => 0),
-      config.redisUrl ? quotaGuard.ping().catch(() => false) : Promise.resolve(true),
+      quotaGuard.ping().catch(() => false),
     ]);
     const ready = dbReady.ok && runwayMonths >= 1 && redisOk;
     return c.json(
@@ -315,6 +267,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
   ][]) {
     app.post(path, (c) =>
       proxyInferenceRequest({
+        onDispatch: c.env?.onDispatch,
         deps,
         request: c.req.raw,
         operation: opName,
@@ -325,6 +278,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
 
   app.on([...apiServiceMethods], `${publicServicesPath}/:slug/:path{.+}`, (c) =>
     proxyInferenceRequest({
+      onDispatch: c.env?.onDispatch,
       deps,
       request: c.req.raw,
       operation: "services",
@@ -355,6 +309,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
         );
       }
       return proxyInferenceRequest({
+        onDispatch: c.env?.onDispatch,
         deps,
         request: c.req.raw,
         operation: "gemini",
@@ -375,19 +330,17 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
     deps,
     async start() {
       closed = false;
-      cooldownPersisterClosed = false;
+      keyCooldowns.start();
       requestLogWriter.start();
       apiKeyUsageTracker.start();
       await snapshotStore.start();
       const logHeartbeatError = (error: unknown) => {
-        console.error(
-          JSON.stringify({
-            service: "gateway",
-            event: "heartbeat_failed",
-            instance_id: config.instanceId,
-            error: error instanceof Error ? error.message : String(error),
-          }),
-        );
+        reportSystemEvent(db, {
+          service: "gateway",
+          code: "heartbeat_failed",
+          subject: config.instanceId,
+          error,
+        });
       };
       await quotaGuard.heartbeat(config.instanceId, 15).catch(logHeartbeatError);
       heartbeatTimer = setInterval(() => {
@@ -410,20 +363,17 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
         heartbeatTimer = null;
       }
       await lifecycle.drain(5_000, 15_000);
-      cooldownPersisterClosed = true;
-      if (cooldownFlushInFlight) {
-        await cooldownFlushInFlight;
-      }
-      if (pendingKeyCooldowns.size > 0) {
-        await flushKeyCooldowns();
-      }
+      await keyCooldowns.close();
       await settlementBatcher.drain();
       await requestLogWriter.close();
+      sessionEvidence.close();
       await apiKeyUsageTracker.close();
       await snapshotStore.close();
       moderationWebhook?.close();
       transport.close();
       apiKeyCache.clear();
+      await flushSystemEvents(db);
+      systemEventSpool.close();
       if (ownsEdgeIpGuard) {
         await edgeIpGuard.close().catch(() => undefined);
       }

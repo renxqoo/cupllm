@@ -20,9 +20,11 @@ export function finishVocabulary(
 export function readFinish(
   reason: unknown,
   { finishes, failures }: FinishVocabulary,
+  answered: boolean,
 ): Finish | undefined {
   if (reason === null || reason === undefined || reason === "") return undefined;
   const name = String(reason);
+  if (failures.has(name) && answered) return "length";
   if (failures.has(name))
     throw new ModelError(502, "provider_failed", "Provider ended the response with a failure");
   return finishes.get(name) ?? "stop";

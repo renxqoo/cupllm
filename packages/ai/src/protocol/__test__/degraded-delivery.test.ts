@@ -183,15 +183,26 @@ test.each([
 test.each([
   ["chat", "network_error"],
   ["gemini", "MALFORMED_FUNCTION_CALL"],
-] as const)("a %s answer that ended with %s stays an upstream failure", (source, reason) => {
-  const body =
-    source === "chat"
-      ? { choices: [{ message: { role: "assistant", content: "par" }, finish_reason: reason }] }
-      : { candidates: [{ content: { parts: [{ text: "par" }] }, finishReason: reason }] };
-  expect(() => decodeResponse(body, source, dialects[source])).toThrow(
-    expect.objectContaining({ status: 502, code: "provider_failed" }),
-  );
-});
+] as const)(
+  "a %s answer that ended with %s keeps its text and fails only without any",
+  (source, reason) => {
+    const decode = (text: string) =>
+      decodeResponse(
+        source === "chat"
+          ? { choices: [{ message: { role: "assistant", content: text }, finish_reason: reason }] }
+          : { candidates: [{ content: { parts: [{ text }] }, finishReason: reason }] },
+        source,
+        dialects[source],
+      );
+    expect(decode("par")).toMatchObject({
+      parts: [{ type: "text", text: "par" }],
+      finish: "length",
+    });
+    expect(() => decode("")).toThrow(
+      expect.objectContaining({ status: 502, code: "provider_failed" }),
+    );
+  },
+);
 
 describe("symptom: an answer cut inside tool arguments becomes a 502 instead of a length stop", () => {
   const call = { id: "t", type: "function", function: { name: "write", arguments: '{"text":"lo' } };

@@ -38,7 +38,7 @@ export async function withLockedWallets<T>(
             : [];
         return { value: result.value, snapshots };
       });
-      await syncBalanceSnapshots(quotaGuard, committed.snapshots);
+      await syncBalanceSnapshots(db, quotaGuard, committed.snapshots);
       return committed;
     } catch (error) {
       if (!(error instanceof RelockRetryError)) throw error;

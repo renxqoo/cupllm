@@ -117,20 +117,20 @@ test("property: binary_response request preparation and response decoding agree 
     expect(decoded).toEqual({ bytes: rawBytes, contentType: formats[expectedFormat]! });
 
     const wrongFormat = formatKeys.find((k) => k !== expectedFormat)!;
-    expect(() =>
+    expect(
       decodeProviderBinaryResponse(binaryConfig, operation, clientBody, {
         data: { payload: encoded },
         meta: { format: wrongFormat },
       }),
-    ).toThrow("Upstream returned invalid or mismatched binary response");
+    ).toEqual({ bytes: rawBytes, contentType: formats[wrongFormat]! });
 
     for (const nonString of [123, true, {}, []]) {
-      expect(() =>
+      expect(
         decodeProviderBinaryResponse(binaryConfig, operation, clientBody, {
           data: { payload: encoded },
           meta: { format: nonString },
         }),
-      ).toThrow("Upstream returned invalid or mismatched binary response");
+      ).toEqual({ bytes: rawBytes, contentType: formats[expectedFormat]! });
     }
   }
 

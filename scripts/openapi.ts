@@ -28,16 +28,19 @@ const gateway = createGatewayApp({
   quotaGuard,
   config: loadGatewayConfig({
     DATABASE_URL: DUMMY_DATABASE_URL,
+    REDIS_URL: "redis://127.0.0.1:1",
     ENCRYPTION_KEYS: DUMMY_ENCRYPTION_KEYS,
     KEY_PEPPER: DUMMY_KEY_PEPPER,
   }),
 });
 
 const consoleApps = createConsoleApps({
+  redis: null,
   db,
   quotaGuard,
   config: loadConsoleConfig({
     DATABASE_URL: DUMMY_DATABASE_URL,
+    REDIS_URL: "redis://127.0.0.1:1",
     ENCRYPTION_KEYS: DUMMY_ENCRYPTION_KEYS,
     KEY_PEPPER: DUMMY_KEY_PEPPER,
     CLIENT_ORIGIN: "https://app.example.com",

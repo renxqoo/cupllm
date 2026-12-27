@@ -1,7 +1,8 @@
-import { isPlainObject, optionalObject, text } from "../../values/errors.ts";
+import { optionalObject, text } from "../../values/errors.ts";
 import type { CodeRun, GeneratedFile } from "../ir/output-details.ts";
 import { readCodeOutputFiles } from "../shared/generated-files.ts";
-import { parseProviderJson, stringifyExact } from "../wire/json.ts";
+import { parseCallArguments } from "../shared/output-parts.ts";
+import { stringifyExact } from "../wire/json.ts";
 import { convertedCallId } from "./search.ts";
 
 type JsonObject = Record<string, unknown>;
@@ -48,8 +49,7 @@ export class MessagesCodeRuns {
 
   call(block: JsonObject, input: string | undefined): void {
     const { id, name } = block;
-    const parsed = input ? parseProviderJson(input) : block.input;
-    const args = isPlainObject(parsed) ? parsed : {};
+    const args = input ? (parseCallArguments(input) ?? {}) : optionalObject(block.input);
     const key = text(id);
     this.pending.set(key, {
       id: key,

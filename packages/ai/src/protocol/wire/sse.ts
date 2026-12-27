@@ -7,6 +7,10 @@ import { readChatReasoning } from "./conversation-text.ts";
 const encoder = new TextEncoder();
 const SHARED_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 const SHARED_UTF8_DECODER_KEEP_BOM = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const REPLACING_UTF8_DECODER = new TextDecoder("utf-8");
+const REPLACING_UTF8_DECODER_KEEP_BOM = new TextDecoder("utf-8", { ignoreBOM: true });
+export const MAX_SSE_EVENT_BYTES = 32 * 1024 * 1024;
+const EVENT_END = encoder.encode("\n\n");
 const DONE_SSE_BYTES = encoder.encode("data: [DONE]\n\n");
 const nativeBuffer = (globalThis as { Buffer?: { byteLength(value: string): number } }).Buffer;
 const utf8Bytes = nativeBuffer?.byteLength ?? ((value: string) => encoder.encode(value).byteLength);
@@ -17,7 +21,11 @@ export interface SSEEvent {
   id: string;
   wire: string;
   wireBytes?: Uint8Array;
+  stray?: true;
+  repaired?: true;
 }
+
+export type EventBoundary = (lines: readonly string[], next: string) => number;
 
 export type StreamFrames = { events: SSEEvent[]; error?: ModelError };
 
@@ -30,24 +38,6 @@ function incompleteUtf8Length(bytes: Uint8Array): number {
   const width = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
   const remaining = bytes.length - index;
   return remaining < width ? remaining : 0;
-}
-
-function decodeValidLines(bytes: Uint8Array, first: boolean): string {
-  let start = 0;
-  const lines: string[] = [];
-  for (let i = 0; i < bytes.length; i++) {
-    const byte = bytes[i];
-    if (byte !== 13 && byte !== 10) continue;
-    if (byte === 13 && bytes[i + 1] === 10) i++;
-    try {
-      const decoder = first && start === 0 ? SHARED_UTF8_DECODER : SHARED_UTF8_DECODER_KEEP_BOM;
-      lines.push(decoder.decode(bytes.subarray(start, i + 1)));
-    } catch {
-      break;
-    }
-    start = i + 1;
-  }
-  return lines.join("");
 }
 
 export function hasChatToolDelta(delta: Record<string, unknown>): boolean {
@@ -246,6 +236,31 @@ export function classifyUpstreamErrorSubcode(
   return null;
 }
 
+function readEvent(lines: readonly string[]): SSEEvent {
+  const data: string[] = [];
+  let event = "message";
+  let id = "";
+  let stray = false;
+  for (const line of lines) {
+    const colon = line.indexOf(":");
+    const name = colon < 0 ? line : line.slice(0, colon);
+    const raw = colon < 0 ? "" : line.slice(colon + 1);
+    const value = raw.startsWith(" ") ? raw.slice(1) : raw;
+    if (name === "data") data.push(value);
+    else if (name === "event") event = value;
+    else if (name === "id") {
+      if (!value.includes("\0")) id = value;
+    } else if (name !== "" && name !== "retry") stray = true;
+  }
+  return {
+    event,
+    id,
+    data: data.join("\n"),
+    wire: `${lines.join("\n")}\n\n`,
+    ...(stray && { stray }),
+  };
+}
+
 export class SSEParser {
   private utf8Tail: Uint8Array | undefined;
   private error: ModelError | undefined;
@@ -254,7 +269,10 @@ export class SSEParser {
   private eventLines: string[] = [];
   private eventSize = 0;
   private trailingBytes = 0;
-  constructor(private readonly maxBytes = 1_048_576) {}
+  constructor(
+    private readonly maxBytes = MAX_SSE_EVENT_BYTES,
+    private readonly boundary?: EventBoundary,
+  ) {}
 
   feed(chunk: Uint8Array, flush = false): SSEEvent[] {
     const { events, error } = this.read(chunk, flush);
@@ -279,11 +297,13 @@ export class SSEParser {
     try {
       decoded = bytes.length ? decoder.decode(bytes) : "";
     } catch {
-      decoded = decodeValidLines(bytes, !this.seenBytes);
+      const replacing = this.seenBytes ? REPLACING_UTF8_DECODER_KEEP_BOM : REPLACING_UTF8_DECODER;
+      decoded = replacing.decode(bytes);
       invalidUtf8 = true;
     }
     this.seenBytes ||= bytes.length > 0;
-    const canSliceAscii = !hadBuffered && bytes === chunk && decoded.length === chunk.byteLength;
+    const canSliceAscii =
+      !invalidUtf8 && !hadBuffered && bytes === chunk && decoded.length === chunk.byteLength;
     if (decoded.length > 0) this.buffer = hadBuffered ? this.buffer + decoded : decoded;
     const buf = this.buffer;
     const len = buf.length;
@@ -302,7 +322,7 @@ export class SSEParser {
         const cr = buf.indexOf("\r", start);
         if (nl === -1 && cr === -1) break;
         i = nl === -1 ? cr : cr === -1 ? nl : nl < cr ? nl : cr;
-        if (i === cr && i + 1 === len && !flush && !invalidUtf8 && pending === 0) break;
+        if (i === cr && i + 1 === len && !flush && pending === 0) break;
       }
       const lineStart = start;
       const line = buf.slice(start, i);
@@ -310,7 +330,15 @@ export class SSEParser {
       this.eventSize += sliceAscii ? start - lineStart : utf8Bytes(line) + start - i;
       if (this.eventSize > this.maxBytes) return this.fail(events, "SSE event exceeds limit");
       if (line !== "") {
-        if (this.eventLines.length === 0) eventStart = sliceAscii ? lineStart : -1;
+        const ended = this.eventLines.length ? this.boundary?.(this.eventLines, line) : undefined;
+        if (ended) {
+          events.push(readEvent(this.eventLines.splice(0, ended)));
+          this.eventSize = [...this.eventLines, line].reduce(
+            (size, kept) => size + utf8Bytes(kept) + 1,
+            0,
+          );
+          eventStart = -1;
+        } else if (this.eventLines.length === 0) eventStart = sliceAscii ? lineStart : -1;
         this.eventLines.push(line);
         continue;
       }
@@ -344,25 +372,7 @@ export class SSEParser {
           if (eventStart >= 0) ev.wireBytes = chunk.subarray(eventStart, start);
           events.push(ev);
         } else {
-          const data: string[] = [];
-          let event = "message";
-          let id = "";
-          for (let j = 0; j < lines.length; j++) {
-            const current = lines[j]!;
-            const colon = current.indexOf(":");
-            const name = colon < 0 ? current : current.slice(0, colon);
-            const raw = colon < 0 ? "" : current.slice(colon + 1);
-            const value = raw.startsWith(" ") ? raw.slice(1) : raw;
-            if (name === "data") data.push(value);
-            else if (name === "event") event = value;
-            else if (name === "id" && !value.includes("\0")) id = value;
-          }
-          const ev: SSEEvent = {
-            event,
-            id,
-            data: data.join("\n"),
-            wire: `${lines.join("\n")}\n\n`,
-          };
+          const ev = readEvent(lines);
           if (eventStart >= 0) ev.wireBytes = chunk.subarray(eventStart, start);
           events.push(ev);
         }
@@ -375,7 +385,7 @@ export class SSEParser {
     this.buffer = start === 0 ? buf : start >= len ? "" : buf.slice(start);
     this.trailingBytes = this.buffer.length === 0 ? 0 : utf8Bytes(this.buffer);
     if (this.bufferedBytes > this.maxBytes) return this.fail(events, "SSE event exceeds limit");
-    if (invalidUtf8) return this.fail(events, "Invalid UTF-8 in upstream SSE");
+    if (flush && this.incomplete) events.push(...this.read(EVENT_END).events);
     return { events };
   }
 
@@ -412,7 +422,7 @@ export function encodeSSE(data: unknown, event?: string): Uint8Array {
   return encoder.encode(`${safeEvent ? `event: ${safeEvent}\n` : ""}${payload}\n\n`);
 }
 
-export const STREAM_TERMINAL_BUFFER_BYTES = 2 * 1024 * 1024;
+export const STREAM_TERMINAL_BUFFER_BYTES = MAX_SSE_EVENT_BYTES;
 
 export function createTerminalBuffer(maxBytes = STREAM_TERMINAL_BUFFER_BYTES) {
   const frames: Uint8Array[] = [];
@@ -434,4 +444,21 @@ export function createTerminalBuffer(maxBytes = STREAM_TERMINAL_BUFFER_BYTES) {
       return frames.values();
     },
   };
+}
+
+export function isStreamEnd(event: SSEEvent): boolean {
+  return event.data === "[DONE]";
+}
+
+export function extractStreamResponseId(body: Record<string, unknown> | undefined): string | null {
+  if (!body) return null;
+  for (const id of [
+    body.id,
+    body.responseId,
+    optionalObject(body.message).id,
+    optionalObject(body.response).id,
+  ]) {
+    if (typeof id === "string" && id.length > 0) return id;
+  }
+  return null;
 }

@@ -1,3 +1,4 @@
+import { reportSystemEvent } from "@gateway/db";
 import { compileRatingPlan, DEFAULT_CURRENCY_DECIMALS } from "@gateway/kernel";
 import {
   configInvalidateChannel,
@@ -5,7 +6,7 @@ import {
   type ManagedRedisSubscriber,
 } from "@gateway/runtime";
 import { loadGatewaySnapshot } from "./snapshot-loader.ts";
-import { createBoundaryTimer } from "./snapshot-parse.ts";
+import { createBoundaryTimer, parsePlatformSettings } from "./snapshot-parse.ts";
 import type {
   GatewaySnapshot,
   SnapshotReloadReason,
@@ -37,18 +38,8 @@ export function createSnapshotStore(options: SnapshotStoreOptions): SnapshotStor
   let current: GatewaySnapshot = {
     loadedAtMs: 0,
     configEpoch: 0,
-    settings: {
-      defaultSettlementCurrency: "USD",
-      globalMinBalanceUsdAtoms: 0n,
-      globalMinBalanceCnyAtoms: null,
-      globalMinBalancePointsAtoms: 0n,
-      reservationOutputCapTokens: null,
-      defaultOrgRpm: null,
-      defaultOrgTpm: null,
-      gatewayIpAuthFailLimit: 30,
-      gatewayIpAuthBlockSec: 300,
-      gatewayIpRpmLimit: 0,
-    },
+    overdraftSuspended: true,
+    settings: parsePlatformSettings([]),
     modelsByPublicId: new Map(),
     modelsById: new Map(),
     servicesBySlug: new Map(),
@@ -111,9 +102,19 @@ export function createSnapshotStore(options: SnapshotStoreOptions): SnapshotStor
       queuedReload ??= queueReload(inflightReload);
       return queuedReload;
     }
-    inflightReload = performReload(reason).finally(() => {
-      inflightReload = null;
-    });
+    inflightReload = performReload(reason)
+      .catch((error: unknown) => {
+        reportSystemEvent(db, {
+          service: "gateway",
+          code: "snapshot_reload_failed",
+          error,
+          detail: { reason },
+        });
+        throw error;
+      })
+      .finally(() => {
+        inflightReload = null;
+      });
     return inflightReload;
   }
 

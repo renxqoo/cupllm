@@ -5,8 +5,12 @@ import type {
 } from "@gateway/db";
 import {
   applyCostMultiplierBps,
+  assertRecordableCost,
+  assertRecordableUsage,
   compileSnapshot,
-  convertAtomsToUsd,
+  applyUsdAtomRate,
+  parseDerivedPositiveRational,
+  resolveUsdAtomRate,
   DomainError,
   evaluateCompiledSnapshotInternal,
   extractCustomMetrics,
@@ -24,6 +28,7 @@ import {
 } from "@gateway/kernel";
 import type { SQL } from "bun";
 import { calibrateAsyncTaskCharge } from "./async-task-calibration.ts";
+import { report } from "./settlement-log.ts";
 import type { QuotaGuard } from "./types.ts";
 
 type Usage = Parameters<typeof normalizeUsageForSnapshot>[1];
@@ -143,15 +148,22 @@ function compileOrNull(resolve: () => Parameters<typeof compileSnapshot>[0]) {
   }
 }
 
-export async function calibrateSucceededAsyncTask(
+async function taskPricing(
   db: SQL,
-  quotaGuard: QuotaGuard | null,
   task: SucceededAsyncTask,
+  context: AsyncTaskRequestPricingContext | null,
   { plan, channel, nowMs }: AsyncTaskPricing,
-): Promise<boolean> {
-  if (!task.charge_id || !plan.modelsByPublicId.has(task.model_public_id)) return false;
-  const body = asRecord(parseJsonField<unknown>(task.result_json, null));
-  if (!body || "billing_calibration" in body) return false;
+) {
+  const pricing = context?.pricing;
+  if (pricing)
+    return {
+      customer: pricing.customer && compileSnapshot(pricing.customer),
+      supplier: pricing.supplier && compileSnapshot(pricing.supplier),
+      costMultiplierBps: pricing.costMultiplierBps,
+      usdRate:
+        pricing.supplierUsdAtomRate && parseDerivedPositiveRational(pricing.supplierUsdAtomRate),
+    };
+  if (!plan.modelsByPublicId.has(task.model_public_id)) return null;
   const [organization] = await db<
     { settlement_currency: SettlementCurrency; customer_group_id: string | null }[]
   >`
@@ -160,25 +172,21 @@ export async function calibrateSucceededAsyncTask(
     WHERE id = ${task.organization_id}::uuid
     LIMIT 1
   `;
-  if (!organization) return false;
+  if (!organization) return null;
 
-  const nowIso = new Date(nowMs).toISOString();
-  const context = parseJsonField<AsyncTaskRequestPricingContext | null>(
-    task.request_pricing_context,
-    null,
-  );
-  const { attrs = {}, requestMetrics = {}, requestCustomMetrics = {} } = context ?? {};
+  const attrs = context?.attrs ?? {};
   const createdAtMs = Date.parse(task.created_at);
   const ratedAtMs = Number.isFinite(createdAtMs) ? createdAtMs : nowMs;
   const region = channel?.routingPolicy.region;
   const match = {
     model: task.model_public_id,
     operation: task.operation,
-    rated_at: Number.isFinite(createdAtMs) ? task.created_at : nowIso,
+    rated_at: Number.isFinite(createdAtMs) ? task.created_at : new Date(nowMs).toISOString(),
     execution_mode: task.operation === "batches" ? "BATCH" : "SYNC",
     ...(task.channel_id ? { channel_id: task.channel_id } : {}),
     ...(typeof region === "string" && region ? { region } : {}),
     ...(task.channel_key_id ? { upstream_account_id: task.channel_key_id } : {}),
+    ...(context?.serviceTier ? { service_tier: context.serviceTier } : {}),
     ...(Object.keys(attrs).length > 0 ? { attrs } : {}),
   } as const;
   const customer = compileOrNull(() =>
@@ -192,20 +200,62 @@ export async function calibrateSucceededAsyncTask(
         : {}),
     }),
   );
+  const supplier = compileOrNull(() =>
+    resolvePricingSnapshot(plan.pricingPlan, {
+      ...match,
+      side: "SUPPLIER",
+      currency: resolveNativeSupplierCurrency(
+        plan.pricingPlan,
+        task.model_public_id,
+        task.operation,
+        task.channel_id ?? undefined,
+        ratedAtMs,
+      ),
+    }),
+  );
+  return {
+    customer,
+    supplier,
+    costMultiplierBps: channel?.costMultiplierBps ?? 10_000,
+    usdRate:
+      supplier &&
+      resolveUsdAtomRate(plan.pricingPlan, {
+        currency: supplier.snapshot.currency,
+        ratedAtMs,
+        decimals: plan.currencyDecimals,
+      }),
+  };
+}
+
+export async function calibrateSucceededAsyncTask(
+  db: SQL,
+  quotaGuard: QuotaGuard | null,
+  task: SucceededAsyncTask,
+  pricing: AsyncTaskPricing,
+): Promise<boolean> {
+  if (!task.charge_id) return false;
+  const body = asRecord(parseJsonField<unknown>(task.result_json, null));
+  if (!body || "billing_calibration" in body) return false;
+  const nowIso = new Date(pricing.nowMs).toISOString();
+  const context = parseJsonField<AsyncTaskRequestPricingContext | null>(
+    task.request_pricing_context,
+    null,
+  );
+  const { attrs = {}, requestMetrics = {}, requestCustomMetrics = {} } = context ?? {};
+  const resolved = await taskPricing(db, task, context, pricing);
+  if (!resolved) return false;
+  const { customer, supplier, costMultiplierBps, usdRate } = resolved;
   const { usage, reported } = readReportedUsage(body);
   if (usage.video_seconds === undefined && Number(requestMetrics.seconds) > 0)
     usage.video_seconds = requestMetrics.seconds!;
-  if (
-    !customer ||
-    (customer.card.formula && (!context || customer.card.formula.raw.async_calibrate !== true)) ||
-    !hasCalibrationEvidence(customer, body, usage, reported)
-  ) {
-    await markNotApplicable(db, task.id, body, nowIso);
-    return false;
-  }
+  const calibrateCustomer =
+    customer &&
+    (!customer.card.formula || (context && customer.card.formula.raw.async_calibrate === true)) &&
+    hasCalibrationEvidence(customer, body, usage, reported);
 
-  const evaluate = (compiled: CompiledSnapshot) =>
-    evaluateCompiledSnapshotInternal(compiled, normalizeUsageForSnapshot(compiled, usage), {
+  const evaluate = (compiled: CompiledSnapshot) => {
+    assertRecordableUsage(usage);
+    return evaluateCompiledSnapshotInternal(compiled, normalizeUsageForSnapshot(compiled, usage), {
       attrs,
       requestMetrics,
       customMetrics: {
@@ -225,36 +275,62 @@ export async function calibrateSucceededAsyncTask(
       collectBreakdown: false,
       requireRatedDimensions: false,
     }).total_atoms;
+  };
 
-  const supplier = compileOrNull(() =>
-    resolvePricingSnapshot(plan.pricingPlan, {
-      ...match,
-      side: "SUPPLIER",
-      currency: resolveNativeSupplierCurrency(
-        plan.pricingPlan,
-        task.model_public_id,
-        task.operation,
-        task.channel_id ?? undefined,
-        ratedAtMs,
-      ),
-    }),
-  );
-  const supplierCost =
-    supplier && applyCostMultiplierBps(evaluate(supplier), channel?.costMultiplierBps ?? 10_000);
+  const supplierAdjustment = () => {
+    if (!supplier || !hasCalibrationEvidence(supplier, body, usage, reported)) return null;
+    try {
+      const atoms = applyCostMultiplierBps(evaluate(supplier), costMultiplierBps);
+      assertRecordableCost("SUPPLIER", atoms);
+      const usdAtoms = applyUsdAtomRate(atoms, usdRate);
+      if (usdAtoms === null)
+        throw new DomainError(
+          "fx_rate_unavailable",
+          `No ${supplier.snapshot.currency} to USD rate is active`,
+        );
+      assertRecordableCost("SUPPLIER", usdAtoms);
+      return {
+        actualSupplierCostAtoms: atoms,
+        actualSupplierCostUsdAtoms: usdAtoms,
+        actualSupplierCurrency: supplier.snapshot.currency,
+      };
+    } catch (error) {
+      report(db, {
+        code: "async_task_supplier_cost_unavailable",
+        subject: task.model_public_id,
+        error,
+        detail: { task_id: task.id },
+      });
+      return { supplierError: error instanceof DomainError ? error.code : "evaluation_failed" };
+    }
+  };
+  const adjustment = supplierAdjustment();
+  if (!calibrateCustomer && !adjustment) {
+    await markNotApplicable(db, task.id, body, nowIso);
+    return false;
+  }
+  let actualCustomerCostAtoms: bigint | null = null;
+  let customerError: string | undefined;
+  if (calibrateCustomer) {
+    try {
+      const atoms = evaluate(customer);
+      assertRecordableCost("CUSTOMER", atoms);
+      actualCustomerCostAtoms = atoms;
+    } catch (error) {
+      customerError = error instanceof DomainError ? error.code : "evaluation_failed";
+      report(db, {
+        code: "charge_unpriced",
+        subject: `customer:${task.model_public_id}`,
+        error,
+        detail: { task_id: task.id, charge_id: task.charge_id, usage },
+      });
+    }
+  }
   const result = await calibrateAsyncTaskCharge(db, quotaGuard, {
     taskId: task.id,
-    actualCustomerCostAtoms: evaluate(customer),
-    ...(supplier && supplierCost !== null
-      ? {
-          actualSupplierCostAtoms: supplierCost,
-          actualSupplierCostUsdAtoms: convertAtomsToUsd(plan.pricingPlan, {
-            atoms: supplierCost,
-            currency: supplier.snapshot.currency,
-            ratedAtMs,
-            decimals: plan.currencyDecimals,
-          }),
-        }
-      : {}),
+    actualCustomerCostAtoms,
+    ...(customerError && { customerError }),
+    ...adjustment,
   });
   return result.status !== "SKIPPED" && result.status !== "ALREADY_CALIBRATED";
 }

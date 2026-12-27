@@ -27,6 +27,7 @@ import { createGatewayMetrics } from "../metrics.ts";
 import { backfillCardCeilings, type ModelPricingMeta } from "../pricing.ts";
 import { createRequestLogWriter } from "../request-log-writer.ts";
 import { GatewayRouter } from "../routing.ts";
+import { createRequestBodyBudget } from "../inference/request-body.ts";
 import { createSubsidyBudgetTracker } from "../subsidy.ts";
 import type {
   CatalogChannel,
@@ -36,6 +37,23 @@ import type {
   GatewaySnapshot,
   SnapshotStore,
 } from "../snapshot.ts";
+
+export const NO_OVERDRAFT_ROW = {
+  org_overdraft_limit_atoms: null,
+  org_matured_topup_atoms: "0",
+  org_charged_back: false,
+};
+
+export const CACHE_SETTINGS = {
+  reservationCacheMode: "shadow",
+  reservationCacheRecoverHits: 5,
+  overdraft: {
+    limitAtomsByCurrency: new Map<string, bigint>(),
+    topupRatioBps: 2_000,
+    topupHoldDays: 7,
+    dailyNewDebtLimitUsdAtoms: 20_000_000_000n,
+  },
+} as const;
 
 export const TEST_KEYRING = "v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 export const TEST_KEY_PEPPER = "remediation-pepper";
@@ -48,6 +66,7 @@ export function makeGatewayUnitFixture(opts: {
   piiMode?: "off" | "redact" | "block";
   moderationUrl?: string;
   maxBodyBytes?: number;
+  maxInFlightBodyBytes?: number;
   settlementTimeoutMs?: number;
   batcher?: SettlementBatcher;
   secondUpstreamBaseUrl?: string;
@@ -219,12 +238,21 @@ export function makeGatewayUnitFixture(opts: {
   const snapshot: GatewaySnapshot = {
     loadedAtMs: Date.now(),
     configEpoch: 1,
+    overdraftSuspended: true,
     settings: {
       defaultSettlementCurrency: "USD",
       globalMinBalanceUsdAtoms: 0n,
       globalMinBalanceCnyAtoms: null,
       globalMinBalancePointsAtoms: 0n,
       reservationOutputCapTokens: null,
+      reservationInputSafetyBps: 10_000,
+      reservationOutputSegmentTokens: 1_024,
+      reservationSessionEvidenceMode: "shadow",
+      ...CACHE_SETTINGS,
+      reservationMinOutputTokens: 16,
+      unpaidOrgMaxConcurrency: 3,
+      unpaidOrgStrictInput: true,
+      sessionKeyAffinityEnabled: true,
     },
     modelsByPublicId: new Map([[model.publicId, model]]),
     servicesBySlug: new Map(),
@@ -259,6 +287,8 @@ export function makeGatewayUnitFixture(opts: {
     orgMinBalanceAtoms: 0n,
     orgMaxConcurrency: 100,
     orgDisabled: false,
+    orgHasPaid: true,
+    orgOverdraft: { limitAtoms: null, maturedTopupAtoms: 0n, chargedBack: false },
   };
 
   const quotaGuard = createMemoryQuotaGuard({ defaultGwId: "gw-test" });
@@ -288,16 +318,22 @@ export function makeGatewayUnitFixture(opts: {
         cashDeductedAtoms: item.customerCostAtoms,
       };
     },
+    databaseReady: async () => true,
+    checkpoint: async () => true,
     drain: async () => undefined,
   };
 
   const config = loadGatewayConfig({
     DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+    REDIS_URL: "redis://127.0.0.1:1",
     ENCRYPTION_KEYS: TEST_KEYRING,
     KEY_PEPPER: TEST_KEY_PEPPER,
     ALLOW_PRIVATE_UPSTREAM: "1",
     PII_GUARD_MODE: opts.piiMode ?? "off",
-    MAX_BODY_BYTES: String(opts.maxBodyBytes ?? 1024 * 1024),
+    ...(opts.maxBodyBytes === undefined ? {} : { MAX_BODY_BYTES: String(opts.maxBodyBytes) }),
+    ...(opts.maxInFlightBodyBytes === undefined
+      ? {}
+      : { MAX_IN_FLIGHT_BODY_BYTES: String(opts.maxInFlightBodyBytes) }),
     SETTLEMENT_TIMEOUT_MS: String(opts.settlementTimeoutMs ?? 5_000),
     ...(opts.moderationUrl ? { MODERATION_WEBHOOK_URL: opts.moderationUrl } : {}),
   });
@@ -336,9 +372,10 @@ export function makeGatewayUnitFixture(opts: {
     metrics,
   });
   const apiKeyUsageTracker = createApiKeyUsageTracker(db, { nowMs });
-  const subsidyTracker = createSubsidyBudgetTracker(nowMs);
+  const subsidyTracker = createSubsidyBudgetTracker(quotaGuard);
 
   const deps: GatewayDeps = {
+    bodyBudget: createRequestBodyBudget(config.maxInFlightBodyBytes),
     db,
     quotaGuard,
     settlementBatcher: opts.batcher ?? defaultBatcher,
@@ -354,6 +391,12 @@ export function makeGatewayUnitFixture(opts: {
     moderationWebhook,
     requestLogWriter,
     subsidyTracker,
+    sessionEvidence: {
+      findLatest: async () => null,
+      record: async () => {},
+      recordCacheOutcome: async () => {},
+      close: () => {},
+    },
     config,
     nowMs,
   };

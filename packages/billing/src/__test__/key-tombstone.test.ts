@@ -67,7 +67,7 @@ describe("QuotaGuard key tombstone revocation and clearing", () => {
     await qg.close();
   });
 
-  test("RedisQuotaGuard clears key tombstone via DEL on the exact prefixed key", async () => {
+  test("RedisQuotaGuard writes and clears the exact prefixed tombstone without legacy notifications", async () => {
     const store = new Set<string>();
     const calls: { cmd: string; args: readonly (string | number)[] }[] = [];
     const fakeClient = {
@@ -100,10 +100,8 @@ describe("QuotaGuard key tombstone revocation and clearing", () => {
 
     expect(calls).toEqual([
       { cmd: "SET", args: ["stg_tomb:key:revoked:hash-redis", "1"] },
-      { cmd: "PUBLISH", args: ["stg_tomb:key:revoked", "hash-redis"] },
       { cmd: "EXISTS", args: ["stg_tomb:key:revoked:hash-redis"] },
       { cmd: "DEL", args: ["stg_tomb:key:revoked:hash-redis"] },
-      { cmd: "PUBLISH", args: ["stg_tomb:key:unrevoked", "hash-redis"] },
       { cmd: "EXISTS", args: ["stg_tomb:key:revoked:hash-redis"] },
     ]);
     await qg.close();

@@ -1,10 +1,5 @@
-import {
-  isPlainObject,
-  ModelError,
-  optionalObject,
-  providerObject,
-  text,
-} from "../../values/errors.ts";
+import { isPlainObject, optionalObject, text } from "../../values/errors.ts";
+import type { Adaptations } from "../ir/adaptations.ts";
 import type { GeneratedFile } from "../ir/output-details.ts";
 import { parseProviderJson } from "../wire/json.ts";
 import { SSEParser } from "../wire/sse.ts";
@@ -31,10 +26,15 @@ export function isFileCitation(value: unknown): boolean {
   return isPlainObject(value) && value.type === "container_file_citation";
 }
 
-export function readFileCitation(value: unknown): GeneratedFile {
-  const { file_id: id, container_id: container, filename } = providerObject(value);
-  if (!text(id) || !text(container))
-    throw new ModelError(502, "invalid_upstream", "Invalid container file citation");
+export function readFileCitation(
+  value: unknown,
+  adaptations: Adaptations,
+): GeneratedFile | undefined {
+  const { file_id: id, container_id: container, filename } = optionalObject(value);
+  if (!text(id) || !text(container)) {
+    adaptations.add("generated_file");
+    return undefined;
+  }
   return { id: text(id), container: text(container), name: text(filename) || text(id) };
 }
 

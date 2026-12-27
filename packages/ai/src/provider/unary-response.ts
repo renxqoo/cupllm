@@ -2,10 +2,12 @@ import { type PreparedUpstreamRequest } from "../payload.ts";
 import { decodeResponse, encodeResponse } from "../protocol/convert/response.ts";
 import {
   assertSuccessfulResponse,
+  dropEmptyError,
   normalizeSameProtocolUnaryResponse,
 } from "../protocol/native/unary.ts";
 import { hasGeneratedResponseOutput, isReviewedOperation } from "../protocol/review/response.ts";
-import { assertSingleCandidate, splitCandidates } from "../protocol/wire/candidates.ts";
+import { CandidateSlots, placeCandidates } from "../protocol/wire/candidates.ts";
+import type { Adaptations, OutputAdaptation } from "../protocol/ir/adaptations.ts";
 import { retainInputEvidence } from "../protocol/usage/input.ts";
 import {
   attemptUsage,
@@ -62,6 +64,7 @@ export function createProviderUnaryBody(
   const adaptedBody =
     transforms.length === 0 ? rawBody : applyResponseTransforms(rawBody, transforms);
   let usageConflict: ModelError | undefined;
+  const adaptations: Adaptations = new Set();
   function readReportedUsage(): Usage | undefined {
     const usage =
       usageDialect === "custom"
@@ -79,6 +82,9 @@ export function createProviderUnaryBody(
   }
   return {
     adaptedBody,
+    get adaptations(): ReadonlySet<OutputAdaptation> {
+      return adaptations;
+    },
     get usageConflict(): ModelError | undefined {
       return usageConflict;
     },
@@ -130,6 +136,7 @@ export function createProviderUnaryBody(
           chatReasoningPath,
           thinkingDisplay,
           prepared.candidates,
+          adaptations,
         );
         if (prepared.toolNames)
           for (const part of [completion, ...(completion.alternatives ?? [])].flatMap(
@@ -143,16 +150,21 @@ export function createProviderUnaryBody(
           undefined,
           prepared.toolBindings,
           prepared.audioFormat,
+          adaptations,
         );
         modified = true;
       } else {
-        if (isReviewedOperation(operation)) assertSuccessfulResponse(adaptedBody, operation);
-        if (operation === "chat" || operation === "gemini") {
-          const count = prepared.candidates ?? 1;
-          if (count === 1) assertSingleCandidate(adaptedBody, operation);
-          else splitCandidates(adaptedBody, operation, count);
-        }
-        body = adaptedBody;
+        if (isReviewedOperation(operation))
+          assertSuccessfulResponse(adaptedBody, operation, chatReasoningPath);
+        const placed = placeCandidates(
+          adaptedBody,
+          operation,
+          new CandidateSlots(operation === "completions" ? undefined : (prepared.candidates ?? 1)),
+          true,
+        );
+        body = placed.body;
+        if (placed.changed) adaptations.add("candidate_index");
+        modified = dropEmptyError(body, operation) || placed.changed || modified;
         if (typeof body.model === "string" && body.model !== model) {
           body.model = model;
           modified = true;

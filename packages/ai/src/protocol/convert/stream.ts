@@ -1,3 +1,4 @@
+import type { Adaptations } from "../ir/adaptations.ts";
 import { type ThinkingDisplay } from "../ir/request.ts";
 import { streamCodecs } from "./codecs.ts";
 import { CandidateLanes, isUsageOnlyChatFrame } from "./candidate-lanes.ts";
@@ -14,18 +15,19 @@ import { StreamOutput } from "../shared/stream-output.ts";
 import { NativeRelay } from "../native/relay.ts";
 import { type ToolBindings } from "../ir/request.ts";
 import { hasMediaUsage } from "../usage/modalities.ts";
-import { type PlaintextStats } from "../usage/plaintext.ts";
+import { emptyPlaintextStats, type PlaintextStats } from "../usage/plaintext.ts";
 import { StreamUsage } from "../usage/stream.ts";
 import {
   blockedPrompt,
   hasConversationCompletion,
   isConversationTrailer,
   isNamedStreamFailure,
+  reportsError,
   streamFinishMarker,
 } from "../wire/finish.ts";
-import { parseProviderJson } from "../wire/json.ts";
+import { copyExact, parseProviderJson } from "../wire/json.ts";
 import { type SSEEvent } from "../wire/sse.ts";
-import { ModelError, providerObject as object, text } from "../../values/errors.ts";
+import { isPlainObject, ModelError, text } from "../../values/errors.ts";
 import {
   type Protocol,
   type Usage,
@@ -34,7 +36,48 @@ import {
 } from "../../values/vocabulary.ts";
 export type { StreamDelta } from "../ir/stream.ts";
 
+type StreamFrame = {
+  chunks: Uint8Array[];
+  terminal: boolean;
+  hasSourceText?: boolean;
+  hasSourceContent?: boolean;
+  hasTargetText?: boolean;
+  hasTargetContent?: boolean;
+  hasNewOutput?: true;
+  nonTextOutput?: StreamNonTextOutput;
+  replaceInputUsage?: true;
+  outputUsageBoundary?: "replace" | "ignore";
+  finalUsageFrame?: true;
+  finalOutputUsageFrame?: true;
+  inlineChatUsageFrame?: true;
+  chatOutputSample?: string;
+};
+
 const noopPushDelta = () => {};
+
+export function parseProviderSseObject(event: SSEEvent): Record<string, unknown> | undefined {
+  try {
+    const value = parseProviderJson(event.data);
+    return isPlainObject(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function withoutEmptyError(source: Record<string, unknown>): Record<string, unknown> {
+  let body = source;
+  if (body.error !== undefined && body.error !== null) {
+    const { error: _empty, ...rest } = body;
+    body = copyExact(body, rest);
+  }
+  const response = body.response;
+  if (isPlainObject(response) && response.error && !reportsError(response.error))
+    body = copyExact(body, {
+      ...body,
+      response: copyExact(response, { ...response, error: null }),
+    });
+  return body;
+}
 
 export class StreamTranslator {
   private readonly metering: StreamUsage;
@@ -56,7 +99,7 @@ export class StreamTranslator {
   get targetOutput(): PlaintextStats {
     return this.output?.stats ?? this.observedOutput;
   }
-  readonly observedOutput: PlaintextStats = { asciiChars: 0, nonAsciiChars: 0, chunks: 0 };
+  readonly observedOutput: PlaintextStats = emptyPlaintextStats();
   private readonly nonTextOutput: StreamNonTextOutput = {};
   terminal = false;
   private streamFailed = false;
@@ -68,6 +111,16 @@ export class StreamTranslator {
     return this.terminal && !this.streamFailed;
   }
   holdTerminal = false;
+  readonly adaptations: Adaptations = new Set();
+
+  get answered(): boolean {
+    return this.terminal || this.holdTerminal || this.lanes.settled;
+  }
+
+  private get hasOutput(): boolean {
+    return this.observedOutput.chunks > 0 || Object.values(this.nonTextOutput).some(Boolean);
+  }
+
   constructor(
     readonly source: Protocol,
     readonly target: Protocol,
@@ -97,7 +150,7 @@ export class StreamTranslator {
         includeChatUsage,
         cachePartition: options.cachePartition,
       });
-    else this.output = new StreamOutput(maxAggregate);
+    else this.output = new StreamOutput(maxAggregate, this.adaptations);
     const id = `gen_${crypto.randomUUID()}`;
     const created = Math.floor(Date.now() / 1000);
     this.lanes = new CandidateLanes(source, options.candidates ?? 1, (candidate) => {
@@ -116,6 +169,7 @@ export class StreamTranslator {
       const decoder = this.codec.createDecoder({
         candidate,
         sink: converted,
+        adaptations: this.adaptations,
         toolNames: options.toolNames,
         observed: this.observedOutput,
         metering: this.metering,
@@ -145,20 +199,6 @@ export class StreamTranslator {
     return frame;
   }
 
-  private failProviderStream(): never {
-    this.streamFailed = true;
-    throw new ModelError(502, "provider_stream_error", "Provider reported a stream error");
-  }
-
-  private failTrailingFrame(): never {
-    this.streamFailed = true;
-    throw new ModelError(
-      502,
-      "unexpected_trailing_event",
-      "Provider sent data after completed output",
-    );
-  }
-
   hasUnmeteredNonTextOutput(usage: Usage | undefined): boolean {
     return Boolean(
       this.nonTextOutput.other ||
@@ -175,52 +215,24 @@ export class StreamTranslator {
     reportChatOutputSample = false,
     aliasedCacheWrites?: Usage,
     aliasedUsage?: Usage,
-  ): {
-    chunks: Uint8Array[];
-    terminal: boolean;
-    hasSourceText?: boolean;
-    hasSourceContent?: boolean;
-    hasTargetText?: boolean;
-    hasTargetContent?: boolean;
-    hasNewOutput?: true;
-    nonTextOutput?: StreamNonTextOutput;
-    replaceInputUsage?: true;
-    outputUsageBoundary?: "replace" | "ignore";
-    finalUsageFrame?: true;
-    finalOutputUsageFrame?: true;
-    inlineChatUsageFrame?: true;
-    chatOutputSample?: string;
-  } {
-    if (isNamedStreamFailure(event.event)) this.failProviderStream();
-    if (!event.data) return { chunks: [], terminal: this.terminal };
-    if (event.data === "[DONE]") {
-      if (!this.codec.endsWithSentinel)
-        throw new ModelError(502, "invalid_upstream", "Unexpected terminal sentinel");
-      if (this.terminal) this.failTrailingFrame();
-      if (this.lanes.settled) this.metering.completeChat();
-      this.metering.finishChat(this.observedOutput.chunks, hasExplicitAliasedOutput);
-      this.terminal = true;
-      return {
-        chunks: this.native?.sentinel() ?? [],
-        terminal: true,
-      };
-    }
-    if (this.terminal && !this.codec.allowsTrailer) this.failTrailingFrame();
-    const body = parsedBody ?? object(parseProviderJson(event.data));
-    const rawType = text(body.type, event.event);
-    const frames = this.lanes.split(body);
+  ): StreamFrame {
+    const ended = this.terminal && !this.codec.allowsTrailer;
+    if (event.repaired) this.adaptations.add("repaired_event");
+    if (isNamedStreamFailure(event.event)) return this.reportFailure();
+    if (!event.data || ended) return { chunks: [], terminal: this.terminal };
+    if (event.data === "[DONE]") return this.endBySentinel(hasExplicitAliasedOutput);
+    const received = parsedBody ?? parseProviderSseObject(event);
+    if (!received) return this.skipEvent();
+    const rawType = text(received.type, event.event);
+    if (reportsError(received.error) || isNamedStreamFailure(rawType)) return this.reportFailure();
+    const errorless = withoutEmptyError(received);
+    const { frames, body, changed } = this.lanes.split(errorless);
+    if (changed) this.adaptations.add("candidate_index");
+    if (changed || errorless !== received)
+      event = { event: event.event, data: event.data, id: event.id, wire: "" };
     const markers = frames.map((frame) => streamFinishMarker(this.source, frame.body, rawType));
     const marksFinish = markers.some((marker) => marker !== undefined);
-    const conflicts = markers.some(
-      (marker, index) => marker !== undefined && marker !== frames[index]!.lane.finishMarker,
-    );
-    if (this.terminal) {
-      if (
-        isNamedStreamFailure(rawType) ||
-        !isConversationTrailer(this.source, body, this.kind) ||
-        conflicts
-      )
-        this.failTrailingFrame();
+    if (this.terminal && isConversationTrailer(this.source, body, this.kind)) {
       const metering = this.meter(body, {
         terminal: true,
         messageStopUsage: false,
@@ -236,18 +248,7 @@ export class StreamTranslator {
         ...metering,
       };
     }
-    if (body.error || isNamedStreamFailure(rawType)) this.failProviderStream();
-    const finishedLanes = frames.map(({ lane }) => lane.finishMarker !== undefined);
-    if (conflicts)
-      for (const [index, { lane }] of frames.entries()) {
-        const marker = markers[index];
-        if (marker === undefined) continue;
-        if (lane.finishMarker !== undefined && lane.finishMarker !== marker) {
-          this.failTrailingFrame();
-        }
-        lane.finishMarker = marker;
-      }
-    const completedBefore = this.holdTerminal;
+    for (const [index, { lane }] of frames.entries()) lane.finishMarker ??= markers[index];
     const finishes =
       this.codec.holdsTerminal &&
       (this.lanes.count === 1
@@ -259,19 +260,12 @@ export class StreamTranslator {
       this.streamFailed = true;
       throw providerError;
     }
-    if (
-      completedBefore &&
-      !finishes &&
-      !isConversationTrailer(this.source, body, this.kind, rawType, true)
-    )
-      this.failTrailingFrame();
     const chatWasCompleted = this.metering.chatChoiceFinished;
     const previousOutputChunks = this.observedOutput.chunks;
     const omitReasoning = this.options.thinkingDisplay === "omitted";
     const collectDeltas = Boolean(this.output || trackSourceContent);
     let pushesTool = false;
-    const decodedFrames = frames.map(({ lane, body: part }, index) => {
-      const chunksBefore = this.observedOutput.chunks;
+    const decodedFrames = frames.map(({ lane, body: part }) => {
       const deltas: StreamDelta[] = [];
       const push = collectDeltas
         ? (delta: StreamDelta) => {
@@ -290,12 +284,7 @@ export class StreamTranslator {
           }
         : noopPushDelta;
       const result = lane.decoder.decode(event, part, rawType, trackSourceContent, push);
-      if (
-        finishedLanes[index] &&
-        this.lanes.count > 1 &&
-        (result.nonTextOutput || this.observedOutput.chunks !== chunksBefore)
-      )
-        this.failTrailingFrame();
+      lane.called ||= result.hasChatTool === true || result.hasNamedTool === true;
       return { lane, deltas, decoded: result };
     });
     const decoded = this.mergeDecoded(
@@ -308,7 +297,6 @@ export class StreamTranslator {
     const nonTextOutput = decoded.nonTextOutput;
     const hasNewOutput =
       nonTextOutput !== undefined || this.observedOutput.chunks !== previousOutputChunks;
-    if (completedBefore && hasNewOutput) this.failTrailingFrame();
     if (nonTextOutput) Object.assign(this.nonTextOutput, nonTextOutput);
     const replaceOutputUsage = hasNewOutput || (this.codec.repeatsOutput && decoded.terminal);
     if (replaceOutputUsage)
@@ -338,11 +326,11 @@ export class StreamTranslator {
       if (convertedChunks) convertedChunks.push(...rendered.chunks);
       else convertedChunks = rendered.chunks;
     }
-    this.terminal = decoded.terminal;
+    this.terminal ||= decoded.terminal;
     const nativePayload = native?.hasPayload === true;
     return {
       chunks: native?.chunks ?? convertedChunks ?? [],
-      terminal: decoded.terminal,
+      terminal: this.terminal,
       hasSourceText: decoded.hasSourceText,
       hasTargetText: this.output ? convertedText : decoded.hasSourceText,
       hasTargetContent: this.output
@@ -371,7 +359,7 @@ export class StreamTranslator {
     parts: readonly DecodedStreamEvent[],
     body: Record<string, unknown>,
   ): DecodedStreamEvent {
-    if (this.lanes.count === 1) return parts[0]!;
+    if (parts.length === 1 && this.lanes.count === 1) return parts[0]!;
     const nonTextOutput = parts.reduce<StreamNonTextOutput | undefined>(
       (merged, part) => (part.nonTextOutput ? { ...merged, ...part.nonTextOutput } : merged),
       undefined,
@@ -379,7 +367,9 @@ export class StreamTranslator {
     if (!this.codec.endsWithSentinel && body.usageMetadata)
       this.lastUsage = { usageMetadata: body.usageMetadata };
     return {
-      terminal: !this.codec.endsWithSentinel && (this.lanes.complete || blockedPrompt(body)),
+      terminal:
+        parts.some((part) => part.terminal && this.lanes.count === 1) ||
+        (!this.codec.endsWithSentinel && (this.lanes.complete || blockedPrompt(body))),
       hasSourceText: parts.some((part) => part.hasSourceText),
       hasChatTool: parts.some((part) => part.hasChatTool),
       hasNamedTool: parts.some((part) => part.hasNamedTool),
@@ -388,15 +378,41 @@ export class StreamTranslator {
     };
   }
 
-  private settleMissingCandidates(): void {
-    if (
-      this.terminal ||
-      this.failed ||
-      this.lanes.count === 1 ||
-      this.codec.endsWithSentinel ||
-      !this.lanes.settled
-    )
-      return;
+  private reportFailure(): StreamFrame {
+    if (this.answered) {
+      this.adaptations.add("late_error");
+      return { chunks: [], terminal: this.terminal };
+    }
+    this.streamFailed = true;
+    throw new ModelError(502, "provider_stream_error", "Provider reported a stream error");
+  }
+
+  private skipEvent(): StreamFrame {
+    this.adaptations.add("unreadable_event");
+    return { chunks: [], terminal: this.terminal };
+  }
+
+  private endBySentinel(hasExplicitAliasedOutput: boolean): StreamFrame {
+    if (this.terminal) return { chunks: [], terminal: true };
+    const answered = this.answered || this.hasOutput;
+    if (this.codec.endsWithSentinel) {
+      this.settleChat(answered, hasExplicitAliasedOutput);
+      return { chunks: this.native?.sentinel(this.lanes.unfinished()) ?? [], terminal: true };
+    }
+    if (!answered || (this.native && !this.native.canEnd)) return { chunks: [], terminal: false };
+    this.adaptations.add("missing_end");
+    this.settle();
+    return { chunks: [], terminal: true };
+  }
+
+  private settleChat(answered: boolean, hasExplicitAliasedOutput: boolean): void {
+    if (answered) this.metering.completeChat();
+    if (answered && !this.lanes.settled) this.adaptations.add("missing_end");
+    this.metering.finishChat(this.observedOutput.chunks, hasExplicitAliasedOutput);
+    this.terminal = true;
+  }
+
+  private settle(): void {
     this.terminal = true;
     if (this.lastUsage)
       this.meter(this.lastUsage, {
@@ -409,9 +425,19 @@ export class StreamTranslator {
   }
 
   assertComplete(): void {
-    this.settleMissingCandidates();
+    if (!this.terminal && !this.failed && this.answered) {
+      this.adaptations.add("missing_end");
+      if (this.codec.endsWithSentinel) this.settleChat(true, false);
+      else this.settle();
+    }
     if (!this.terminal || this.failed)
-      throw new ModelError(502, "stream_truncated", "Cannot finalize incomplete stream");
+      throw new ModelError(
+        502,
+        this.adaptations.has("unreadable_event") && !this.hasOutput
+          ? "invalid_upstream"
+          : "stream_truncated",
+        "Cannot finalize incomplete stream",
+      );
   }
 
   assertUsageTotal(usage: Usage | undefined): void {
@@ -424,9 +450,10 @@ export class StreamTranslator {
 
   finalize(usage: Usage | undefined = this.usage): Uint8Array[] {
     this.assertComplete();
-    if (this.native) return this.native.complete(usage, this.finalOutputUsage);
+    if (this.native)
+      return this.native.complete(usage, this.finalOutputUsage, this.lanes.unfinished());
     const lanes = this.lanes.delivered();
-    return lanes.flatMap(
+    const chunks = lanes.flatMap(
       ({ converted, decoder }, position) =>
         converted?.complete(
           usage,
@@ -435,5 +462,7 @@ export class StreamTranslator {
           position === lanes.length - 1,
         ) ?? [],
     );
+    this.output?.assertAnswered();
+    return chunks;
   }
 }

@@ -61,6 +61,27 @@ function readComponentTotals(raw: Record<string, unknown>, kind: UsageDialect): 
   };
 }
 
+const OUTPUT_FIELDS = [
+  ["completion_tokens", "completion_tokens_details"],
+  ["output_tokens", "output_tokens_details"],
+] as const;
+
+function countReasoningAsOutput(raw: Record<string, unknown>): void {
+  const read = (source: Record<string, unknown> | undefined, field: string) => {
+    const value = source && attemptUsage(() => readUsageQuantity(source, field, "output_tokens"));
+    return value === undefined ? undefined : BigInt(value);
+  };
+  for (const [field, details] of OUTPUT_FIELDS) {
+    const output = read(raw, field);
+    const reasoning = read(asRecord(raw[details]), "reasoning_tokens");
+    if (output === undefined || reasoning === undefined || reasoning <= output) continue;
+    const input = read(raw, "prompt_tokens") ?? read(raw, "input_tokens");
+    const separate =
+      input !== undefined && read(raw, TOTAL_FIELDS.openai) === input + output + reasoning;
+    raw[field] = (separate ? output + reasoning : reasoning).toString();
+  }
+}
+
 export function preferReliableUsage(
   fallback: Usage | undefined,
   reliable: Usage | undefined,
@@ -81,6 +102,7 @@ export function recoverUsage(
   if (!container) return previous;
   const raw = asRecord(container[field])!;
   const components = copyExact(raw, { ...raw });
+  if (kind === "openai") countReasoningAsOutput(components);
   if (kind !== "anthropic") delete components[TOTAL_FIELDS[kind]];
   const current =
     attemptUsage(() =>

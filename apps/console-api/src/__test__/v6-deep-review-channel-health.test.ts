@@ -21,6 +21,7 @@ const TS_MS = "2026-12-24T12:00:00.123Z";
 const makeTestConfig = () =>
   loadConsoleConfig({
     DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+    REDIS_URL: "redis://127.0.0.1:1",
     KEY_PEPPER: TEST_KEY_PEPPER,
     ENCRYPTION_KEYS: TEST_ENCRYPTION_KEYS,
     CLIENT_ORIGIN: TEST_CLIENT_ORIGIN,
@@ -177,6 +178,7 @@ describe("v6 deep review channel health regressions", () => {
 
     let probedRequest: { url: string; method: string; body: string } | null = null;
     const apps = createConsoleApps({
+      redis: null,
       config: makeTestConfig(),
       db,
       quotaGuard: createMemoryQuotaGuard(),

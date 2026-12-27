@@ -1,7 +1,15 @@
+import { MAX_LUA_SAFE_ATOMS } from "./money.ts";
 import { DomainError } from "./errors.ts";
-import { cacheWritePartitionMatches, count, dimensions, type Usage } from "@gateway/ai/values";
+import {
+  cacheWritePartitionMatches,
+  count,
+  dimensions,
+  type Dimension,
+  type Usage,
+} from "@gateway/ai/values";
 
 const pricedDimensions = new Set<string>(dimensions);
+const ttlCacheWrites = ["cache_write_5m_tokens", "cache_write_1h_tokens"] as const;
 
 function isExactCount(value: string): boolean {
   return count(value) !== undefined;
@@ -63,6 +71,48 @@ export function partitionLongCacheWrites(usage: Usage): Usage {
       BigInt(usage.cache_write_tokens) - BigInt(usage.cache_write_12h_tokens)
     ).toString(),
   };
+}
+
+export function rateUnpricedCacheAsInput(
+  usage: Usage,
+  isPriced: (dimension: Dimension) => boolean,
+): Usage {
+  if (usage.input_tokens === undefined || !isPriced("input_tokens")) return usage;
+  let unpriced = isPriced("cached_input_tokens") ? 0n : BigInt(usage.cached_input_tokens ?? "0");
+  if (!isPriced("cache_write_tokens")) {
+    const { cache_write_5m_tokens: write5m, cache_write_1h_tokens: write1h } = usage;
+    const total =
+      usage.cache_write_tokens !== undefined
+        ? BigInt(usage.cache_write_tokens)
+        : BigInt(write5m ?? "0") + BigInt(write1h ?? "0");
+    const ambiguous =
+      (isPriced("cache_write_5m_tokens") && write5m === undefined) ||
+      (isPriced("cache_write_1h_tokens") && write1h === undefined);
+    if (!ambiguous) {
+      unpriced += total;
+      for (const dim of ttlCacheWrites) if (isPriced(dim)) unpriced -= BigInt(usage[dim] ?? "0");
+    }
+  }
+  if (unpriced === 0n) return usage;
+  return { ...usage, input_tokens: (BigInt(usage.input_tokens) + unpriced).toString() };
+}
+
+const MAX_SUPPLIER_ATOMS = (1n << 63n) - 1n;
+const MAX_QUANTITY = BigInt(Number.MAX_SAFE_INTEGER);
+
+export function assertRecordableCost(side: "CUSTOMER" | "SUPPLIER", atoms: bigint): void {
+  if (atoms < 0n || atoms > (side === "CUSTOMER" ? MAX_LUA_SAFE_ATOMS : MAX_SUPPLIER_ATOMS))
+    throw new DomainError("cost_out_of_range", `A cost of ${atoms} atoms cannot be recorded`);
+}
+
+export function assertRecordableUsage(usage: Usage): void {
+  for (const [dimension, quantity] of Object.entries(usage)) {
+    const [whole, fraction] = quantity.split(".");
+    if (!whole || !/^\d+$/.test(whole)) continue;
+    const count = BigInt(whole);
+    if (count > MAX_QUANTITY || (count === MAX_QUANTITY && fraction && /[1-9]/.test(fraction)))
+      throw new DomainError("cost_out_of_range", `${dimension} is beyond the recordable range`);
+  }
 }
 
 export function validateUsage(usage: Usage): void {

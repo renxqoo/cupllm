@@ -1,12 +1,6 @@
+import type { QuotaGuard } from "@gateway/billing";
+import { fastUuidV7 } from "@gateway/db";
 import type { CatalogModelRoute, ParsedFallbackSubsidyPolicy } from "./snapshot.ts";
-
-const ROLLING_HOUR_MS = 3_600_000;
-const MAX_BUCKETS = 4096;
-
-type SubsidyEntry = {
-  readonly atMs: number;
-  readonly atoms: bigint;
-};
 
 export type ActiveFallbackSubsidy = {
   readonly policy: ParsedFallbackSubsidyPolicy;
@@ -18,35 +12,30 @@ export type SubsidyReservationToken = {
   readonly budgetKey: string;
   readonly amountAtoms: bigint;
   readonly policy: ParsedFallbackSubsidyPolicy;
+  readonly atMs: number;
 };
 
 export type SubsidyBudgetTracker = {
-  getHourlyUsedAtoms(budgetKey: string, atMs?: number): bigint;
   canAbsorb(
     policy: ParsedFallbackSubsidyPolicy,
     budgetKey: string,
     diffAtoms: bigint,
-    atMs?: number,
-  ): boolean;
+    atMs: number,
+  ): Promise<boolean>;
   tryReserve(
     budgetKey: string,
     amountAtoms: bigint,
     policy: ParsedFallbackSubsidyPolicy,
-    atMs?: number,
-  ): SubsidyReservationToken | null;
-  release(token: SubsidyReservationToken | null | undefined): void;
-  settle(
-    token: SubsidyReservationToken | null | undefined,
-    actualSubsidyAtoms: bigint,
-    atMs?: number,
-  ): bigint;
+    atMs: number,
+  ): Promise<SubsidyReservationToken | null>;
+  release(token: SubsidyReservationToken): Promise<void>;
+  settle(token: SubsidyReservationToken, actualSubsidyAtoms: bigint, atMs: number): Promise<bigint>;
   tryConsume(
     policy: ParsedFallbackSubsidyPolicy,
     budgetKey: string,
     diffAtoms: bigint,
-    atMs?: number,
-  ): bigint;
-  clear(): void;
+    atMs: number,
+  ): Promise<bigint>;
 };
 
 export function resolveActiveFallbackSubsidy(
@@ -70,186 +59,62 @@ export function resolveActiveFallbackSubsidy(
   return null;
 }
 
-export function createSubsidyBudgetTracker(nowMs: () => number): SubsidyBudgetTracker {
-  const buckets = new Map<string, SubsidyEntry[]>();
-  const pendingByKey = new Map<string, Map<string, bigint>>();
-  let seq = 0;
-  let ops = 0;
-
-  function pruneEntries(entries: SubsidyEntry[], cutoff: number): void {
-    let firstValid = 0;
-    while (firstValid < entries.length && entries[firstValid]!.atMs <= cutoff) {
-      firstValid += 1;
-    }
-    if (firstValid > 0) {
-      entries.splice(0, firstValid);
-    }
-  }
-
-  function pruneAllBuckets(currentMs: number): void {
-    const cutoff = currentMs - ROLLING_HOUR_MS;
-    for (const [key, entries] of buckets) {
-      pruneEntries(entries, cutoff);
-      if (entries.length === 0) {
-        buckets.delete(key);
-      }
-    }
-    if (buckets.size > MAX_BUCKETS) {
-      for (const key of buckets.keys()) {
-        if (buckets.size <= MAX_BUCKETS) break;
-        if (pendingByKey.has(key)) continue;
-        buckets.delete(key);
-      }
-    }
-  }
-
-  function pruneAndSum(
+export function createSubsidyBudgetTracker(
+  quotaGuard: Pick<QuotaGuard, "applySubsidy">,
+): SubsidyBudgetTracker {
+  const apply = (
+    mode: "CHECK" | "ALL_OR_NOTHING" | "UP_TO",
+    policy: ParsedFallbackSubsidyPolicy,
     budgetKey: string,
-    currentMs: number,
-  ): { entries: SubsidyEntry[]; used: bigint } {
-    const existing = buckets.get(budgetKey);
-    if (!existing || existing.length === 0) {
-      return { entries: [], used: 0n };
-    }
-    pruneEntries(existing, currentMs - ROLLING_HOUR_MS);
-    if (existing.length === 0) {
-      buckets.delete(budgetKey);
-      return { entries: [], used: 0n };
-    }
-    let used = 0n;
-    for (let i = 0; i < existing.length; i++) {
-      used += existing[i]!.atoms;
-    }
-    return { entries: existing, used };
-  }
-
-  function sumPending(budgetKey: string): bigint {
-    const map = pendingByKey.get(budgetKey);
-    if (!map || map.size === 0) return 0n;
-    let total = 0n;
-    for (const amt of map.values()) total += amt;
-    return total;
-  }
-
-  function appendSettled(
-    budgetKey: string,
-    entries: SubsidyEntry[],
-    currentMs: number,
-    atoms: bigint,
-  ): void {
-    if (entries.length === 0) {
-      buckets.set(budgetKey, [{ atMs: currentMs, atoms }]);
-    } else {
-      entries.push({ atMs: currentMs, atoms });
-    }
-    if ((++ops & 255) === 0 || buckets.size > MAX_BUCKETS) {
-      pruneAllBuckets(currentMs);
-    }
-  }
+    amountAtoms: bigint,
+    nowMs: number,
+    id: string = fastUuidV7(),
+  ): Promise<bigint> =>
+    quotaGuard.applySubsidy({
+      mode,
+      budgetKey,
+      id,
+      amountAtoms: policy.enabled && amountAtoms > 0n ? amountAtoms : 0n,
+      maxPerRequestAtoms: policy.maxSubsidyPerRequestAtoms,
+      maxPerHourAtoms: policy.maxSubsidyPerHourAtoms,
+      nowMs,
+    });
 
   return {
-    getHourlyUsedAtoms(budgetKey: string, atMs?: number): bigint {
-      return pruneAndSum(budgetKey, atMs ?? nowMs()).used + sumPending(budgetKey);
-    },
-
-    canAbsorb(
-      policy: ParsedFallbackSubsidyPolicy,
-      budgetKey: string,
-      diffAtoms: bigint,
-      atMs?: number,
-    ): boolean {
+    async canAbsorb(policy, budgetKey, diffAtoms, atMs) {
       if (!policy.enabled || diffAtoms <= 0n) return false;
-      if (diffAtoms > policy.maxSubsidyPerRequestAtoms) return false;
-      const currentMs = atMs ?? nowMs();
-      const used = pruneAndSum(budgetKey, currentMs).used + sumPending(budgetKey);
-      return used + diffAtoms <= policy.maxSubsidyPerHourAtoms;
+      return (await apply("CHECK", policy, budgetKey, diffAtoms, atMs)) > 0n;
     },
 
-    tryReserve(
-      budgetKey: string,
-      amountAtoms: bigint,
-      policy: ParsedFallbackSubsidyPolicy,
-      atMs?: number,
-    ): SubsidyReservationToken | null {
+    async tryReserve(budgetKey, amountAtoms, policy, atMs) {
       if (!policy.enabled || amountAtoms <= 0n) return null;
-      if (amountAtoms > policy.maxSubsidyPerRequestAtoms) return null;
-      const currentMs = atMs ?? nowMs();
-      if ((++ops & 255) === 0 || buckets.size > MAX_BUCKETS) {
-        pruneAllBuckets(currentMs);
-      }
-      const used = pruneAndSum(budgetKey, currentMs).used + sumPending(budgetKey);
-      if (used + amountAtoms > policy.maxSubsidyPerHourAtoms) return null;
-      const id = String(++seq);
-      let keyMap = pendingByKey.get(budgetKey);
-      if (!keyMap) {
-        keyMap = new Map<string, bigint>();
-        pendingByKey.set(budgetKey, keyMap);
-      }
-      keyMap.set(id, amountAtoms);
-      return { id, budgetKey, amountAtoms, policy };
+      const id = fastUuidV7();
+      const granted = await apply("ALL_OR_NOTHING", policy, budgetKey, amountAtoms, atMs, id);
+      return granted > 0n ? { id, budgetKey, amountAtoms, policy, atMs } : null;
     },
 
-    release(token: SubsidyReservationToken | null | undefined): void {
-      if (!token) return;
-      const keyMap = pendingByKey.get(token.budgetKey);
-      if (!keyMap) return;
-      keyMap.delete(token.id);
-      if (keyMap.size === 0) {
-        pendingByKey.delete(token.budgetKey);
-      }
+    async release(token) {
+      await apply("UP_TO", token.policy, token.budgetKey, 0n, token.atMs, token.id).catch(
+        () => undefined,
+      );
     },
 
-    settle(
-      token: SubsidyReservationToken | null | undefined,
-      actualSubsidyAtoms: bigint,
-      atMs?: number,
-    ): bigint {
-      if (!token) return 0n;
-      const keyMap = pendingByKey.get(token.budgetKey);
-      if (!keyMap || !keyMap.delete(token.id)) return 0n;
-      if (keyMap.size === 0) {
-        pendingByKey.delete(token.budgetKey);
-      }
-      if (!token.policy.enabled || actualSubsidyAtoms <= 0n) return 0n;
-      const currentMs = atMs ?? nowMs();
-      const { entries, used } = pruneAndSum(token.budgetKey, currentMs);
-      const hourlyHeadroom =
-        token.policy.maxSubsidyPerHourAtoms - used - sumPending(token.budgetKey);
-      if (hourlyHeadroom <= 0n) return 0n;
-      const maxAllowed =
-        token.policy.maxSubsidyPerRequestAtoms < hourlyHeadroom
-          ? token.policy.maxSubsidyPerRequestAtoms
-          : hourlyHeadroom;
-      const granted = actualSubsidyAtoms < maxAllowed ? actualSubsidyAtoms : maxAllowed;
-      if (granted <= 0n) return 0n;
-      appendSettled(token.budgetKey, entries, currentMs, granted);
-      return granted;
+    settle(token, actualSubsidyAtoms, atMs) {
+      return apply(
+        "UP_TO",
+        token.policy,
+        token.budgetKey,
+        actualSubsidyAtoms,
+        atMs,
+        token.id,
+      ).catch(() =>
+        actualSubsidyAtoms < token.amountAtoms ? actualSubsidyAtoms : token.amountAtoms,
+      );
     },
 
-    tryConsume(
-      policy: ParsedFallbackSubsidyPolicy,
-      budgetKey: string,
-      diffAtoms: bigint,
-      atMs?: number,
-    ): bigint {
+    async tryConsume(policy, budgetKey, diffAtoms, atMs) {
       if (!policy.enabled || diffAtoms <= 0n) return 0n;
-      const currentMs = atMs ?? nowMs();
-      const { entries, used } = pruneAndSum(budgetKey, currentMs);
-      const hourlyHeadroom = policy.maxSubsidyPerHourAtoms - used - sumPending(budgetKey);
-      if (hourlyHeadroom <= 0n) return 0n;
-      const maxAllowed =
-        policy.maxSubsidyPerRequestAtoms < hourlyHeadroom
-          ? policy.maxSubsidyPerRequestAtoms
-          : hourlyHeadroom;
-      const granted = diffAtoms < maxAllowed ? diffAtoms : maxAllowed;
-      if (granted <= 0n) return 0n;
-      appendSettled(budgetKey, entries, currentMs, granted);
-      return granted;
-    },
-
-    clear(): void {
-      buckets.clear();
-      pendingByKey.clear();
+      return apply("UP_TO", policy, budgetKey, diffAtoms, atMs).catch(() => 0n);
     },
   };
 }

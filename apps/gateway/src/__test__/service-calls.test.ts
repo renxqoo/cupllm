@@ -74,6 +74,8 @@ function setup(
         cashDeductedAtoms: item.customerCostAtoms,
       };
     },
+    databaseReady: async () => true,
+    checkpoint: async () => true,
     drain: async () => undefined,
   };
   const fixture = makeGatewayUnitFixture({
@@ -458,27 +460,31 @@ describe("streamed answers", () => {
     expect(await holds()).toBe(0);
   });
 
-  test("an answer the upstream breaks off is an error and free", async () => {
-    const server = Bun.listen({
-      hostname: "127.0.0.1",
-      port: 0,
-      socket: {
-        data(socket) {
-          socket.write(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/pdf\r\ncontent-length: 1000000\r\n\r\npartial",
-          );
-          setTimeout(() => socket.terminate(), 30);
-        },
-      },
+  test.each([
+    { name: "after part of it arrived is charged", part: "partial", expected: [price] },
+    { name: "before any of it arrived is free", part: "", expected: [] },
+  ])("symptom: an answer the upstream breaks off $name", async ({ part, expected }) => {
+    const { charges, call, holds } = setup(ok, {
+      upstream: () =>
+        file(
+          new ReadableStream({
+            async pull(controller) {
+              if (part && !sent) {
+                sent = true;
+                controller.enqueue(new TextEncoder().encode(part));
+                return;
+              }
+              await Bun.sleep(20);
+              controller.error(new Error("connection reset"));
+            },
+          }),
+        ),
     });
-    cleanups.push(() => server.stop(true));
-    const { charges, call, holds } = setup(() =>
-      fetch(`http://127.0.0.1:${server.port}`).then((r) => file(r.body!)),
-    );
+    let sent = false;
     const response = await call("/web-data/search");
     expect(response.status).toBe(200);
     await expect(response.bytes()).rejects.toThrow();
-    expect(charges()).toEqual([]);
+    expect(charges()).toEqual([...expected]);
     expect(await holds()).toBe(0);
   });
 });
@@ -616,7 +622,7 @@ test.each(["client", "drain"])(
       await ready.promise;
       if (reason === "client") client.abort();
       expect(await lifecycle.drain(reason === "client" ? 300 : 0, 300)).toBe(true);
-      expect(charges()).toEqual(reason === "client" ? [price] : []);
+      expect(charges()).toEqual([price]);
       expect(await holds()).toBe(0);
     } finally {
       await reader.cancel().catch(() => undefined);

@@ -125,6 +125,69 @@
           "checksum": "1cfea4283b73f71d5103f28d8d43c716a07ef0cb14655de02d0caf42d612bc3e"
         }
       ]
+    },
+    {
+      "version": 2026122604,
+      "files": [
+        {
+          "path": "./migrations/0015_v6_charge_spend_window.sql",
+          "checksum": "d86abf6e85d14d19f3c68babed965839b10c10527d0c66ee0ca0a94f39bbb811"
+        }
+      ]
+    },
+    {
+      "version": 2026122701,
+      "files": [
+        {
+          "path": "./migrations/0016_v6_auth_fallback_state.sql",
+          "checksum": "a148d1fd8a2381508822fdcc193260464bd5c03ea58d09c864c0585e360ed2d1"
+        }
+      ]
+    },
+    {
+      "version": 2026122702,
+      "files": [
+        {
+          "path": "./migrations/0017_v6_paid_organizations.sql",
+          "checksum": "a212a91b936b1dacc118cd0687de4ae3521412bad32f05f0aefeb69a6d072589"
+        }
+      ]
+    },
+    {
+      "version": 2026122703,
+      "files": [
+        {
+          "path": "./migrations/0018_v6_operational_visibility.sql",
+          "checksum": "0aa5d0a137a90142020f62286df6ffb08645f4086bffa63e8d5b46e0459c4838"
+        }
+      ]
+    },
+    {
+      "version": 2026122704,
+      "files": [
+        {
+          "path": "./migrations/0019_v6_delivery_receipts.sql",
+          "checksum": "1e0c76c68896efba8fb78d0a208b1843eab0e0bdd568752faabe4d85b71b442c"
+        }
+      ]
+    },
+    {
+      "version": 2026122705,
+      "files": [
+        {
+          "path": "./migrations/0020_v6_settlement_recovery.sql",
+          "checksum": "117c808daddd7c14b6113a9e2167c83b37b4e4c49e764f33614c2ce9dd208744"
+        }
+      ]
+    },
+    {
+      "version": 2026122706,
+      "files": [
+        {
+          "path": "./migrations/0021_v6_compact_settlements.sql",
+          "checksum": "5b6f7ab03c741d7aa3a448686cf43ff78d12d1e2e150d4158f0cb91292a8ae85"
+        }
+      ]
     }
   ]
 }

@@ -29,7 +29,7 @@ export function registerSharedHoldRenewal(
     renewer = { entries: new Map(), timer: null, tickMs: 0 };
     holdRenewers.set(quotaGuard, renewer);
   }
-  const safeInterval = Math.max(10, Math.trunc(intervalMs));
+  const safeInterval = Math.max(10, Math.trunc(Math.min(intervalMs, ttlMs / 3)));
   const desiredTick = Math.min(1000, Math.max(10, Math.floor(safeInterval / 2)));
   const now = Date.now();
   const initialDelayMs = Math.max(10, Math.round(safeInterval * (0.9 + Math.random() * 0.2)));

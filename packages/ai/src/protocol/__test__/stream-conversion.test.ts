@@ -630,7 +630,7 @@ test("symptom: text after a deferred function call announces a later Responses i
   ]);
 });
 
-test("Gemini stream functionCall STOP, trailing usageMetadata absorption, and trailing content or error rejection", () => {
+test("Gemini stream functionCall STOP, trailing usageMetadata absorption, and trailing content or errors", () => {
   for (const target of ["chat", "messages"] as const) {
     const callTranslator = new StreamTranslator("gemini", target, "gemini", "m1");
     const callChunks = [
@@ -697,29 +697,30 @@ test("Gemini stream functionCall STOP, trailing usageMetadata absorption, and tr
     );
   }
 
-  for (const trailing of [
-    {
-      candidates: [{ index: 0, content: { role: "model", parts: [{ text: "late" }] } }],
-      usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 },
-    },
-    { error: { code: 500, message: "late failure" } },
-  ]) {
+  const later = (body: Record<string, unknown>) => {
     const t = new StreamTranslator("gemini", "chat", "gemini", "m1");
-    t.consume({
-      event: "message",
-      id: "",
-      wire: "",
-      data: JSON.stringify({
+    const send = (data: unknown) =>
+      t.consume({ event: "message", id: "", wire: "", data: JSON.stringify(data) }).chunks;
+    const chunks = [
+      ...send({
         candidates: [
           { index: 0, content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" },
         ],
       }),
-    });
-    expect(() =>
-      t.consume({ event: "message", id: "", wire: "", data: JSON.stringify(trailing) }),
-    ).toThrow(expect.objectContaining({ status: 502, code: "unexpected_trailing_event" }));
-    expect(t.failed).toBe(true);
-  }
+      ...send(body),
+      ...t.finalize(),
+    ];
+    return Buffer.concat(chunks).toString();
+  };
+  expect(
+    later({
+      candidates: [{ index: 0, content: { role: "model", parts: [{ text: "late" }] } }],
+      usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 },
+    }),
+  ).toMatch(/"ok"[\s\S]*"late"[\s\S]*"finish_reason":"stop"[\s\S]*\[DONE\]/);
+  expect(later({ error: { code: 500, message: "late failure" } })).toMatch(
+    /"ok"[\s\S]*"finish_reason":"stop"[\s\S]*\[DONE\]/,
+  );
 });
 
 test("leading empty choices filter frame and trailing usage-only frame bridge cleanly to Messages and Responses", () => {

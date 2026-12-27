@@ -4,6 +4,7 @@ import {
   GatewayError,
   updateOrganizationInputSchema,
 } from "@gateway/contracts";
+import { MAX_OVERDRAFT_USD_ATOMS } from "@gateway/kernel";
 import { normalizeCidrList } from "@gateway/runtime";
 import type { Hono } from "hono";
 import { z } from "zod";
@@ -20,11 +21,11 @@ import {
   writeAuditLog,
 } from "../http.ts";
 import {
+  adminOrgSelectColumns,
   buildOrgAuditDiffEntries,
   formatAdminOrgListItem,
   loadOrgBalancesMap,
   mapOrgRow,
-  orgSelectColumns,
   type AdminOrgListRow,
   type RawOrgRow,
 } from "../lib/org-queries.ts";
@@ -46,8 +47,8 @@ const adminOrgsQuerySchema = z
     message: "before_created_at and before_id must be provided together",
   });
 
-const ORG_COLUMNS_ALIASED = orgSelectColumns("o");
-const ORG_COLUMNS_BARE = orgSelectColumns("");
+const ORG_COLUMNS_ALIASED = adminOrgSelectColumns("o");
+const ORG_COLUMNS_BARE = adminOrgSelectColumns("");
 
 export function registerAdminOrgRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
   const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
@@ -312,6 +313,7 @@ export function registerAdminOrgRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps)
           allow_member_key_creation: boolean;
           rpm_limit: number | null;
           tpm_limit: string | null;
+          overdraft_limit_atoms: string | null;
           disabled: boolean;
         }[]
       >`
@@ -319,7 +321,7 @@ export function registerAdminOrgRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps)
           id, kind, name, settlement_currency, customer_group_id,
           min_balance_atoms::text, max_concurrency, allowed_ip_cidrs,
           enforce_ip_allowlist_on_console, allow_member_key_creation,
-          rpm_limit, tpm_limit::text, disabled
+          rpm_limit, tpm_limit::text, overdraft_limit_atoms::text, disabled
         FROM public.organizations
         WHERE id = ${orgId}::uuid
         FOR UPDATE
@@ -332,6 +334,18 @@ export function registerAdminOrgRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps)
           400,
           "validation_error",
           "allow_member_key_creation can only be configured for TEAM organizations",
+        );
+      }
+
+      if (
+        input.overdraft_limit_atoms &&
+        (input.settlement_currency ?? orgExists.settlement_currency) === "USD" &&
+        BigInt(input.overdraft_limit_atoms) > MAX_OVERDRAFT_USD_ATOMS
+      ) {
+        throw new GatewayError(
+          400,
+          "validation_error",
+          "overdraft_limit_atoms cannot exceed 10 USD",
         );
       }
 
@@ -360,6 +374,9 @@ export function registerAdminOrgRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps)
           input.tpm_limit !== null ? String(input.tpm_limit) : null,
           "::bigint",
         );
+      }
+      if (input.overdraft_limit_atoms !== undefined) {
+        update.set("overdraft_limit_atoms", input.overdraft_limit_atoms, "::bigint");
       }
       if (input.disabled !== undefined) update.set("disabled", input.disabled);
       if (update.isEmpty() && input.settlement_currency === undefined) {

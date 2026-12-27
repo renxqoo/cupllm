@@ -84,6 +84,9 @@ function makeApiKeyDbRow(keyHash: string, id = "01960000-0000-7000-8000-00000000
     org_tpm_limit: null,
     org_allowed_ip_cidrs: [],
     org_disabled: false,
+    org_overdraft_limit_atoms: null,
+    org_matured_topup_atoms: "0",
+    org_charged_back: false,
   };
 }
 
@@ -191,7 +194,7 @@ describe("Module 4A core regressions: pricing store, auth cache, subsidy, async 
       return [makeApiKeyDbRow(keyHash)];
     }) as unknown as SQL;
 
-    const cache = createApiKeyCache(mockDb, 30_000, 100);
+    const cache = createApiKeyCache(mockDb, { ttlMs: 30_000, maxEntries: 100 });
     const quotaGuard = { isKeyRevoked: async () => false } as unknown as QuotaGuard;
 
     const inFlightAuth = authenticateRequest({
@@ -208,7 +211,7 @@ describe("Module 4A core regressions: pricing store, auth cache, subsidy, async 
     expect(cache.getByRawKey?.(rawKey, TEST_KEY_PEPPER)).toBeUndefined();
 
     const freshDb = (async () => [makeApiKeyDbRow(keyHash)]) as unknown as SQL;
-    const cache2 = createApiKeyCache(freshDb, 30_000, 100);
+    const cache2 = createApiKeyCache(freshDb, { ttlMs: 30_000, maxEntries: 100 });
     const rec1 = (await cache2.get(keyHash))!;
     cache2.clear();
     cache2.rememberRawKey?.(rawKey, TEST_KEY_PEPPER, keyHash, rec1);
@@ -221,32 +224,32 @@ describe("Module 4A core regressions: pricing store, auth cache, subsidy, async 
     expect(cache2.getByRawKey?.(rawKey, TEST_KEY_PEPPER)?.record).toBe(rec2);
   });
 
-  test("symptom: subsidy settle and tryConsume drop entire subsidy to 0n when actual overrun exceeds per-request or hourly cap by 1 atom", () => {
+  test("symptom: subsidy settle and tryConsume drop entire subsidy to 0n when actual overrun exceeds per-request or hourly cap by 1 atom", async () => {
     const now = 1_700_000_000_000;
-    const tracker = createSubsidyBudgetTracker(() => now);
+    const tracker = createSubsidyBudgetTracker(createMemoryQuotaGuard());
     const policy = {
       enabled: true,
       maxSubsidyPerRequestAtoms: 80n,
       maxSubsidyPerHourAtoms: 100n,
     };
 
-    const t1 = tracker.tryReserve("r1:org-1", 60n, policy, now);
-    const t2 = tracker.tryReserve("r1:org-1", 40n, policy, now);
+    const t1 = await tracker.tryReserve("r1:org-1", 60n, policy, now);
+    const t2 = await tracker.tryReserve("r1:org-1", 40n, policy, now);
     expect(t1).not.toBeNull();
     expect(t2).not.toBeNull();
 
-    expect(tracker.settle(t1, 81n, now)).toBe(60n);
-    expect(tracker.getHourlyUsedAtoms("r1:org-1", now)).toBe(100n);
-    expect(tracker.settle(t2, 45n, now)).toBe(40n);
-    expect(tracker.getHourlyUsedAtoms("r1:org-1", now)).toBe(100n);
+    expect(await tracker.settle(t1!, 81n, now)).toBe(60n);
+    expect(await tracker.canAbsorb(policy, "r1:org-1", 1n, now)).toBe(false);
+    expect(await tracker.settle(t2!, 45n, now)).toBe(40n);
+    expect(await tracker.canAbsorb(policy, "r1:org-1", 1n, now)).toBe(false);
 
-    const t3 = tracker.tryReserve("r2:org-1", 50n, policy, now);
+    const t3 = await tracker.tryReserve("r2:org-1", 50n, policy, now);
     expect(t3).not.toBeNull();
-    expect(tracker.settle(t3, 95n, now)).toBe(80n);
+    expect(await tracker.settle(t3!, 95n, now)).toBe(80n);
 
-    expect(tracker.tryConsume(policy, "r2:org-1", 50n, now)).toBe(20n);
-    expect(tracker.tryConsume(policy, "r2:org-1", 10n, now)).toBe(0n);
-    expect(tracker.tryConsume(policy, "r3:org-1", 120n, now)).toBe(80n);
+    expect(await tracker.tryConsume(policy, "r2:org-1", 50n, now)).toBe(20n);
+    expect(await tracker.tryConsume(policy, "r2:org-1", 10n, now)).toBe(0n);
+    expect(await tracker.tryConsume(policy, "r3:org-1", 120n, now)).toBe(80n);
   });
 
   test("symptom: async-tasks poller floods upstream without singleflight/cooldown, ignores operation URL, fails 503 on signer errors, and ignores stored request_pricing_context", async () => {
@@ -311,6 +314,9 @@ describe("Module 4A core regressions: pricing store, auth cache, subsidy, async 
             operation: "videos",
             customer_currency: "USD",
             customer_cost_atoms: "15000000000",
+            refunded_atoms: "0",
+            subsidy_atoms: "0",
+            spend_window_key: null,
             supplier_currency: "USD",
             supplier_cost_atoms: "0",
             supplier_cost_usd_atoms: "0",
@@ -608,6 +614,7 @@ describe("Module 4A core regressions: pricing store, auth cache, subsidy, async 
       nowMs: () => clock,
       config: loadGatewayConfig({
         DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+        REDIS_URL: "redis://127.0.0.1:1",
         ENCRYPTION_KEYS: TEST_KEYRING,
         KEY_PEPPER: TEST_KEY_PEPPER,
       }),
@@ -653,6 +660,7 @@ describe("Module 4A core regressions: pricing store, auth cache, subsidy, async 
   test("symptom: loadGatewayConfig accepts invalid PRIVATE_UPSTREAM_CIDRS without startup CIDR validation", () => {
     const valid = loadGatewayConfig({
       DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+      REDIS_URL: "redis://127.0.0.1:1",
       ENCRYPTION_KEYS: TEST_KEYRING,
       KEY_PEPPER: TEST_KEY_PEPPER,
       PRIVATE_UPSTREAM_CIDRS: "10.0.0.0/8, fd00::/8",
@@ -662,6 +670,7 @@ describe("Module 4A core regressions: pricing store, auth cache, subsidy, async 
     expect(() =>
       loadGatewayConfig({
         DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+        REDIS_URL: "redis://127.0.0.1:1",
         ENCRYPTION_KEYS: TEST_KEYRING,
         KEY_PEPPER: TEST_KEY_PEPPER,
         PRIVATE_UPSTREAM_CIDRS: "not-a-cidr",

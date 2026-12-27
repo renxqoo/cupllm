@@ -13,7 +13,9 @@ import { backfillCardCeilings } from "../pricing.ts";
 import { proxyInferenceRequest } from "../proxy.ts";
 import { loadGatewaySnapshot, type CatalogModel, type GatewaySnapshot } from "../snapshot.ts";
 import {
+  CACHE_SETTINGS,
   makeGatewayUnitFixture,
+  NO_OVERDRAFT_ROW,
   TEST_KEY_HASH,
   TEST_KEY_PEPPER,
   TEST_KEYRING,
@@ -92,11 +94,10 @@ function makeCnyAdmissionFixture(opts: {
   const snapshot: GatewaySnapshot = {
     ...fx.snapshot,
     settings: {
+      ...fx.snapshot.settings,
       defaultSettlementCurrency: "CNY",
       globalMinBalanceUsdAtoms: opts.globalMinBalanceUsdAtoms,
       globalMinBalanceCnyAtoms: opts.globalMinBalanceCnyAtoms,
-      globalMinBalancePointsAtoms: 0n,
-      reservationOutputCapTokens: null,
     },
     pricingPlan,
   };
@@ -149,6 +150,14 @@ describe("Stage 1B: platform settings runtime wiring (P1-1)", () => {
       globalMinBalanceCnyAtoms: 500_000_000n,
       globalMinBalancePointsAtoms: 250_000n,
       reservationOutputCapTokens: 16_384,
+      reservationInputSafetyBps: 10_000,
+      reservationOutputSegmentTokens: 1_024,
+      reservationSessionEvidenceMode: "shadow",
+      ...CACHE_SETTINGS,
+      reservationMinOutputTokens: 512,
+      unpaidOrgMaxConcurrency: 3,
+      unpaidOrgStrictInput: true,
+      sessionKeyAffinityEnabled: true,
       defaultOrgRpm: null,
       defaultOrgTpm: null,
       gatewayIpAuthFailLimit: 30,
@@ -681,6 +690,8 @@ describe("Stage 1B: zero-hot-path-lock api_keys.last_used_at tracker (P2-2)", ()
       orgMinBalanceAtoms: 0n,
       orgMaxConcurrency: 100,
       orgDisabled: false,
+      orgHasPaid: true,
+      orgOverdraft: { limitAtoms: null, maturedTopupAtoms: 0n, chargedBack: false },
     };
     let currentRecord: AuthenticatedApiKey | null = baseRecord;
     const apiKeyCache: ApiKeyCache = {
@@ -742,6 +753,7 @@ describe("Stage 1B: zero-hot-path-lock api_keys.last_used_at tracker (P2-2)", ()
             min_balance_atoms: "0",
             org_max_concurrency: 100,
             org_disabled: false,
+            ...NO_OVERDRAFT_ROW,
           },
         ];
       }
@@ -754,6 +766,7 @@ describe("Stage 1B: zero-hot-path-lock api_keys.last_used_at tracker (P2-2)", ()
       nowMs: () => fixedNow,
       config: loadGatewayConfig({
         DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+        REDIS_URL: "redis://127.0.0.1:1",
         ENCRYPTION_KEYS: TEST_KEYRING,
         KEY_PEPPER: TEST_KEY_PEPPER,
       }),

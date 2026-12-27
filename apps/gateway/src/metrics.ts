@@ -4,8 +4,13 @@ export type GatewayMetrics = {
   incrementActiveStreams(): void;
   decrementActiveStreams(): void;
   recordFailover(reason: string): void;
+  recordOutputAdaptation(channelId: string): void;
   recordSettlementBatch(succeeded: boolean): void;
+  recordUnpricedCharge(side: "customer" | "supplier"): void;
   recordUsageConflict(channelId: string): void;
+  recordSessionInput(outcome: "covered" | "exceeded"): void;
+  recordCacheExpectation(outcome: "hit" | "missed"): void;
+  setOverdraftSuspended(suspended: boolean): void;
   recordIpAllowlistBlocked(scope: "org" | "api_key"): void;
   recordEdgeIpBlocked(reason: "auth_fail" | "ip_rpm"): void;
   recordRateLimitRejected(scope: string, kind: string): void;
@@ -59,7 +64,12 @@ function escapeLabel(value: string): string {
 export function createGatewayMetrics(): GatewayMetrics {
   const requests = new Map<string, number>();
   const failovers = new Map<string, number>();
+  const unpricedCharges = { customer: 0, supplier: 0 };
   const usageConflicts = new Map<string, number>();
+  const outputAdaptations = new Map<string, number>();
+  const sessionInputs = { covered: 0, exceeded: 0 };
+  const cacheExpectations = { hit: 0, missed: 0 };
+  let overdraftSuspended = false;
   const ipAllowlistBlocked = new Map<string, number>();
   const edgeIpBlocked = new Map<string, number>();
   const rateLimitRejected = new Map<string, number>();
@@ -92,8 +102,23 @@ export function createGatewayMetrics(): GatewayMetrics {
       settlementBatches += 1;
       if (!succeeded) settlementErrors += 1;
     },
+    recordUnpricedCharge(side) {
+      unpricedCharges[side] += 1;
+    },
     recordUsageConflict(channelId) {
       usageConflicts.set(channelId, (usageConflicts.get(channelId) ?? 0) + 1);
+    },
+    recordOutputAdaptation(channelId) {
+      outputAdaptations.set(channelId, (outputAdaptations.get(channelId) ?? 0) + 1);
+    },
+    recordSessionInput(outcome) {
+      sessionInputs[outcome] += 1;
+    },
+    recordCacheExpectation(outcome) {
+      cacheExpectations[outcome] += 1;
+    },
+    setOverdraftSuspended(suspended) {
+      overdraftSuspended = suspended;
     },
     recordIpAllowlistBlocked(scope) {
       ipAllowlistBlocked.set(scope, (ipAllowlistBlocked.get(scope) ?? 0) + 1);
@@ -130,9 +155,24 @@ export function createGatewayMetrics(): GatewayMetrics {
       lines.push(`stg_gateway_settlement_batches_total ${settlementBatches}`);
       lines.push(`stg_gateway_settlement_errors_total ${settlementErrors}`);
       lines.push(`stg_gateway_request_log_dropped_total ${requestLogDropped}`);
+      for (const [side, count] of Object.entries(unpricedCharges)) {
+        lines.push(`stg_gateway_unpriced_charges_total{side="${side}"} ${count}`);
+      }
+      for (const [outcome, count] of Object.entries(sessionInputs)) {
+        lines.push(`stg_gateway_session_inputs_total{outcome="${outcome}"} ${count}`);
+      }
+      for (const [outcome, count] of Object.entries(cacheExpectations)) {
+        lines.push(`stg_gateway_cache_expectations_total{outcome="${outcome}"} ${count}`);
+      }
+      lines.push(`stg_gateway_overdraft_suspended ${overdraftSuspended ? 1 : 0}`);
       for (const [channelId, count] of usageConflicts) {
         lines.push(
           `stg_gateway_usage_conflicts_total{channel_id="${escapeLabel(channelId)}"} ${count}`,
+        );
+      }
+      for (const [channelId, count] of outputAdaptations) {
+        lines.push(
+          `stg_gateway_upstream_output_adaptations_total{channel_id="${escapeLabel(channelId)}"} ${count}`,
         );
       }
       for (const [scope, count] of ipAllowlistBlocked) {

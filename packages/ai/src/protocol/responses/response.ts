@@ -1,13 +1,20 @@
-import { ModelError, optionalObject, providerObject as object, text } from "../../values/errors.ts";
+import { optionalObject, text } from "../../values/errors.ts";
+import type { Adaptations } from "../ir/adaptations.ts";
 import type { ThinkingDisplay } from "../ir/request.ts";
 import type { GeneratedFile } from "../ir/output-details.ts";
 import type { OutputPart, ResponseCodec } from "../ir/response.ts";
-import { characterCount, readSearchQuery } from "../shared/citations.ts";
+import {
+  characterCount,
+  offsetCitation,
+  readSearchQuery,
+  readUrlCitation,
+} from "../shared/citations.ts";
 import { isFileCitation, readFileCitation } from "../shared/generated-files.ts";
 import { encodeOpenAILogprobs, readOpenAILogprobs } from "../shared/logprobs.ts";
-import { OutputParts } from "../shared/output-parts.ts";
+import { omitMedia, OutputParts } from "../shared/output-parts.ts";
 import { sealReasoning } from "../shared/reasoning-seal.ts";
 import { publicUsage } from "../usage/public.ts";
+import { readResponseText, readUnknownText } from "../wire/conversation-text.ts";
 import { trackExactChild } from "../wire/json.ts";
 import {
   fileCitation,
@@ -32,37 +39,48 @@ function reasoningText(item: JsonObject, display: ThinkingDisplay | undefined): 
     .join("");
 }
 
-function readMessage(content: readonly unknown[], output: OutputParts): void {
+function readMessage(
+  content: readonly unknown[],
+  output: OutputParts,
+  adaptations: Adaptations,
+): void {
   for (const raw of content) {
-    const part = object(raw);
+    const part = optionalObject(raw);
     if (part.type === "refusal") {
       output.refusal(part.refusal);
       continue;
     }
-    if (part.type !== "output_text")
-      throw new ModelError(502, "conversion_loss", "Unsupported Responses output part");
-    const { annotations } = part;
-    if (annotations !== undefined && !Array.isArray(annotations))
-      throw new ModelError(502, "invalid_upstream", "Invalid Responses annotations");
-    if (annotations?.some((annotation) => !isFileCitation(annotation)) && !part.text)
-      throw new ModelError(502, "invalid_upstream", "Missing annotated Responses text");
-    const files = (annotations ?? []).filter(isFileCitation).map(readFileCitation);
-    const citations = annotations?.filter((annotation) => !isFileCitation(annotation));
-    output.text(part.text, citations, readOpenAILogprobs(part.logprobs));
+    if (part.type !== "output_text") {
+      output.text(readUnknownText(part, adaptations));
+      continue;
+    }
+    if (part.annotations !== undefined && !Array.isArray(part.annotations))
+      adaptations.add("citation");
+    const annotations: unknown[] = Array.isArray(part.annotations) ? part.annotations : [];
+    const text = readResponseText(part.text, adaptations);
+    const length = characterCount(text);
+    const files = annotations
+      .filter(isFileCitation)
+      .flatMap((annotation) => readFileCitation(annotation, adaptations) ?? []);
+    const citations = annotations
+      .filter((annotation) => text && !isFileCitation(annotation))
+      .flatMap((annotation) => readUrlCitation(annotation, adaptations) ?? [])
+      .map((citation) => offsetCitation(citation, 0, length));
+    output.text(text, citations, readOpenAILogprobs(part.logprobs, adaptations));
     if (files.length) output.parts.push({ type: "files", files });
   }
 }
 
 type MessagePart = Extract<OutputPart, { type: "text" | "refusal" }>;
 type PlacedOutput = {
-  readonly parts: readonly Exclude<OutputPart, { type: "files" }>[];
+  readonly parts: readonly Exclude<OutputPart, { type: "files" | "audio" }>[];
   readonly files: readonly GeneratedFile[];
   readonly target: number;
 };
 
 function placeFiles(source: readonly OutputPart[]): PlacedOutput {
   const files = source.flatMap((part) => (part.type === "files" ? part.files : []));
-  const parts = source.filter((part) => part.type !== "files");
+  const parts = source.filter((part) => part.type !== "files" && part.type !== "audio");
   if (files.length && !parts.some(({ type }) => type === "text"))
     parts.push({ type: "text", text: "" });
   return { parts, files, target: parts.findLastIndex(({ type }) => type === "text") };
@@ -90,23 +108,15 @@ function encodeMessage(part: MessagePart, index: number, files: readonly Generat
   };
 }
 
-export function unsupportedAudio(): ModelError {
-  return new ModelError(
-    502,
-    "conversion_loss",
-    "The Responses protocol cannot carry generated audio",
-  );
-}
-
 export const responsesResponseCodec: ResponseCodec = {
-  decode(body, items, { thinkingDisplay }) {
-    const output = new OutputParts(thinkingDisplay);
+  decode(body, items, { thinkingDisplay, adaptations }) {
+    const output = new OutputParts(adaptations, thinkingDisplay);
     for (const raw of items) {
-      const item = object(raw);
+      const item = optionalObject(raw);
       if (item.type === "function_call") output.call(item.call_id, item.name, item.arguments);
       else if (item.type === "reasoning") output.reasoning(reasoningText(item, thinkingDisplay));
       else if (item.type === "message" && Array.isArray(item.content))
-        readMessage(item.content, output);
+        readMessage(item.content, output, adaptations);
       else if (item.type === "web_search_call")
         output.parts.push({
           type: "search",
@@ -115,14 +125,19 @@ export const responsesResponseCodec: ResponseCodec = {
         });
       else if (item.type === "code_interpreter_call")
         output.parts.push({ type: "code", ...readInterpreterCall(item) });
-      else throw new ModelError(502, "conversion_loss", "Unsupported Responses output item");
+      else output.text(readUnknownText(item, adaptations));
     }
     return {
       parts: output.parts,
-      finish: body.status === "incomplete" ? responsesIncompleteFinish(body) : undefined,
+      finish:
+        body.status === undefined || body.status === "completed"
+          ? undefined
+          : responsesIncompleteFinish(body),
     };
   },
-  encode({ id, parts, finish, usage }, { created, model, toolBindings }) {
+  encode({ id, parts: source, finish, usage }, { created, model, toolBindings, adaptations }) {
+    const parts = source.filter(({ type }) => type !== "audio");
+    if (parts.length < source.length) omitMedia("audio", parts.length > 0, adaptations);
     const { status, incomplete_details } = responsesOutcome(finish);
     const { parts: placed, files, target } = placeFiles(parts);
     const output = placed.map((part, index): JsonObject => {
@@ -147,8 +162,6 @@ export const responsesResponseCodec: ResponseCodec = {
           };
         case "code":
           return interpreterCall(part, index);
-        case "audio":
-          throw unsupportedAudio();
         case "image":
           return imageCall(part, index);
         default:

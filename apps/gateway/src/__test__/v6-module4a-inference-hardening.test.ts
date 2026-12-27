@@ -27,7 +27,7 @@ function createRecordingSql(
 }
 
 describe("Module 4A stream and unary regressions", () => {
-  test("symptom: mid-stream stream_interrupted and final-flush PolicyBlockError settle and log as HTTP 200 with null error_code", async () => {
+  test("symptom: mid-stream truncation and final-flush PolicyBlockError settle and log as HTTP 200 with null error_code", async () => {
     const encoder = new TextEncoder();
     let scenario: "truncated" | "final_flush_pii" = "truncated";
     const srv = Bun.serve({
@@ -124,6 +124,8 @@ describe("Module 4A stream and unary regressions", () => {
               settledItems.push(item);
               return baseSubmit1(item);
             },
+            databaseReady: async () => true,
+            checkpoint: async () => true,
             drain: async () => undefined,
           },
         },
@@ -139,12 +141,12 @@ describe("Module 4A stream and unary regressions", () => {
         }),
       });
       const sse1 = await res1.text();
-      expect(sse1).toContain("stream_interrupted");
-      expect(settledItems[0]?.errorCode).toBe("stream_interrupted");
+      expect(sse1).toContain("stream_truncated");
+      expect(settledItems[0]?.errorCode).toBe("stream_truncated");
       expect(loggedEntries[0]?.http_status).toBe(502);
-      expect(loggedEntries[0]?.error_code).toBe("stream_interrupted");
+      expect(loggedEntries[0]?.error_code).toBe("stream_truncated");
       expect(loggedEntries[0]?.attempts[0]?.status).toBe(502);
-      expect(loggedEntries[0]?.attempts[0]?.error_code).toBe("stream_interrupted");
+      expect(loggedEntries[0]?.attempts[0]?.error_code).toBe("stream_truncated");
 
       scenario = "final_flush_pii";
       const res2 = await proxyInferenceRequest({
@@ -156,6 +158,8 @@ describe("Module 4A stream and unary regressions", () => {
               settledItems.push(item);
               return baseSubmit2(item);
             },
+            databaseReady: async () => true,
+            checkpoint: async () => true,
             drain: async () => undefined,
           },
         },
@@ -351,7 +355,7 @@ describe("Module 4A stream and unary regressions", () => {
     const fx = makeGatewayUnitFixture({
       upstreamBaseUrl: `http://127.0.0.1:${srv1.port}/v1`,
       secondUpstreamBaseUrl: `http://127.0.0.1:${srv2.port}/v1`,
-      operationCap: ["chat", "videos"],
+      operationCap: ["chat", "videos", "audio"],
     });
     const videoPlan = compileRatingPlan({
       rateCards: [
@@ -396,6 +400,8 @@ describe("Module 4A stream and unary regressions", () => {
           const res = await baseSubmit(item);
           return { ...res, chargeId: item.id ?? res.chargeId };
         },
+        databaseReady: async () => true,
+        checkpoint: async () => true,
         drain: async () => undefined,
       },
     };
@@ -462,11 +468,11 @@ describe("Module 4A stream and unary regressions", () => {
       upMode = "svg_binary";
       const resSvg = await proxyInferenceRequest({
         deps: fx.deps,
-        operation: "chat",
-        request: new Request("http://gw.local/v1/chat/completions", {
+        operation: "speech",
+        request: new Request("http://gw.local/v1/audio/speech", {
           method: "POST",
           headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
-          body: JSON.stringify({ model: "gpt-4o", messages: [{ role: "user", content: "hi" }] }),
+          body: JSON.stringify({ model: "gpt-4o", input: "hi", voice: "alloy" }),
         }),
       });
       expect(resSvg.status).toBe(200);
@@ -557,6 +563,8 @@ describe("Module 4A stream and unary regressions", () => {
               extSettled.push(item);
               return baseSubmit(item);
             },
+            databaseReady: async () => true,
+            checkpoint: async () => true,
             drain: async () => undefined,
           },
         },

@@ -1,3 +1,4 @@
+import type { RequestNotice } from "@gateway/contracts";
 import type { CurrencyCode, SettlementCurrency } from "@gateway/kernel";
 import { sql } from "drizzle-orm";
 import {
@@ -36,6 +37,28 @@ import {
 import { subscriptions } from "./commerce.ts";
 import { currencies } from "./currencies.ts";
 import { apiKeys, organizations } from "./identity.ts";
+
+export const pendingSettlements = pgTable(
+  "pending_settlements",
+  {
+    requestId: uuid("request_id").primaryKey(),
+    organizationId: uuid("organization_id").notNull(),
+    chargeId: text("charge_id"),
+    payload: text("payload").notNull(),
+    state: text("state").$type<"stream" | "final" | "claimed" | "refused">().notNull(),
+    recoverAfterMs: bigint("recover_after_ms", { mode: "bigint" }).notNull(),
+  },
+  (t) => [
+    index("pending_settlements_org_idx").on(t.organizationId),
+    index("pending_settlements_due_idx")
+      .using("brin", t.recoverAfterMs)
+      .with({ pages_per_range: 16, autosummarize: "on" }),
+    check(
+      "pending_settlements_state_check",
+      sql`${t.state} IN ('stream','final','claimed','refused')`,
+    ),
+  ],
+);
 
 export const wallets = pgTable(
   "wallets",
@@ -148,6 +171,9 @@ export const walletTransactions = pgTable(
     uniqueIndex("wallet_transactions_usage_bucket_uq")
       .on(t.organizationId, t.idempotencyKey)
       .where(sql`${t.kind} = 'USAGE_BATCH'`),
+    index("wallet_transactions_cash_received_idx")
+      .on(t.organizationId)
+      .where(sql`${t.kind} IN ('TOPUP', 'ADMIN_ADJUST', 'REFUND', 'CHARGEBACK')`),
     check(
       "wallet_transactions_kind_check",
       sql`${t.kind} IN ('TOPUP', 'USAGE_BATCH', 'CHARGE_REFUND', 'REFUND', 'CHARGEBACK', 'GRANT_CREDIT', 'GRANT_EXPIRE', 'SUBSCRIPTION_GRANT', 'SUBSCRIPTION_RESET', 'SUBSCRIPTION_EXPIRE', 'REDEEM', 'REFERRAL_REWARD', 'REFERRAL_CLAWBACK', 'ADMIN_ADJUST')`,
@@ -235,6 +261,7 @@ export const usageCharges = pgTable(
     pricingSnapshot: pgJsonb<PricingSnapshotSummary>("pricing_snapshot"),
     pricingSnapshotId: integer("pricing_snapshot_id").references(() => pricingSnapshots.id),
     memberUserId: uuid("member_user_id"),
+    spendWindowKey: text("spend_window_key"),
     responseId: text("response_id"),
     latencyMs: integer("latency_ms").notNull().default(0),
     ttftMs: integer("ttft_ms"),
@@ -421,11 +448,17 @@ export const inferenceRequestLogs = pgTable(
     attempts: pgJsonb<InferenceLogAttempt[]>("attempts")
       .notNull()
       .default(sql`'[]'::jsonb`),
+    notices: pgJsonb<RequestNotice[]>("notices")
+      .notNull()
+      .default(sql`'[]'::jsonb`),
   },
   (t) => [
     index("inference_request_logs_org_started_idx").on(t.organizationId, t.startedAt),
     index("inference_request_logs_request_id_idx").on(t.requestId),
     index("inference_request_logs_started_idx").on(t.startedAt),
+    index("inference_request_logs_noticed_idx")
+      .on(t.startedAt.desc())
+      .where(sql`${t.notices} <> '[]'::jsonb`),
     check(
       "inference_request_logs_http_status_check",
       sql`${t.httpStatus} >= 100 AND ${t.httpStatus} <= 599`,
@@ -433,6 +466,7 @@ export const inferenceRequestLogs = pgTable(
     check("inference_request_logs_duration_check", sql`${t.durationMs} >= 0`),
     check("inference_request_logs_ttft_check", sql`${t.ttftMs} IS NULL OR ${t.ttftMs} >= 0`),
     check("inference_request_logs_attempts_check", sql`jsonb_typeof(${t.attempts}) = 'array'`),
+    check("inference_request_logs_notices_check", sql`jsonb_typeof(${t.notices}) = 'array'`),
   ],
 );
 

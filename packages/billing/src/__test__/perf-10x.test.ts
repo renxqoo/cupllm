@@ -13,7 +13,6 @@ import {
   runUsageMonitorEvaluation,
   settleChargeBatch,
 } from "../index.ts";
-import { pruneBoundedMap } from "../escrow-lease-ops.ts";
 
 const ORG_A = "00000000-0000-7000-8000-000000000101";
 const ORG_B = "00000000-0000-7000-8000-000000000102";
@@ -116,7 +115,7 @@ describe("Stage 1B perf-10x billing optimizations", () => {
     expect(memberReads).toBe(1);
   });
 
-  test("RedisQuotaGuard coalesces concurrent same-org reserve() calls into 1 RESERVE_BATCH EVALSHA while keeping single calls on RESERVE", async () => {
+  test("one Redis admission operation handles a single request or a concurrent same-org burst", async () => {
     const evalShas: string[] = [];
     const fakeClient = {
       connected: true,
@@ -126,14 +125,11 @@ describe("Stage 1B perf-10x billing optimizations", () => {
         if (cmd === "EVALSHA") {
           const sha = String(args[0]);
           evalShas.push(sha);
-          if (sha === BILLING_LUA_SCRIPTS.RESERVE.sha1) {
-            return ["OK", "", "1700000000000", "2", "5"];
-          }
           if (sha === BILLING_LUA_SCRIPTS.RESERVE_BATCH.sha1) {
             const count = Number(args[9]);
             return Array.from({ length: count }, (_, idx) =>
               idx === 0
-                ? ["OK", "", "1700000000000", "2", "5"]
+                ? ["OK", "", "1700000000000", "2", "5", "", "0"]
                 : ["REJECT", "INSUFFICIENT_BALANCE", "1700000000000", "2", "5"],
             );
           }
@@ -149,7 +145,7 @@ describe("Stage 1B perf-10x billing optimizations", () => {
       maxEstAtoms: 10n,
     });
     expect(single.status).toBe("OK");
-    expect(evalShas).toEqual([BILLING_LUA_SCRIPTS.RESERVE.sha1]);
+    expect(evalShas).toEqual([BILLING_LUA_SCRIPTS.RESERVE_BATCH.sha1]);
 
     evalShas.length = 0;
     const burst = await Promise.all(
@@ -583,20 +579,6 @@ describe("Stage 1B perf-10x billing optimizations", () => {
     expect(singlePass).toContain("FROM public.usage_daily_rollups");
     expect(singlePass).not.toContain("UNION ALL");
     expect(singlePass).not.toContain("NOT EXISTS");
-  });
-
-  test("symptom: pruneBoundedMap evicts expired entries first and enforces hard cap under burst", () => {
-    const map = new Map<string, number>();
-    for (let i = 0; i < 4; i++) map.set(`old-${i}`, i < 2 ? 10 : 100);
-    pruneBoundedMap(map, 4, (v) => v <= 10);
-    expect([...map.keys()]).toEqual(["old-2", "old-3"]);
-
-    map.set("fresh-1", 100);
-    map.set("fresh-2", 100);
-    pruneBoundedMap(map, 4, () => false);
-    expect(map.size).toBe(3);
-    expect(map.has("old-2")).toBe(false);
-    expect([...map.keys()]).toEqual(["old-3", "fresh-1", "fresh-2"]);
   });
 
   test("createSettlementBatcher extends lowMs timer to highMs when queue crosses highLoadThreshold", async () => {

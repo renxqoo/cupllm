@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { flushSystemEvents } from "@gateway/db";
 import { MAX_LUA_SAFE_ATOMS } from "@gateway/kernel";
 import type { SQL } from "bun";
 import {
@@ -78,25 +79,9 @@ describe("spend window key helpers", () => {
 });
 
 describe("BILLING_LUA_SCRIPTS integrity", () => {
-  test("all 13 Lua scripts have valid sha1 digests and zero Lua comments", () => {
-    const names = [
-      "RESERVE",
-      "RESERVE_BATCH",
-      "TOP_UP_HOLD",
-      "RENEW_HOLD",
-      "RENEW_HOLD_BATCH",
-      "RELEASE_HOLD",
-      "SYNC_SETTLE",
-      "SYNC_SETTLE_BATCH",
-      "HYDRATE_IF_NEWER",
-      "HYDRATE_KEY_IF_NEWER",
-      "HYDRATE_MEMBER_IF_NEWER",
-      "SYNC_MEMBER_ALLOCATION",
-      "SWEEP_EXPIRED",
-    ] as const;
-    for (const name of names) {
-      const def = BILLING_LUA_SCRIPTS[name];
-      expect(def.name).toBe(name);
+  test("all registered Lua scripts have valid sha1 digests and zero Lua comments", () => {
+    for (const [name, def] of Object.entries(BILLING_LUA_SCRIPTS)) {
+      expect(name).toBe(def.name);
       expect(def.sha1).toMatch(/^[0-9a-f]{40}$/);
       expect(def.source).not.toContain("--");
     }
@@ -544,9 +529,17 @@ describe("MemoryQuotaGuard", () => {
       },
       { array: (v: unknown) => v, json: (v: unknown) => v },
     );
-    const fakeDb = {
-      begin: async (_iso: string, fn: (tx: unknown) => Promise<unknown>) => fn(fakeTx),
-    } as unknown as SQL;
+    const events: { code: string; service: string }[] = [];
+    const fakeDb = Object.assign(
+      async (strings: TemplateStringsArray, rows: typeof events) => {
+        if (strings.join("").includes("public.system_events")) events.push(...rows);
+        return [];
+      },
+      {
+        json: fakeTx.json,
+        begin: async (_iso: string, fn: (tx: unknown) => Promise<unknown>) => fn(fakeTx),
+      },
+    ) as unknown as SQL;
     const failingQg = {
       syncSettleBatch: async () => {
         throw new Error("redis_down_after_pg_commit");
@@ -569,6 +562,10 @@ describe("MemoryQuotaGuard", () => {
     await batcher.drain();
     expect(itemRes.status).toBe("COMMITTED");
     expect(itemRes.cashDeductedAtoms).toBe(100n);
+    await flushSystemEvents(fakeDb);
+    expect(events).toContainEqual(
+      expect.objectContaining({ service: "billing", code: "redis_sync_failed" }),
+    );
   });
 
   test("enforces member sub-quota cache miss, budget cap, release, expiry, revocation, and monotonic syncSettle", async () => {

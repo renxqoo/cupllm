@@ -6,7 +6,12 @@ export function blockedPrompt(body: Record<string, unknown>): boolean {
 }
 
 function hasCompletionValue(value: unknown): boolean {
-  return value !== null && value !== undefined;
+  return value !== null && value !== undefined && value !== "";
+}
+
+export function reportsError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return Boolean(error);
+  return Object.values(error).some(reportsError);
 }
 
 export function hasChoiceFinishReason(body: Record<string, unknown>): boolean {
@@ -64,7 +69,7 @@ export function isConversationTrailer(
 ): boolean {
   if (protocol === "chat") {
     return (
-      !body.error &&
+      !reportsError(body.error) &&
       (!Array.isArray(body.choices) ||
         body.choices.every((entry) => {
           if (!allowEmptyChatDelta) return false;
@@ -86,7 +91,7 @@ export function isConversationTrailer(
     );
   return (
     protocol === "gemini" &&
-    !body.error &&
+    !reportsError(body.error) &&
     Boolean(dialect === "openai" || dialect === "anthropic" ? body.usage : body.usageMetadata) &&
     (!Array.isArray(body.candidates) ||
       !body.candidates.some((entry) => optionalObject(entry).content))

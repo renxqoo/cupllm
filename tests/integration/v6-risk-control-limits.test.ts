@@ -654,7 +654,7 @@ describe("V13 Enterprise Risk Control: multi-dimensional rate limits, TPM refund
     await h.assertCleanConservation();
   }, 45_000);
 
-  test("V13-11a~11b: 100 concurrent across 2 gateways obeys 25 RPM & 5 conc, and unrestricted org uses Escrow Lease >=90%", async () => {
+  test("V13-11a~11b: 100 concurrent across 2 gateways obeys 25 RPM & 5 conc, and unrestricted org batches Redis operations by at least 90%", async () => {
     await h.waitForCleanMinuteWindow();
     const orgRace = await h.createOrgAndKey({
       name: "v13-11a",
@@ -712,19 +712,21 @@ describe("V13 Enterprise Risk Control: multi-dimensional rate limits, TPM refund
       const m = info.match(/cmdstat_evalsha:calls=(\d+)/);
       return m ? Number(m[1]) : 0;
     };
-    const beforeCalls = parseEvalSha(String(await h.redis.send("INFO", ["commandstats"])));
-
-    for (let batch = 0; batch < 10; batch++) {
-      const batchRes = await Promise.all(
-        Array.from({ length: 50 }, () =>
+    const sendTogether = async (count: number) => {
+      const answers = await Promise.all(
+        Array.from({ length: count }, () =>
           h.gwChat(h.gateway1Origin, orgUnrestricted.rawKey, h.models.litePublicId, { ip }),
         ),
       );
-      for (const r of batchRes) {
+      for (const r of answers) {
         expect(r.status).toBe(200);
         await r.arrayBuffer();
       }
-    }
+    };
+    await sendTogether(50);
+    await h.gateway1.deps.settlementBatcher.drain();
+    const beforeCalls = parseEvalSha(String(await h.redis.send("INFO", ["commandstats"])));
+    for (let batch = 0; batch < 10; batch++) await sendTogether(50);
     const afterCalls = parseEvalSha(String(await h.redis.send("INFO", ["commandstats"])));
     const deltaEvalSha = afterCalls - beforeCalls;
     expect(deltaEvalSha).toBeLessThanOrEqual(50);

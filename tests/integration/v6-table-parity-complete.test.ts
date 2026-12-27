@@ -419,7 +419,7 @@ describe("v6 complete 45-table UI & API parity", () => {
         WHERE api_key_id = ${created.api_key.id}::uuid
         LIMIT 1
       `;
-      return row && BigInt(row.spent_atoms) > 0n ? row.spent_atoms : null;
+      return row?.spent_atoms === "2000000" ? true : null;
     }, 5_000);
 
     const clientList = await expectJson<{
@@ -433,7 +433,7 @@ describe("v6 complete 45-table UI & API parity", () => {
       200,
     );
     const clientKey = clientList.items.find((k) => k.id === created.api_key.id);
-    expect(BigInt(clientKey?.current_spend_atoms ?? "0")).toBeGreaterThan(0n);
+    expect(clientKey?.current_spend_atoms).toBe("2000000");
     expect(clientKey?.current_spend_window_key).toMatch(/^\d{4}-\d{2}-\d{2}$/);
 
     const adminList = await expectJson<{

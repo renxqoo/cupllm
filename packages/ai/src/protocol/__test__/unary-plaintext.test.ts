@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { observeUnaryPlaintext } from "../../index.ts";
+import { emptyPlaintextStats, observeUnaryPlaintext } from "../../index.ts";
 import type { Protocol } from "../../values/vocabulary.ts";
 
 function countCharacters(protocol: Protocol, body: Record<string, unknown>): number {
-  const stats = { asciiChars: 0, nonAsciiChars: 0, chunks: 0 };
+  const stats = emptyPlaintextStats();
   observeUnaryPlaintext(stats, protocol, body);
   return stats.asciiChars + stats.nonAsciiChars;
 }

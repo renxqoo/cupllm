@@ -1,12 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
-import { RedisClient, type SQL } from "bun";
-import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
-import { createServer } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import type { SQL } from "bun";
 import {
-  type HydratedOrgBalance,
   type QuotaGuard,
   calibrateAsyncTaskCharge,
   createMemoryQuotaGuard,
@@ -14,64 +8,21 @@ import {
   createSettlementBatcher,
   refreshUsageDailyRollups,
 } from "../index.ts";
+import { startTestRedis, type TestRedis, waitFor, makeOrgSnap } from "./redis-fixture.ts";
 
-const REDIS_BIN = Bun.which("redis-server") ?? "/opt/homebrew/opt/redis/bin/redis-server";
 const ORG_A = "00000000-0000-7000-8000-000000009001";
 const KEY_1 = "00000000-0000-7000-8000-000000009011";
 const MODEL_1 = "00000000-0000-7000-8000-000000009021";
 const TASK_1 = "00000000-0000-7000-8000-000000009031";
 const CHARGE_1 = "00000000-0000-7000-8000-000000009041";
 
-let tempDir = "";
-let redisProc: Bun.Subprocess | null = null;
+let redis: TestRedis | null = null;
 let redisUrl = "";
-let rawRedis: RedisClient | null = null;
 let orgSeq = 900;
 
 function nextOrgId(): string {
   orgSeq += 1;
   return `00000000-0000-7000-8000-${String(orgSeq).padStart(12, "0")}`;
-}
-
-async function findFreePort(): Promise<number> {
-  const srv = createServer();
-  srv.listen(0, "127.0.0.1");
-  await once(srv, "listening");
-  const addr = srv.address();
-  if (!addr || typeof addr !== "object") throw new Error("Failed to allocate port");
-  await new Promise<void>((done) => srv.close(() => done()));
-  return addr.port;
-}
-
-async function waitFor<T>(fn: () => Promise<T | null>, timeoutMs = 4_000): Promise<T> {
-  const deadline = performance.now() + timeoutMs;
-  while (performance.now() < deadline) {
-    const val = await fn();
-    if (val !== null) return val;
-    await Bun.sleep(20);
-  }
-  throw new Error(`Timed out after ${timeoutMs}ms`);
-}
-
-function makeOrgSnap(
-  orgId: string,
-  avail: bigint,
-  version: bigint,
-  extra?: Partial<HydratedOrgBalance>,
-): HydratedOrgBalance {
-  return {
-    organizationId: orgId,
-    currency: "USD",
-    cashAtoms: avail,
-    grantAtoms: 0n,
-    subscriptionAtoms: 0n,
-    exactAvailAtoms: avail,
-    balanceVersion: version,
-    hydratedAsOfMs: Date.now(),
-    frozenDebt: false,
-    nextExpiryMs: 0,
-    ...extra,
-  };
 }
 
 async function warmUpOrg(
@@ -110,48 +61,12 @@ async function warmUpOrg(
 }
 
 beforeAll(async () => {
-  tempDir = await mkdtemp(join(tmpdir(), "stg-deep-rev-test-"));
-  const port = await findFreePort();
-  redisProc = Bun.spawn(
-    [
-      REDIS_BIN,
-      "--bind",
-      "127.0.0.1",
-      "--port",
-      String(port),
-      "--save",
-      "",
-      "--appendonly",
-      "no",
-      "--dir",
-      tempDir,
-    ],
-    { stdout: "pipe", stderr: "pipe", env: { ...process.env, LC_ALL: "C", LANG: "C" } },
-  );
-  redisUrl = `redis://127.0.0.1:${port}`;
-  rawRedis = new RedisClient(redisUrl, {
-    connectionTimeout: 1_000,
-    enableOfflineQueue: false,
-    autoReconnect: true,
-    maxRetries: 2,
-  });
-  await waitFor(async () => {
-    try {
-      if (!rawRedis!.connected) await rawRedis!.connect();
-      return (await rawRedis!.send("PING", [])) === "PONG" ? true : null;
-    } catch {
-      return null;
-    }
-  });
+  redis = await startTestRedis();
+  redisUrl = redis.url;
 });
 
 afterAll(async () => {
-  rawRedis?.close();
-  if (redisProc) {
-    redisProc.kill();
-    await redisProc.exited.catch(() => undefined);
-  }
-  if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  await redis?.stop();
 });
 
 describe("Deep review defect regressions", () => {
@@ -159,7 +74,7 @@ describe("Deep review defect regressions", () => {
     setSystemTime();
   });
 
-  test("symptom: N concurrent escrow leases with orgMaxConcurrency=200 bypass concurrency limit when Redis inflight increments by 1", async () => {
+  test("symptom: N concurrent requests with orgMaxConcurrency=200 bypass concurrency limit when Redis inflight increments by 1", async () => {
     setSystemTime(new Date());
     const prefix = "stg_rev_conc";
     const instanceCount = 6;
@@ -167,9 +82,6 @@ describe("Deep review defect regressions", () => {
       createRedisQuotaGuard(redisUrl, {
         keyPrefix: prefix,
         defaultGwId: `gw-conc-${idx}`,
-        escrowWarmupCount: 24,
-        escrowIdleReleaseMs: 30_000,
-        escrowTtlMs: 30_000,
       }),
     );
     try {
@@ -181,7 +93,6 @@ describe("Deep review defect regressions", () => {
         const w = await warmUpOrg(guards[i]!, orgId, 24, avail, ver, `g${i}`);
         avail = w.avail;
         ver = w.ver;
-        await guards[i]!.releaseAllEscrowLeases?.();
       }
 
       const burst: { guardIdx: number; requestId: string }[] = [];
@@ -203,13 +114,13 @@ describe("Deep review defect regressions", () => {
       const concRejected = results.filter(
         (r) => r.status === "REJECT" && r.reason === "ORG_CONCURRENCY_LIMIT",
       );
-      expect(okEntries.length).toBeLessThanOrEqual(200);
+      expect(okEntries.length).toBe(200);
       expect(okEntries.length + concRejected.length).toBe(260);
       expect(concRejected.length).toBeGreaterThanOrEqual(60);
 
       const peak = await guards[0]!.inspectOrgState(orgId);
       expect(peak?.inflight).toBeLessThanOrEqual(200);
-      expect(peak!.holdsCount).toBeLessThan(peak!.inflight);
+      expect(peak!.holdsCount).toBe(peak!.inflight);
 
       const firstOk = okEntries[0]!;
       const topUpRes = await guards[firstOk.guardIdx]!.topUpHold(orgId, firstOk.requestId, 60_000n);
@@ -220,7 +131,6 @@ describe("Deep review defect regressions", () => {
       await Promise.all(
         okEntries.map(({ guardIdx, requestId }) => guards[guardIdx]!.releaseHold(orgId, requestId)),
       );
-      await Promise.all(guards.map((g) => g.releaseAllEscrowLeases?.()));
 
       const end = await guards[0]!.inspectOrgState(orgId);
       expect([end?.holdsCount, end?.inflight, end?.reservedAtoms]).toEqual([0, 0, 0n]);
@@ -229,7 +139,6 @@ describe("Deep review defect regressions", () => {
       const singleOrgId = nextOrgId();
       await singleGuard.hydrateOrg(makeOrgSnap(singleOrgId, 100_000_000n, 1n));
       await warmUpOrg(singleGuard, singleOrgId, 24, 100_000_000n, 1n, "single");
-      await singleGuard.releaseAllEscrowLeases?.();
       const leaseInit = await singleGuard.reserve({
         organizationId: singleOrgId,
         requestId: "topup-ex-0",
@@ -239,8 +148,8 @@ describe("Deep review defect regressions", () => {
       expect(leaseInit.status).toBe("OK");
       const beforeLeaseTopUp = await singleGuard.inspectOrgState(singleOrgId);
       expect(beforeLeaseTopUp?.holdsCount).toBe(1);
-      expect(beforeLeaseTopUp?.inflight).toBe(100);
-      expect(beforeLeaseTopUp?.reservedAtoms).toBe(51_200n);
+      expect(beforeLeaseTopUp?.inflight).toBe(1);
+      expect(beforeLeaseTopUp?.reservedAtoms).toBe(100n);
 
       const leaseTopUp = await singleGuard.reserve({
         organizationId: singleOrgId,
@@ -250,13 +159,12 @@ describe("Deep review defect regressions", () => {
       });
       expect(leaseTopUp.status).toBe("OK");
       const afterLeaseTopUp = await singleGuard.inspectOrgState(singleOrgId);
-      expect(afterLeaseTopUp?.holdsCount).toBe(1);
-      expect(afterLeaseTopUp?.inflight).toBe(100);
-      expect(afterLeaseTopUp!.reservedAtoms).toBeGreaterThan(51_200n);
+      expect(afterLeaseTopUp?.holdsCount).toBe(2);
+      expect(afterLeaseTopUp?.inflight).toBe(2);
+      expect(afterLeaseTopUp!.reservedAtoms).toBe(60_100n);
 
       await singleGuard.releaseHold(singleOrgId, "topup-ex-0");
       await singleGuard.releaseHold(singleOrgId, "topup-ex-1");
-      await singleGuard.releaseAllEscrowLeases?.();
       const afterTopUpEnd = await singleGuard.inspectOrgState(singleOrgId);
       expect([
         afterTopUpEnd?.holdsCount,
@@ -274,14 +182,10 @@ describe("Deep review defect regressions", () => {
     const gw = createRedisQuotaGuard(redisUrl, {
       keyPrefix: prefix,
       defaultGwId: "gw-pin",
-      escrowWarmupCount: 24,
-      escrowIdleReleaseMs: 30_000,
-      escrowTtlMs: 30_000,
     });
     const worker = createRedisQuotaGuard(redisUrl, {
       keyPrefix: prefix,
       defaultGwId: "worker-pin",
-      enableEscrowLeases: false,
     });
     try {
       const org1 = nextOrgId();
@@ -296,7 +200,7 @@ describe("Deep review defect regressions", () => {
       expect(r1.status).toBe("OK");
       const beforeKill = await worker.inspectOrgState(org1);
       expect(beforeKill?.holdsCount).toBe(1);
-      expect(beforeKill?.inflight).toBe(100);
+      expect(beforeKill?.inflight).toBe(1);
 
       const swept = await worker.sweepOrphanHolds({ deadGraceMs: 0 });
       expect(swept).toEqual({ orgsScanned: 1, holdsSwept: 1 });
@@ -341,7 +245,7 @@ describe("Deep review defect regressions", () => {
 
       const mid = await worker.inspectOrgState(org2);
       expect(mid?.reservedAtoms).toBe(1_000n);
-      expect(mid?.inflight).toBe(100);
+      expect(mid?.inflight).toBe(1);
 
       await gw.releaseHold(org2, "inv-2");
       const fin = await worker.inspectOrgState(org2);
@@ -487,6 +391,9 @@ describe("Deep review defect regressions", () => {
               operation: "videos",
               customer_currency: "USD",
               customer_cost_atoms: "1000",
+              refunded_atoms: "0",
+              subsidy_atoms: "0",
+              spend_window_key: null,
               supplier_currency: "USD",
               supplier_cost_atoms: "500",
               supplier_cost_usd_atoms: "500",
@@ -606,6 +513,8 @@ describe("Deep review defect regressions", () => {
               operation: "videos",
               customer_currency: "USD",
               customer_cost_atoms: "1000",
+              subsidy_atoms: "0",
+              spend_window_key: null,
               cash_deducted_atoms: "1000",
               refunded_atoms: "0",
               supplier_currency: "USD",
@@ -702,3 +611,40 @@ describe("Deep review defect regressions", () => {
     expect(res.hasMore).toBe(true);
   });
 });
+
+test.each([1, 23, 24, 65])(
+  "after %i completed requests every outstanding hold is visible and unique across gateways",
+  async (count) => {
+    const organizationId = nextOrgId();
+    const keyPrefix = "stg_shared_holds";
+    const first = createRedisQuotaGuard(redisUrl, { keyPrefix, defaultGwId: "first" });
+    const second = createRedisQuotaGuard(redisUrl, { keyPrefix, defaultGwId: "second" });
+    try {
+      await first.hydrateOrg(makeOrgSnap(organizationId, 10_000_000n, 1n));
+      await warmUpOrg(first, organizationId, count, 10_000_000n, 1n, "shared");
+      const request = { organizationId, requestId: "same-request", maxEstAtoms: 100n };
+      expect((await first.reserve(request)).status).toBe("OK");
+      expect(await second.reserve(request)).toMatchObject({
+        status: "REJECT",
+        reason: "DUPLICATE_REQUEST",
+      });
+      expect(await second.topUpHold(organizationId, request.requestId, 11n)).toEqual({
+        status: "OK",
+        newHoldAtoms: 111n,
+      });
+      expect(await second.inspectOrgState(organizationId)).toMatchObject({
+        holdsCount: 1,
+        inflight: 1,
+        reservedAtoms: 111n,
+      });
+      expect(await second.releaseHold(organizationId, request.requestId)).toBe(true);
+      expect(await first.inspectOrgState(organizationId)).toMatchObject({
+        holdsCount: 0,
+        inflight: 0,
+        reservedAtoms: 0n,
+      });
+    } finally {
+      await Promise.all([first.close(), second.close()]);
+    }
+  },
+);

@@ -1,4 +1,4 @@
-import { checkDbReadiness } from "@gateway/db";
+import { flushSystemEvents, reportSystemEvent, checkDbReadiness } from "@gateway/db";
 import { applyApiSecurityHeaders, clientAddress, inCidrs } from "@gateway/runtime";
 import { Hono, type MiddlewareHandler } from "hono";
 import {
@@ -111,18 +111,15 @@ function registerHealthEndpoints(
   app.get("/readyz", async (c) => {
     const [dbReady, redisOk] = await Promise.all([
       checkDbReadiness(deps.db),
-      deps.config.redisUrl ? deps.quotaGuard.ping().catch(() => false) : Promise.resolve(true),
+      deps.quotaGuard.ping().catch(() => false),
     ]);
     const ready = dbReady.ok && redisOk;
     if (surface === "client" && dbReady.error) {
-      console.error(
-        JSON.stringify({
-          service: "console-api",
-          event: "readyz_db_error",
-          surface,
-          error: dbReady.error,
-        }),
-      );
+      reportSystemEvent(deps.db, {
+        service: "console-api",
+        code: "readyz_db_error",
+        error: dbReady.error,
+      });
     }
     const dbPayload =
       surface === "client"
@@ -150,7 +147,7 @@ export function createConsoleApps(options: CreateConsoleAppsOptions): ConsoleApp
   const deps = createConsoleDeps(options);
 
   const clientApp = new Hono<ConsoleEnv>();
-  clientApp.onError((error, c) => handleConsoleError(c, error));
+  clientApp.onError((error, c) => handleConsoleError(c, error, deps.db));
   clientApp.use("*", createSecurityHeadersMiddleware("client"));
   clientApp.use("*", async (c, next) => {
     deps.metrics.clientRequests += 1;
@@ -199,7 +196,7 @@ export function createConsoleApps(options: CreateConsoleAppsOptions): ConsoleApp
   );
 
   const adminApp = new Hono<ConsoleEnv>();
-  adminApp.onError((error, c) => handleConsoleError(c, error));
+  adminApp.onError((error, c) => handleConsoleError(c, error, deps.db));
   adminApp.use("*", createSecurityHeadersMiddleware("admin"));
   adminApp.use("*", async (c, next) => {
     deps.metrics.adminRequests += 1;
@@ -301,6 +298,8 @@ export function createConsoleApps(options: CreateConsoleAppsOptions): ConsoleApp
       if (deps.ownsQuotaGuard) {
         await deps.quotaGuard.close().catch(() => undefined);
       }
+      await flushSystemEvents(deps.db);
+      deps.systemEventSpool.close();
       if (deps.ownsDb) {
         await deps.db.close({ timeout: 5 }).catch(() => undefined);
       }

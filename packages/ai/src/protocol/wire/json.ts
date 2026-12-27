@@ -53,12 +53,21 @@ export function trackExactChild<T extends object>(parent: T, child: object): T {
 
 const rawJson = (JSON as JSON & { rawJSON: (source: string) => unknown }).rawJSON;
 
-function parseExactJson(source: string, preserveMeteringIntegers: boolean): unknown {
+type JsonBudget = { readonly depth: number; readonly fields: number; readonly numbers: number };
+
+const providerBudget: JsonBudget = { depth: 1_000, fields: Infinity, numbers: Infinity };
+const clientBudget: JsonBudget = { depth: 64, fields: 100_000, numbers: 10_000 };
+
+function parseExactJson(
+  source: string,
+  preserveMeteringIntegers: boolean,
+  budget: JsonBudget,
+): unknown {
   let depth = 0;
   let fields = 0;
   let needsReviver = false;
   const len = source.length;
-  const checkFields = len >= 100000;
+  const checkFields = len >= budget.fields;
   for (let i = 0; i < len; i++) {
     const code = source.charCodeAt(i);
     if (code === 34) {
@@ -82,13 +91,13 @@ function parseExactJson(source: string, preserveMeteringIntegers: boolean): unkn
         j = quote + 1;
       }
     } else if (code === 123 || code === 91) {
-      if (++depth > 64) {
+      if (++depth > budget.depth) {
         throw new ModelError(502, "json_limit", "JSON nesting exceeds protocol budget");
       }
     } else if (code === 125 || code === 93) {
       depth--;
     } else if (code === 58 || code === 44) {
-      if (checkFields && ++fields > 100000) {
+      if (checkFields && ++fields > budget.fields) {
         throw new ModelError(502, "json_limit", "JSON field count exceeds protocol budget");
       }
     } else if (!needsReviver && ((code >= 48 && code <= 57) || code === 45)) {
@@ -160,7 +169,7 @@ function parseExactJson(source: string, preserveMeteringIntegers: boolean): unkn
           return value;
         }
       }
-      if (++tracked > 10000) {
+      if (++tracked > budget.numbers) {
         throw new ModelError(502, "numeric_limit", "Too many extended precision numeric fields");
       }
       let map = numericLiterals.get(this);
@@ -186,7 +195,7 @@ function parseExactJson(source: string, preserveMeteringIntegers: boolean): unkn
 }
 
 export function parseProviderJson(source: string): unknown {
-  return parseExactJson(source, true);
+  return parseExactJson(source, true, providerBudget);
 }
 
 export function stringifyExact(value: unknown): string {
@@ -243,7 +252,7 @@ export function copyExact<T extends object>(source: object, target: T): T {
 
 export function parseClientJson(source: string, preserveMeteringIntegers = false): unknown {
   try {
-    return parseExactJson(source, preserveMeteringIntegers);
+    return parseExactJson(source, preserveMeteringIntegers, clientBudget);
   } catch {
     throw new ModelError(
       400,

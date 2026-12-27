@@ -1,3 +1,4 @@
+import { createTestAuthStore } from "./auth-store.ts";
 import { describe, expect, test } from "bun:test";
 import { createMemoryQuotaGuard } from "@gateway/billing";
 import { createConsoleApps } from "../app.ts";
@@ -25,6 +26,7 @@ const TS_ISO = "2026-12-24T12:00:00.000Z";
 function baseEnv(extra: Record<string, string> = {}): Record<string, string> {
   return {
     DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+    REDIS_URL: "redis://127.0.0.1:1",
     KEY_PEPPER: TEST_KEY_PEPPER,
     ENCRYPTION_KEYS: TEST_ENCRYPTION_KEYS,
     CLIENT_ORIGIN: TEST_CLIENT_ORIGIN,
@@ -43,7 +45,7 @@ describe("Module 5A: rate-limiter, OAuth hardening, password reset, and auth acc
       maxConsecutiveFailures: 5,
       emailMaxConsecutiveFailures: 6,
       lockoutWindowSec: 900,
-      now: () => nowMs,
+      fallback: createTestAuthStore(() => nowMs),
     });
 
     for (let i = 1; i <= 6; i++) {
@@ -125,6 +127,26 @@ describe("Module 5A: rate-limiter, OAuth hardening, password reset, and auth acc
     await redisLimiter.close();
   });
 
+  test("symptom: a Redis outage moved login limits into process memory instead of failing", async () => {
+    let down = false;
+    const limiter = createAuthRateLimiter({
+      redis: {
+        async send() {
+          if (down) throw new Error("connect ECONNREFUSED");
+          return [0, 0];
+        },
+        close: async () => undefined,
+      },
+    });
+    const target = { scope: "client" as const, ip: "203.0.113.1", email: "a@b.com" };
+    expect(await limiter.checkAndConsumeAttempt(target)).toEqual({ allowed: true });
+    down = true;
+    const unavailable = { status: 503, code: "rate_limiter_unavailable" };
+    await expect(limiter.checkAndConsumeAttempt(target)).rejects.toMatchObject(unavailable);
+    await expect(limiter.checkAndConsumeIpAttempt(target)).rejects.toMatchObject(unavailable);
+    await expect(limiter.recordFailure(target)).rejects.toMatchObject(unavailable);
+  });
+
   test("OAuth start is rate-limited, unverified claim cancels mail_jobs and disables orphaned TEAM orgs, and cross-origin redirectUri redirects to clientOrigin", async () => {
     const executedSqls: string[] = [];
     const db = createMockSql((q) => {
@@ -155,7 +177,11 @@ describe("Module 5A: rate-limiter, OAuth hardening, password reset, and auth acc
       return [];
     });
 
-    const limiter = createAuthRateLimiter({ ipMaxAttempts: 100, maxConsecutiveFailures: 5 });
+    const limiter = createAuthRateLimiter({
+      fallback: createTestAuthStore(),
+      ipMaxAttempts: 100,
+      maxConsecutiveFailures: 5,
+    });
     const cfg = loadConsoleConfig(
       baseEnv({
         GITHUB_CLIENT_ID: "gh-id",
@@ -164,6 +190,8 @@ describe("Module 5A: rate-limiter, OAuth hardening, password reset, and auth acc
       }),
     );
     const apps = createConsoleApps({
+      redis: null,
+      authFallback: createTestAuthStore(),
       config: cfg,
       db,
       quotaGuard: createMemoryQuotaGuard(),
@@ -268,7 +296,7 @@ describe("Module 5A: rate-limiter, OAuth hardening, password reset, and auth acc
         }
         return [];
       }
-      if (q.includes("SELECT id, disabled FROM public.users WHERE id =")) {
+      if (q.startsWith("SELECT id, disabled") && q.includes("FROM public.users WHERE id =")) {
         return [{ id: USER_1, disabled: false }];
       }
       return [];
@@ -349,6 +377,7 @@ describe("Module 5A: rate-limiter, OAuth hardening, password reset, and auth acc
     });
 
     const limiter = createAuthRateLimiter({
+      fallback: createTestAuthStore(),
       ipMaxAttempts: 50,
       maxConsecutiveFailures: 2,
       lockoutWindowSec: 300,
@@ -444,8 +473,17 @@ describe("Module 5A: rate-limiter, OAuth hardening, password reset, and auth acc
       if (q.includes("SELECT code, settlement_enabled FROM public.currencies")) {
         return [{ code: "USD", settlement_enabled: true }];
       }
+      if (q.startsWith("INSERT INTO public.auth_fallback_states")) {
+        return [{ attempts: 1, ttl_sec: 86400 }];
+      }
       if (q.includes("FROM public.platform_settings") && q.includes("signup_bonus")) {
-        return [{ key: "signup_bonus_usd_atoms", value: "1000000" }];
+        return [
+          { key: "signup_bonus_usd_atoms", value: "1000000" },
+          { key: "signup_bonus_requires_verified_email", value: false },
+        ];
+      }
+      if (q.includes("JOIN public.org_members m ON m.user_id = u.id AND m.role = 'OWNER'")) {
+        return [{ organization_id: ORG_TEAM, currency: "USD", email_verified: false }];
       }
       if (q.includes("FROM public.wallets WHERE organization_id = ANY")) {
         return [
@@ -511,7 +549,13 @@ describe("Module 5A: rate-limiter, OAuth hardening, password reset, and auth acc
     quotaGuard.syncBalance = async () => {
       throw new Error("redis_temporarily_down");
     };
-    const apps = createConsoleApps({ config: loadConsoleConfig(baseEnv()), db, quotaGuard });
+    const apps = createConsoleApps({
+      redis: null,
+      authFallback: createTestAuthStore(),
+      config: loadConsoleConfig(baseEnv()),
+      db,
+      quotaGuard,
+    });
 
     const clientLogin = await apps.clientApp.request("/api/v1/auth/login", {
       method: "POST",

@@ -29,6 +29,7 @@ async function clientEndpoints() {
   const instance = createConsoleApps({
     config: loadConsoleConfig({
       DATABASE_URL: "postgres://127.0.0.1:5432/console_route_listing",
+      REDIS_URL: "redis://127.0.0.1:1",
       KEY_PEPPER: "route-listing-pepper-000000000000000000000000",
       ENCRYPTION_KEYS: `v1:${"22".repeat(32)}`,
       CLIENT_ORIGIN: "http://127.0.0.1:8092",

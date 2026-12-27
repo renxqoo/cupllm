@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import type { SettlementBatcher, SettlementItem } from "@gateway/billing";
 import type { Operation } from "@gateway/ai/values";
 import { proxyInferenceRequest } from "../proxy.ts";
+import type { InferenceRequestLogEntry } from "../request-log-writer.ts";
 import { makeGatewayUnitFixture, TEST_RAW_KEY } from "./test-fixture.ts";
 
 type Json = Record<string, unknown>;
@@ -36,6 +37,8 @@ function setup(reply: () => Response, preset: "deepseek" | "anthropic" | "gemini
         cashDeductedAtoms: item.customerCostAtoms,
       };
     },
+    databaseReady: async () => true,
+    checkpoint: async () => true,
     drain: async () => undefined,
   };
   const url = `http://127.0.0.1:${server.port}`;
@@ -46,15 +49,18 @@ function setup(reply: () => Response, preset: "deepseek" | "anthropic" | "gemini
     secondPreset: preset,
     secondUpstreamBaseUrl: url,
   });
-  const warn = spyOn(console, "warn").mockImplementation(() => undefined);
-  cleanups.push(
-    fixture.close,
-    () => void server.stop(true),
-    () => warn.mockRestore(),
-  );
+  const logged: InferenceRequestLogEntry[] = [];
+  cleanups.push(fixture.close, () => void server.stop(true));
   const send = (operation: Operation, path: string, body: Json) =>
     proxyInferenceRequest({
-      deps: fixture.deps,
+      deps: {
+        ...fixture.deps,
+        requestLogWriter: {
+          ...fixture.deps.requestLogWriter,
+          mode: "errors_only",
+          enqueue: (entry) => void logged.push(entry),
+        },
+      },
       operation,
       request: new Request(`http://gw.local${path}`, {
         method: "POST",
@@ -62,7 +68,7 @@ function setup(reply: () => Response, preset: "deepseek" | "anthropic" | "gemini
         body: JSON.stringify({ model: fixture.model.publicId, ...body }),
       }),
     });
-  return { settled, send, warn, fixture, calls: () => calls };
+  return { settled, send, logged, fixture, calls: () => calls };
 }
 
 const sse = (events: readonly (Json | "[DONE]")[]) =>
@@ -132,7 +138,9 @@ describe("an upstream answer whose usage numbers disagree", () => {
         expect(fx.fixture.deps.metrics.renderPrometheus()).toContain(
           'stg_gateway_usage_conflicts_total{channel_id="01960000-0000-7000-8000-000000000021"} 1',
         );
-        expect(String(fx.warn.mock.calls[0]?.[0])).toContain("upstream_usage_conflict");
+        expect(fx.logged).toMatchObject([
+          { http_status: 200, notices: [{ code: "usage_conflict", detail: expect.any(String) }] },
+        ]);
       });
 
   test.each(conversations)(
@@ -200,7 +208,41 @@ describe("an upstream answer whose usage numbers disagree", () => {
     );
     expect((await fx.send("chat", "/v1/chat/completions", { messages })).status).toBe(200);
     expect(fx.settled[0]).toMatchObject({ inputTokens: 50n, outputTokens: 20n });
-    expect(fx.warn).not.toHaveBeenCalled();
+    expect(fx.logged).toEqual([]);
     expect(fx.fixture.deps.metrics.renderPrometheus()).not.toContain("usage_conflicts_total");
+  });
+});
+
+test.each([
+  { ephemeral_5m_input_tokens: 300 },
+  { ephemeral_1h_input_tokens: 200 },
+  { ephemeral_5m_input_tokens: 300, ephemeral_1h_input_tokens: 200 },
+])("Messages cache write totals must survive partial TTL reports %j", async (cache_creation) => {
+  const { send, settled } = setup(
+    () =>
+      Response.json({
+        id: "msg_1",
+        type: "message",
+        role: "assistant",
+        model: "m",
+        content: [{ type: "text", text: answer }],
+        stop_reason: "end_turn",
+        stop_sequence: null,
+        usage: {
+          input_tokens: 10,
+          output_tokens: 5,
+          cache_creation_input_tokens: 500,
+          cache_creation,
+        },
+      }),
+    "anthropic",
+  );
+  const result = await send("messages", "/v1/messages", { messages, max_tokens: 64 });
+  expect(result.status, await result.text()).toBe(200);
+  expect(settled).toHaveLength(1);
+  expect(settled[0]).toMatchObject({
+    cacheWrite5mTokens: 300n,
+    cacheWrite1hTokens: 200n,
+    customerCostAtoms: 1040000n,
   });
 });

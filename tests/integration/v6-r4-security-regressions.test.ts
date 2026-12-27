@@ -360,7 +360,6 @@ describe("R4 Backend Security & Financial Integrity Integration Regressions (C1-
       currency: "USD",
       topupAtoms: 250_000_000n,
     });
-    f.gateway.deps.subsidyTracker.clear();
     f.setPrimaryDelayMs(15);
     f.setExpensiveDelayMs(120);
     try {
@@ -395,10 +394,11 @@ describe("R4 Backend Security & Financial Integrity Integration Regressions (C1-
         const routes =
           f.gateway.deps.snapshotStore.get().routesByModelId.get(f.fbNoSubModelId) ?? [];
         const expRoute = routes.find((r) => r.fallbackSubsidyPolicy?.enabled)!;
-        f.gateway.deps.subsidyTracker.tryConsume(
+        await f.gateway.deps.subsidyTracker.tryConsume(
           expRoute.fallbackSubsidyPolicy!,
           `${expRoute.id}:${unhydOrg.orgId}`,
           250_000_000n,
+          Date.now(),
         );
         await f.rawRedis.del(`${R4_REDIS_PREFIX}:quota:org:${unhydOrg.orgId}`);
       });

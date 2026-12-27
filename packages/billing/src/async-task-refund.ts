@@ -10,14 +10,14 @@ import type { SQL } from "bun";
 import { readOrgBalanceInTx } from "./hydration.ts";
 import {
   BillingError,
+  UUID_RE,
   type HydratedKeySpend,
   type HydratedMemberAllocation,
   type HydratedOrgBalance,
   type QuotaGuard,
 } from "./types.ts";
+import { syncChargeSnapshots } from "./wallet-tx-primitives.ts";
 import { lockWalletsAsc, refundUsageChargeInTx } from "./wallet-mutations.ts";
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type AsyncTaskRecord = {
   readonly id: string;
@@ -83,6 +83,8 @@ function normalizeAsyncTaskRow(row: RawAsyncTaskRow): AsyncTaskRecord {
     result_json: readJsonObject(row.result_json),
   };
 }
+
+const CHARGE_ARRIVAL_WINDOW_MS = 7 * 24 * 3_600_000;
 
 const ASYNC_TASK_COLS = `
   id, request_id, charge_id, organization_id, api_key_id,
@@ -239,6 +241,10 @@ export async function reconcileAsyncTaskRefund(
       LIMIT 1
     `;
       if (!chargeExists) {
+        if (Date.now() - Date.parse(task.created_at) < CHARGE_ARRIVAL_WINDOW_MS) {
+          await tx`UPDATE public.async_tasks SET updated_at = now() WHERE id = ${task.id}::uuid`;
+          return done(task);
+        }
         return done(await updatePendingDecisionInTx(tx, task, "NOT_APPLICABLE"));
       }
 
@@ -285,11 +291,7 @@ export async function reconcileAsyncTaskRefund(
   );
 
   if (!txOut) return null;
-  if (quotaGuard) {
-    if (txOut.orgSnap) await quotaGuard.syncBalance(txOut.orgSnap);
-    if (txOut.keySnap) await quotaGuard.hydrateKey(txOut.keySnap).catch(() => undefined);
-    if (txOut.memberSnap) await quotaGuard.syncMemberAllocation(txOut.memberSnap);
-  }
+  await syncChargeSnapshots(db, quotaGuard, txOut);
   return txOut.result;
 }
 
@@ -431,10 +433,6 @@ export async function resolveManualReviewAsyncTask(
     };
   });
 
-  if (quotaGuard) {
-    if (txOut.orgSnap) await quotaGuard.syncBalance(txOut.orgSnap);
-    if (txOut.keySnap) await quotaGuard.hydrateKey(txOut.keySnap).catch(() => undefined);
-    if (txOut.memberSnap) await quotaGuard.syncMemberAllocation(txOut.memberSnap);
-  }
+  await syncChargeSnapshots(db, quotaGuard, txOut);
   return txOut.result;
 }

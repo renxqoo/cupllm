@@ -127,6 +127,59 @@ tests:
               severity: warning
             exp_annotations:
               summary: Gateway 5xx error ratio exceeds 2 percent
+  - name: StgGatewayUnpricedCharges fires for the side whose price failed
+    interval: 15s
+    input_series:
+      - series: 'stg_gateway_unpriced_charges_total{job="stg-gateway",stg_cluster="gateway-prod",instance="a",side="customer"}'
+        values: "0 1+0x8"
+      - series: 'stg_gateway_unpriced_charges_total{job="stg-gateway",stg_cluster="gateway-prod",instance="a",side="supplier"}'
+        values: "0+0x9"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: StgGatewayUnpricedCharges
+        exp_alerts:
+          - exp_labels:
+              stg_cluster: gateway-prod
+              side: customer
+              severity: critical
+            exp_annotations:
+              summary: A price formula failed and a charge needs manual review
+  - name: StgGatewayUsageConflicts names the channel whose usage was corrected
+    interval: 15s
+    input_series:
+      - series: 'stg_gateway_usage_conflicts_total{job="stg-gateway",stg_cluster="gateway-prod",instance="a",channel_id="broken"}'
+        values: "0 1+0x8"
+      - series: 'stg_gateway_usage_conflicts_total{job="stg-gateway",stg_cluster="gateway-prod",instance="a",channel_id="healthy"}'
+        values: "0+0x9"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: StgGatewayUsageConflicts
+        exp_alerts:
+          - exp_labels:
+              stg_cluster: gateway-prod
+              channel_id: broken
+              severity: warning
+            exp_annotations:
+              summary: An upstream reported usage that cannot be right or ignored the output limit
+  - name: StgGatewayOverdraftSuspended fires while any gateway has suspended overdrafts
+    interval: 15s
+    input_series:
+      - series: 'stg_gateway_overdraft_suspended{job="stg-gateway",stg_cluster="gateway-prod",instance="a"}'
+        values: "0 1+0x8"
+      - series: 'stg_gateway_overdraft_suspended{job="stg-gateway",stg_cluster="gateway-prod",instance="b"}'
+        values: "0+0x9"
+    alert_rule_test:
+      - eval_time: 0s
+        alertname: StgGatewayOverdraftSuspended
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: StgGatewayOverdraftSuspended
+        exp_alerts:
+          - exp_labels:
+              stg_cluster: gateway-prod
+              severity: warning
+            exp_annotations:
+              summary: New debt reached the daily limit and overdrafts are suspended
   - name: StgGatewaySettlementErrors and StgWorkerSoftBudgetDisabled fire immediately on counter increase
     interval: 15s
     input_series:

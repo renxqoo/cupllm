@@ -21,6 +21,7 @@ import {
   hashPassword,
   hashSessionToken,
 } from "../security.ts";
+import { awardSignupBonusInTx, syncSignupBonusBalanceBestEffort } from "../signup-bonus.ts";
 
 const PASSWORD_RESET_TTL_MS = 30 * 60_000;
 const ACCOUNT_ACTIVATION_TTL_MS = 72 * 3_600_000;
@@ -28,6 +29,7 @@ const EMAIL_VERIFY_TTL_MS = 24 * 3_600_000;
 
 type TokenMailRow = {
   id: string;
+  template: string;
   recipient_email: string;
   payload: Record<string, unknown> | string;
 };
@@ -201,7 +203,7 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
     const nowIso = new Date(nowMs).toISOString();
 
     const [preMailRow] = await deps.db<TokenMailRow[]>`
-      SELECT id, recipient_email, payload
+      SELECT id, template, recipient_email, payload
       FROM public.mail_jobs
       WHERE template IN ('PASSWORD_RESET', 'ACCOUNT_ACTIVATION')
         AND payload->>'token_hash' = ${tokenHash}
@@ -223,9 +225,9 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
 
     const newPasswordHash = await hashPassword(input.new_password);
 
-    await deps.db.begin("isolation level read committed", async (tx) => {
+    const bonusSnapshot = await deps.db.begin("isolation level read committed", async (tx) => {
       const [mailRow] = await tx<TokenMailRow[]>`
-        SELECT id, recipient_email, payload
+        SELECT id, template, recipient_email, payload
         FROM public.mail_jobs
         WHERE template IN ('PASSWORD_RESET', 'ACCOUNT_ACTIVATION')
           AND payload->>'token_hash' = ${tokenHash}
@@ -235,8 +237,8 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
       `;
       const validated = assertValidResetMailRow(mailRow, Date.now());
 
-      const [user] = await tx<{ id: string; disabled: boolean }[]>`
-        SELECT id, disabled
+      const [user] = await tx<{ id: string; disabled: boolean; email_verified: boolean }[]>`
+        SELECT id, disabled, email_verified
         FROM public.users
         WHERE id = ${validated.userId}::uuid
         FOR UPDATE
@@ -279,7 +281,12 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
         },
         ip,
       });
+
+      return validated.mailRow.template === "PASSWORD_RESET" && !user.email_verified
+        ? awardSignupBonusInTx(tx, { userId: user.id, ip })
+        : null;
     });
+    await syncSignupBonusBalanceBestEffort(deps.db, deps.quotaGuard, bonusSnapshot);
 
     return c.json({ reset: true });
   });
@@ -396,9 +403,9 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
 
-    const verifiedUserId = await deps.db.begin("isolation level read committed", async (tx) => {
+    const verified = await deps.db.begin("isolation level read committed", async (tx) => {
       const [mailRow] = await tx<TokenMailRow[]>`
-        SELECT id, recipient_email, payload
+        SELECT id, template, recipient_email, payload
         FROM public.mail_jobs
         WHERE template = 'EMAIL_VERIFY'
           AND payload->>'token_hash' = ${tokenHash}
@@ -463,9 +470,16 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
         ip,
       });
 
-      return user.id;
+      return {
+        userId: user.id,
+        bonusSnapshot: await awardSignupBonusInTx(tx, {
+          userId: user.id,
+          ip,
+        }),
+      };
     });
+    await syncSignupBonusBalanceBestEffort(deps.db, deps.quotaGuard, verified.bonusSnapshot);
 
-    return c.json({ verified: true, user_id: verifiedUserId });
+    return c.json({ verified: true, user_id: verified.userId });
   });
 }

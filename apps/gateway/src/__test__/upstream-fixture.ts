@@ -41,6 +41,8 @@ export function serveGateway(
         cashDeductedAtoms: item.customerCostAtoms,
       };
     },
+    databaseReady: async () => true,
+    checkpoint: async () => true,
     drain: async () => undefined,
   };
   const fixture = makeGatewayUnitFixture({

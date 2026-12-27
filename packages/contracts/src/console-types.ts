@@ -76,6 +76,8 @@ export type {
   OrgMemberView,
   UpdateApiKeyInput,
 } from "./organizations.ts";
+export type { RequestNotice, RequestNoticeCode } from "./request-notices.ts";
+export type { SystemEventCode, SystemEventService, SystemEventView } from "./system-events.ts";
 export type { SimulatePricingInput, SimulatePricingResponse } from "./pricing-simulation.ts";
 export type {
   CancelPriceVersionInput,

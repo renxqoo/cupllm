@@ -29,7 +29,9 @@ import {
   failPayment,
 } from "./types.ts";
 
-type PaymentRefundRow = Omit<PaymentRefundView, "provider" | "created_at">;
+type PaymentRefundRow = Omit<PaymentRefundView, "provider" | "created_at"> & {
+  request_key: string | null;
+};
 type ResolvedRefundStatus = "PENDING" | "SUCCEEDED";
 
 type OrderProbeRow = {
@@ -41,6 +43,7 @@ type OrderProbeRow = {
 type ExecuteOrderRefundOptions = {
   orderId?: string | undefined;
   externalOrderId?: string | undefined;
+  externalRefundId?: string | undefined;
   provider?: PaymentProvider | undefined;
   fiatCents: number;
   fiatCurrency?: FiatCurrency | undefined;
@@ -48,6 +51,7 @@ type ExecuteOrderRefundOptions = {
   idempotencyKey: string;
   refundRequestId?: string | undefined;
   reserveForPsp: boolean;
+  reason?: string;
   fromWebhook: boolean;
   adapter?: PaymentAdapter | undefined;
 };
@@ -76,7 +80,7 @@ export function isDefinitivePreExecutionRejection(error: unknown): boolean {
   );
 }
 
-const REFUND_SELECT_COLUMNS = `id, payment_order_id, external_refund_id, kind, fiat_cents, credit_atoms::text, bonus_clawback_atoms::text, status`;
+const REFUND_SELECT_COLUMNS = `id, payment_order_id, external_refund_id, request_key, kind, fiat_cents, credit_atoms::text, bonus_clawback_atoms::text, status`;
 const ORDER_PROBE_SQL = `SELECT o.id, o.organization_id, array_agg(DISTINCT r.referrer_org_id) FILTER (WHERE r.referrer_org_id IS NOT NULL) AS referrer_org_ids FROM public.payment_orders o LEFT JOIN public.referral_rewards r ON r.trigger_id = o.id::text AND r.trigger_type IN ('FIRST_TOPUP', 'TOPUP')`;
 
 async function probeOrderForRefund(
@@ -146,41 +150,51 @@ async function executeOrderRefund(
           : 0n,
         referralClawbackAtoms: 0n,
         invoiceVoided,
-        compensation: undefined as PendingRefundCompensation | undefined,
       },
       touchedOrgIds: [] as string[],
     });
 
     const transactionKey = `payment_refund:${order.provider}:${options.idempotencyKey}`;
     const refundSelectSql = `SELECT ${REFUND_SELECT_COLUMNS} FROM public.payment_refunds`;
-    let [existingRefund] = await queryRows<PaymentRefundRow>(
-      `${refundSelectSql} WHERE provider = $1 AND external_refund_id = $2 FOR UPDATE`,
-      [order.provider, options.idempotencyKey],
+    const externalId = options.externalRefundId ?? options.idempotencyKey;
+    const requestKey = options.fromWebhook ? options.refundRequestId : options.idempotencyKey;
+    const matches = await queryRows<PaymentRefundRow>(
+      `${refundSelectSql} WHERE provider = $1 AND (external_refund_id = $2 OR request_key = $3) ORDER BY id FOR UPDATE`,
+      [order.provider, externalId, requestKey ?? null],
     );
-    if (!existingRefund && !options.fromWebhook) {
-      const [existingTx]: { reference_id: string | null }[] =
-        await tx`SELECT reference_id FROM public.wallet_transactions WHERE idempotency_key IN (${transactionKey}, ${`${transactionKey}:sub`}) AND reference_type = 'payment_refund' LIMIT 1`;
-      if (existingTx?.reference_id && UUID_PATTERN.test(existingTx.reference_id)) {
-        [existingRefund] = await queryRows<PaymentRefundRow>(
-          `${refundSelectSql} WHERE id = $1::uuid`,
-          [existingTx.reference_id],
+    const existingRefund = matches[0];
+    if (existingRefund) {
+      const awaitingProviderId =
+        existingRefund.status === "PENDING" &&
+        existingRefund.external_refund_id === existingRefund.request_key;
+      if (
+        matches.length !== 1 ||
+        existingRefund.payment_order_id !== order.id ||
+        existingRefund.fiat_cents !== options.fiatCents ||
+        existingRefund.kind !== options.kind ||
+        ((options.externalRefundId || options.fromWebhook) &&
+          existingRefund.external_refund_id !== externalId &&
+          !(options.fromWebhook && awaitingProviderId))
+      ) {
+        failPayment(
+          "IDEMPOTENCY_KEY_CONFLICT",
+          "Refund identity, amount or kind does not match",
+          409,
         );
       }
-    }
-    if (existingRefund) {
-      if (existingRefund.payment_order_id !== order.id) {
-        failPayment("IDEMPOTENCY_KEY_CONFLICT", "Refund belongs to another order", 409);
+      if (existingRefund.status === "FAILED")
+        failPayment("REFUND_ALREADY_FAILED", "Refund already failed", 409);
+      if (!existingRefund.request_key && requestKey) {
+        await tx`UPDATE public.payment_refunds SET request_key = ${requestKey} WHERE id = ${existingRefund.id}::uuid`;
       }
       if (options.fromWebhook && existingRefund.status === "PENDING") {
-        await tx`UPDATE public.payment_refunds SET status = 'SUCCEEDED' WHERE id = ${existingRefund.id}::uuid`;
+        await tx`UPDATE public.payment_refunds SET status = 'SUCCEEDED', dispatch_payload = NULL, external_refund_id = ${externalId} WHERE id = ${existingRefund.id}::uuid`;
         return buildNoopOutcome(
           true,
           existingRefund,
           await voidIssuedInvoiceInTx(tx, order.id, order.status),
+          externalId,
         );
-      }
-      if (!options.fromWebhook && existingRefund.status === "FAILED") {
-        failPayment("REFUND_ALREADY_FAILED", "Refund already failed", 409);
       }
       return buildNoopOutcome(false, existingRefund);
     }
@@ -189,29 +203,8 @@ async function executeOrderRefund(
       `${refundSelectSql} WHERE payment_order_id = $1::uuid AND status = 'PENDING' FOR UPDATE`,
       [order.id],
     );
-    if (pendingRefunds.length > 0) {
-      const matchedPending = options.fromWebhook
-        ? pendingRefunds.find(
-            (row) =>
-              row.kind === options.kind &&
-              row.fiat_cents === options.fiatCents &&
-              (row.external_refund_id === options.idempotencyKey ||
-                (options.refundRequestId !== undefined &&
-                  row.external_refund_id === options.refundRequestId)),
-          )
-        : undefined;
-      if (matchedPending) {
-        await tx`UPDATE public.payment_refunds SET status = 'SUCCEEDED', external_refund_id = ${options.idempotencyKey} WHERE id = ${matchedPending.id}::uuid`;
-        return buildNoopOutcome(
-          true,
-          matchedPending,
-          await voidIssuedInvoiceInTx(tx, order.id, order.status),
-          options.idempotencyKey,
-        );
-      }
-      if (!(options.fromWebhook && options.kind === "CHARGEBACK")) {
-        failPayment("REFUND_IN_PROGRESS", "Another refund is already in progress", 409);
-      }
+    if (pendingRefunds.length > 0 && !(options.fromWebhook && options.kind === "CHARGEBACK")) {
+      failPayment("REFUND_IN_PROGRESS", "Another refund is already in progress", 409);
     }
 
     if (order.status !== "PAID" && order.status !== "PARTIALLY_REFUNDED") {
@@ -247,9 +240,10 @@ async function executeOrderRefund(
       "refunded_credit_atoms",
     );
     const refundReference: readonly [string, string] = ["payment_refund", refundId];
+    const requireFunds = options.kind === "REFUND" && !options.fromWebhook;
     let creditAtoms = 0n;
     let bonusClawbackAtoms = 0n;
-    let referralClawbackAtoms = 0n;
+    let bonusCashClawbackAtoms = 0n;
     let nextRefundedCreditAtoms = previousRefundedCreditAtoms;
     let bonusClawbacks: BonusClawbackEntry[] = [];
     let referralClawbacks: ReferralClawbackEntry[] = [];
@@ -260,25 +254,27 @@ async function executeOrderRefund(
         order,
         fiatCents: options.fiatCents,
         kind: options.kind,
+        requireFunds,
         transactionKey,
         refundReference,
         previousRefundedCreditAtoms,
         refereeWallet,
         lockedWallets: locked,
         referralRewards,
-        touchedOrgIds,
       });
       creditAtoms = topupResult.creditAtoms;
       bonusClawbackAtoms = topupResult.bonusClawbackAtoms;
-      referralClawbackAtoms = topupResult.referralClawbackAtoms;
+      bonusCashClawbackAtoms = topupResult.bonusCashClawbackAtoms;
       nextRefundedCreditAtoms = topupResult.nextRefundedCreditAtoms;
       bonusClawbacks = topupResult.bonusClawbacks;
       referralClawbacks = topupResult.referralClawbacks;
+      for (const entry of referralClawbacks) touchedOrgIds.add(entry.referrerOrgId);
     } else {
       const subResult = await applySubscriptionRefundInTx(tx, {
         order,
         fiatCents: options.fiatCents,
         kind: options.kind,
+        requireFunds,
         transactionKey,
         refundReference,
         refereeWallet,
@@ -300,37 +296,62 @@ async function executeOrderRefund(
           : "PARTIALLY_REFUNDED";
     await tx`UPDATE public.payment_orders SET refunded_fiat_cents = ${nextRefundedFiatCents}, refunded_credit_atoms = ${`${nextRefundedCreditAtoms}`}::bigint, status = ${nextOrderStatus} WHERE id = ${order.id}::uuid`;
     const refundStatus: ResolvedRefundStatus = options.reserveForPsp ? "PENDING" : "SUCCEEDED";
-    await tx`INSERT INTO public.payment_refunds (id, payment_order_id, provider, external_refund_id, kind, fiat_cents, credit_atoms, bonus_clawback_atoms, status) VALUES (${refundId}::uuid, ${order.id}::uuid, ${order.provider}, ${options.idempotencyKey}, ${options.kind}, ${options.fiatCents}, ${`${creditAtoms}`}::bigint, ${`${bonusClawbackAtoms}`}::bigint, ${refundStatus})`;
     const invoiceVoided = options.reserveForPsp
       ? false
       : await voidIssuedInvoiceInTx(tx, order.id, nextOrderStatus);
     const compensation: PendingRefundCompensation | undefined = options.reserveForPsp
       ? {
           refundId,
-          order,
+          reason: options.reason ?? "",
+          order: {
+            id: order.id,
+            kind: order.kind,
+            provider: order.provider,
+            organization_id: order.organization_id,
+            external_id: order.external_id,
+            fiat_currency: order.fiat_currency,
+            fiat_amount_cents: order.fiat_amount_cents,
+          },
           fiatCents: options.fiatCents,
           kind: options.kind,
           idempotencyKey: options.idempotencyKey,
           creditAtoms,
-          bonusClawbackAtoms,
+          bonusCashClawbackAtoms,
           bonusClawbacks,
           referralClawbacks,
           subscriptionRevertState,
         }
       : undefined;
+    const payload = compensation
+      ? JSON.stringify(compensation, (_, value) =>
+          typeof value === "bigint" ? value.toString() : value,
+        )
+      : null;
+    await tx`
+      INSERT INTO public.payment_refunds (
+        id, payment_order_id, provider, external_refund_id, kind, fiat_cents,
+        credit_atoms, bonus_clawback_atoms, status, dispatch_payload, request_key
+      ) VALUES (
+        ${refundId}::uuid, ${order.id}::uuid, ${order.provider}, ${externalId},
+        ${options.kind}, ${options.fiatCents}, ${String(creditAtoms)}::bigint,
+        ${String(bonusClawbackAtoms)}::bigint, ${refundStatus}, ${payload}::text::jsonb, ${requestKey ?? null}
+      )
+    `;
     return {
       value: {
         applied: true,
         refundId,
-        externalRefundId: options.idempotencyKey,
+        externalRefundId: externalId,
         orderId: order.id,
         orderStatus: nextOrderStatus,
         refundStatus,
         creditAtoms,
         bonusClawbackAtoms,
-        referralClawbackAtoms,
+        referralClawbackAtoms: referralClawbacks.reduce(
+          (sum, entry) => sum + entry.grantAtoms + entry.cashAtoms,
+          0n,
+        ),
         invoiceVoided,
-        compensation,
       },
       touchedOrgIds: [...touchedOrgIds],
     };
@@ -350,6 +371,24 @@ export type InitiateOrderRefundParams = {
   adapter?: PaymentAdapter | undefined;
 };
 
+async function claimRefundDispatch(
+  db: SQL,
+  refundId: string,
+  provider: PaymentProvider,
+  idempotencyKey: string,
+): Promise<PendingRefundCompensation | undefined> {
+  const [claimed] = await db<{ payload: string }[]>`
+    UPDATE public.payment_refunds SET dispatch_started_at = now()
+    WHERE id = ${refundId}::uuid AND provider = ${provider} AND status = 'PENDING'
+      AND dispatch_started_at IS NULL AND dispatch_payload->>'idempotencyKey' = ${idempotencyKey}
+    RETURNING dispatch_payload::text AS payload
+  `;
+  if (!claimed) return undefined;
+  return JSON.parse(claimed.payload, (key, value) =>
+    key === "atoms" || key.endsWith("Atoms") ? toBigInt(value, key) : value,
+  ) as PendingRefundCompensation;
+}
+
 export async function initiateOrderRefund(
   db: SQL,
   quotaGuard: QuotaGuard | null,
@@ -359,28 +398,37 @@ export async function initiateOrderRefund(
   const idempotencyKey = (rawKey ?? crypto.randomUUID()).trim();
   if (!idempotencyKey) failPayment("INVALID_ARGUMENT", "idempotencyKey must be non-empty");
   const requiresPspCall = !input.externalRefundId;
-  const { compensation, ...result } = await executeOrderRefund(db, quotaGuard, {
+  const result = await executeOrderRefund(db, quotaGuard, {
     orderId: input.paymentOrderId,
+    externalRefundId: input.externalRefundId,
     provider: input.provider,
     fiatCents: input.fiatCents,
     kind: input.kind,
     idempotencyKey,
     reserveForPsp: requiresPspCall,
+    reason: input.reason,
     fromWebhook: false,
     adapter: input.adapter,
   });
-  if (!result.applied || !requiresPspCall || !compensation) return result;
+  if (!requiresPspCall || result.refundStatus !== "PENDING" || !input.adapter) return result;
+  const compensation = await claimRefundDispatch(
+    db,
+    result.refundId,
+    input.adapter.provider,
+    idempotencyKey,
+  );
+  if (!compensation) return result;
 
   let pspRefund: RefundCheckoutResult;
   try {
-    pspRefund = await input.adapter!.refund({
+    pspRefund = await input.adapter.refund({
       orderId: compensation.order.id,
       externalOrderId: compensation.order.external_id!,
       refundRequestId: idempotencyKey,
       fiatCurrency: compensation.order.fiat_currency,
       fiatCents: compensation.fiatCents,
       totalFiatCents: compensation.order.fiat_amount_cents,
-      reason: input.reason,
+      reason: compensation.reason,
     });
   } catch (error) {
     if (isDefinitivePreExecutionRejection(error)) {
@@ -398,8 +446,12 @@ export async function initiateOrderRefund(
   const nextStatus: ResolvedRefundStatus =
     pspRefund.status === "SUCCEEDED" ? "SUCCEEDED" : "PENDING";
   const postRefund = await db.begin("isolation level read committed", async (tx) => {
-    const [updated]: { status: ResolvedRefundStatus }[] =
-      await tx`UPDATE public.payment_refunds SET status = ${nextStatus}, external_refund_id = COALESCE(${pspRefund.externalRefundId}, external_refund_id) WHERE id = ${result.refundId}::uuid AND status = 'PENDING' RETURNING status`;
+    const [updated] = await tx<{ status: ResolvedRefundStatus }[]>`
+      UPDATE public.payment_refunds SET status = ${nextStatus},
+        external_refund_id = COALESCE(${pspRefund.externalRefundId}, external_refund_id),
+        dispatch_payload = CASE WHEN ${nextStatus} = 'PENDING' THEN dispatch_payload ELSE NULL END
+      WHERE id = ${result.refundId}::uuid AND status = 'PENDING' RETURNING status
+    `;
     const refundStatus = updated?.status ?? "SUCCEEDED";
     return {
       refundStatus,

@@ -1,6 +1,11 @@
-import { createMemoryQuotaGuard, createRedisQuotaGuard, type QuotaGuard } from "@gateway/billing";
+import { createRedisQuotaGuard, type QuotaGuard } from "@gateway/billing";
 import type { AuthSessionResponse, AuthUserView } from "@gateway/contracts";
-import { createDbPool } from "@gateway/db";
+import {
+  createDbPool,
+  createSystemEventSpool,
+  useSystemEventSpool,
+  type SystemEventSpool,
+} from "@gateway/db";
 import {
   createAlipayAdapter,
   createEpayAdapter,
@@ -13,6 +18,7 @@ import {
 import { VertexTokens } from "@gateway/runtime";
 import type { SQL } from "bun";
 import type { ConsoleConfig } from "./config.ts";
+import { createAuthFallbackStore, type AuthFallbackStore } from "./auth-fallback-store.ts";
 import { createOAuthStateStore, type OAuthFetchFn, type OAuthStateStore } from "./oauth.ts";
 import { createConsoleRedis, type ConsoleRedis } from "./redis.ts";
 import {
@@ -80,6 +86,7 @@ export type ConsoleDeps = {
   readonly ownsDb: boolean;
   readonly redis: ConsoleRedis | null;
   readonly quotaGuard: QuotaGuard;
+  readonly systemEventSpool: SystemEventSpool;
   readonly ownsQuotaGuard: boolean;
   readonly invalidator: GatewayInvalidator;
   readonly authRateLimiter: AuthRateLimiter;
@@ -96,7 +103,9 @@ export type CreateConsoleDepsOptions = {
   readonly config: ConsoleConfig;
   readonly db?: SQL | undefined;
   readonly quotaGuard?: QuotaGuard | undefined;
+  readonly authFallback?: AuthFallbackStore | undefined;
   readonly authRateLimiter?: AuthRateLimiter | undefined;
+  readonly redis?: ConsoleRedis | null | undefined;
   readonly vertexTokens?: VertexTokens | undefined;
   readonly paymentAdapters?:
     Readonly<Partial<Record<"stripe" | "alipay" | "wechat" | "epay", PaymentAdapter>>> | undefined;
@@ -110,25 +119,27 @@ export function createConsoleDeps(options: CreateConsoleDepsOptions): ConsoleDep
   const ownsDb = !options.db;
   const db =
     options.db ?? createDbPool(config.databaseUrl, "console", { max: config.dbMaxConnections });
+  const systemEventSpool = createSystemEventSpool(config.redisUrl, config.redisKeyPrefix);
+  useSystemEventSpool(db, systemEventSpool);
   const ownsQuotaGuard = !options.quotaGuard;
   const quotaGuard =
     options.quotaGuard ??
-    (config.redisUrl
-      ? createRedisQuotaGuard(config.redisUrl, {
-          keyPrefix: config.redisKeyPrefix,
-          enableEscrowLeases: false,
-        })
-      : createMemoryQuotaGuard());
-  const consoleRedis = config.redisUrl ? createConsoleRedis(config.redisUrl) : null;
+    createRedisQuotaGuard(config.redisUrl, {
+      keyPrefix: config.redisKeyPrefix,
+    });
+  const consoleRedis =
+    options.redis === undefined ? createConsoleRedis(config.redisUrl) : options.redis;
   const invalidator = createGatewayInvalidator({
     quotaGuard,
     redis: consoleRedis,
     redisKeyPrefix: config.redisKeyPrefix,
   });
+  const authFallback = options.authFallback ?? createAuthFallbackStore(db);
   const authRateLimiter =
     options.authRateLimiter ??
     createAuthRateLimiter({
       redis: consoleRedis,
+      fallback: authFallback,
       redisKeyPrefix: config.redisKeyPrefix,
     });
 
@@ -152,6 +163,7 @@ export function createConsoleDeps(options: CreateConsoleDepsOptions): ConsoleDep
   const payments = createPaymentsService({ db, quotaGuard, adapters });
   const oauthStateStore = createOAuthStateStore({
     redis: consoleRedis,
+    fallback: authFallback,
     redisKeyPrefix: config.redisKeyPrefix,
   });
   const vertexTokens = options.vertexTokens ?? new VertexTokens();
@@ -163,6 +175,7 @@ export function createConsoleDeps(options: CreateConsoleDepsOptions): ConsoleDep
     ownsDb,
     redis: consoleRedis,
     quotaGuard,
+    systemEventSpool,
     ownsQuotaGuard,
     invalidator,
     authRateLimiter,

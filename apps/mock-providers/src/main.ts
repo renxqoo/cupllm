@@ -13,7 +13,7 @@ export function startMockProviders(): void {
     hostname: process.env.MOCK_HOST ?? "127.0.0.1",
     port,
     fetch: app.fetch,
-    idleTimeout: 30,
+    idleTimeout: 120,
     ...(tlsKey && tlsCert ? { tls: { key: Bun.file(tlsKey), cert: Bun.file(tlsCert) } } : {}),
   });
   console.log(JSON.stringify({ service: "mock-model-providers", port: server.port }));

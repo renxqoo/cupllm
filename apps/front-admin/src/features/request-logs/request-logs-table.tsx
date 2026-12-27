@@ -14,6 +14,7 @@ import {
 import { ArrowRight, Eye } from 'lucide-react'
 import { type AdminRequestLog } from '@/api/observability'
 import { ProviderBadge } from '@/components/display/provider-badge'
+import { REQUEST_NOTICE_DESCRIPTIONS } from './request-notices'
 
 function httpStatusChipClass(status: number): string {
   if (status >= 500) {
@@ -77,7 +78,7 @@ export function RequestLogsTable({
     <DataTableCard
       isEmpty={items.length === 0}
       emptyTitle='暂无匹配的请求日志。'
-      emptyDescription='网关默认仅记录异常/失败请求的排障诊断日志（4xx/5xx），全部成功调用与计费明细请查看「全局账单明细」，或放宽当前筛选条件。'
+      emptyDescription='网关默认记录失败请求（4xx/5xx），以及内容被修正、用量或计价异常的成功请求；全部成功调用与计费明细请查看「全局账单明细」，或放宽当前筛选条件。'
       emptyAction={
         <div className='flex flex-wrap items-center justify-center gap-2'>
           {onSwitchToCharges && (
@@ -198,6 +199,16 @@ export function RequestLogsTable({
                             {log.error_code}
                           </span>
                         )}
+                      </div>
+                    )}
+                    {log.notices.length > 0 && (
+                      <div className='text-[11.5px] text-[var(--status-warning)]'>
+                        {
+                          REQUEST_NOTICE_DESCRIPTIONS[log.notices[0]!.code]
+                            .title
+                        }
+                        {log.notices.length > 1 &&
+                          ` 等 ${log.notices.length} 项`}
                       </div>
                     )}
                   </div>

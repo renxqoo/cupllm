@@ -1,7 +1,8 @@
 import { fastUuidV7, type WalletTransactionGrantBreakdownItem } from "@gateway/db";
 import type { SettlementCurrency } from "@gateway/kernel";
 import type { SQL } from "bun";
-import { readMemberAllocationInTx } from "./hydration.ts";
+import { drawFunds, type FundBucket } from "./fund-draw.ts";
+import { hydrateKeySpend, readMemberAllocationInTx } from "./hydration.ts";
 import {
   commitPricingSnapshotCache,
   preparePricingSnapshots,
@@ -17,7 +18,12 @@ export class BatchConflictRetryError extends Error {
 }
 
 export type ExR = B.StrRow<
-  "request_id" | "id" | "sub_deducted_atoms" | "grant_deducted_atoms" | "cash_deducted_atoms"
+  | "request_id"
+  | "id"
+  | "settled_tokens"
+  | "sub_deducted_atoms"
+  | "grant_deducted_atoms"
+  | "cash_deducted_atoms"
 >;
 type LockedWalletClkR = B.StrRow<
   "organization_id" | "cash_atoms" | "balance_version" | "now_iso" | "now_ms" | "epoch_min"
@@ -40,7 +46,7 @@ type MemberR = B.StrRow<
 > & {
   currency: SettlementCurrency;
 };
-type Buck = { id: string; rem: bigint; init: bigint; expiresAtMs: number };
+type Buck = FundBucket & { init: bigint; expiresAtMs: number };
 type OrgCtx = {
   w: LockedWallet;
   initCash: bigint;
@@ -64,6 +70,7 @@ export const exRes = (i: B.SettlementItem, ex: ExR): B.SettlementItemResult => (
   chargeId: ex.id,
   organizationId: i.organizationId,
   status: "ALREADY_SETTLED",
+  settledTokens: B.toBigInt(ex.settled_tokens, "settled tokens"),
   subDeductedAtoms: B.toBigInt(ex.sub_deducted_atoms, "s"),
   grantDeductedAtoms: B.toBigInt(ex.grant_deducted_atoms, "g"),
   cashDeductedAtoms: B.toBigInt(ex.cash_deducted_atoms, "c"),
@@ -242,29 +249,19 @@ export async function settleChunkInTx(
     for (let i = 0; i < chunk.length; i++) {
       const it = chunk[i]!;
       const ctx = orgCtxs.get(it.organizationId)!;
-      let [rem, subDed, grantDed] = [it.customerCostAtoms, 0n, 0n];
-      if (rem > 0n && ctx.sub && ctx.sub.rem > 0n) {
-        subDed = B.minBig(rem, ctx.sub.rem);
-        ctx.sub.rem -= subDed;
-        rem -= subDed;
-        ctx.subId = ctx.sub.id;
-        ctx.ded[0] += subDed;
-      }
-      for (const g of ctx.grants) {
-        if (rem === 0n) break;
-        const take = B.minBig(rem, g.rem);
-        if (take <= 0n) continue;
-        g.rem -= take;
-        rem -= take;
-        grantDed += take;
-        ctx.gDeltas.set(g.id, (ctx.gDeltas.get(g.id) ?? 0n) + take);
-      }
+      const {
+        subAtoms: subDed,
+        grantAtoms: grantDed,
+        cashAtoms: cashDed,
+        grantDraws,
+      } = drawFunds(it.customerCostAtoms, ctx.sub, ctx.grants);
+      if (subDed > 0n) ctx.subId = ctx.sub!.id;
+      for (const { id, atoms } of grantDraws)
+        ctx.gDeltas.set(id, (ctx.gDeltas.get(id) ?? 0n) + atoms);
+      ctx.ded[0] += subDed;
       ctx.ded[1] += grantDed;
-      const cashDed = rem;
-      if (cashDed > 0n) {
-        ctx.w.cashAtoms -= cashDed;
-        ctx.ded[2] += cashDed;
-      }
+      ctx.ded[2] += cashDed;
+      ctx.w.cashAtoms -= cashDed;
       ctx.reqIds.push(it.requestId);
       if (it.apiKeyId && it.spendWindowKey && it.customerCostAtoms > 0n) {
         const k = ksId(it.apiKeyId, it.spendWindowKey);
@@ -327,6 +324,7 @@ export async function settleChunkInTx(
         pricing_snapshot: pricingSnapshotId !== null ? null : (it.pricingSnapshot ?? null),
         pricing_snapshot_id: pricingSnapshotId,
         member_user_id: it.memberUserId ?? null,
+        spend_window_key: it.spendWindowKey ?? null,
         response_id: it.responseId ?? null,
         latency_ms: Math.trunc(it.latencyMs ?? 0),
         ttft_ms: it.ttftMs !== null && it.ttftMs !== undefined ? Math.trunc(it.ttftMs) : null,
@@ -352,18 +350,29 @@ export async function settleChunkInTx(
           chunk.map((i) => i.requestId),
         );
         const exRows: ExR[] =
-          await tx`SELECT request_id, id, sub_deducted_atoms::text, grant_deducted_atoms::text, cash_deducted_atoms::text FROM public.usage_charges WHERE request_id = ANY(${reqIdArr})`;
+          await tx`SELECT request_id, id, (input_tokens + output_tokens + cache_read_tokens + cache_write_5m_tokens + cache_write_1h_tokens)::text AS settled_tokens, sub_deducted_atoms::text, grant_deducted_atoms::text, cash_deducted_atoms::text FROM public.usage_charges WHERE request_id = ANY(${reqIdArr})`;
         const existingByReq = new Map(exRows.map((r) => [r.request_id, r]));
         if (existingByReq.size === chunk.length) {
           const orgSnapshots = new Map<string, B.HydratedOrgBalance>();
           for (const orgId of sortedOrgIds) {
             orgSnapshots.set(orgId, buildOrgSnapshot(orgCtxs.get(orgId)!, txNowMs, true));
           }
+          const keySpendSnapshots = new Map<string, B.HydratedKeySpend>();
+          for (const [key, delta] of keyDeltas) {
+            keySpendSnapshots.set(key, await hydrateKeySpend(tx, delta.apiKeyId, delta.windowKey));
+          }
+          const memberAllocationSnapshots = new Map<string, B.HydratedMemberAllocation>();
+          for (const [key, delta] of memberDeltas) {
+            memberAllocationSnapshots.set(
+              key,
+              await readMemberAllocationInTx(tx, delta.organizationId, delta.userId),
+            );
+          }
           return {
             items: chunk.map((it) => exRes(it, existingByReq.get(it.requestId)!)),
             orgSnapshots,
-            keySpendSnapshots: new Map<string, B.HydratedKeySpend>(),
-            memberAllocationSnapshots: new Map<string, B.HydratedMemberAllocation>(),
+            keySpendSnapshots,
+            memberAllocationSnapshots,
           };
         }
       }

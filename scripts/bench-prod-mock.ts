@@ -2,6 +2,7 @@ const portArg = process.argv.find((a) => a.startsWith("--port="));
 const delayArg = process.argv.find((a) => a.startsWith("--delay-ms="));
 const port = portArg ? Number(portArg.slice("--port=".length)) : 19090;
 const delayMs = delayArg ? Number(delayArg.slice("--delay-ms=".length)) : 0;
+const mixed = process.argv.includes("--mixed");
 
 if (!Number.isInteger(port) || port <= 0 || port > 65535) {
   throw new RangeError(`Invalid --port: ${portArg}`);
@@ -44,6 +45,46 @@ const JSON_HEADERS = {
   connection: "keep-alive",
 } as const;
 
+const streamFrames = Array.from("abcdefgh", (content, index) => {
+  const frame = (choices: unknown[], usage?: object) =>
+    "data: " +
+    JSON.stringify({
+      id: "chatcmpl-bench",
+      object: "chat.completion.chunk",
+      created: 1735689600,
+      model: "gpt-4o",
+      choices,
+      usage,
+    }) +
+    "\n\n";
+  const end = index === 7;
+  const chunk = frame([
+    {
+      index: 0,
+      delta: { content, ...(index === 0 ? { role: "assistant" } : {}) },
+      finish_reason: end ? "stop" : null,
+    },
+  ]);
+  const trailer = end
+    ? frame([], { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 }) + "data: [DONE]\n\n"
+    : "";
+  return new TextEncoder().encode(chunk + trailer);
+});
+
+function streamAnswer(): Response {
+  let index = 0;
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (index > 0) await Bun.sleep(4);
+        controller.enqueue(streamFrames[index++]!);
+        if (index === streamFrames.length) controller.close();
+      },
+    }),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port,
@@ -51,7 +92,10 @@ const server = Bun.serve({
   async fetch(req: Request): Promise<Response> {
     const url = req.url;
     if (req.method === "POST" && url.includes("/chat/completions")) {
-      if (req.body) await req.bytes();
+      if (mixed) {
+        const body = (await req.json()) as { stream?: boolean };
+        if (body.stream) return streamAnswer();
+      } else if (req.body) await req.bytes();
       if (delayMs > 0) {
         await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
       }

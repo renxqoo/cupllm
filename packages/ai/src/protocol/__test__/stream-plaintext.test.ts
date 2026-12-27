@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { SSEParser } from "../wire/sse.ts";
 import { StreamTranslator } from "../convert/stream.ts";
-import { estimateTokensFromPlaintext, type PlaintextStats } from "../../index.ts";
+import { emptyPlaintextStats, estimateTokensFromPlaintext } from "../../index.ts";
 import { observeCompletionsPlaintext } from "../usage/plaintext.ts";
 
 function feedEvents(translator: StreamTranslator, raw: string) {
@@ -20,7 +20,12 @@ test("StreamTranslator counts ASCII, CJK, reasoning, and tool deltas across chat
     'data: {"choices":[{"index":0,"delta":{"reasoning_content":"思考","content":"hello"}}]}\n\n' +
       'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"calc","arguments":"{\\"x\\":1}"}}]}}]}\n\n',
   );
-  expect(chat.observedOutput).toEqual({ asciiChars: 16, nonAsciiChars: 2, chunks: 4 });
+  expect(chat.observedOutput).toEqual({
+    asciiChars: 16,
+    nonAsciiChars: 2,
+    chunks: 4,
+    reservedTokens: 16,
+  });
   expect(
     estimateTokensFromPlaintext(chat.observedOutput.asciiChars, chat.observedOutput.nonAsciiChars),
   ).toBe(6);
@@ -38,7 +43,12 @@ test("StreamTranslator counts ASCII, CJK, reasoning, and tool deltas across chat
       'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","call_id":"fc1","name":"go"}}\n\n' +
       'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","output_index":2,"delta":"{}"}\n\n',
   );
-  expect(responses.observedOutput).toEqual({ asciiChars: 8, nonAsciiChars: 2, chunks: 4 });
+  expect(responses.observedOutput).toEqual({
+    asciiChars: 8,
+    nonAsciiChars: 2,
+    chunks: 4,
+    reservedTokens: 9.5,
+  });
 
   const messages = new StreamTranslator("messages", "messages", "anthropic", "m");
   feedEvents(
@@ -47,14 +57,24 @@ test("StreamTranslator counts ASCII, CJK, reasoning, and tool deltas across chat
       'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"world"}}\n\n' +
       'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"a\\":1}"}}\n\n',
   );
-  expect(messages.observedOutput).toEqual({ asciiChars: 12, nonAsciiChars: 1, chunks: 3 });
+  expect(messages.observedOutput).toEqual({
+    asciiChars: 12,
+    nonAsciiChars: 1,
+    chunks: 3,
+    reservedTokens: 12,
+  });
 
   const gemini = new StreamTranslator("gemini", "gemini", "gemini", "m");
   feedEvents(
     gemini,
     'data: {"candidates":[{"index":0,"content":{"role":"model","parts":[{"thought":true,"text":"思"},{"text":"ok"}]}}]}\n\n',
   );
-  expect(gemini.observedOutput).toEqual({ asciiChars: 2, nonAsciiChars: 1, chunks: 2 });
+  expect(gemini.observedOutput).toEqual({
+    asciiChars: 2,
+    nonAsciiChars: 1,
+    chunks: 2,
+    reservedTokens: 3.5,
+  });
 });
 
 test("SSE byte boundaries preserve observed output and distinguish a temporary zero from final usage", () => {
@@ -97,6 +117,7 @@ test("SSE byte boundaries preserve observed output and distinguish a temporary z
         asciiChars: 0,
         nonAsciiChars: 2,
         chunks: 1,
+        reservedTokens: 4,
       });
       expect(translator.finalOutputUsage, detail).toBe(true);
       expect(translator.usage, detail).toMatchObject({ input_tokens: "9", output_tokens: "2" });
@@ -105,11 +126,11 @@ test("SSE byte boundaries preserve observed output and distinguish a temporary z
 });
 
 test("Completions chunks count each choice's text as output plaintext", () => {
-  const stats: PlaintextStats = { asciiChars: 0, nonAsciiChars: 0, chunks: 0 };
+  const stats = emptyPlaintextStats();
   observeCompletionsPlaintext(stats, { choices: [{ index: 0, text: "héllo" }] });
   observeCompletionsPlaintext(stats, { choices: [{ index: 0, text: "" }], usage: {} });
   observeCompletionsPlaintext(stats, { id: "no-choices" });
-  expect(stats).toEqual({ asciiChars: 4, nonAsciiChars: 1, chunks: 1 });
+  expect(stats).toEqual({ asciiChars: 4, nonAsciiChars: 1, chunks: 1, reservedTokens: 4.5 });
 });
 
 test("a Gemini function call without args counts its name and an empty argument object", () => {
@@ -124,5 +145,10 @@ test("a Gemini function call without args counts its name and an empty argument 
       ],
     }),
   });
-  expect(translator.observedOutput).toEqual({ asciiChars: 5, nonAsciiChars: 0, chunks: 2 });
+  expect(translator.observedOutput).toEqual({
+    asciiChars: 5,
+    nonAsciiChars: 0,
+    chunks: 2,
+    reservedTokens: 3.5,
+  });
 });

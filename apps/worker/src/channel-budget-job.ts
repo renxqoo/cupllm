@@ -1,4 +1,9 @@
-import { fastUuidV7, loadCurrencyDecimalsMap, type ChannelSoftBudgetWindow } from "@gateway/db";
+import {
+  reportSystemEvent,
+  fastUuidV7,
+  loadCurrencyDecimalsMap,
+  type ChannelSoftBudgetWindow,
+} from "@gateway/db";
 import {
   convertAtomsByActiveFx,
   DEFAULT_CURRENCY_DECIMALS,
@@ -176,16 +181,16 @@ export async function checkChannelSoftBudgets(
       decimalsMap,
     );
     if (fxMissing) {
-      console.warn(
-        JSON.stringify({
-          service: "worker",
-          event: "soft_budget_fx_missing",
-          channel_id: channel.id,
+      reportSystemEvent(db, {
+        service: "worker",
+        code: "soft_budget_fx_missing",
+        subject: channel.id,
+        detail: {
           channel_name: channel.name,
           budget_currency: budgetCurrency,
           window: channel.soft_budget_window,
-        }),
-      );
+        },
+      });
       continue;
     }
     if (spent < budget) continue;

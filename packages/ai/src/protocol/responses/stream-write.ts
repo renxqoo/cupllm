@@ -1,4 +1,3 @@
-import { ModelError } from "../../values/errors.ts";
 import type { Finish } from "../ir/finish.ts";
 import type { CodeRun, GeneratedFile } from "../ir/output-details.ts";
 import type { OutputPart } from "../ir/response.ts";
@@ -15,7 +14,7 @@ import { trackExactChild } from "../wire/json.ts";
 import { encodeSSE } from "../wire/sse.ts";
 import { fileCitation, imageCall, interpreterCall } from "./code-interpreter.ts";
 import { responsesOutcome } from "./finish.ts";
-import { responsesResponseCodec, unsupportedAudio } from "./response.ts";
+import { responsesResponseCodec } from "./response.ts";
 import { responsesToolItem } from "./tools.ts";
 
 type JsonObject = Record<string, unknown>;
@@ -143,6 +142,8 @@ export function createResponsesStreamWriter(ctx: StreamWriterContext): StreamWri
       files.push(...delta.files);
       return [];
     }
+    if (delta.audio) return output.omit("audio");
+    if (delta.image && !output.retainDetail(delta.image.data.length)) return output.omit("image");
     const opened = blocks.openContent(delta);
     const block: OutputBlock = opened.block;
     const seal = delta.signature ?? delta.redacted;
@@ -156,15 +157,12 @@ export function createResponsesStreamWriter(ctx: StreamWriterContext): StreamWri
       return chunks;
     }
     const { code, image, logprobs } = delta;
-    if (delta.audio) throw unsupportedAudio();
     if (code) {
       output.retain(Buffer.byteLength(code.code) + Buffer.byteLength(code.output ?? ""));
       block.code = code;
       return [...chunks, ...codeEvents(code, block.index)];
     }
     if (image) {
-      if (!output.retainDetail(image.data.length))
-        throw new ModelError(502, "conversion_limit", "Generated images exceed limit");
       block.image = image;
       return [
         ...chunks,
@@ -259,8 +257,10 @@ export function createResponsesStreamWriter(ctx: StreamWriterContext): StreamWri
     const annotations = new Map<StreamBlock, UrlCitation[]>();
     if (!citations.length) return annotations;
     const texts = written.filter(({ type }) => type === "text");
-    if (!texts.length)
-      throw new ModelError(502, "invalid_upstream", "Chat citations require output text");
+    if (!texts.length) {
+      output.adaptations.add("citation");
+      return annotations;
+    }
     let start = 0;
     for (const block of texts) {
       const end = start + characterCount(block.text);
@@ -273,7 +273,7 @@ export function createResponsesStreamWriter(ctx: StreamWriterContext): StreamWri
       start = end;
     }
     if (citations.some((citation) => citation.end_index > start))
-      throw new ModelError(502, "invalid_upstream", "URL citation exceeds the associated text");
+      output.adaptations.add("citation");
     return annotations;
   };
 
@@ -339,7 +339,7 @@ export function createResponsesStreamWriter(ctx: StreamWriterContext): StreamWri
       if (files.length) parts.push({ type: "files", files });
       const response = responsesResponseCodec.encode(
         { id, parts, finish, usage },
-        { model, created, toolBindings: bindings },
+        { model, created, toolBindings: bindings, adaptations: output.adaptations },
       );
       const items = Array.isArray(response.output) ? response.output : [];
       return [

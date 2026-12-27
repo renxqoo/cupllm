@@ -354,64 +354,74 @@ describe('model pricing calculations and formatting', () => {
     expect(reasonItem?.rawQuantity).toBe('10000')
   })
 
-  it('symptom: disables progressive bands globally when cliff exists and double-counts cache_write driver tokens', () => {
-    const hybridCard: PublicRateCardView = {
-      id: 'card-hybrid',
-      operation: 'chat',
-      currency: 'USD',
-      basis: 'PROVIDER_USAGE',
-      rates: {
-        input_tokens: { numerator: '1000', denominator: '1' },
-        output_tokens: { numerator: '5000', denominator: '1' },
-      },
-      ceilings: {},
-      pricing_spec: {
-        progressive: {
-          output_tokens: [
-            { up_to: '10000', rate: { numerator: '2000', denominator: '1' } },
-            { up_to: null, rate: { numerator: '4000', denominator: '1' } },
-          ],
+  it.each([
+    [undefined, '$0.24'],
+    ['0', '$0.18'],
+    ['2000', '$0.30'],
+  ] as const)(
+    'charges cache writes once at rate %s and preserves progressive output under a cliff',
+    (rate, total) => {
+      const hybridCard: PublicRateCardView = {
+        id: 'card-hybrid',
+        operation: 'chat',
+        currency: 'USD',
+        basis: 'PROVIDER_USAGE',
+        rates: {
+          ...(rate === undefined
+            ? {}
+            : { cache_write_tokens: { numerator: rate, denominator: '1' } }),
+          input_tokens: { numerator: '1000', denominator: '1' },
+          output_tokens: { numerator: '5000', denominator: '1' },
         },
-        cliff: {
-          driver: [
-            'input_tokens',
-            'cache_write_tokens',
-            'cache_write_5m_tokens',
-            'cache_write_1h_tokens',
-          ],
-          tiers: [
-            {
-              min_driver: '0',
-              rates: {
-                input_tokens: { numerator: '1000', denominator: '1' },
+        ceilings: {},
+        pricing_spec: {
+          progressive: {
+            output_tokens: [
+              { up_to: '10000', rate: { numerator: '2000', denominator: '1' } },
+              { up_to: null, rate: { numerator: '4000', denominator: '1' } },
+            ],
+          },
+          cliff: {
+            driver: [
+              'input_tokens',
+              'cache_write_tokens',
+              'cache_write_5m_tokens',
+              'cache_write_1h_tokens',
+            ],
+            tiers: [
+              {
+                min_driver: '0',
+                rates: {
+                  input_tokens: { numerator: '1000', denominator: '1' },
+                },
               },
-            },
-            {
-              min_driver: '200000',
-              rates: {
-                input_tokens: { numerator: '3000', denominator: '1' },
+              {
+                min_driver: '200000',
+                rates: {
+                  input_tokens: { numerator: '3000', denominator: '1' },
+                },
               },
-            },
-          ],
+            ],
+          },
         },
-      },
-      version: 1,
-      effective_from: '2026-01-01T00:00:00.000Z',
-    }
+        version: 1,
+        effective_from: '2026-01-01T00:00:00.000Z',
+      }
 
-    const res = estimateRateCardCost({
-      card: hybridCard,
-      usage: {
-        input_tokens: '120000',
-        cache_write_tokens: '60000',
-        cache_write_5m_tokens: '40000',
-        cache_write_1h_tokens: '20000',
-        output_tokens: '20000',
-      },
-    })
-    expect(res.matchedCliffTierIndex).toBe(0)
-    expect(res.formattedTotal).toBe('$0.18')
-  })
+      const res = estimateRateCardCost({
+        card: hybridCard,
+        usage: {
+          input_tokens: '120000',
+          cache_write_tokens: '60000',
+          cache_write_5m_tokens: '40000',
+          cache_write_1h_tokens: '20000',
+          output_tokens: '20000',
+        },
+      })
+      expect(res.matchedCliffTierIndex).toBe(0)
+      expect(res.formattedTotal).toBe(total)
+    }
+  )
 })
 
 describe('ModelPriceMatrix component', () => {

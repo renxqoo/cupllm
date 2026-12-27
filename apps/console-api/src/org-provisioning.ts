@@ -1,5 +1,4 @@
 import { randomBytes } from "node:crypto";
-import { grantCreditInTx, type HydratedOrgBalance, type QuotaGuard } from "@gateway/billing";
 import { GatewayError } from "@gateway/contracts";
 import { fastUuidV7, type EnterpriseOnboardingMode, type OrganizationKind } from "@gateway/db";
 import {
@@ -90,12 +89,6 @@ export async function readDefaultSettlementCurrency(sql: SQL): Promise<Settlemen
   return fallback?.code ?? "USD";
 }
 
-function parsePositiveAtomsSetting(val: unknown): bigint {
-  if (typeof val === "number" && Number.isInteger(val) && val > 0) return BigInt(val);
-  if (typeof val === "string" && /^[1-9][0-9]*$/.test(val.trim())) return BigInt(val.trim());
-  return 0n;
-}
-
 function parseNonNegativeAtomsSetting(val: unknown): bigint {
   if (typeof val === "number" && Number.isInteger(val) && val >= 0) return BigInt(val);
   if (typeof val === "string" && /^(0|[1-9][0-9]*)$/.test(val.trim())) return BigInt(val.trim());
@@ -168,29 +161,6 @@ async function resolveDefaultMinBalanceAtoms(
     );
   }
   return converted.toString();
-}
-
-export async function readSignupBonusAtoms(
-  sql: SQL,
-  currency: SettlementCurrency,
-): Promise<bigint> {
-  const normalized = currency.trim().toUpperCase();
-  const specificKey = `signup_bonus_${normalized.toLowerCase()}_atoms`;
-  const rows = await sql<{ key: string; value: unknown }[]>`
-    SELECT key, value
-    FROM public.platform_settings
-    WHERE key IN (${specificKey}, 'signup_bonus_by_currency')
-  `;
-  const byKey = new Map(rows.map((r) => [r.key, parsePlatformSettingValue(r.value)]));
-  const direct = parsePositiveAtomsSetting(byKey.get(specificKey));
-  if (direct > 0n) return direct;
-  const mapVal = byKey.get("signup_bonus_by_currency");
-  if (mapVal && typeof mapVal === "object" && !Array.isArray(mapVal)) {
-    const entry = (mapVal as Record<string, unknown>)[normalized];
-    const mapped = parsePositiveAtomsSetting(entry);
-    if (mapped > 0n) return mapped;
-  }
-  return 0n;
 }
 
 export async function resolveReferralOrgId(
@@ -283,41 +253,4 @@ export async function createOrgWithWalletInTx(
     VALUES (${id}::uuid, ${settlementCurrency})
   `;
   return { id, slug, referralCode };
-}
-
-export async function maybeApplySignupBonusInTx(
-  tx: SQL,
-  organizationId: string,
-  currency: SettlementCurrency,
-): Promise<HydratedOrgBalance | null> {
-  const bonus = await readSignupBonusAtoms(tx, currency);
-  if (bonus <= 0n) return null;
-  const granted = await grantCreditInTx(tx, {
-    organizationId,
-    source: "SIGNUP_BONUS",
-    amountAtoms: bonus,
-    idempotencyKey: `signup_bonus:${organizationId}`,
-    referenceType: "signup_bonus",
-    referenceId: organizationId,
-  });
-  return granted.syncSnapshot;
-}
-
-export async function syncSignupBonusBalanceBestEffort(
-  quotaGuard: QuotaGuard,
-  snapshot: HydratedOrgBalance | null,
-): Promise<void> {
-  if (!snapshot) return;
-  try {
-    await quotaGuard.syncBalance(snapshot);
-  } catch (error) {
-    console.error(
-      JSON.stringify({
-        service: "console-api",
-        event: "signup_bonus_sync_failed",
-        organization_id: snapshot.organizationId,
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    );
-  }
 }

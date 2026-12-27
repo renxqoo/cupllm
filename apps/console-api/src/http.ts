@@ -1,6 +1,7 @@
+import { routePath } from "hono/route";
 import { BillingError } from "@gateway/billing";
 import { GatewayError } from "@gateway/contracts";
-import { fastUuidV7, extractPgCode } from "@gateway/db";
+import { reportSystemEvent, fastUuidV7, extractPgCode } from "@gateway/db";
 import { DomainError } from "@gateway/kernel";
 import { PaymentError } from "@gateway/payments";
 import type { SQL } from "bun";
@@ -131,7 +132,7 @@ function serializeValidationIssue(issue: ZodError["issues"][number]): Record<str
   return out;
 }
 
-export function handleConsoleError(c: Context, error: unknown): Response {
+export function handleConsoleError(c: Context, error: unknown, db: SQL): Response {
   if (error instanceof RateLimitExceededError) {
     c.header("Retry-After", String(error.retryAfterSec));
     return errorJson(c, error.status, error.code, error.message, {
@@ -182,13 +183,12 @@ export function handleConsoleError(c: Context, error: unknown): Response {
   if (pgCode === "23514") {
     return errorJson(c, 400, "constraint_violation", "Input violates data constraint");
   }
-  console.error(
-    JSON.stringify({
-      service: "console-api",
-      event: "unhandled_error",
-      error: error instanceof Error ? error.message : String(error),
-    }),
-  );
+  reportSystemEvent(db, {
+    service: "console-api",
+    code: "unhandled_error",
+    subject: `${c.req.method} ${routePath(c, -1)}`,
+    error,
+  });
   return errorJson(c, 500, "internal_error", "Internal server error");
 }
 

@@ -348,7 +348,7 @@ describe("D5: OpenRouter Ecosystem Endpoints & Async Video Lifecycle", () => {
     await chat.arrayBuffer();
     const charge = await h.waitForChargeByRequestId(chat.headers.get("x-request-id")!);
     const cost = BigInt(charge.customer_cost_atoms);
-    expect(cost).toBeGreaterThan(0n);
+    expect(cost).toBe(40_000n);
 
     const beforeRef = await fetch(`${h.gatewayBaseUrl}/v1/credits`, {
       headers: { authorization: `Bearer ${org.rawKey}` },

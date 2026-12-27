@@ -75,6 +75,7 @@ export async function queryChannelHealthSummary(
     subsidyAggs,
     logFails,
     latestEvents,
+    adaptedRows,
   } = await queryChannelHealthSlaData(db, {
     windowStartIso,
     slotSec: spec.slotMs / 1000,
@@ -89,6 +90,9 @@ export async function queryChannelHealthSummary(
     list.push(row);
     keysByChannel.set(row.channel_id, list);
   }
+  const adaptedByChannel = new Map(
+    adaptedRows.map((row) => [row.channel_id, Number(row.adapted_requests)]),
+  );
   const overrideMap = new Map(overrides.map((row) => [row.channel_id, row]));
   const channelMetricMap = new Map(channelChargeAggs.map((row) => [row.channel_id, row]));
   const routeMetricMap = new Map(
@@ -303,6 +307,7 @@ export async function queryChannelHealthSummary(
       subsidy_loss_by_currency: subsidyByChannel.get(ch.id) ?? {},
       failures: breakdown,
       timeline: buildTimeline(channelSlots.get(ch.id), windowStartMs, spec),
+      adapted_requests: adaptedByChannel.get(ch.id) ?? 0,
       last_event: eventMap.get(ch.id) ?? null,
     };
   });

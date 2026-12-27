@@ -210,6 +210,8 @@ export const hostedToolDimensions = [
 ] as const;
 export type HostedToolDimension = (typeof hostedToolDimensions)[number];
 
+export type CacheWriteScope = "none" | "5m" | "any";
+
 export function isConversationalOperation(op: Operation): op is Protocol {
   return op === "chat" || op === "responses" || op === "messages" || op === "gemini";
 }

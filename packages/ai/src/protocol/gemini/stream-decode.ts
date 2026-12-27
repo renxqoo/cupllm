@@ -10,12 +10,13 @@ import type { CodeRun } from "../ir/output-details.ts";
 import { newCallId, type Completion } from "../ir/response.ts";
 import { geminiMediaKind } from "../usage/modalities.ts";
 import { observePlaintext } from "../usage/plaintext.ts";
+import { readUnknownText } from "../wire/conversation-text.ts";
 import { blockedPrompt, hasConversationCompletion } from "../wire/finish.ts";
 import { stringifyExact } from "../wire/json.ts";
-import { ModelError, optionalObject, providerObject as object, text } from "../../values/errors.ts";
+import { ModelError, optionalObject, text } from "../../values/errors.ts";
 
 export function createGeminiStreamDecoder({
-  candidate: expected,
+  adaptations,
   sink,
   maxAggregate,
   observed,
@@ -42,18 +43,15 @@ export function createGeminiStreamDecoder({
       let nonTextOutput: StreamNonTextOutput | undefined;
       let addsThought = false;
       const candidates = Array.isArray(body.candidates) ? body.candidates : [];
-      if (convert && candidates.length > 1)
-        throw new ModelError(502, "conversion_loss", "Multiple candidates cannot be converted");
       for (const raw of candidates) {
-        const candidate = object(raw);
-        if (Number(candidate.index ?? expected) !== expected) {
-          throw new ModelError(502, "invalid_upstream", "Candidate index exceeds requested count");
-        }
+        const candidate = optionalObject(raw);
         const content = optionalObject(candidate.content);
-        let logprobs = convert ? readGeminiLogprobs(candidate.logprobsResult) : undefined;
+        let logprobs = convert
+          ? readGeminiLogprobs(candidate.logprobsResult, adaptations)
+          : undefined;
         if (Array.isArray(content.parts))
           for (let index = 0; index < content.parts.length; index++) {
-            const part = object(content.parts[index]);
+            const part = optionalObject(content.parts[index]);
             if (part.thought === true && typeof part.text === "string") {
               if (part.text.length > 0) {
                 addsThought = true;
@@ -76,7 +74,7 @@ export function createGeminiStreamDecoder({
               });
               if (part.text) logprobs = undefined;
             } else if (part.functionCall) {
-              const call = object(part.functionCall);
+              const call = optionalObject(part.functionCall);
               const args = stringifyExact(call.args ?? {});
               const known = (calls ??= new Map());
               const nativeId = text(call.id);
@@ -94,11 +92,7 @@ export function createGeminiStreamDecoder({
                   prior.name !== callName ||
                   (convert && signature && prior.signature !== signature)
                 )
-                  throw new ModelError(
-                    502,
-                    "conversion_loss",
-                    "Cannot preserve changing Gemini tool snapshots",
-                  );
+                  adaptations.add("tool_arguments");
                 continue;
               }
               const id = nativeId || newCallId();
@@ -137,13 +131,20 @@ export function createGeminiStreamDecoder({
               if (finished) finished.forEach(pushRun);
               else if (image) pushDelta({ type: "image", index: detailIndex++, text: "", image });
               else if (audio) pushDelta({ type: "audio", index: 0, text: "", audio });
-              else throw new ModelError(502, "conversion_loss", "Unsupported Gemini stream part");
+              else {
+                const value = readUnknownText(part, adaptations);
+                hasSourceText ||= value.length > 0;
+                observePlaintext(observed, value);
+                pushDelta({ type: "text", index: 0, text: value });
+              }
             }
           }
         if (convert && candidate.groundingMetadata) {
           grounding = candidate.groundingMetadata;
-          for (const query of readGrounding({ ...object(grounding), groundingSupports: [] }, "")
-            .queries) {
+          for (const query of readGrounding(
+            { ...optionalObject(grounding), groundingSupports: [] },
+            "",
+          ).queries) {
             if (searches.has(query)) continue;
             pushDelta({
               type: "search",
@@ -156,7 +157,12 @@ export function createGeminiStreamDecoder({
           }
         }
         if (candidate.finishReason && convert)
-          finish = readFinish(candidate.finishReason, geminiFinishes) ?? finish;
+          finish =
+            readFinish(
+              candidate.finishReason,
+              geminiFinishes,
+              observed.chunks > 0 || nonTextOutput !== undefined,
+            ) ?? finish;
       }
       if (terminal) runs.unanswered().forEach(pushRun);
       return {

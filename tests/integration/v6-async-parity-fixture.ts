@@ -299,12 +299,12 @@ export async function createAsyncParityFixture() {
     VALUES (${chainModelId}::uuid, 'failover-chain', 'Failover Chain', 'openai', ARRAY['chat'], ARRAY['chat'], 128000, 4096)
   `;
   await db`
-    INSERT INTO public.model_routes (id, model_id, channel_id, upstream_model_id, priority, weight)
+    INSERT INTO public.model_routes (id, model_id, channel_id, upstream_model_id, priority, weight, retry_policy)
     VALUES
-      (${fastUuidV7()}::uuid, ${chainModelId}::uuid, ${c429.channelId}::uuid, 'failover-chain', 400, 100),
-      (${fastUuidV7()}::uuid, ${chainModelId}::uuid, ${c503.channelId}::uuid, 'failover-chain', 300, 100),
-      (${fastUuidV7()}::uuid, ${chainModelId}::uuid, ${c502.channelId}::uuid, 'failover-chain', 200, 100),
-      (${fastUuidV7()}::uuid, ${chainModelId}::uuid, ${cOk.channelId}::uuid, 'failover-chain', 100, 100)
+      (${fastUuidV7()}::uuid, ${chainModelId}::uuid, ${c429.channelId}::uuid, 'failover-chain', 400, 100, '{"max_attempts": 4}'::jsonb),
+      (${fastUuidV7()}::uuid, ${chainModelId}::uuid, ${c503.channelId}::uuid, 'failover-chain', 300, 100, '{"max_attempts": 4}'::jsonb),
+      (${fastUuidV7()}::uuid, ${chainModelId}::uuid, ${c502.channelId}::uuid, 'failover-chain', 200, 100, '{"max_attempts": 4}'::jsonb),
+      (${fastUuidV7()}::uuid, ${chainModelId}::uuid, ${cOk.channelId}::uuid, 'failover-chain', 100, 100, '{"max_attempts": 4}'::jsonb)
   `;
   await seedPriceVersion({
     modelId: chainModelId,

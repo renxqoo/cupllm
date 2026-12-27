@@ -19,7 +19,10 @@ import {
 } from "../wire/sse.ts";
 import { ModelError, isPlainObject } from "../../values/errors.ts";
 
-const ORDERED_PASSTHROUGH_BYTES = 4 * 1024 * 1024;
+const ORDERED_PASSTHROUGH_BYTES = STREAM_TERMINAL_BUFFER_BYTES;
+const MAX_REVIEWED_CHARS = STREAM_TERMINAL_BUFFER_BYTES;
+const MAX_OPEN_PARTS = 4_096;
+const maxSequence = Number.MAX_SAFE_INTEGER - 1_000_000_000;
 const toolInputDeltas = new Set([
   "response.function_call_arguments.delta",
   "response.custom_tool_call_input.delta",
@@ -83,6 +86,35 @@ function parseFrame(chunk: Uint8Array, maxBytes?: number): ParsedFrame | undefin
   return isPlainObject(body) ? { frame, body, kind: String(body.type ?? frame.event) } : undefined;
 }
 
+type SnapshotText = { output: number; content: number; kind: string; text: string };
+
+function snapshotTexts(parsed: ParsedFrame): SnapshotText[] {
+  const { body, kind } = parsed;
+  const output = Number(body.output_index ?? 0);
+  const texts: SnapshotText[] = [];
+  const add = (index: number, content: number, type: string, text: unknown) => {
+    if (typeof text === "string" && text) texts.push({ output: index, content, kind: type, text });
+  };
+  const addPart = (part: unknown, index: number, content: number) => {
+    if (isPlainObject(part)) add(index, content, partText(part), part.text ?? part.refusal);
+  };
+  const addItem = (item: unknown, index: number) => {
+    if (!isPlainObject(item)) return;
+    for (const parts of [item.summary, item.content])
+      if (Array.isArray(parts)) for (const [i, part] of parts.entries()) addPart(part, index, i);
+  };
+  if (doneTexts[kind])
+    add(output, contentIndex(parsed), doneTexts[kind], body.text ?? body.refusal);
+  if (kind === "response.content_part.done" || kind === summaryPartDone)
+    addPart(body.part, output, contentIndex(parsed));
+  if (kind === itemDone) addItem(body.item, output);
+  if (isResponsesTerminalEvent(kind) && isPlainObject(body.response)) {
+    const items = body.response.output;
+    if (Array.isArray(items)) for (const [index, item] of items.entries()) addItem(item, index);
+  }
+  return texts;
+}
+
 function address(output: number, content: number, kind: string) {
   return `${output}/${content}/${kind}`;
 }
@@ -98,14 +130,8 @@ function appendNotice(
   requestId: string,
   sequence: number | undefined,
 ): Uint8Array[] {
-  const response = body.response;
-  if (!isPlainObject(response)) {
-    throw new ModelError(
-      502,
-      "invalid_upstream",
-      "Responses terminal is missing its response object",
-    );
-  }
+  const response = isPlainObject(body.response) ? body.response : {};
+  body.response = response;
   const { index, message, part, item } = appendNoticeMessage(response, text, requestId);
   const outputIndex = { output_index: index };
   const partIndex = { ...outputIndex, content_index: 0, item_id: message.id };
@@ -123,9 +149,6 @@ function appendNotice(
     ["response.output_item.done", { ...outputIndex, item }],
   ];
   if (sequence !== undefined) {
-    if (!Number.isSafeInteger(sequence + frames.length)) {
-      throw new ModelError(502, "invalid_upstream", "Invalid Responses terminal sequence");
-    }
     body.sequence_number = sequence + frames.length;
   }
   return frames.map(([type, fields], index) =>
@@ -170,8 +193,45 @@ export function createResponsesStreamReview<D extends TextReviewDecision>(
   let sourceChars = 0;
   let lastSequence = -1;
   let notice = "";
-  const approved = (output: number, content: number, kind: string, complete: boolean) =>
-    complete ? (lanes.get(address(output, content, kind))?.text ?? "") : "";
+  function reviewedLane(
+    output: number,
+    content: number,
+    kind: string,
+    source: string,
+  ): Lane<D> | undefined {
+    const lane = lanes.get(address(output, content, kind));
+    if (lane) return lane;
+    return [...lanes.values()].find((open) => open.item.kind === kind && open.source === source);
+  }
+
+  const approved = (
+    output: number,
+    content: number,
+    kind: string,
+    complete: boolean,
+    source: string,
+  ) => (complete ? (reviewedLane(output, content, kind, source)?.text ?? "") : "");
+
+  function unreviewedDeltas(parsed: ParsedFrame): ParsedFrame[] {
+    return snapshotTexts(parsed)
+      .map((snapshot) => {
+        const { output, content, kind, text } = snapshot;
+        const source = reviewedLane(output, content, kind, text)?.source ?? "";
+        return { ...snapshot, text: text.startsWith(source) ? text.slice(source.length) : "" };
+      })
+      .filter(({ text }) => text)
+      .map(({ output, content, kind, text }) => ({
+        kind,
+        frame: { event: kind, data: "", id: "", wire: "" },
+        body: {
+          type: kind,
+          output_index: output,
+          [kind === summaryText ? "summary_index" : "content_index"]: content,
+          ...(kind === outputText && { logprobs: [] }),
+          delta: text,
+        },
+      }));
+  }
 
   function reserve(chunk: Uint8Array, kind: PendingKind): void {
     pendingBytes[kind] += chunk.byteLength;
@@ -214,18 +274,12 @@ export function createResponsesStreamReview<D extends TextReviewDecision>(
   function orderSequence(body: ObjectValue): number | undefined {
     const value = body.sequence_number;
     if (value === undefined) return undefined;
-    if (
-      typeof value !== "number" ||
-      value < 0 ||
-      !Number.isSafeInteger(value) ||
-      numberLiteral(body, "sequence_number") !== undefined
-    ) {
-      throw new ModelError(502, "invalid_upstream", "Invalid Responses sequence");
-    }
-    const sequence = Math.max(value, lastSequence + 1);
-    if (!Number.isSafeInteger(sequence)) {
-      throw new ModelError(502, "invalid_upstream", "Responses sequence exceeds limit");
-    }
+    const usable =
+      typeof value === "number" &&
+      value < maxSequence &&
+      Number.isSafeInteger(value) &&
+      numberLiteral(body, "sequence_number") === undefined;
+    const sequence = Math.max(usable ? value : 0, lastSequence + 1);
     lastSequence = sequence;
     body.sequence_number = sequence;
     return sequence;
@@ -238,7 +292,7 @@ export function createResponsesStreamReview<D extends TextReviewDecision>(
 
   function approvedDelta(lane: Lane<D>, text: string): ParsedFrame {
     approvedChars += text.length;
-    if (approvedChars > 1024 * 1024) {
+    if (approvedChars > MAX_REVIEWED_CHARS) {
       throw new ModelError(502, "stream_interrupted", "Moderated response exceeds text limit");
     }
     lane.text += text;
@@ -253,7 +307,7 @@ export function createResponsesStreamReview<D extends TextReviewDecision>(
     if (!isPlainObject(part)) return part;
     const value = part;
     if (typeof value.text === "string") {
-      const text = approved(output, content, partText(value), complete);
+      const text = approved(output, content, partText(value), complete, value.text);
       return withoutTokenScores(
         copyExact(value, {
           ...value,
@@ -265,7 +319,7 @@ export function createResponsesStreamReview<D extends TextReviewDecision>(
       );
     }
     if (typeof value.refusal === "string") {
-      const refusal = approved(output, content, refusalText, complete);
+      const refusal = approved(output, content, refusalText, complete, value.refusal);
       return copyExact(value, { ...value, refusal });
     }
     return value;
@@ -290,10 +344,10 @@ export function createResponsesStreamReview<D extends TextReviewDecision>(
     const output = Number(body.output_index ?? 0);
     const content = contentIndex(parsed);
     if (typeof body.text === "string")
-      safe.text = approved(output, content, doneTexts[kind] ?? "", complete);
+      safe.text = approved(output, content, doneTexts[kind] ?? "", complete, body.text);
     if (typeof body.delta === "string" && !toolInputDeltas.has(kind)) safe.delta = "";
     if (typeof body.refusal === "string") {
-      safe.refusal = approved(output, content, refusalText, complete);
+      safe.refusal = approved(output, content, refusalText, complete, body.refusal);
     }
     if (body.part) safe.part = replacePart(body.part, output, content, complete);
     if (body.item) safe.item = replaceItem(body.item, output, complete);
@@ -378,6 +432,23 @@ export function createResponsesStreamReview<D extends TextReviewDecision>(
       isTerminal: boolean,
     ): Promise<{ chars: number; blocked: boolean; output: ReviewedFrame[] }> {
       const parsed = parseFrame(chunk);
+      const missing = parsed && completesFrame(parsed) ? unreviewedDeltas(parsed) : [];
+      if (missing.length) {
+        const output: ReviewedFrame[] = [];
+        let chars = 0;
+        for (const delta of missing) {
+          const reviewed = await this.consume(encodeFrame(delta, delta.body), false);
+          chars += reviewed.chars;
+          output.push(...reviewed.output);
+          if (reviewed.blocked) return { chars, blocked: true, output: [] };
+        }
+        const completed = await this.consume(chunk, isTerminal);
+        return {
+          chars: chars + completed.chars,
+          blocked: completed.blocked,
+          output: [...output, ...completed.output],
+        };
+      }
       if (parsed?.kind === annotationAdded) {
         reserve(chunk, "completion");
         deferAnnotation(parsed);
@@ -401,7 +472,7 @@ export function createResponsesStreamReview<D extends TextReviewDecision>(
       const key = address(output, content, kind);
       let lane = lanes.get(key);
       if (!lane) {
-        if ([...lanes.values()].filter((open) => !open.result).length >= 64) {
+        if ([...lanes.values()].filter((open) => !open.result).length >= MAX_OPEN_PARTS) {
           throw new ModelError(502, "stream_interrupted", "Moderated response exceeds part limit");
         }
         lane = { output, content, session: openSession(), item: parsed, text: "", source: "" };
@@ -412,7 +483,7 @@ export function createResponsesStreamReview<D extends TextReviewDecision>(
         delete lane.result;
       }
       sourceChars += delta.length;
-      if (sourceChars > 1024 * 1024)
+      if (sourceChars > MAX_REVIEWED_CHARS)
         throw new ModelError(502, "stream_interrupted", "Moderated response exceeds text limit");
       lane.source += delta;
       lane.item = parsed;
@@ -526,13 +597,7 @@ export function createResponsesStreamReview<D extends TextReviewDecision>(
         const safe =
           kind === "approved" ? parsed.body : applyApprovedTitles(rewriteBody(parsed, completes));
         if (isResponsesTerminalEvent(parsed.kind)) {
-          if (found) {
-            throw new ModelError(
-              502,
-              "invalid_upstream",
-              "Responses stream has duplicate terminal events",
-            );
-          }
+          if (found) continue;
           found = true;
           if (notice) {
             const sequence = orderSequence(safe);

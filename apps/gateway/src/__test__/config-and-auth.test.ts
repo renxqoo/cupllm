@@ -38,14 +38,30 @@ function makeApiKeyRecord(overrides: Partial<AuthenticatedApiKey> = {}): Authent
     orgMinBalanceAtoms: 0n,
     orgMaxConcurrency: 100,
     orgDisabled: false,
+    orgHasPaid: true,
+    orgOverdraft: { limitAtoms: null, maturedTopupAtoms: 0n, chargedBack: false },
     ...overrides,
   };
 }
 
 describe("Gateway config, auth, and Prometheus metrics", () => {
+  test("symptom: a gateway without REDIS_URL started with quotas kept only in memory", () => {
+    const env = {
+      DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+      ENCRYPTION_KEYS: VALID_KEYRING,
+      KEY_PEPPER: "pepper-1",
+    };
+    expect(() => loadGatewayConfig(env)).toThrow("REDIS_URL is required");
+    expect(() => loadGatewayConfig({ ...env, REDIS_URL: " " })).toThrow("REDIS_URL is required");
+    expect(loadGatewayConfig({ ...env, REDIS_URL: "redis://r:6379" }).redisUrl).toBe(
+      "redis://r:6379",
+    );
+  });
+
   test("loadGatewayConfig enforces DB_MAX_CONNECTIONS <= 64 and validates required env", () => {
     const cfg = loadGatewayConfig({
       DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+      REDIS_URL: "redis://127.0.0.1:1",
       ENCRYPTION_KEYS: VALID_KEYRING,
       KEY_PEPPER: "pepper-1",
       ALLOW_PRIVATE_UPSTREAM: "1",
@@ -66,6 +82,7 @@ describe("Gateway config, auth, and Prometheus metrics", () => {
 
     const cfgFull = loadGatewayConfig({
       DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+      REDIS_URL: "redis://127.0.0.1:1",
       ENCRYPTION_KEYS: VALID_KEYRING,
       KEY_PEPPER: "pepper-1",
       INFERENCE_LOG_MODE: "full",
@@ -77,6 +94,7 @@ describe("Gateway config, auth, and Prometheus metrics", () => {
     expect(() =>
       loadGatewayConfig({
         DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+        REDIS_URL: "redis://127.0.0.1:1",
         ENCRYPTION_KEYS: VALID_KEYRING,
         KEY_PEPPER: "pepper-1",
         INFERENCE_LOG_MODE: "invalid",
@@ -86,6 +104,7 @@ describe("Gateway config, auth, and Prometheus metrics", () => {
     expect(() =>
       loadGatewayConfig({
         DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+        REDIS_URL: "redis://127.0.0.1:1",
         ENCRYPTION_KEYS: VALID_KEYRING,
         KEY_PEPPER: "pepper-1",
         DB_MAX_CONNECTIONS: "65",
@@ -95,6 +114,7 @@ describe("Gateway config, auth, and Prometheus metrics", () => {
     expect(() =>
       loadGatewayConfig({
         DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+        REDIS_URL: "redis://127.0.0.1:1",
         ENCRYPTION_KEYS: VALID_KEYRING,
         KEY_PEPPER: "pepper-1",
         PII_GUARD_MODE: "invalid",
@@ -205,7 +225,7 @@ describe("Gateway config, auth, and Prometheus metrics", () => {
   test("H5: negative-cache flood cannot evict valid cached API keys and clear resets both caches", async () => {
     let dbLookups = 0;
     const validHash = verifier("sk-valid-customer", "pepper-1");
-    const mockDb = (async (_strings: TemplateStringsArray, hash: string) => {
+    const mockDb = (async (_strings: TemplateStringsArray, _holdDays: number, hash: string) => {
       dbLookups += 1;
       if (hash !== validHash) return [];
       return [
@@ -228,11 +248,19 @@ describe("Gateway config, auth, and Prometheus metrics", () => {
           min_balance_atoms: "0",
           org_max_concurrency: 100,
           org_disabled: false,
+          org_overdraft_limit_atoms: null,
+          org_matured_topup_atoms: "0",
+          org_charged_back: false,
         },
       ];
     }) as unknown as SQL;
 
-    const cache = createApiKeyCache(mockDb, 30_000, 10, 5_000, 50);
+    const cache = createApiKeyCache(mockDb, {
+      ttlMs: 30_000,
+      maxEntries: 10,
+      negativeTtlMs: 5_000,
+      maxNegativeEntries: 50,
+    });
     const first = await cache.get(validHash);
     expect(first?.id).toBe("key-valid");
     expect(dbLookups).toBe(1);

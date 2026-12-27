@@ -39,25 +39,17 @@ local function hmget_chunks(key, ids)
   return out
 end
 local function parse_meta(m)
-  local a, k, w, gw, ts, mu, kc, mid, omc, kmc, tb, test, tmask = string.match(m, '^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)$')
-  if a then return a, k, w, gw, ts, mu, kc, mid, omc, kmc, tb, test, tmask, '1' end
-  local cw
-  a, k, w, gw, ts, mu, kc, cw = string.match(m, '^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)$')
-  if a then return a, k, w, gw, ts, mu, kc, '', '0', '0', '', '0', '0', (cw ~= '' and cw or '1') end
-  a, k, w, gw, ts, mu, kc = string.match(m, '^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)$')
-  if a then return a, k, w, gw, ts, mu, kc, '', '0', '0', '', '0', '0', '1' end
-  a, k, w, gw, ts, mu = string.match(m, '^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)$')
-  if a then return a, k, w, gw, ts, mu, '1', '', '0', '0', '', '0', '0', '1' end
-  a, k, w, gw, ts = string.match(m, '^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)$')
-  if a then return a, k, w, gw, ts, '', '1', '', '0', '0', '', '0', '0', '1' end
-  return nil
+  if not m then return nil end
+  return string.match(m, '^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)$')
 end
+local function join_meta(...) return table.concat({...}, '|') end
 local function rel_meta(p, ok, oid, m, actual_tok)
-  local a, k, w, _, _, mu, kc, mid, omc, kmc, tb, test, tmask, cw = parse_meta(m); if not a then return '', '', '' end
-  local n = tonumber(a) or 0
+  local a, k, w, _, _, mu, kc, mid, omc, kmc, tb, test, tmask, cw, g = parse_meta(m); if not a then return '', '', '' end
+  local held = tonumber(a) or 0
+  local n = held + (tonumber(g) or 0)
   local wgt = tonumber(cw or '1') or 1
-  if wgt < 1 then wgt = 1 end
-  decr_h(ok, 'reserved_atoms', n); decr_h(ok, 'inflight', wgt)
+  if wgt < 0 then wgt = 0 end
+  decr_h(ok, 'reserved_atoms', held); decr_h(ok, 'overdraft_atoms', n - held); decr_h(ok, 'inflight', wgt)
   if k ~= '' then
     if kc ~= '0' then decr_k(p .. ':conc:key:' .. k, 1) end
     if w ~= '' then decr_h(p .. ':quota:key:' .. k .. ':' .. w, 'reserved_atoms', n) end
@@ -73,14 +65,15 @@ local function rel_meta(p, ok, oid, m, actual_tok)
   return k, w, mu
 end
 local function rel_many(p, ok, oid, metas, actual_toks)
-  local tot_a, tot_c, kc_map, omc_map, kmc_map, kw_map, mu_map, tpm_map = 0, 0, {}, {}, {}, {}, {}, {}
+  local tot_a, tot_g, tot_c, kc_map, omc_map, kmc_map, kw_map, mu_map, tpm_map = 0, 0, 0, {}, {}, {}, {}, {}, {}
   for i = 1, #metas do
-    local a, k, w, _, _, mu, kc, mid, omc, kmc, tb, test, tmask, cw = parse_meta(metas[i])
+    local a, k, w, _, _, mu, kc, mid, omc, kmc, tb, test, tmask, cw, g = parse_meta(metas[i])
     if a then
-      local n = tonumber(a) or 0
+      local held = tonumber(a) or 0
+      local n = held + (tonumber(g) or 0)
       local wgt = tonumber(cw or '1') or 1
-      if wgt < 1 then wgt = 1 end
-      tot_a = tot_a + n; tot_c = tot_c + wgt
+      if wgt < 0 then wgt = 0 end
+      tot_a = tot_a + held; tot_g = tot_g + n - held; tot_c = tot_c + wgt
       if k ~= '' then
         if kc ~= '0' then kc_map[k] = (kc_map[k] or 0) + 1 end
         if w ~= '' then local kw = k .. ':' .. w; kw_map[kw] = (kw_map[kw] or 0) + n end
@@ -101,8 +94,7 @@ local function rel_many(p, ok, oid, metas, actual_toks)
       end
     end
   end
-  if tot_c == 0 then return end
-  decr_h(ok, 'reserved_atoms', tot_a); decr_h(ok, 'inflight', tot_c)
+  decr_h(ok, 'reserved_atoms', tot_a); decr_h(ok, 'overdraft_atoms', tot_g); decr_h(ok, 'inflight', tot_c)
   for k, d in pairs(kc_map) do decr_k(p .. ':conc:key:' .. k, d) end
   for mid, d in pairs(omc_map) do decr_k(p .. ':conc:om:' .. oid .. ':' .. mid, d) end
   for km, d in pairs(kmc_map) do decr_k(p .. ':conc:km:' .. km, d) end
@@ -110,23 +102,59 @@ local function rel_many(p, ok, oid, metas, actual_toks)
   for mu, d in pairs(mu_map) do decr_h(p .. ':quota:member:' .. oid .. ':' .. mu, 'reserved_atoms', d) end
   for tk, d in pairs(tpm_map) do rl_adj_key(tk, d) end
 end
-local function upd_org(ok, av, ver, asof, frz, nexp)
+local function sweep_expired(p, ok, hmk, hek, aok, oid, now, limit)
+  local expired = redis.call('ZRANGEBYSCORE', hek, '-inf', now, 'LIMIT', 0, limit)
+  if #expired == 0 then return 0, 0 end
+  local pending = p .. ':settlements:pending'
+  local ids = {}
+  for _, rid in ipairs(expired) do
+    if redis.call('HEXISTS', pending, rid) == 1 then
+      redis.call('ZADD', hek, now + 30000, rid)
+    else
+      ids[#ids + 1] = rid
+    end
+  end
+  local metas = hmget_chunks(hmk, ids)
+  call_chunks('ZREM', hek, ids, 1000)
+  call_chunks('HDEL', hmk, ids, 1000)
+  rel_many(p, ok, oid, metas)
+  if redis.call('HLEN', hmk) == 0 then redis.call('SREM', aok, oid) end
+  return #ids, #expired >= limit and 1 or 0
+end
+local function held_totals(hmk, kid, wk, uid)
+  local reserved, over, inflight = 0, 0, 0
+  if hmk and hmk ~= '' then
+    for _, m in ipairs(redis.call('HVALS', hmk)) do
+      local a, k, w, _, _, mu, _, _, _, _, _, _, _, weight, gap = parse_meta(m)
+      if a and (not kid or (k == kid and w == wk)) and (not uid or mu == uid) then
+        reserved = reserved + tonumber(a)
+        over = over + tonumber(gap)
+        inflight = inflight + tonumber(weight)
+      end
+    end
+  end
+  if kid or uid then return fmt(reserved + over) end
+  return fmt(reserved), fmt(over), fmt(inflight)
+end
+local function upd_org(ok, av, ver, asof, frz, nexp, hmk, pending)
   local c = redis.call('HMGET', ok, 'balance_version', 'hydrated_as_of_ms')
   if c[1] == false then
-    redis.call('HSET', ok, 'avail_atoms', av, 'reserved_atoms', '0', 'balance_version', fmt(ver), 'hydrated_as_of_ms', fmt(asof), 'frozen_debt', frz, 'next_expiry_ms', nexp, 'inflight', '0')
+    local held, gap, count = held_totals(hmk)
+    redis.call('HSET', ok, 'avail_atoms', av, 'reserved_atoms', held, 'overdraft_atoms', gap, 'balance_version', fmt(ver), 'hydrated_as_of_ms', fmt(asof), 'frozen_debt', frz, 'next_expiry_ms', nexp, 'inflight', count, 'recheck', pending)
     return 1
   end
   local cv, ca = tonumber(c[1] or '-1'), tonumber(c[2] or '-1')
+  if pending == '0' and (ver > cv or (ver == cv and asof >= ca)) then redis.call('HDEL', ok, 'recheck') end
   if ver > cv or (ver == cv and asof > ca) then
     redis.call('HSET', ok, 'avail_atoms', av, 'balance_version', fmt(ver), 'hydrated_as_of_ms', fmt(asof), 'frozen_debt', frz, 'next_expiry_ms', nexp)
     return 1
   end
   return 0
 end
-local function upd_key(kk, sp, ver, exp)
+local function upd_key(kk, sp, ver, exp, hmk, kid, wk)
   local cur = redis.call('HGET', kk, 'spend_version')
   if not cur then
-    redis.call('HSET', kk, 'spent_atoms', sp, 'reserved_atoms', '0', 'spend_version', fmt(ver))
+    redis.call('HSET', kk, 'spent_atoms', sp, 'reserved_atoms', held_totals(hmk, kid, wk), 'spend_version', fmt(ver))
     if exp > 0 then redis.call('EXPIREAT', kk, exp) end
     return 1
   end
@@ -137,10 +165,10 @@ local function upd_key(kk, sp, ver, exp)
   end
   return 0
 end
-local function upd_member(mk, al, sp, ver, exp, rev)
+local function upd_member(mk, al, sp, ver, exp, rev, hmk, uid)
   local cur = redis.call('HMGET', mk, 'allocation_version', 'revoked')
   if cur[1] == false then
-    redis.call('HSET', mk, 'allocated_atoms', al, 'spent_atoms', sp, 'reserved_atoms', '0', 'allocation_version', fmt(ver), 'expires_at_ms', exp, 'revoked', rev)
+    redis.call('HSET', mk, 'allocated_atoms', al, 'spent_atoms', sp, 'reserved_atoms', held_totals(hmk, nil, nil, uid), 'allocation_version', fmt(ver), 'expires_at_ms', exp, 'revoked', rev)
     return 1
   end
   local cv, crev = tonumber(cur[1] or '-1'), tonumber(cur[2] or '0')
@@ -151,7 +179,7 @@ local function upd_member(mk, al, sp, ver, exp, rev)
   return 0
 end`;
 
-export const LUA_DATE_HELPERS = `local function ymd(ds)
+const LUA_DATE_HELPERS = `local function ymd(ds)
   local z = ds + 719468; local era = math.floor(z / 146097); local doe = z - era * 146097
   local yoe = math.floor((doe - math.floor(doe / 1460) + math.floor(doe / 36524) - math.floor(doe / 146096)) / 365)
   local doy = doe - (365 * yoe + math.floor(yoe / 4) - math.floor(yoe / 100))
@@ -168,21 +196,13 @@ export const RESERVE_BATCH_SCRIPT = `${LUA_COMMON}
 ${LUA_DATE_HELPERS}
 local ok, hmk, hek, aok, ek = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
 local p, oid, count = ARGV[1], ARGV[2], tonumber(ARGV[3])
-local STRIDE = 26
+local STRIDE = 28
 local now, ep = now_ms(), tonumber(redis.call('GET', ek) or '0')
 local now_s, ep_s = fmt(now), fmt(ep)
-local ex = redis.call('ZRANGEBYSCORE', hek, '-inf', now, 'LIMIT', 0, 64)
-if #ex > 0 then
-  local em = hmget_chunks(hmk, ex)
-  call_chunks('ZREM', hek, ex, 1000)
-  local dids, dms = {}, {}
-  for i = 1, #ex do if em[i] ~= false then dids[#dids + 1] = ex[i]; dms[#dms + 1] = em[i] end end
-  if #dids > 0 then call_chunks('HDEL', hmk, dids, 1000); rel_many(p, ok, oid, dms) end
-  if redis.call('HLEN', hmk) == 0 then redis.call('SREM', aok, oid) end
-end
-local f = redis.call('HMGET', ok, 'avail_atoms', 'reserved_atoms', 'balance_version', 'frozen_debt', 'next_expiry_ms', 'inflight')
+sweep_expired(p, ok, hmk, hek, aok, oid, now, 64)
+local f = redis.call('HMGET', ok, 'avail_atoms', 'reserved_atoms', 'balance_version', 'frozen_debt', 'next_expiry_ms', 'inflight', 'overdraft_atoms', 'recheck')
 local out = {}
-if f[1] == false then
+if f[1] == false or f[8] == '1' then
   local rev_c = {}
   for i = 1, count do
     local rk = ARGV[3 + (i - 1) * STRIDE + 17]
@@ -196,6 +216,7 @@ if f[1] == false then
   return out
 end
 local av, res, ver, frz, nexp, inf = tonumber(f[1] or '0'), tonumber(f[2] or '0'), tonumber(f[3] or '0'), tonumber(f[4] or '0'), tonumber(f[5] or '0'), tonumber(f[6] or '0')
+local over, d_over = tonumber(f[7] or '0'), 0
 local ver_s = fmt(ver)
 if frz == 1 or (nexp > 0 and now >= nexp) then
   local rev_c = {}
@@ -250,6 +271,9 @@ for i = 1, count do
   local orpm, otpm = tonumber(ARGV[base + 19] or '0'), tonumber(ARGV[base + 20] or '0')
   local ommc, omrpm, omtpm = tonumber(ARGV[base + 21] or '0'), tonumber(ARGV[base + 22] or '0'), tonumber(ARGV[base + 23] or '0')
   local kmmc, kmrpm, kmtpm = tonumber(ARGV[base + 24] or '0'), tonumber(ARGV[base + 25] or '0'), tonumber(ARGV[base + 26] or '0')
+  local gap, gap_max = tonumber(ARGV[base + 27]), tonumber(ARGV[base + 28])
+  if gap > 0 and over + d_over + gap > gap_max then gap = 0 end
+  local held = mest - gap
   local done = false
   if rk ~= '' then
     if rev_c[rk] == nil then rev_c[rk] = redis.call('EXISTS', rk) == 1 end
@@ -328,7 +352,7 @@ for i = 1, count do
       done = true
     end
   end
-  if not done and (av - (res + d_res)) < (mbal > mest and mbal or mest) then
+  if not done and (av - (res + d_res)) < (mbal > held and mbal or held) then
     out[i] = {'REJECT', 'INSUFFICIENT_BALANCE', now_s, ep_s, ver_s}; done = true
   end
   local kqk, mwk = '', ''
@@ -367,14 +391,13 @@ for i = 1, count do
   end
   if not done then
     batch_rids[rid] = true
-    d_res = d_res + mest; d_inf = d_inf + 1
+    d_res = d_res + held; d_over = d_over + gap; d_inf = d_inf + 1
     local kc_flag = kck ~= '' and '1' or '0'
     local omc_flag = omck ~= '' and '1' or '0'
     local kmc_flag = kmck ~= '' and '1' or '0'
     local store_mid = (omc_flag == '1' or kmc_flag == '1' or tmask >= 4) and mid or ''
-    local meta_tail = (store_mid ~= '' or tmask > 0) and ('|' .. store_mid .. '|' .. omc_flag .. '|' .. kmc_flag .. '|' .. (tmask > 0 and bs or '') .. '|' .. (tmask > 0 and fmt(tok) or '0') .. '|' .. fmt(tmask)) or ''
     hset_args[#hset_args + 1] = rid
-    hset_args[#hset_args + 1] = fmt(mest) .. '|' .. kid .. '|' .. mwk .. '|' .. gw .. '|' .. now_s .. '|' .. mu .. '|' .. kc_flag .. meta_tail
+    hset_args[#hset_args + 1] = join_meta(fmt(held), kid, mwk, gw, now_s, mu, kc_flag, store_mid, omc_flag, kmc_flag, tmask > 0 and bs or '', tmask > 0 and fmt(tok) or '0', fmt(tmask), '1', fmt(gap))
     zadd_args[#zadd_args + 1] = now + ttl
     zadd_args[#zadd_args + 1] = rid
     if kck ~= '' then conc_del[kck] = (conc_del[kck] or 0) + 1 end
@@ -385,7 +408,7 @@ for i = 1, count do
     for r = 1, #rpm_keys do local kp = rpm_keys[r]; rl_del[kp] = (rl_del[kp] or 0) + 1 end
     for t = 1, #tpm_keys do local kp = tpm_keys[t]; rl_del[kp] = (rl_del[kp] or 0) + tok end
     local rl_ok = (req_l > 0 or tok_l > 0) and (fmt(req_l) .. '|' .. fmt(req_r) .. '|' .. fmt(req_t) .. '|' .. fmt(tok_l) .. '|' .. fmt(tok_r) .. '|' .. fmt(tok_t)) or ''
-    if rl_ok ~= '' then out[i] = {'OK', mwk, now_s, ep_s, ver_s, rl_ok} else out[i] = {'OK', mwk, now_s, ep_s, ver_s} end
+    out[i] = {'OK', mwk, now_s, ep_s, ver_s, rl_ok, fmt(gap)}
   end
 end
 if d_inf > 0 then
@@ -393,6 +416,7 @@ if d_inf > 0 then
   call_chunks('ZADD', hek, zadd_args, 1000)
   if inf == 0 then redis.call('SADD', aok, oid) end
   if d_res > 0 then redis.call('HINCRBY', ok, 'reserved_atoms', fmt(d_res)) end
+  if d_over > 0 then redis.call('HINCRBY', ok, 'overdraft_atoms', fmt(d_over)) end
   redis.call('HINCRBY', ok, 'inflight', d_inf)
   for ck, d in pairs(conc_del) do redis.call('INCRBY', ck, d) end
   for kqk, d in pairs(kq_del) do
@@ -422,7 +446,7 @@ for i = 1, n do
     out[i] = 0
   end
 end
-if #zargs > 0 then call_chunks('ZADD', hek, zargs, 1000) end
+for i = 1, #zargs, 1000 do redis.call('ZADD', hek, 'GT', unpack(zargs, i, math.min(i + 999, #zargs))) end
 return out`;
 
 export const SYNC_SETTLE_BATCH_SCRIPT = `${LUA_COMMON}
@@ -458,16 +482,8 @@ if #non_ids > 0 then
   end
 end
 local oc = redis.call('HMGET', ok, 'balance_version', 'hydrated_as_of_ms')
-local p_ov, p_oa = '-1', '-1'
-if oc[1] == false then
-  redis.call('HSET', ok, 'avail_atoms', av, 'reserved_atoms', '0', 'balance_version', fmt(ov), 'hydrated_as_of_ms', fmt(oa), 'frozen_debt', frz, 'next_expiry_ms', nexp, 'inflight', '0')
-else
-  p_ov, p_oa = oc[1], oc[2] or '-1'
-  local cv, ca = tonumber(p_ov), tonumber(p_oa)
-  if ov > cv or (ov == cv and oa > ca) then
-    redis.call('HSET', ok, 'avail_atoms', av, 'balance_version', fmt(ov), 'hydrated_as_of_ms', fmt(oa), 'frozen_debt', frz, 'next_expiry_ms', nexp)
-  end
-end
+local p_ov, p_oa = oc[1] or '-1', oc[2] or '-1'
+upd_org(ok, av, ov, oa, frz, nexp, hmk, '1')
 local pos = 8 + req_n * 2 + 1
 local key_n = tonumber(ARGV[pos] or '0')
 pos = pos + 1
@@ -477,17 +493,8 @@ for i = 1, key_n do
   pos = pos + 5
   local kk = p .. ':quota:key:' .. kid .. ':' .. wk
   local cur = redis.call('HGET', kk, 'spend_version')
-  if not cur then
-    prev_kv[i] = '-1'
-    redis.call('HSET', kk, 'spent_atoms', sp, 'reserved_atoms', '0', 'spend_version', fmt(kv))
-    if kexp > 0 then redis.call('EXPIREAT', kk, kexp) end
-  else
-    prev_kv[i] = cur
-    if kv > tonumber(cur) then
-      redis.call('HSET', kk, 'spent_atoms', sp, 'spend_version', fmt(kv))
-      if kexp > 0 then redis.call('EXPIREAT', kk, kexp) end
-    end
-  end
+  prev_kv[i] = cur or '-1'
+  upd_key(kk, sp, kv, kexp, hmk, kid, wk)
 end
 local mem_n = tonumber(ARGV[pos] or '0')
 pos = pos + 1
@@ -497,15 +504,7 @@ for i = 1, mem_n do
   pos = pos + 6
   local mk = p .. ':quota:member:' .. oid .. ':' .. uid
   local cur = redis.call('HMGET', mk, 'allocation_version', 'revoked')
-  if cur[1] == false then
-    prev_mv[i] = '-1'; prev_mr[i] = '0'
-    redis.call('HSET', mk, 'allocated_atoms', al, 'spent_atoms', sp, 'reserved_atoms', '0', 'allocation_version', fmt(mv), 'expires_at_ms', mexp, 'revoked', mrev)
-  else
-    prev_mv[i] = cur[1]; prev_mr[i] = cur[2] or '0'
-    local cmv, cmr = tonumber(prev_mv[i]), tonumber(prev_mr[i])
-    if mv > cmv or (mv == cmv and tonumber(mrev) == 1 and cmr == 0) then
-      redis.call('HSET', mk, 'allocated_atoms', al, 'spent_atoms', sp, 'allocation_version', fmt(mv), 'expires_at_ms', mexp, 'revoked', mrev)
-    end
-  end
+  prev_mv[i], prev_mr[i] = cur[1] or '-1', cur[2] or '0'
+  upd_member(mk, al, sp, mv, mexp, mrev, hmk, uid)
 end
 return {p_ov, p_oa, rel_flags, prev_kv, prev_mv, prev_mr}`;

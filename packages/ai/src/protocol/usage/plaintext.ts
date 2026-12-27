@@ -2,6 +2,7 @@ import { optionalObject } from "../../values/errors.ts";
 import type { Protocol } from "../../values/vocabulary.ts";
 import { readChatReasoning } from "../wire/conversation-text.ts";
 import { stringifyExact } from "../wire/json.ts";
+import { reservedTextTokens } from "./token-rules.ts";
 
 type JsonObject = Record<string, unknown>;
 
@@ -24,11 +25,17 @@ export type PlaintextStats = {
   asciiChars: number;
   nonAsciiChars: number;
   chunks: number;
+  reservedTokens: number;
 };
+
+export function emptyPlaintextStats(): PlaintextStats {
+  return { asciiChars: 0, nonAsciiChars: 0, chunks: 0, reservedTokens: 0 };
+}
 
 export function observePlaintext(stats: PlaintextStats, value: unknown): void {
   if (typeof value !== "string" || !value.length) return;
   stats.chunks++;
+  stats.reservedTokens += reservedTextTokens(value);
   for (let i = 0; i < value.length; i++) {
     if (value.charCodeAt(i) <= 0x7f) stats.asciiChars++;
     else stats.nonAsciiChars++;

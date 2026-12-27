@@ -1,5 +1,4 @@
-import { GatewayError, UpstreamPreDispatchError } from "@gateway/contracts";
-import { pricesServiceCall } from "@gateway/kernel";
+import { UpstreamPreDispatchError } from "@gateway/contracts";
 import type { RequestAccounting } from "../inference/accounting.ts";
 import { createAttemptBudget } from "../inference/attempt/budget.ts";
 import { getCachedKeySigner } from "../inference/ai.ts";
@@ -9,6 +8,7 @@ import {
   exhaustedError,
   networkFailure,
   openAttempt,
+  reachedAttemptLimit,
 } from "../inference/attempt/lifecycle.ts";
 import { endInterruptedRequest, endRequest, recordAttempt } from "../inference/attempt/outcome.ts";
 import type { AttemptRetrySignal, GatewayDeps, RequestContext } from "../inference/types.ts";
@@ -74,18 +74,14 @@ export async function dispatchService(input: {
   readonly call: ServiceCall;
   readonly candidates: readonly DispatchCandidate[];
 }): Promise<Response> {
-  const { deps, ctx, accounting, call } = input;
-  const candidates = input.candidates.filter((candidate) => {
-    const price = accounting.getCustomerSnapshot(candidate);
-    return price !== null && pricesServiceCall(price.card.raw, candidate.model.publicId);
-  });
-  if (candidates.length === 0)
-    throw new GatewayError(422, "service_not_priced", "This service endpoint has no price");
+  const { deps, ctx, accounting, call, candidates } = input;
   const { allowPrivateUpstream, privateUpstreamCidrs, maxBodyBytes } = deps.config;
   const budget = createAttemptBudget(deps, ctx, accounting, candidates[0]);
   let last: AttemptRetrySignal | undefined;
+  let upstreamAttempts = 0;
 
   for (const candidate of candidates) {
+    if (reachedAttemptLimit(candidate, upstreamAttempts)) break;
     const scope = { ctx, accounting, candidate };
     const interrupted = await endInterruptedRequest(scope);
     if (interrupted) return interrupted;
@@ -95,7 +91,10 @@ export async function dispatchService(input: {
     let executed = false;
     try {
       const { url, init } = await prepareServiceRequest(deps, ctx, candidate, call, attempt.signal);
+      if (ctx.clientSignal.aborted) throw ctx.clientSignal.reason;
+      attempt.outliveClient(false);
       executed = true;
+      upstreamAttempts++;
       const result = await deps.transport.fetchFast(
         url,
         init,
@@ -140,7 +139,7 @@ export async function dispatchService(input: {
       const cancelled = await endInterruptedRequest(scope, attemptStartedAtMs);
       if (cancelled) return cancelled;
       if (error instanceof UpstreamPreDispatchError) executed = false;
-      last = networkFailure(error);
+      last = networkFailure(attempt.signal.aborted ? attempt.signal.reason : error);
     } finally {
       attempt.release();
     }

@@ -5,6 +5,7 @@ import type {
   UsageCachePartition,
   UsageDialect,
 } from "../../values/vocabulary.ts";
+import { publicUsage } from "../usage/public.ts";
 import { encodeSSE, type SSEEvent } from "../wire/sse.ts";
 import { createNativeChatUsageTail, encodeSameProtocolEvent } from "./stream.ts";
 
@@ -15,6 +16,8 @@ export interface NativeRelayOptions {
   readonly includeChatUsage: boolean;
   readonly cachePartition: UsageCachePartition | undefined;
 }
+
+type UnfinishedCandidate = { readonly index: number; readonly called: boolean };
 
 function hasNativePayload(
   protocol: Protocol,
@@ -40,6 +43,9 @@ function hasNativePayload(
 export class NativeRelay {
   private created: number | undefined;
   private sequence = 0;
+  private ended = false;
+  private identity: string | undefined;
+  private readonly openBlocks = new Set<unknown>();
   private readonly usageTail: ReturnType<typeof createNativeChatUsageTail> | undefined;
 
   constructor(private readonly options: NativeRelayOptions) {
@@ -58,6 +64,7 @@ export class NativeRelay {
     frame: { finalOutputUsage: boolean; carriesUsage: boolean },
   ): { chunks: Uint8Array[]; hasPayload: boolean; withheld: boolean } {
     const { protocol, dialect, model, includeChatUsage } = this.options;
+    this.observeEnd(type, body);
     if (protocol === "chat") {
       if (typeof body.created === "number" && Number.isFinite(body.created))
         this.created ??= body.created;
@@ -91,12 +98,72 @@ export class NativeRelay {
     return encoded ? [encoded] : [];
   }
 
-  sentinel(): Uint8Array[] {
-    return this.usageTail ? [] : [encodeSSE("[DONE]")];
+  get canEnd(): boolean {
+    return this.options.protocol !== "responses";
   }
 
-  complete(usage: Usage | undefined, finalOutputUsage: boolean): Uint8Array[] {
-    return this.usageTail?.complete(usage, finalOutputUsage) ?? [];
+  sentinel(unfinished: readonly UnfinishedCandidate[], usage?: Usage): Uint8Array[] {
+    if (this.ended) return [];
+    this.ended = true;
+    const chunks = this.missingEnd(unfinished, usage);
+    return this.options.protocol === "chat" && !this.usageTail
+      ? [...chunks, encodeSSE("[DONE]")]
+      : chunks;
+  }
+
+  complete(
+    usage: Usage | undefined,
+    finalOutputUsage: boolean,
+    unfinished: readonly UnfinishedCandidate[],
+  ): Uint8Array[] {
+    return [
+      ...this.sentinel(unfinished, usage),
+      ...(this.usageTail?.complete(usage, finalOutputUsage) ?? []),
+    ];
+  }
+
+  private observeEnd(type: string, body: Record<string, unknown>): void {
+    if (this.options.protocol === "chat") this.identity ??= text(body.id) || undefined;
+    if (this.options.protocol !== "messages") return;
+    if (type === "message_stop") this.ended = true;
+    else if (type === "content_block_start") this.openBlocks.add(body.index);
+    else if (type === "content_block_stop") this.openBlocks.delete(body.index);
+  }
+
+  private missingEnd(
+    unfinished: readonly UnfinishedCandidate[],
+    usage: Usage | undefined,
+  ): Uint8Array[] {
+    const { protocol, model } = this.options;
+    if (protocol === "chat")
+      return unfinished.map(({ index, called }) =>
+        encodeSSE({
+          ...(this.identity && { id: this.identity }),
+          object: "chat.completion.chunk",
+          created: this.createdAt(),
+          model,
+          choices: [{ index, delta: {}, finish_reason: called ? "tool_calls" : "stop" }],
+        }),
+      );
+    if (protocol === "gemini")
+      return unfinished.map(({ index }) =>
+        encodeSSE({
+          candidates: [{ index, content: { role: "model", parts: [] }, finishReason: "STOP" }],
+        }),
+      );
+    if (protocol !== "messages") return [];
+    const event = (body: { type: string; [key: string]: unknown }) => encodeSSE(body, body.type);
+    return [
+      ...[...this.openBlocks].map((index) => event({ type: "content_block_stop", index })),
+      ...unfinished.map(({ called }) =>
+        event({
+          type: "message_delta",
+          delta: { stop_reason: called ? "tool_use" : "end_turn", stop_sequence: null },
+          usage: publicUsage(usage ?? { output_tokens: "0" }, "messages"),
+        }),
+      ),
+      event({ type: "message_stop" }),
+    ];
   }
 
   private createdAt(): number {

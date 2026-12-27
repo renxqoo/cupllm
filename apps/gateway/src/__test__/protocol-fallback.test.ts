@@ -246,3 +246,32 @@ describe("x-gateway-dropped-fields", () => {
     expect(response.headers.get("x-gateway-dropped-fields")).toBe("image.detail");
   });
 });
+
+test("a 30 MiB inline image with JSON overhead survives Chat to Messages conversion under the default body limit", async () => {
+  const upstream = serveUpstream(claudeReply);
+  const fx = makeFixture({ upstreamBaseUrl: upstream.url, preset: "anthropic" });
+  const head = "iVBORw0KGgo=";
+  const encoded = head.slice(0, -1) + "A".repeat(40 * 1024 * 1024 - 15) + "dGFp";
+  const answer = await fx.send("chat", "/v1/chat/completions", {
+    max_tokens: 96,
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "read" },
+          { type: "image_url", image_url: { url: "data:image/png;base64," + encoded } },
+        ],
+      },
+    ],
+  });
+  expect(answer.status).toBe(200);
+  expect(upstream.bodies).toHaveLength(1);
+  const sent = upstream.bodies[0] as {
+    max_tokens: number;
+    messages: { content: { type: string; source?: { data: string; media_type: string } }[] }[];
+  };
+  expect(sent.max_tokens).toBe(96);
+  const image = sent.messages[0]!.content.find((part) => part.type === "image")?.source;
+  expect(image?.media_type).toBe("image/png");
+  expect(image?.data === encoded).toBe(true);
+});

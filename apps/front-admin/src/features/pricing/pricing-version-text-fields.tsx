@@ -155,7 +155,7 @@ export function PricingVersionTextFields({
               id='pv-cache-read'
               value={textCacheRead}
               onChange={(e) => onChangeField('textCacheRead', e.target.value)}
-              placeholder='例如 0.50'
+              placeholder='留空按输入单价计费'
               className='font-mono-tabular bg-[var(--bg-surface)]'
             />
           </div>
@@ -271,7 +271,7 @@ export function PricingVersionTextFields({
                   onChange={(e) =>
                     onChangeField('textCacheWrite5m', e.target.value)
                   }
-                  placeholder='可选'
+                  placeholder='留空按输入单价计费'
                   className='font-mono-tabular bg-[var(--bg-surface)]'
                 />
               </div>
@@ -285,7 +285,7 @@ export function PricingVersionTextFields({
                   onChange={(e) =>
                     onChangeField('textCacheWrite1h', e.target.value)
                   }
-                  placeholder='可选'
+                  placeholder='留空按输入单价计费'
                   className='font-mono-tabular bg-[var(--bg-surface)]'
                 />
               </div>

@@ -1,5 +1,6 @@
 import type { SettlementCurrency } from "@gateway/kernel";
 import type { SQL } from "bun";
+import { report } from "./settlement-log.ts";
 import * as B from "./types.ts";
 
 type OrgR = B.StrRow<
@@ -10,14 +11,17 @@ type OrgR = B.StrRow<
   | "grant_atoms"
   | "sub_atoms"
   | "next_expiry_ms"
-> & { currency: SettlementCurrency; frozen_debt: boolean };
+> & { currency: SettlementCurrency; frozen_debt: boolean; has_pending: boolean };
 type KeyR = {
+  organization_id: string;
   api_key_id: string;
   currency: SettlementCurrency;
   spent_atoms: string | null;
   spend_version: string | null;
 };
-type BuckR = B.StrRow<"api_key_id" | "window_key" | "spent_atoms" | "spend_version"> & {
+type BuckR = B.StrRow<
+  "organization_id" | "api_key_id" | "window_key" | "spent_atoms" | "spend_version"
+> & {
   currency: SettlementCurrency;
 };
 type MemberAllocR = B.StrRow<
@@ -51,6 +55,7 @@ function mapOrgRow(r: OrgR): B.HydratedOrgBalance {
     balanceVersion: B.toBigInt(r.balance_version, "v"),
     hydratedAsOfMs: B.toNum(r.hydrated_as_of_ms, "t"),
     frozenDebt,
+    ...(r.has_pending ? { hasPendingCharges: true } : {}),
     nextExpiryMs: B.toNum(r.next_expiry_ms, "e"),
   };
 }
@@ -68,6 +73,11 @@ export async function readOrgBalancesInTx(
     eff_ts AS (SELECT ts_ms, to_timestamp(ts_ms::numeric / 1000) AS ts FROM eff)
     SELECT w.organization_id, w.currency, w.cash_atoms::text, w.balance_version::text, w.frozen_debt, eff_ts.ts_ms::text AS hydrated_as_of_ms,
       coalesce(g.ga, 0)::text AS grant_atoms, coalesce(s.sa, 0)::text AS sub_atoms, coalesce(LEAST(g.ng, s.ns), 0)::text AS next_expiry_ms
+      ,EXISTS (
+        SELECT 1 FROM public.pending_settlements p
+        WHERE p.organization_id = w.organization_id
+          AND NOT EXISTS (SELECT 1 FROM public.usage_charges u WHERE u.request_id = p.request_id)
+      ) AS has_pending
     FROM public.wallets w CROSS JOIN eff_ts
     LEFT JOIN LATERAL (SELECT coalesce(sum(wg.remaining_atoms), 0)::bigint AS ga, min(CASE WHEN wg.expires_at IS NOT NULL THEN CEIL(EXTRACT(EPOCH FROM wg.expires_at) * 1000)::bigint END) AS ng FROM public.wallet_grants wg WHERE wg.organization_id = w.organization_id AND wg.remaining_atoms > 0 AND (wg.expires_at IS NULL OR wg.expires_at > eff_ts.ts)) g ON true
     LEFT JOIN LATERAL (SELECT coalesce(sum(sub.remaining_atoms), 0)::bigint AS sa, min(CEIL(EXTRACT(EPOCH FROM sub.period_end) * 1000)::bigint) AS ns FROM public.subscriptions sub WHERE sub.organization_id = w.organization_id AND sub.status = 'ACTIVE' AND sub.remaining_atoms > 0 AND sub.period_end > eff_ts.ts) s ON true
@@ -98,12 +108,13 @@ export async function hydrateKeySpend(
   windowKey: string,
 ): Promise<B.HydratedKeySpend> {
   const [r]: KeyR[] =
-    await db`SELECT k.id AS api_key_id, o.settlement_currency AS currency, b.spent_atoms::text, b.spend_version::text FROM public.api_keys k JOIN public.organizations o ON o.id = k.organization_id LEFT JOIN public.api_key_spend_buckets b ON b.api_key_id = k.id AND b.window_key = ${windowKey} WHERE k.id = ${apiKeyId}::uuid`;
+    await db`SELECT k.id AS api_key_id, k.organization_id, o.settlement_currency AS currency, b.spent_atoms::text, b.spend_version::text FROM public.api_keys k JOIN public.organizations o ON o.id = k.organization_id LEFT JOIN public.api_key_spend_buckets b ON b.api_key_id = k.id AND b.window_key = ${windowKey} WHERE k.id = ${apiKeyId}::uuid`;
   if (!r) throw new B.BillingError("API_KEY_NOT_FOUND", `API key not found: ${apiKeyId}`, 404);
   const spentAtoms = r.spent_atoms !== null ? B.toBigInt(r.spent_atoms, "sp") : 0n;
   B.assertLuaSafeAtoms(spentAtoms, "spentAtoms");
   return {
     apiKeyId: r.api_key_id,
+    organizationId: r.organization_id,
     windowKey,
     currency: r.currency,
     spentAtoms,
@@ -238,7 +249,11 @@ export async function admitWithHydration(
     }
     const tasks: Promise<unknown>[] = [
       runSingleflight(sf.org, req.organizationId, () =>
-        hydrateOrgBalance(db, req.organizationId, res.nowMs).then((s) => qg.hydrateOrg(s)),
+        hydrateOrgBalance(db, req.organizationId, res.nowMs).then((s) => {
+          if (res.status === "CACHE_MISS" && s.hasPendingCharges)
+            throw new B.QuotaUnavailableError("Pending charges require wallet recovery");
+          return qg.hydrateOrg(s);
+        }),
       ),
     ];
     if (
@@ -271,7 +286,7 @@ export async function admitWithHydration(
   throw new B.BillingError("QUOTA_HYDRATION_FAILED", "Exceeded hydration retries", 503);
 }
 
-async function runChunked<T>(items: readonly T[], fn: (item: T) => Promise<unknown>) {
+async function runChunked<T>(db: SQL, items: readonly T[], fn: (item: T) => Promise<unknown>) {
   let ok = 0;
   for (let i = 0; i < items.length; i += 16) {
     const res = await Promise.allSettled(
@@ -279,14 +294,7 @@ async function runChunked<T>(items: readonly T[], fn: (item: T) => Promise<unkno
     );
     for (const r of res)
       if (r.status === "fulfilled") ok += 1;
-      else
-        console.error(
-          JSON.stringify({
-            service: "billing",
-            event: "reconcile_failed",
-            error: r.reason instanceof Error ? r.reason.message : String(r.reason),
-          }),
-        );
+      else report(db, { code: "reconcile_failed", error: r.reason });
   }
   return ok;
 }
@@ -297,7 +305,7 @@ export async function reconcileQuotaCache(db: SQL, qg: B.QuotaGuard) {
     async (tx) => {
       const orgs = await readOrgBalancesInTx(tx);
       const bRows: BuckR[] =
-        await tx`SELECT api_key_id, window_key, currency, spent_atoms::text, spend_version::text FROM public.api_key_spend_buckets WHERE window_key = 'LIFETIME' OR (window_key ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' AND window_key >= to_char((now() AT TIME ZONE 'UTC')::date - 2, 'YYYY-MM-DD')) OR (window_key ~ '^[0-9]{4}-[0-9]{2}$' AND window_key >= to_char(now() AT TIME ZONE 'UTC' - INTERVAL '48 hours', 'YYYY-MM')) ORDER BY api_key_id ASC, window_key ASC`;
+        await tx`SELECT api_key_id, window_key, currency, spent_atoms::text, spend_version::text, (SELECT organization_id FROM public.api_keys k WHERE k.id = b.api_key_id) AS organization_id FROM public.api_key_spend_buckets b WHERE window_key = 'LIFETIME' OR (window_key ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' AND window_key >= to_char((now() AT TIME ZONE 'UTC')::date - 2, 'YYYY-MM-DD')) OR (window_key ~ '^[0-9]{4}-[0-9]{2}$' AND window_key >= to_char(now() AT TIME ZONE 'UTC' - INTERVAL '48 hours', 'YYYY-MM')) ORDER BY api_key_id ASC, window_key ASC`;
       const mRows: MemberAllocR[] = await tx`
         SELECT DISTINCT ON (organization_id, user_id)
           organization_id,
@@ -318,6 +326,7 @@ export async function reconcileQuotaCache(db: SQL, qg: B.QuotaGuard) {
         orgs,
         keys: bRows.map((b) => ({
           apiKeyId: b.api_key_id,
+          organizationId: b.organization_id,
           windowKey: b.window_key,
           currency: b.currency,
           spentAtoms: B.toBigInt(b.spent_atoms, "s"),
@@ -337,8 +346,8 @@ export async function reconcileQuotaCache(db: SQL, qg: B.QuotaGuard) {
     },
   );
   return {
-    orgsSynced: await runChunked(orgs, (s) => qg.syncBalance(s)),
-    keyBucketsSynced: await runChunked(keys, (b) => qg.hydrateKey(b)),
-    memberAllocationsSynced: await runChunked(members, (m) => qg.syncMemberAllocation(m)),
+    orgsSynced: await runChunked(db, orgs, (s) => qg.syncBalance(s)),
+    keyBucketsSynced: await runChunked(db, keys, (b) => qg.hydrateKey(b)),
+    memberAllocationsSynced: await runChunked(db, members, (m) => qg.syncMemberAllocation(m)),
   };
 }

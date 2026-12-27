@@ -113,12 +113,13 @@ Machine-readable errors follow a structured contract keyed by `error.code` (plus
 | `402`       | Insufficient wallet balance, frozen debt, key cap exceeded, or `member_allocation_exceeded`                                                        |
 | `403`       | Model/operation unauthorized, IP not in allowlist (`ip_not_allowed`), conversation storage used up (`conversation_storage_full`), or CSRF rejected |
 | `404`       | Model, route, generation, or async task not found                                                                                                  |
+| `408`       | Upload stopped sending body bytes for `REQUEST_BODY_IDLE_TIMEOUT_MS` (`request_body_timeout`)                                                      |
 | `409`       | Resource or idempotency conflict                                                                                                                   |
 | `413`       | Payload exceeds `MAX_BODY_BYTES`, or a stored conversation is too large (`conversation_too_large`)                                                 |
-| `422`       | Unprocessable entity / unsupported capability                                                                                                      |
+| `422`       | Unprocessable entity, unsupported capability, or a model without a price (`model_not_priced`)                                                      |
 | `429`       | IP, org, key, or model RPM/TPM/concurrency rate limit exceeded                                                                                     |
 | `502`       | Upstream provider failure or invalid upstream payload                                                                                              |
-| `503`       | Service draining, capacity limit (`MAX_IN_FLIGHT`), or database/Redis unavailable                                                                  |
+| `503`       | Service draining, concurrency or upload capacity limit (`body_capacity_exceeded`), or database/Redis unavailable                                   |
 | `504`       | Upstream connect, first-content, or stream-idle timeout                                                                                            |
 
 ---

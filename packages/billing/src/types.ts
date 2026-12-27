@@ -13,6 +13,7 @@ import {
   isLuaSafeAtoms,
 } from "@gateway/kernel";
 
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DAILY_RE = /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 const MONTHLY_RE = /^(\d{4})-(0[1-9]|1[0-2])$/;
 const GRACE_48H_SEC = 48 * 3600;
@@ -134,6 +135,8 @@ export const resolveWindowExpireSec = (k: string, w?: ApiKeySpendWindow | null) 
 
 const ti = (v?: number | null) => Math.trunc(v ?? 0);
 
+const NO_OVERDRAFT = { gapAtoms: 0n, limitAtoms: 0n };
+
 export function normalizeReserveRequest(
   req: ReserveRequest,
   defTtl: number,
@@ -151,6 +154,10 @@ export function normalizeReserveRequest(
     assertNoPipe(s, "reserve arg");
   assertNonNegAtoms(req.maxEstAtoms, "maxEstAtoms");
   assertNonNegAtoms(minBal, "minBalanceAtoms");
+  const { gapAtoms: overdraft, limitAtoms: overdraftLimit } = req.overdraft ?? NO_OVERDRAFT;
+  assertNonNegAtoms(overdraft, "overdraft.gapAtoms");
+  assertNonNegAtoms(overdraftLimit, "overdraft.limitAtoms");
+  if (overdraft > req.maxEstAtoms) throw new RangeError("overdraft exceeds the reservation");
   let [spendLimit, windowKey, winExpSec]: [bigint | null, string, number] = [null, "", 0];
   let spendWindow: ApiKeySpendWindow | null = null;
   const explicitWindowKey = req.windowKey !== undefined;
@@ -171,6 +178,8 @@ export function normalizeReserveRequest(
     modelId,
     gwId,
     maxEst: req.maxEstAtoms,
+    overdraft,
+    overdraftLimit,
     minBal,
     ttlMs,
     orgMaxConc: ti(req.orgMaxConcurrency),
@@ -196,12 +205,14 @@ export function normalizeReserveRequest(
       reservedAtMs: number,
       configEpoch: number,
       balanceVersion: bigint,
+      overdraftAtoms: bigint,
     ): HoldLease => ({
       organizationId: req.organizationId,
       requestId: req.requestId,
       apiKeyId: apiKeyId || null,
       memberUserId: memberUserId || null,
-      holdAtoms: req.maxEstAtoms,
+      holdAtoms: req.maxEstAtoms - overdraftAtoms,
+      overdraftAtoms,
       spendWindowKey,
       gwId,
       reservedAtMs,
@@ -218,9 +229,10 @@ export type HydratedOrgBalance = R<"cashAtoms" | "grantAtoms" | "subscriptionAto
     organizationId: string;
     currency: SettlementCurrency;
     frozenDebt: boolean;
+    hasPendingCharges?: boolean;
   };
 export type HydratedKeySpend = R<"spentAtoms" | "spendVersion", bigint> &
-  R<"apiKeyId" | "windowKey", string> & { currency: SettlementCurrency };
+  R<"apiKeyId" | "windowKey", string> & { currency: SettlementCurrency; organizationId?: string };
 export type HydratedMemberAllocation = R<
   "allocatedAtoms" | "spentAtoms" | "allocationVersion",
   bigint
@@ -297,9 +309,11 @@ export type ReserveRequest = R<"organizationId" | "requestId", string> &
     NU<bigint>
   > & {
     maxEstAtoms: bigint;
+    overdraft?: U<{ readonly gapAtoms: bigint; readonly limitAtoms: bigint }>;
     spendLimitWindow?: NU<ApiKeySpendWindow>;
   };
-export type HoldLease = R<"holdAtoms" | "balanceVersion", bigint> &
+export type HeldFunds = R<"holdAtoms" | "overdraftAtoms", bigint>;
+export type HoldLease = R<"holdAtoms" | "overdraftAtoms" | "balanceVersion", bigint> &
   R<"reservedAtMs" | "expiresAtMs" | "configEpoch", number> &
   R<"organizationId" | "requestId" | "gwId", string> &
   R<"apiKeyId" | "spendWindowKey", string | null> & {
@@ -335,7 +349,10 @@ export type SyncSettleResult = R<"released" | "orgUpdated" | "keyUpdated", boole
   memberUpdated?: boolean | undefined;
 };
 export type SweepOrphanHoldsResult = R<"orgsScanned" | "holdsSwept", number>;
-export type QuotaOrgState = R<"availAtoms" | "reservedAtoms" | "balanceVersion", bigint> &
+export type QuotaOrgState = R<
+  "availAtoms" | "reservedAtoms" | "overdraftAtoms" | "balanceVersion",
+  bigint
+> &
   R<"hydratedAsOfMs" | "nextExpiryMs" | "inflight" | "holdsCount", number> & {
     organizationId: string;
     frozenDebt: boolean;
@@ -374,9 +391,48 @@ export type RenewHoldItem = {
   readonly ttlMs?: U<number>;
 };
 
+export type SubsidyBudgetRequest = {
+  readonly mode: "CHECK" | "ALL_OR_NOTHING" | "UP_TO";
+  readonly budgetKey: string;
+  readonly id: string;
+  readonly amountAtoms: bigint;
+  readonly maxPerRequestAtoms: bigint;
+  readonly maxPerHourAtoms: bigint;
+  readonly nowMs: number;
+};
+
+export type PendingSettlement = {
+  readonly interrupted?: boolean;
+  readonly item: SettlementItem;
+  readonly recoverAfterMs: number;
+};
+
+export type SettlementJournal = {
+  record(items: readonly SettlementItem[], recoverAfterMs: number): Promise<void>;
+  forget(requestIds: readonly string[]): Promise<void>;
+  writeStreams(
+    batch: readonly { item: SettlementItem; final: boolean }[],
+    recoverAfterMs: number,
+  ): Promise<readonly boolean[]>;
+  scan(options?: {
+    readonly claimDueAt: number;
+    readonly onUnreadable: (requestId: string, error: unknown) => void;
+  }): AsyncIterable<readonly PendingSettlement[]>;
+};
+
+export type KeepHoldRequest = R<"organizationId" | "requestId", string> &
+  PR<"apiKeyId" | "spendWindowKey" | "memberUserId", NU<string>> & {
+    readonly holdAtoms: bigint;
+    readonly actualTokens: bigint;
+    readonly ttlMs: number;
+  };
+
 export interface QuotaGuard {
+  readonly settlementJournal?: SettlementJournal | undefined;
+  applySubsidy(req: SubsidyBudgetRequest): Promise<bigint>;
   reserve(req: ReserveRequest): Promise<ReserveResult>;
   countRequest(req: CountRequestInput): Promise<CountRequestResult>;
+  shrinkHold(orgId: string, requestId: string, targetAtoms: bigint): Promise<HeldFunds | null>;
   topUpHold(
     orgId: string,
     requestId: string,
@@ -386,6 +442,7 @@ export interface QuotaGuard {
   renewHold(orgId: string, requestId: string, ttlMs?: number): Promise<boolean>;
   renewHoldBatch(items: readonly RenewHoldItem[]): Promise<boolean[]>;
   releaseHold(orgId: string, requestId: string): Promise<boolean>;
+  keepHold(req: KeepHoldRequest): Promise<boolean>;
   syncSettle(req: SyncSettleRequest): Promise<SyncSettleResult>;
   syncSettleBatch(reqs: readonly SyncSettleRequest[]): Promise<SyncSettleResult[]>;
   syncBalance(snapshot: HydratedOrgBalance): Promise<boolean>;
@@ -407,8 +464,6 @@ export interface QuotaGuard {
     userId: string,
   ): Promise<QuotaMemberAllocationState | null>;
   listActiveHoldOrgs(): Promise<string[]>;
-  releaseAllEscrowLeases?(): Promise<void>;
-  releaseIdleEscrowLeases?(): Promise<void>;
   ping(): Promise<boolean>;
   close(): Promise<void>;
 }
@@ -437,7 +492,10 @@ export type SettlementItemResult = R<
   R<"requestId" | "organizationId", string> &
   PR<"error" | "errorCode", U<string>> & {
     chargeId: string | null;
-    status: "COMMITTED" | "ALREADY_SETTLED" | "ERROR";
+    status: "COMMITTED" | "ALREADY_SETTLED" | "DEFERRED" | "ERROR";
+    retryable?: boolean;
+    databaseDown?: boolean;
+    settledTokens?: bigint;
   };
 export type SettlementResult = {
   items: SettlementItemResult[];
@@ -446,11 +504,23 @@ export type SettlementResult = {
   memberAllocationSnapshots: Map<string, HydratedMemberAllocation>;
 };
 export type SettlementBatcherOptions = PR<
-  "lanes" | "lowLoadFlushMs" | "highLoadFlushMs" | "highLoadThreshold" | "maxBatchSize",
+  | "lanes"
+  | "lowLoadFlushMs"
+  | "highLoadFlushMs"
+  | "highLoadThreshold"
+  | "maxBatchSize"
+  | "retryWindowMs"
+  | "drainRetryMs",
   U<number>
 >;
 export type SettlementBatcher = {
-  submit(item: SettlementItem): Promise<SettlementItemResult>;
+  submit(
+    item: SettlementItem,
+    onRecorded?: () => void,
+    source?: "stream",
+  ): Promise<SettlementItemResult>;
+  checkpoint(item: SettlementItem): Promise<boolean>;
+  databaseReady(): Promise<boolean>;
   drain(): Promise<void>;
 };
 export type CreditTopupInput = R<"organizationId" | "idempotencyKey", string> &

@@ -46,6 +46,7 @@ export const bedrockPreset = {
   config: {
     base_dialect: "anthropic_messages",
     requires_signed_thinking: true,
+    explicit_cache_control_only: true,
     usage_dialect: "anthropic",
     stream_framing: "bedrock_eventstream",
     auth: { scheme: "aws_sigv4", service: "bedrock" },
@@ -102,6 +103,7 @@ export const vertexAnthropicPreset = {
   config: {
     base_dialect: "anthropic_messages",
     requires_signed_thinking: true,
+    explicit_cache_control_only: true,
     usage_dialect: "anthropic",
     stream_framing: "sse",
     auth: { scheme: "gcp_vertex_oauth" },

@@ -48,6 +48,7 @@ export { validateProtocolRequest } from "./protocol/policy/validate.ts";
 export { transformRequestTexts } from "./protocol/review/request.ts";
 export {
   extractResponseText,
+  hasGeneratedResponseOutput,
   isReviewedOperation,
   replaceResponseText,
   reviewedSections,
@@ -97,17 +98,30 @@ export {
 export {
   classifyUpstreamErrorSubcode,
   createTerminalBuffer,
+  isStreamEnd,
+  extractStreamResponseId,
   type SSEEvent,
 } from "./protocol/wire/sse.ts";
+export { readIncludeChatUsage } from "./protocol/chat/request-decode.ts";
 export { extractUsage } from "./protocol/usage/usage.ts";
+export { encodeTokenCount, requestCharacters } from "./protocol/usage/characters.ts";
 export {
-  encodeTokenCount,
   estimateRequestTokens,
-  requestCharacters,
-} from "./protocol/usage/characters.ts";
+  reserveRequestTokens,
+  reserveTurnTokens,
+} from "./protocol/usage/input-tokens.ts";
+export {
+  conversationHistory,
+  conversationSeed,
+  type ConversationHistory,
+} from "./protocol/usage/conversation.ts";
+export { requestedCacheWrites } from "./protocol/usage/controls.ts";
+export { hidesNoOutput, reservationProfile } from "./reservation.ts";
+export { estimateFileTokens } from "./protocol/usage/token-rules.ts";
 export {
   estimateTokensFromPlaintext,
   observeUnaryPlaintext,
+  emptyPlaintextStats,
   type PlaintextStats,
 } from "./protocol/usage/plaintext.ts";
 export { isProviderFailureResponse } from "./protocol/native/unary.ts";

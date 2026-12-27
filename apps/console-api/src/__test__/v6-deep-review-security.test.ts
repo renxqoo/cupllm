@@ -1,3 +1,4 @@
+import { createTestAuthStore } from "./auth-store.ts";
 import { describe, expect, test } from "bun:test";
 import { oauthCallbackQuerySchema } from "@gateway/contracts";
 import { enqueuePasswordResetInTx } from "../routes/client-password-reset.ts";
@@ -540,6 +541,7 @@ describe("v6 deep-review security and correctness regressions", () => {
     const validToken = "v".repeat(32);
     const validTokenHash = hashSessionToken(validToken, TEST_KEY_PEPPER);
     const limiter = createAuthRateLimiter({
+      fallback: createTestAuthStore(),
       ipMaxAttempts: 3,
       ipWindowSec: 300,
       maxConsecutiveFailures: 2,

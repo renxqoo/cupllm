@@ -47,7 +47,7 @@ export type ConsolePaymentsConfig = {
 
 export type ConsoleConfig = {
   readonly databaseUrl: string;
-  readonly redisUrl: string | undefined;
+  readonly redisUrl: string;
   readonly redisKeyPrefix: string;
   readonly host: string;
   readonly adminHost: string;
@@ -222,6 +222,8 @@ export function loadConsoleConfig(
   if (!databaseUrl) throw new Error("DATABASE_URL is required");
   const keyPepper = env.KEY_PEPPER?.trim();
   if (!keyPepper) throw new Error("KEY_PEPPER is required");
+  const redisUrl = env.REDIS_URL?.trim();
+  if (!redisUrl) throw new Error("REDIS_URL is required");
   const rawEncryptionKeys = env.ENCRYPTION_KEYS?.trim();
   if (!rawEncryptionKeys) throw new Error("ENCRYPTION_KEYS is required");
 
@@ -255,7 +257,7 @@ export function loadConsoleConfig(
 
   return {
     databaseUrl,
-    redisUrl: env.REDIS_URL?.trim() || undefined,
+    redisUrl,
     redisKeyPrefix: env.REDIS_KEY_PREFIX?.trim() || "stg",
     host,
     adminHost,

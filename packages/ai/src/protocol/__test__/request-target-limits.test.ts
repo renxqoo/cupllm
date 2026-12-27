@@ -478,7 +478,7 @@ test("symptom: an earlier refusal blocks the conversation from moving to Claude 
 });
 
 test.each(["lookup", "plugin.lookup", "x".repeat(78)])(
-  "property: Responses snapshots of %s retain the original tool name and detect provider changes",
+  "property: Responses snapshots of %s retain the original tool name even when the final one differs",
   (name) => {
     const { payload, names } = convert("messages", "responses", {
       messages: [hi],
@@ -513,9 +513,7 @@ test.each(["lookup", "plugin.lookup", "x".repeat(78)])(
     }
     for (const done of [true, false]) {
       expect(replay(done, sent)).toMatchObject([{ id: "c1", name }]);
-      expect(() => replay(done, "changed")).toThrow(
-        expect.objectContaining({ status: 502, code: "conversion_loss" }),
-      );
+      expect(replay(done, "changed")).toMatchObject([{ id: "c1", name }]);
     }
   },
 );

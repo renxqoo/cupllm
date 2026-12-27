@@ -1,6 +1,6 @@
 import { classifyUpstreamErrorSubcode } from "../protocol/wire/sse.ts";
 import { ModelError, isPlainObject, optionalObject } from "../values/errors.ts";
-import { isNamedStreamFailure } from "../protocol/wire/finish.ts";
+import { isNamedStreamFailure, reportsError } from "../protocol/wire/finish.ts";
 import type { Usage } from "../values/vocabulary.ts";
 import { readUsageQuantity, validateUsageObject } from "../protocol/usage/usage.ts";
 import { retainInputEvidence } from "../protocol/usage/input.ts";
@@ -39,7 +39,8 @@ export function classifyProviderResponseError(
 ): MatchedProviderError | null {
   if (!isPlainObject(body)) return null;
   const failed = isNamedStreamFailure(event) || isNamedStreamFailure(body.type);
-  const error = body.error ?? (failed ? (optionalObject(body.response).error ?? body) : undefined);
+  const reported = reportsError(body.error) ? body.error : undefined;
+  const error = reported ?? (failed ? (optionalObject(body.response).error ?? body) : undefined);
   if (!isPlainObject(error)) return null;
   if (
     classifyUpstreamErrorSubcode(status, error === body.error ? body : { error }) ===

@@ -206,6 +206,121 @@ describe("background responses", () => {
     expect(events(await replay.text())).toHaveLength(all.length);
   });
 
+  test("symptom: events that could not be saved at once were missing when the stream was resumed", async () => {
+    const { db } = infra!;
+    await db.unsafe(`
+      CREATE SEQUENCE public.refused_event_writes;
+      GRANT USAGE ON SEQUENCE public.refused_event_writes TO PUBLIC;
+      CREATE FUNCTION public.refuse_event_write() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF nextval('public.refused_event_writes') <= 2 THEN
+          RAISE EXCEPTION 'busy' USING ERRCODE = '55P03';
+        END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER refuse_event_write BEFORE INSERT ON public.stored_response_events
+        FOR EACH ROW EXECUTE FUNCTION public.refuse_event_write();
+    `);
+    try {
+      const { rawKey } = await seedCustomer();
+      const response = await call(rawKey, "POST", "/v1/responses", {
+        model: CLAUDE,
+        background: true,
+        stream: true,
+        input: "hi",
+      });
+      const received = events(await response.text());
+      expect(received.map((event) => event.sequence_number)).toEqual(
+        received.map((_, index) => index),
+      );
+      expect(received.at(-1)).toMatchObject({ type: "response.completed" });
+      const [writes] = await db<{ last_value: string }[]>`
+        SELECT last_value::text FROM public.refused_event_writes
+      `;
+      expect(Number(writes!.last_value)).toBeGreaterThan(2);
+    } finally {
+      await db.unsafe(`
+        DROP TRIGGER refuse_event_write ON public.stored_response_events;
+        DROP FUNCTION public.refuse_event_write();
+        DROP SEQUENCE public.refused_event_writes;
+      `);
+    }
+  });
+
+  test("symptom: a paid background answer was lost when the database refused it at first", async () => {
+    const { db } = infra!;
+    await db.unsafe(`
+      CREATE SEQUENCE public.refused_results;
+      GRANT USAGE ON SEQUENCE public.refused_results TO PUBLIC;
+      CREATE FUNCTION public.refuse_result() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF nextval('public.refused_results') <= 2 THEN
+          RAISE EXCEPTION 'busy' USING ERRCODE = '55P03';
+        END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER refuse_result BEFORE UPDATE ON public.stored_responses
+        FOR EACH ROW WHEN (NEW.status IN ('completed', 'failed') AND OLD.status = 'in_progress')
+        EXECUTE FUNCTION public.refuse_result();
+    `);
+    try {
+      const { orgId, rawKey } = await seedCustomer();
+      const response = await call(rawKey, "POST", "/v1/responses", {
+        model: CLAUDE,
+        background: true,
+        input: "hi",
+      });
+      const { id } = (await response.json()) as Json;
+      expect(await settledStatus(rawKey, id)).toMatchObject({ status: "completed" });
+      const stored = await (await call(rawKey, "GET", `/v1/responses/${id}`, undefined, 1)).json();
+      expect(JSON.stringify(stored)).toContain("claude says hi");
+      expect(await charges(orgId)).toHaveLength(1);
+    } finally {
+      await db.unsafe(`
+        DROP TRIGGER refuse_result ON public.stored_responses;
+        DROP FUNCTION public.refuse_result();
+        DROP SEQUENCE public.refused_results;
+      `);
+    }
+  });
+
+  test("a background answer saved just before the connection broke is added to its conversation once", async () => {
+    const { rawKey } = await seedCustomer();
+    const created = (await (await call(rawKey, "POST", "/v1/conversations", {})).json()) as Json;
+    const db = infra!.gatewayDb;
+    const begin = db.begin;
+    let broken = 0;
+    db.begin = (async (...args: unknown[]) => {
+      const result = await Reflect.apply(begin, db, args);
+      if (typeof args[0] === "function" && broken === 0) {
+        broken += 1;
+        throw Object.assign(new Error("closed"), { code: "ERR_POSTGRES_CONNECTION_CLOSED" });
+      }
+      return result;
+    }) as typeof db.begin;
+    try {
+      const response = await call(rawKey, "POST", "/v1/responses", {
+        model: CLAUDE,
+        background: true,
+        stream: true,
+        conversation: created.id,
+        input: "hi",
+      });
+      const received = events(await response.text());
+      expect(received.at(-1)).toMatchObject({
+        type: "response.completed",
+        response: { store: true },
+      });
+      expect(broken).toBe(1);
+      const items = (await (
+        await call(rawKey, "GET", `/v1/conversations/${created.id}/items`)
+      ).json()) as Json;
+      expect(items.data).toHaveLength(2);
+    } finally {
+      db.begin = begin;
+    }
+  });
+
   test("cancelling from another gateway stops the upstream and stays cancelled", async () => {
     const { rawKey } = await seedCustomer();
     const release = holdUpstream();

@@ -1,4 +1,4 @@
-import { ModelError, optionalObject } from "../../values/errors.ts";
+import { optionalObject } from "../../values/errors.ts";
 import { geminiMediaKind, hasMediaUsage } from "../usage/modalities.ts";
 import { isExtendedClientToolCall } from "../responses/tools.ts";
 import { protocols, type Operation, type Protocol, type Usage } from "../../values/vocabulary.ts";
@@ -131,10 +131,7 @@ export function withoutTokenScores(value: JsonObject): JsonObject {
 }
 
 export function appendNoticeMessage(response: JsonObject, text: string, requestId: string) {
-  const output = response.output === undefined ? [] : response.output;
-  if (!Array.isArray(output)) {
-    throw new ModelError(502, "invalid_upstream", "Responses terminal output must be an array");
-  }
+  const output: unknown[] = Array.isArray(response.output) ? response.output : [];
   const occupied = new Set(output.map((item) => optionalObject(item).id));
   const prefix = `msg_${requestId.replaceAll("-", "")}`;
   let id = prefix;
@@ -229,8 +226,7 @@ function mapCompletionChoice(choice: JsonObject, map: MapText): JsonObject {
 
 function mapMessagesContent(source: unknown, { reasoning, answer: map }: MapTexts): unknown {
   const content = mapObjects(source, (block) => {
-    if (block.type === "text") return mapText(block, "text", map);
-    if (block.type !== "thinking") return block;
+    if (block.type !== "thinking") return mapText(block, "text", map);
     const thought = mapText(block, "thinking", reasoning);
     return thought.thinking === block.thinking
       ? thought
@@ -275,7 +271,7 @@ function mapResponsesBody(body: JsonObject, { reasoning, answer }: MapTexts): Js
     for (const field of ["summary", "content"])
       if (Array.isArray(item[field]))
         result[field] = mapObjects(item[field], (part) => mapPart(part, map));
-    return result;
+    return mapText(result, "text", map);
   });
   const result: JsonObject = copyExact(body, { ...body, output });
   return body.output_text === source
@@ -327,10 +323,14 @@ export function extractResponseText(
 
 export function hasGeneratedResponseOutput(
   body: JsonObject,
-  operation: ReviewedOperation,
+  operation: Operation,
   reasoningPath?: readonly string[],
   usage?: Usage,
 ): boolean {
+  if (!isReviewedOperation(operation))
+    return [body.data, body.results, body.embeddings, body.text].some(
+      (result) => (Array.isArray(result) || typeof result === "string") && result.length > 0,
+    );
   const has = (items: unknown, matches: (item: JsonObject) => boolean) =>
     Array.isArray(items) && items.some((item) => matches(optionalObject(item)));
   const named = (name: unknown) => typeof name === "string" && name.trim().length > 0;

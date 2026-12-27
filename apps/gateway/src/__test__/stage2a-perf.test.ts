@@ -25,6 +25,7 @@ import {
 
 const BASE_ENV = {
   DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+  REDIS_URL: "redis://127.0.0.1:1",
   ENCRYPTION_KEYS: TEST_KEYRING,
   KEY_PEPPER: TEST_KEY_PEPPER,
 };
@@ -52,6 +53,9 @@ function makeApiKeyDbRow(keyHash: string, id = "key-sf-1") {
     min_balance_atoms: "0",
     org_max_concurrency: 100,
     org_disabled: false,
+    org_overdraft_limit_atoms: null,
+    org_matured_topup_atoms: "0",
+    org_charged_back: false,
   };
 }
 
@@ -194,13 +198,13 @@ describe("Stage 2A: GW-3 Auth cache singleflight, warm rawKey cache, and invalid
       releaseQuery = resolve;
     });
 
-    const mockDb = (async (_strings: TemplateStringsArray, hash: string) => {
+    const mockDb = (async (_strings: TemplateStringsArray, _holdDays: number, hash: string) => {
       dbQueries += 1;
       await queryGate;
       return hash === keyHash ? [makeApiKeyDbRow(keyHash)] : [];
     }) as unknown as SQL;
 
-    const cache = createApiKeyCache(mockDb, 30_000, 100);
+    const cache = createApiKeyCache(mockDb, { ttlMs: 30_000, maxEntries: 100 });
     const pending = Array.from({ length: 100 }, () => cache.get(keyHash));
     releaseQuery();
     const results = await Promise.all(pending);
@@ -258,12 +262,12 @@ describe("Stage 2A: GW-3 Auth cache singleflight, warm rawKey cache, and invalid
 
   test("MRU promotion prevents hot keys from FIFO eviction and extractRawApiKey parses Bearer lazily without URL allocation", async () => {
     let dbQueries = 0;
-    const mockDb = (async (_strings: TemplateStringsArray, hash: string) => {
+    const mockDb = (async (_strings: TemplateStringsArray, _holdDays: number, hash: string) => {
       dbQueries += 1;
       return [makeApiKeyDbRow(hash, `id-${hash}`)];
     }) as unknown as SQL;
 
-    const cache = createApiKeyCache(mockDb, 30_000, 4);
+    const cache = createApiKeyCache(mockDb, { ttlMs: 30_000, maxEntries: 4 });
     await cache.get("h1");
     await cache.get("h2");
     await cache.get("h3");

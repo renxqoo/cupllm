@@ -41,6 +41,7 @@ export const updateOrganizationInputSchema = z
     allow_member_key_creation: z.boolean().optional(),
     rpm_limit: orgOptionalRpmLimitSchema.optional(),
     tpm_limit: orgOptionalTpmLimitSchema.optional(),
+    overdraft_limit_atoms: atomsSchema.nullable().optional(),
     disabled: z.boolean().optional(),
   })
   .strict();
@@ -103,6 +104,7 @@ export const organizationSchema = z
     tpm_limit: orgOptionalTpmLimitSchema.optional(),
     effective_rpm_limit: z.number().int().min(0).nullable().optional(),
     effective_tpm_limit: z.number().int().min(0).nullable().optional(),
+    overdraft_limit_atoms: atomsSchema.nullable().optional(),
     is_internal: z.boolean().optional(),
     owner_user_id: z.uuid().nullable().optional(),
     owner_email: normalizedEmailSchema.nullable().optional(),

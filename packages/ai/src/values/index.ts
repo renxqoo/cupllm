@@ -4,6 +4,7 @@ export { assertSafeRelativePath } from "./paths.ts";
 export {
   type AttrValue,
   type AuthSchemeConfig,
+  type CacheWriteScope,
   capabilitiesForOperations,
   type Dimension,
   dimensions,

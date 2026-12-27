@@ -100,6 +100,20 @@ export const sessions = pgTable(
   ],
 );
 
+export const authFallbackStates = pgTable(
+  "auth_fallback_states",
+  {
+    key: text("key").primaryKey(),
+    attempts: integer("attempts").notNull().default(0),
+    payload: pgJsonb<Record<string, unknown>>("payload"),
+    expiresAt: pgTimestamptz("expires_at").notNull(),
+  },
+  (t) => [
+    index("auth_fallback_states_expires_at_idx").on(t.expiresAt),
+    check("auth_fallback_states_attempts_check", sql`${t.attempts} >= 0`),
+  ],
+);
+
 export const organizations = pgTable(
   "organizations",
   {
@@ -130,6 +144,7 @@ export const organizations = pgTable(
     allowMemberKeyCreation: boolean("allow_member_key_creation").notNull().default(true),
     rpmLimit: integer("rpm_limit"),
     tpmLimit: bigint("tpm_limit", { mode: "bigint" }),
+    overdraftLimitAtoms: bigint("overdraft_limit_atoms", { mode: "bigint" }),
     isInternal: boolean("is_internal").notNull().default(false),
     disabled: boolean("disabled").notNull().default(false),
     createdAt: pgTimestamptz("created_at")
@@ -143,6 +158,10 @@ export const organizations = pgTable(
     check("organizations_max_concurrency_check", sql`${t.maxConcurrency} >= 1`),
     check("organizations_allowed_ip_cidrs_len_check", sql`cardinality(${t.allowedIpCidrs}) <= 128`),
     check("organizations_rpm_limit_check", sql`${t.rpmLimit} IS NULL OR ${t.rpmLimit} >= 0`),
+    check(
+      "organizations_overdraft_limit_check",
+      sql`${t.overdraftLimitAtoms} IS NULL OR ${t.overdraftLimitAtoms} >= 0`,
+    ),
     check("organizations_tpm_limit_check", sql`${t.tpmLimit} IS NULL OR ${t.tpmLimit} >= 0`),
   ],
 );

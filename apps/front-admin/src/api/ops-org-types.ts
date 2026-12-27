@@ -82,6 +82,7 @@ export type AdminOrg = {
   tpm_limit?: number | null
   effective_rpm_limit?: number | null
   effective_tpm_limit?: number | null
+  overdraft_limit_atoms?: string | null
   is_internal?: boolean
   owner_user_id?: string | null
   owner_email?: string | null
@@ -148,6 +149,7 @@ export type UpdateOrgInput = {
   allow_member_key_creation?: boolean
   rpm_limit?: number | null
   tpm_limit?: number | null
+  overdraft_limit_atoms?: string | null
   disabled?: boolean
 }
 

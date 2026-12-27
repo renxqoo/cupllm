@@ -65,23 +65,28 @@ function getUsageNormalizationFlags(compiled: CompiledSnapshot): UsageNormalizat
   return flags;
 }
 
+export function splitCacheWrites(usage: Usage): Usage {
+  const total = usage.cache_write_tokens;
+  if (total === undefined || usage.cache_write_12h_tokens !== undefined) return usage;
+  const five = usage.cache_write_5m_tokens;
+  const hour = usage.cache_write_1h_tokens;
+  if (five !== undefined && hour !== undefined) return usage;
+  const remainder = BigInt(total) - BigInt(five ?? hour ?? "0");
+  if (remainder < 0n) return usage;
+  return {
+    ...usage,
+    cache_write_5m_tokens: five ?? remainder.toString(),
+    cache_write_1h_tokens: hour ?? (five === undefined ? "0" : remainder.toString()),
+  };
+}
+
 export function normalizeUsageForSnapshot(compiled: CompiledSnapshot, usage: Usage): Usage {
   const { hasSplitCacheWrites, hasAggregateCacheWrite, hasReasoningRate } =
     getUsageNormalizationFlags(compiled);
 
   let normalized = usage;
-  if (
-    hasSplitCacheWrites &&
-    !hasAggregateCacheWrite &&
-    normalized.cache_write_tokens !== undefined &&
-    normalized.cache_write_5m_tokens === undefined &&
-    normalized.cache_write_1h_tokens === undefined
-  ) {
-    normalized = {
-      ...normalized,
-      cache_write_5m_tokens: normalized.cache_write_tokens,
-      cache_write_1h_tokens: "0",
-    };
+  if (hasSplitCacheWrites && !hasAggregateCacheWrite) {
+    normalized = splitCacheWrites(usage);
   } else if (
     !hasSplitCacheWrites &&
     hasAggregateCacheWrite &&

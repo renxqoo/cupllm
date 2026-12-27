@@ -1,17 +1,11 @@
 import { ModelError, optionalObject, text } from "../../values/errors.ts";
+import type { Adaptations } from "../ir/adaptations.ts";
+import { reportsError } from "../wire/finish.ts";
 
-export function responsesStreamError(
-  type: string,
-  body: Record<string, unknown>,
-  terminal: boolean,
-): ModelError | undefined {
+export function responsesStreamError(body: Record<string, unknown>): ModelError | undefined {
   const { status, error } = optionalObject(body.response);
-  if (error || status === "failed" || status === "cancelled")
-    return new ModelError(502, "provider_stream_error", "Provider reported a stream error");
-  const expectedStatus = type === "response.completed" ? "completed" : "incomplete";
-  if (terminal && status !== undefined && status !== expectedStatus)
-    return new ModelError(502, "invalid_upstream", "Inconsistent Responses terminal status");
-  return undefined;
+  if (!reportsError(error) && status !== "failed" && status !== "cancelled") return undefined;
+  return new ModelError(502, "provider_stream_error", "Provider reported a stream error");
 }
 
 export type ResponsesToolFrame = {
@@ -42,26 +36,43 @@ export function readResponsesToolFrame(
   };
 }
 
+const firstRedirect = 1_000_000_000;
+
 export class ResponsesToolArguments {
   private readonly byIndex = new Map<number, { text: string; started: boolean } | null>();
+  private readonly owners = new Map<number, string>();
+  private readonly placed = new Map<string, number>();
+  private readonly redirects = new Map<number, number>();
+  private redirected = 0;
   private retainedCharacters = 0;
 
-  constructor(private readonly maxCharacters: number) {}
+  constructor(
+    private readonly maxCharacters: number,
+    private readonly adaptations: Adaptations,
+  ) {}
+
+  place(reported: number, frame: ResponsesToolFrame, final: boolean): number {
+    const current = this.redirects.get(reported) ?? reported;
+    const owner = this.owners.get(current);
+    if (final && frame.id && frame.id !== owner) return this.placed.get(frame.id) ?? current;
+    if (owner === undefined || (frame.kind === "start" && owner !== frame.id)) {
+      const index = owner === undefined ? current : firstRedirect + this.redirected++;
+      if (index !== current) {
+        this.redirects.set(reported, index);
+        this.adaptations.add("tool_index");
+      }
+      if (frame.id) {
+        this.owners.set(index, frame.id);
+        if (!this.placed.has(frame.id)) this.placed.set(frame.id, index);
+      }
+      return index;
+    }
+    return current;
+  }
 
   hasToolWithoutIdentity(): boolean {
     for (const tool of this.byIndex.values()) if (tool?.text && !tool.started) return true;
     return false;
-  }
-
-  assertSnapshotIncludes(items: readonly unknown[]): void {
-    for (const index of this.byIndex.keys()) {
-      if (optionalObject(items[index]).type !== "function_call")
-        throw new ModelError(
-          502,
-          "conversion_loss",
-          "Responses terminal snapshot omitted a streamed tool",
-        );
-    }
   }
 
   close(index: number): void {
@@ -71,33 +82,26 @@ export class ResponsesToolArguments {
   }
 
   observe(index: number, frame: ResponsesToolFrame, converting: boolean) {
-    if (!Number.isSafeInteger(index) || index < 0)
-      throw new ModelError(502, "invalid_upstream", "Invalid Responses tool output index");
     const current = this.byIndex.get(index);
     if (current === null) return { addition: "", full: "", startsTool: false, alreadyClosed: true };
     const previous = current?.text ?? "";
     let addition = frame.arguments;
     if (addition && frame.kind !== "delta") {
-      if (!addition.startsWith(previous))
-        throw new ModelError(
-          502,
-          "conversion_loss",
-          "Responses tool arguments changed after streaming",
-        );
-      addition = addition.slice(previous.length);
+      if (!addition.startsWith(previous)) this.adaptations.add("tool_arguments");
+      addition = addition.startsWith(previous) ? addition.slice(previous.length) : "";
     }
     const full = previous + addition;
+    const unnamed = converting && !frame.name;
     const startsTool =
-      frame.kind === "start" ||
-      (frame.kind === "close" && !current?.started && (full.length > 0 || Boolean(frame.name)));
-    if (converting && startsTool && !frame.name)
-      throw new ModelError(502, "conversion_loss", "Responses tool call is missing its name");
+      !unnamed &&
+      (frame.kind === "start" ||
+        (frame.kind === "close" && !current?.started && (full.length > 0 || Boolean(frame.name))));
     if (frame.kind === "close") {
       this.close(index);
     } else if (addition || frame.kind === "start") {
       this.byIndex.set(index, {
         text: full,
-        started: frame.kind === "start" || Boolean(current?.started),
+        started: startsTool || Boolean(current?.started),
       });
       this.retainedCharacters += addition.length;
     }

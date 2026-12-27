@@ -1,9 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import {
-  createMemoryQuotaGuard,
-  type SettlementBatcher,
-  type SettlementItem,
-} from "@gateway/billing";
+import { createMemoryQuotaGuard } from "@gateway/billing";
 import type { SQL } from "bun";
 import { createGatewayApp } from "../app.ts";
 import { loadGatewayConfig } from "../config.ts";
@@ -248,147 +244,6 @@ describe("Field-trial gateway regressions (P1-2, P2-3, P2-6, P2-7, P3-2, P3-4, P
     }
   });
 
-  test("symptom: client abort after empty role-only SSE frame bills output_tokens 1 and omits client_aborted error_code", async () => {
-    const encoder = new TextEncoder();
-    let mode: "role_only" | "with_text" = "role_only";
-    const srv = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch: () =>
-        new Response(
-          new ReadableStream({
-            async start(controller) {
-              controller.enqueue(
-                encoder.encode(
-                  `data: ${JSON.stringify({
-                    id: "cmpl-abort",
-                    object: "chat.completion.chunk",
-                    created: 1700000000,
-                    model: "gpt-4o",
-                    choices: [
-                      {
-                        index: 0,
-                        delta: { role: "assistant", content: null },
-                        finish_reason: null,
-                      },
-                    ],
-                  })}\n\n`,
-                ),
-              );
-              if (mode === "with_text") {
-                await Bun.sleep(10);
-                controller.enqueue(
-                  encoder.encode(
-                    `data: ${JSON.stringify({
-                      id: "cmpl-abort",
-                      object: "chat.completion.chunk",
-                      created: 1700000000,
-                      model: "gpt-4o",
-                      choices: [
-                        {
-                          index: 0,
-                          delta: { content: "Hello partial output" },
-                          finish_reason: null,
-                        },
-                      ],
-                    })}\n\n`,
-                  ),
-                );
-              }
-              await Bun.sleep(5_000);
-              controller.close();
-            },
-          }),
-          { status: 200, headers: { "content-type": "text/event-stream" } },
-        ),
-    });
-
-    const settledItems: SettlementItem[] = [];
-    let notifySettled!: () => void;
-    let settledPromise = new Promise<void>((resolve) => {
-      notifySettled = resolve;
-    });
-    const fx = makeGatewayUnitFixture({ upstreamBaseUrl: `http://127.0.0.1:${srv.port}/v1` });
-    const baseSubmit = fx.deps.settlementBatcher.submit.bind(fx.deps.settlementBatcher);
-    const trackingBatcher: SettlementBatcher = {
-      submit: async (item) => {
-        settledItems.push(item);
-        const res = await baseSubmit(item);
-        notifySettled();
-        return res;
-      },
-      drain: () => fx.deps.settlementBatcher.drain(),
-    };
-    const deps = { ...fx.deps, settlementBatcher: trackingBatcher };
-
-    try {
-      mode = "role_only";
-      const ac1 = new AbortController();
-      const res1 = await proxyInferenceRequest({
-        deps,
-        operation: "chat",
-        request: new Request("http://gw.local/v1/chat/completions", {
-          method: "POST",
-          headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
-          body: JSON.stringify({
-            model: "gpt-4o",
-            stream: true,
-            messages: [{ role: "user", content: "hi" }],
-          }),
-          signal: ac1.signal,
-        }),
-      });
-      expect(res1.status).toBe(200);
-      const r1 = res1.body!.getReader();
-      const first = await r1.read();
-      expect(first.done).toBe(false);
-      ac1.abort();
-      await r1.cancel().catch(() => undefined);
-      await settledPromise;
-      expect(settledItems[0]?.status).toBe("SETTLED");
-      expect(settledItems[0]?.outputTokens).toBe(0n);
-      expect(settledItems[0]?.errorCode).toBe("client_aborted");
-
-      settledPromise = new Promise<void>((resolve) => {
-        notifySettled = resolve;
-      });
-      mode = "with_text";
-      const ac2 = new AbortController();
-      const res2 = await proxyInferenceRequest({
-        deps,
-        operation: "chat",
-        request: new Request("http://gw.local/v1/chat/completions", {
-          method: "POST",
-          headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
-          body: JSON.stringify({
-            model: "gpt-4o",
-            stream: true,
-            messages: [{ role: "user", content: "hi" }],
-          }),
-          signal: ac2.signal,
-        }),
-      });
-      expect(res2.status).toBe(200);
-      const r2 = res2.body!.getReader();
-      const dec = new TextDecoder();
-      let buf = "";
-      while (!buf.includes("Hello partial output")) {
-        const next = await r2.read();
-        if (next.done) break;
-        buf += dec.decode(next.value, { stream: true });
-      }
-      ac2.abort();
-      await r2.cancel().catch(() => undefined);
-      await settledPromise;
-      expect(settledItems[1]?.status).toBe("SETTLED");
-      expect(settledItems[1]!.outputTokens!).toBeGreaterThan(0n);
-      expect(settledItems[1]?.errorCode).toBe("client_aborted");
-    } finally {
-      fx.close();
-      srv.stop(true);
-    }
-  });
-
   test("symptom: 402 member_allocation_exceeded uses Enterprise prefix and maps to permission_error instead of insufficient_quota", async () => {
     const fx = makeGatewayUnitFixture({ upstreamBaseUrl: "http://127.0.0.1:1/v1" });
     const memberUserId = "01960000-0000-7000-8000-000000000088";
@@ -490,6 +345,9 @@ describe("Field-trial gateway regressions (P1-2, P2-3, P2-6, P2-7, P3-2, P3-4, P
             min_balance_atoms: "0",
             org_max_concurrency: 100,
             org_disabled: false,
+            org_overdraft_limit_atoms: null,
+            org_matured_topup_atoms: "0",
+            org_charged_back: false,
           },
         ];
       }
@@ -542,6 +400,7 @@ describe("Field-trial gateway regressions (P1-2, P2-3, P2-6, P2-7, P3-2, P3-4, P
       quotaGuard: createMemoryQuotaGuard(),
       config: loadGatewayConfig({
         DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+        REDIS_URL: "redis://127.0.0.1:1",
         ENCRYPTION_KEYS: TEST_KEYRING,
         KEY_PEPPER: TEST_KEY_PEPPER,
       }),

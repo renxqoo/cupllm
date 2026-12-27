@@ -1,6 +1,7 @@
-import type { AttrValue, Dimension, Usage } from "@gateway/ai/values";
+import type { AttrValue, CacheWriteScope, Dimension, Usage } from "@gateway/ai/values";
 import {
   multiplyRational,
+  reservableInputDimensions,
   type CompiledRatingPlan,
   type CompiledSnapshot,
   type CurrencyDecimalsMap,
@@ -29,6 +30,12 @@ export type PlanResolutionCache = {
   readonly supplier: Map<string, CompiledSnapshot | null>;
   readonly routeRank: Map<string, bigint | null>;
 };
+
+export function accountPricingKey(cache: PlanResolutionCache, id: string | undefined): string {
+  if (!id || !cache.targetedUpstreamAccountIds.size) return "";
+  const key = id.toLowerCase();
+  return cache.targetedUpstreamAccountIds.has(key) ? key : "";
+}
 
 const planResolutionCaches = new WeakMap<CompiledRatingPlan, PlanResolutionCache>();
 
@@ -229,10 +236,11 @@ type FastLinearPlan = {
   readonly hasOutput: boolean;
   readonly requiresInput: boolean;
   readonly requiresOutput: boolean;
-  readonly hasSplitCacheWrites: boolean;
+  readonly hasCacheWrite5m: boolean;
+  readonly hasCacheWrite1h: boolean;
   readonly hasAggregateCacheWrite: boolean;
   readonly hasAnyTextInput: boolean;
-  readonly maxTextInputRate: bigint;
+  readonly maxTextInputRates: Readonly<Record<CacheWriteScope, bigint>>;
   readonly minTextInputCeiling: bigint;
   readonly inputCeiling: bigint | null;
   readonly outputCeiling: bigint | null;
@@ -335,23 +343,31 @@ function getFastLinearPlan(compiled: CompiledSnapshot): FastLinearPlan | null {
 
   const inRate = scaled("input_tokens");
   const outRate = scaled("output_tokens");
-  const cacheReadRate = scaled("cached_input_tokens");
+  const cacheReadRate = effByDim.has("cached_input_tokens")
+    ? scaled("cached_input_tokens")
+    : inRate;
   const cacheWriteRate = scaled("cache_write_tokens");
   const cacheWrite5mRate = scaled("cache_write_5m_tokens");
   const cacheWrite1hRate = scaled("cache_write_1h_tokens");
 
   let hasAnyTextInput = false;
-  let maxTextInputRate = 0n;
   let minTextInputCeiling = -1n;
   for (let i = 0; i < FAST_TEXT_INPUT_DIMS.length; i++) {
     const dim = FAST_TEXT_INPUT_DIMS[i]!;
     if (!effByDim.has(dim)) continue;
     hasAnyTextInput = true;
-    const r = scaled(dim);
-    if (r > maxTextInputRate) maxTextInputRate = r;
     const c = BigInt(card.raw.ceilings[dim]!);
     if (minTextInputCeiling < 0n || c < minTextInputCeiling) minTextInputCeiling = c;
   }
+
+  const maxTextInputRate = (scope: CacheWriteScope): bigint => {
+    let max = 0n;
+    for (const dim of reservableInputDimensions(card.activeDimensions, scope)) {
+      const rate = scaled(dim);
+      if (rate > max) max = rate;
+    }
+    return max;
+  };
 
   const plan: FastLinearPlan = {
     commonDen,
@@ -365,11 +381,15 @@ function getFastLinearPlan(compiled: CompiledSnapshot): FastLinearPlan | null {
     hasOutput: effByDim.has("output_tokens"),
     requiresInput: inRate > 0n,
     requiresOutput: outRate > 0n,
-    hasSplitCacheWrites:
-      effByDim.has("cache_write_5m_tokens") || effByDim.has("cache_write_1h_tokens"),
+    hasCacheWrite5m: effByDim.has("cache_write_5m_tokens"),
+    hasCacheWrite1h: effByDim.has("cache_write_1h_tokens"),
     hasAggregateCacheWrite: effByDim.has("cache_write_tokens"),
     hasAnyTextInput,
-    maxTextInputRate,
+    maxTextInputRates: {
+      none: maxTextInputRate("none"),
+      "5m": maxTextInputRate("5m"),
+      any: maxTextInputRate("any"),
+    },
     minTextInputCeiling: minTextInputCeiling < 0n ? 0n : minTextInputCeiling,
     inputCeiling:
       card.raw.ceilings.input_tokens !== undefined ? BigInt(card.raw.ceilings.input_tokens) : null,
@@ -399,7 +419,8 @@ export function tryEvaluateFastLinearAtoms(
   if (!plan) return null;
   if (plan.requiresInput && usage.input_tokens === undefined) return null;
   if (plan.requiresOutput && usage.output_tokens === undefined) return null;
-  if (plan.hasSplitCacheWrites && plan.hasAggregateCacheWrite) return null;
+  const hasSplitCacheWrites = plan.hasCacheWrite5m || plan.hasCacheWrite1h;
+  if (hasSplitCacheWrites && plan.hasAggregateCacheWrite) return null;
 
   let num = 0n;
   let outputQty: bigint | null = null;
@@ -448,7 +469,12 @@ export function tryEvaluateFastLinearAtoms(
     }
   }
 
-  if (plan.hasSplitCacheWrites) {
+  if (hasSplitCacheWrites) {
+    if (!plan.hasCacheWrite5m || !plan.hasCacheWrite1h) {
+      const covered = (plan.hasCacheWrite5m ? cw5mQty : cw1hQty) ?? 0n;
+      const total = cwAggQty ?? (cw5mQty ?? 0n) + (cw1hQty ?? 0n);
+      if (covered !== total && plan.inRate > 0n) return null;
+    }
     if (cwAggQty !== null && cw5mQty === null && cw1hQty === null) {
       if (cwAggQty > 0n && plan.cacheWrite5mRate > 0n) num += cwAggQty * plan.cacheWrite5mRate;
     } else if (cw5mQty !== null || cw1hQty !== null) {
@@ -463,14 +489,15 @@ export function tryEvaluateFastLinearAtoms(
         num += cw1hQty * plan.cacheWrite1hRate;
       }
     }
-  } else if (plan.hasAggregateCacheWrite) {
+  } else {
+    const writeRate = plan.hasAggregateCacheWrite ? plan.cacheWriteRate : plan.inRate;
     const effAgg =
       cwAggQty !== null
         ? cwAggQty
         : cw5mQty !== null || cw1hQty !== null
           ? (cw5mQty ?? 0n) + (cw1hQty ?? 0n)
           : 0n;
-    if (effAgg > 0n && plan.cacheWriteRate > 0n) num += effAgg * plan.cacheWriteRate;
+    if (effAgg > 0n && writeRate > 0n) num += effAgg * writeRate;
   }
 
   return clampLinearAtoms(num, plan);
@@ -520,6 +547,7 @@ export function tryQuoteFastLinearReservationAtoms(
     return null;
   }
   const totalOut = out * BigInt(measurement.candidates ?? 1);
-  const num = estIn * plan.maxTextInputRate + totalOut * plan.outRate;
+  const num =
+    estIn * plan.maxTextInputRates[measurement.cacheWrites ?? "any"] + totalOut * plan.outRate;
   return clampLinearAtoms(num, plan);
 }

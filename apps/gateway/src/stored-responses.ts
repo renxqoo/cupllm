@@ -1,3 +1,4 @@
+import { reportSystemEvent } from "@gateway/db";
 import {
   continueResponseRequest,
   conversationItem,
@@ -24,6 +25,7 @@ import {
   requireConversationSpace,
 } from "./conversations.ts";
 import type { GatewayDeps, StoredTurnPlan } from "./inference/types.ts";
+import { createOutageRetry } from "./outage-retry.ts";
 
 type JsonObject = Record<string, unknown>;
 export type StorageDeps = Pick<GatewayDeps, "db" | "config">;
@@ -245,11 +247,10 @@ export function planIdentity(plan: StoredTurnPlan): StoredResponseIdentity {
   };
 }
 
-async function saveResponse(tx: SQL, input: SaveInput): Promise<boolean> {
+async function saveResponse(tx: SQL, input: SaveInput, payload: string): Promise<boolean> {
   const { deps, apiKey, plan, turn } = input;
   const { organizationId } = apiKey;
   const { responseStoreTtlDays } = deps.config;
-  const payload = encryptTurn(deps, organizationId, plan.id, turn);
   if (plan.ancestorIds.length)
     await tx`
       UPDATE public.stored_responses
@@ -288,9 +289,29 @@ type SaveInput = {
 };
 
 async function saveTurn(input: SaveInput): Promise<boolean> {
+  const { deps, apiKey, plan, turn } = input;
+  const payload = encryptTurn(deps, apiKey.organizationId, plan.id, turn);
+  const attempt = () => writeTurn(input, payload);
+  if (!plan.background) return attempt();
+  let attempts = 0;
+  return createOutageRetry()(async () => {
+    attempts += 1;
+    if (attempts > 1 && (await holdsPayload(deps, plan.id, payload))) return true;
+    return attempt();
+  });
+}
+
+async function holdsPayload({ db }: StorageDeps, id: string, payload: string): Promise<boolean> {
+  const rows = await db<{ id: string }[]>`
+    SELECT id FROM public.stored_responses WHERE id = ${id}::uuid AND payload = ${payload}
+  `;
+  return rows.length > 0;
+}
+
+async function writeTurn(input: SaveInput, payload: string): Promise<boolean> {
   const { deps, plan, turn } = input;
   return deps.db.begin(async (tx) => {
-    if (!(await saveResponse(tx, input))) return false;
+    if (!(await saveResponse(tx, input, payload))) return false;
     if (plan.conversationId)
       await appendConversationItems(
         tx,
@@ -318,14 +339,12 @@ export async function attachStoredTurn(input: {
     try {
       return await saveTurn({ deps, apiKey, plan, turn: { input: newItems, response: stored } });
     } catch (error) {
-      console.error(
-        JSON.stringify({
-          service: "gateway",
-          event: "response_store_failed",
-          responseId: identity.id,
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
+      reportSystemEvent(deps.db, {
+        service: "gateway",
+        code: "response_store_failed",
+        error,
+        detail: { response_id: identity.id },
+      });
       return false;
     }
   };

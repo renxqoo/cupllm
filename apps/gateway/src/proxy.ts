@@ -1,14 +1,24 @@
+import { keepsRequestLog } from "./request-log-writer.ts";
 import { ModelError, type Operation } from "@gateway/ai/values";
-import { BillingError } from "@gateway/billing";
-import { GatewayError } from "@gateway/contracts";
-import { fastUuidV7, type InferenceLogAttempt } from "@gateway/db";
+import { BillingError, QuotaUnavailableError } from "@gateway/billing";
+import { type RequestNotice, GatewayError } from "@gateway/contracts";
+import {
+  reportSystemEvent,
+  fastUuidV7,
+  isPgUnavailable,
+  type InferenceLogAttempt,
+} from "@gateway/db";
 import { DomainError } from "@gateway/kernel";
 import { assertIpAllowed, authenticateRequest, type AuthenticatedApiKey } from "./auth.ts";
 import { protocolErrorResponse, type RequestFailure } from "./error-response.ts";
 import { createRequestAccounting } from "./inference/accounting.ts";
 import { admitInferenceRequest } from "./inference/admission.ts";
 import { dispatchCountTokens } from "./inference/count-tokens.ts";
-import { candidatesForModel, selectDispatchCandidates } from "./inference/candidates.ts";
+import {
+  candidatesForModel,
+  conversationIdentity,
+  selectDispatchCandidates,
+} from "./inference/candidates.ts";
 import { dispatchInference } from "./inference/dispatch.ts";
 import { decodeCountTokensRequest, decodeInferenceRequest } from "./inference/request.ts";
 import type { GatewayDeps, RecordRequestLogInput, RequestContext } from "./inference/types.ts";
@@ -38,6 +48,7 @@ function parseRequestTags(headers: Headers, apiKeyTags: readonly string[]): stri
 }
 
 export type ProxyInferenceInput = {
+  readonly onDispatch?: (() => void) | undefined;
   readonly deps: GatewayDeps;
   readonly request: Request;
   readonly operation: Operation;
@@ -117,11 +128,38 @@ function isClientCeilingDomainError(error: unknown): error is DomainError {
 
 function describeError(error: unknown): RequestFailure {
   if (error instanceof ModelError) return error;
+  if (error instanceof QuotaUnavailableError)
+    return {
+      status: 503,
+      code: "quota_unavailable",
+      message: "Quota service is temporarily unavailable",
+    };
+  if (isPgUnavailable(error))
+    return {
+      status: 503,
+      code: "database_unavailable",
+      message: "Billing database is temporarily unavailable",
+    };
   if (error instanceof BillingError)
     return { status: error.httpStatus, code: error.code, message: error.message };
   if (isClientCeilingDomainError(error))
     return { status: 400, code: error.code, message: error.message };
   return { status: 500, code: "internal_error", message: "Internal gateway error" };
+}
+
+function reportUnhandledError(
+  { db }: GatewayDeps,
+  subject: string,
+  requestId: string,
+  error: unknown,
+): void {
+  reportSystemEvent(db, {
+    service: "gateway",
+    code: "unhandled_error",
+    subject,
+    error,
+    detail: { request_id: requestId },
+  });
 }
 
 export function formatErrorResponse(
@@ -147,6 +185,11 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
   const slot = deps.lifecycle.enterCallback(() => {
     drainController.abort(new Error("gateway_draining"));
   });
+  const bodyLease = deps.bodyBudget.open();
+  const releaseSlot = () => {
+    bodyLease.release();
+    slot.release();
+  };
   let streamHandoff = false;
   const handoffStreamLifecycle = (done: Promise<void>) => {
     if (streamHandoff) {
@@ -155,7 +198,7 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
     }
     streamHandoff = true;
     const tracked = done.finally(() => {
-      slot.release();
+      releaseSlot();
     });
     deps.lifecycle.track(tracked);
   };
@@ -164,12 +207,14 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
   let authedKey: AuthenticatedApiKey | null = null;
   let resolvedModelPublicId = modelFromPath ?? "unknown";
   const attempts: InferenceLogAttempt[] = [];
+  const notices: RequestNotice[] = [];
   let logEmitted = false;
   let storedResponseId: string | undefined;
   const recordRequestLog = (entry: RecordRequestLogInput) => {
     if (logEmitted) return;
-    const logMode = deps.requestLogWriter.mode;
-    if (logMode === "off" || (logMode === "errors_only" && entry.httpStatus < 400)) return;
+    const error_code = entry.errorCode ?? null;
+    const kept = { http_status: entry.httpStatus, error_code, notices };
+    if (!keepsRequestLog(deps.requestLogWriter.mode, kept)) return;
     logEmitted = true;
     deps.requestLogWriter.enqueue({
       request_id: requestId,
@@ -180,13 +225,12 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
       operation,
       model_public_id: entry.modelPublicId ?? resolvedModelPublicId,
       channel_id: entry.channelId ?? null,
-      http_status: entry.httpStatus,
+      ...kept,
       duration_ms: Math.max(0, Math.trunc(entry.durationMs)),
       ttft_ms:
         entry.ttftMs !== undefined && entry.ttftMs !== null
           ? Math.max(0, Math.trunc(entry.ttftMs))
           : null,
-      error_code: entry.errorCode ?? null,
       error_message: entry.errorMessage ?? null,
       response_id:
         (storedResponseId && entry.httpStatus === 200 ? storedResponseId : entry.responseId) ??
@@ -202,6 +246,7 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
     const response = formatErrorResponse(operation, error, requestId);
     const { code, message } = describeError(error);
     statusForMetrics = response.status;
+    if (code === "internal_error") reportUnhandledError(deps, operation, requestId, error);
     recordRequestLog({
       channelId: attempts.at(-1)?.channel_id ?? null,
       httpStatus: response.status,
@@ -222,9 +267,19 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
       },
     });
     const snapshot = deps.snapshotStore.get();
+    const bodyInput = { onBodyBytes: bodyLease.track, drainSignal: drainController.signal };
     const decoded = service
-      ? await decodeServiceRequest({ deps, request, apiKey, snapshot, requestId, target: service })
+      ? await decodeServiceRequest({
+          ...bodyInput,
+          deps,
+          request,
+          apiKey,
+          snapshot,
+          requestId,
+          target: service,
+        })
       : await decodeInferenceRequest({
+          ...bodyInput,
           deps,
           request,
           operation,
@@ -234,6 +289,7 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
           modelFromPath,
           streamFromPath,
         });
+    input.onDispatch?.();
     requestId = decoded.requestId;
     if (decoded.storedTurn) storedResponseId = publicResponseId(decoded.storedTurn.id);
     resolvedModelPublicId = decoded.routing.primaryModel || decoded.rawModel;
@@ -252,6 +308,12 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
       isStream: decoded.isStream,
       routing: decoded.routing,
       filePin: decoded.filePin,
+      conversation: conversationIdentity({
+        snapshot,
+        apiKey,
+        operation,
+        body: decoded.clientBody,
+      }),
     });
 
     const candidateModels =
@@ -272,7 +334,7 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
             strategy: decoded.routing.strategy,
             providerPrefs: decoded.routing.providerPrefs,
           });
-    const primaryCandidateRef =
+    const requestedPrimary =
       nominalPrimary &&
       !decoded.filePin &&
       nominalPrimary.route.id !== candidates[0]!.route.id &&
@@ -287,11 +349,12 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
       model: primaryModel,
       candidateModels,
       candidates,
-      primaryCandidate: primaryCandidateRef,
+      primaryCandidate: requestedPrimary,
       decoded,
     });
+    const primaryCandidateRef = admitted.primaryCandidate ?? requestedPrimary;
 
-    const admittedCandidates = candidates.filter(
+    const admittedCandidates = admitted.candidates.filter(
       (c) =>
         admitted.admittedModelIds.has(c.model.id) ||
         (c.route.id !== primaryCandidateRef.route.id &&
@@ -321,6 +384,7 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
       drainSignal: drainController.signal,
       handoffStreamLifecycle,
       attempts,
+      notices,
       recordRequestLog,
     };
     const accounting = createRequestAccounting(deps, ctx);
@@ -408,7 +472,7 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
     return fail(error);
   } finally {
     if (!streamHandoff) {
-      slot.release();
+      releaseSlot();
     }
     deps.metrics.recordRequest(operation, statusForMetrics, performance.now() - startedAtMs);
   }
@@ -424,6 +488,7 @@ export async function proxyCountTokensRequest(input: {
   const { deps, request, protocol, modelFromPath, peerIp } = input;
   const startedAtMs = performance.now();
   const requestId = crypto.randomUUID();
+  const bodyLease = deps.bodyBudget.open();
   let status = 200;
   try {
     const { apiKey } = await authenticateAndGuardClient({
@@ -434,6 +499,7 @@ export async function proxyCountTokensRequest(input: {
     });
     const snapshot = deps.snapshotStore.get();
     const decoded = await decodeCountTokensRequest({
+      onBodyBytes: bodyLease.track,
       deps,
       apiKey,
       snapshot,
@@ -466,8 +532,11 @@ export async function proxyCountTokensRequest(input: {
   } catch (error) {
     const response = formatErrorResponse(protocol, error, requestId);
     status = response.status;
+    if (describeError(error).code === "internal_error")
+      reportUnhandledError(deps, `${protocol}:count_tokens`, requestId, error);
     return response;
   } finally {
+    bodyLease.release();
     deps.metrics.recordRequest(`${protocol}:count_tokens`, status, performance.now() - startedAtMs);
   }
 }

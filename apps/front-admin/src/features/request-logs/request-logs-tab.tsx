@@ -12,7 +12,8 @@ import { RequestLogDetailSheet } from './request-log-detail-sheet'
 import { RequestLogsTable } from './request-logs-table'
 import { RequestLogsToolbar } from './request-logs-toolbar'
 
-type RequestLogQuickView = 'all' | '5xx' | '429' | 'failover' | 'slow'
+type RequestLogQuickView =
+  'all' | '5xx' | '429' | 'failover' | 'slow' | 'noticed'
 
 export function RequestLogsTab({
   organizationId = '',
@@ -73,6 +74,7 @@ export function RequestLogsTab({
       parsedStatus,
       errorCodeFilter.trim(),
       trimmedReqId,
+      quickView === 'noticed',
       currentCursor,
     ],
     enabled: filtersValid,
@@ -87,6 +89,7 @@ export function RequestLogsTab({
           ? { error_code: errorCodeFilter.trim() }
           : {}),
         ...(trimmedReqId ? { request_id: trimmedReqId } : {}),
+        ...(quickView === 'noticed' ? { notice: 'any' as const } : {}),
         ...(currentCursor
           ? {
               before_started_at: currentCursor.before_started_at,
@@ -101,6 +104,7 @@ export function RequestLogsTab({
   }
 
   function applyQuickView(next: RequestLogQuickView) {
+    if ((next === 'noticed') !== (quickView === 'noticed')) resetPagination()
     setQuickView(next)
     if (next === '429') {
       setStatusFilter('429')
@@ -194,6 +198,13 @@ export function RequestLogsTab({
       active: quickView === 'slow',
       onClick: () => applyQuickView('slow'),
     },
+    {
+      key: 'noticed',
+      label: '有处理说明',
+      tone: 'warning',
+      active: quickView === 'noticed',
+      onClick: () => applyQuickView('noticed'),
+    },
   ]
 
   return (
@@ -202,7 +213,7 @@ export function RequestLogsTab({
         <Info className='size-4' />
         <AlertDescription className='flex flex-wrap items-center justify-between gap-2 text-[12.5px]'>
           <span>
-            网关默认仅记录异常/失败请求的排障诊断日志（4xx/5xx），全部成功调用与计费明细请查看「全局账单明细」。
+            网关默认记录失败请求（4xx/5xx），以及内容被修正、用量或计价异常的成功请求；全部成功调用与计费明细请查看「全局账单明细」。
           </span>
           {onSwitchToCharges && (
             <Button

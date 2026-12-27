@@ -631,7 +631,7 @@ describe("v6 billing consistency (PG 17 + Redis)", () => {
       provider: "stripe" as const,
       externalRefundId: `re-half-${order1}`,
       kind: "REFUND" as const,
-      fiatCents: 400,
+      fiatCents: 300,
       reason: "partial refund",
     };
     const [partial, partialDup] = [
@@ -644,7 +644,7 @@ describe("v6 billing consistency (PG 17 + Redis)", () => {
       partial.bonusClawbackAtoms,
       partial.referralClawbackAtoms,
       partialDup.applied,
-    ]).toEqual([true, "PARTIALLY_REFUNDED", 0n, 40n, false]);
+    ]).toEqual([true, "PARTIALLY_REFUNDED", 60n, 30n, false]);
 
     const [order2, order3] = [
       await seedOrder(orgA, orgB, `pi-2-${orgA}`, 500n, 100n, 50n),

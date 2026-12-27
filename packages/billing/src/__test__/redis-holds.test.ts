@@ -1,23 +1,15 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { RedisClient } from "bun";
-import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
-import { createServer } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { type QuotaGuard, computeSpendWindowKey, createRedisQuotaGuard } from "../index.ts";
 import {
-  BILLING_LUA_SCRIPTS,
-  type HydratedKeySpend,
-  type HydratedOrgBalance,
-  type QuotaGuard,
-  computeSpendWindowKey,
-  createRedisQuotaGuard,
-} from "../index.ts";
+  startTestRedis,
+  type TestRedis,
+  waitFor,
+  makeOrgSnap,
+  makeKeySnap,
+} from "./redis-fixture.ts";
 
-const REDIS_BIN = Bun.which("redis-server") ?? "/opt/homebrew/opt/redis/bin/redis-server";
-
-let tempDir = "";
-let redisProc: Bun.Subprocess | null = null;
+let redis: TestRedis | null = null;
 let redisUrl = "";
 let rawRedis: RedisClient | null = null;
 let orgSeq = 0;
@@ -29,62 +21,6 @@ function nextOrgId(): string {
 
 function nextKeyId(n: number): string {
   return `00000000-0000-7000-9000-${String(n).padStart(12, "0")}`;
-}
-
-async function findFreePort(): Promise<number> {
-  const srv = createServer();
-  srv.listen(0, "127.0.0.1");
-  await once(srv, "listening");
-  const addr = srv.address();
-  if (!addr || typeof addr !== "object") throw new Error("Failed to allocate port");
-  await new Promise<void>((done) => srv.close(() => done()));
-  return addr.port;
-}
-
-async function waitFor<T>(fn: () => Promise<T | null>, timeoutMs = 4_000): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const val = await fn();
-    if (val !== null) return val;
-    await Bun.sleep(20);
-  }
-  throw new Error(`Timed out after ${timeoutMs}ms`);
-}
-
-function makeOrgSnap(
-  orgId: string,
-  avail: bigint,
-  version: bigint,
-  extra?: Partial<HydratedOrgBalance>,
-): HydratedOrgBalance {
-  return {
-    organizationId: orgId,
-    currency: "USD",
-    cashAtoms: avail,
-    grantAtoms: 0n,
-    subscriptionAtoms: 0n,
-    exactAvailAtoms: avail,
-    balanceVersion: version,
-    hydratedAsOfMs: Date.now(),
-    frozenDebt: false,
-    nextExpiryMs: 0,
-    ...extra,
-  };
-}
-
-function makeKeySnap(
-  apiKeyId: string,
-  windowKey: string,
-  spent: bigint,
-  version: bigint,
-): HydratedKeySpend {
-  return {
-    apiKeyId,
-    windowKey,
-    currency: "USD",
-    spentAtoms: spent,
-    spendVersion: version,
-  };
 }
 
 async function getEvalShaCalls(): Promise<number> {
@@ -154,65 +90,17 @@ async function warmUpOrg(
 }
 
 beforeAll(async () => {
-  tempDir = await mkdtemp(join(tmpdir(), "stg-escrow-test-"));
-  const port = await findFreePort();
-  redisProc = Bun.spawn(
-    [
-      REDIS_BIN,
-      "--bind",
-      "127.0.0.1",
-      "--port",
-      String(port),
-      "--save",
-      "",
-      "--appendonly",
-      "no",
-      "--dir",
-      tempDir,
-    ],
-    { stdout: "pipe", stderr: "pipe", env: { ...process.env, LC_ALL: "C", LANG: "C" } },
-  );
-  redisUrl = `redis://127.0.0.1:${port}`;
-  rawRedis = new RedisClient(redisUrl, {
-    connectionTimeout: 1_000,
-    enableOfflineQueue: false,
-    autoReconnect: true,
-    maxRetries: 2,
-  });
-  await waitFor(async () => {
-    try {
-      if (!rawRedis!.connected) await rawRedis!.connect();
-      return (await rawRedis!.send("PING", [])) === "PONG" ? true : null;
-    } catch {
-      return null;
-    }
-  });
+  redis = await startTestRedis();
+  redisUrl = redis.url;
+  rawRedis = redis.client;
 });
 
 afterAll(async () => {
-  rawRedis?.close();
-  if (redisProc) {
-    redisProc.kill();
-    await redisProc.exited.catch(() => undefined);
-  }
-  if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  await redis?.stop();
 });
 
-describe("Tier-2 Escrow Leases + Instant Revocation Pub/Sub (real Redis)", () => {
-  test("new lease Lua scripts have valid sha1 digests and zero Lua comments", () => {
-    for (const name of [
-      "ACQUIRE_ESCROW_LEASE",
-      "SHRINK_ESCROW_LEASE",
-      "SYNC_SETTLE_ESCROW",
-    ] as const) {
-      const def = BILLING_LUA_SCRIPTS[name];
-      expect(def.name).toBe(name);
-      expect(def.sha1).toMatch(/^[0-9a-f]{40}$/);
-      expect(def.source).not.toContain("--");
-    }
-  });
-
-  test("cold org (< 24 reqs) uses exact per-request holds and opens 0 extra Pub/Sub connections", async () => {
+describe("Cross-instance Redis holds", () => {
+  test("a first burst uses exact per-request holds and opens 0 extra Pub/Sub connections", async () => {
     const prefix = "stg_esc_cold";
     const qg = createRedisQuotaGuard(redisUrl, { keyPrefix: prefix, defaultGwId: "gw-cold" });
     try {
@@ -247,14 +135,37 @@ describe("Tier-2 Escrow Leases + Instant Revocation Pub/Sub (real Redis)", () =>
     }
   });
 
-  test("warm org acquires 1 escrow lease, serves 500 concurrent requests with 0 RESERVE calls, settles via SYNC_SETTLE_ESCROW, and auto-releases after idle", async () => {
+  test("closing before admission cancels the entire queued group without creating holds", async () => {
+    const keyPrefix = "stg_close_group";
+    const gateway = createRedisQuotaGuard(redisUrl, { keyPrefix });
+    const observer = createRedisQuotaGuard(redisUrl, { keyPrefix });
+    const organizationId = nextOrgId();
+    try {
+      await observer.hydrateOrg(makeOrgSnap(organizationId, 1_000n, 1n));
+      const results = Promise.allSettled(
+        [1, 2, 3].map((i) =>
+          gateway.reserve({ organizationId, requestId: "closing-" + i, maxEstAtoms: 100n }),
+        ),
+      );
+      await gateway.close();
+      for (const result of await results)
+        expect(result).toMatchObject({ status: "rejected", reason: { code: "QUOTA_UNAVAILABLE" } });
+      expect(await observer.inspectOrgState(organizationId)).toMatchObject({
+        holdsCount: 0,
+        inflight: 0,
+        reservedAtoms: 0n,
+      });
+    } finally {
+      await gateway.close();
+      await observer.close();
+    }
+  });
+
+  test("500 concurrent requests have exact holds and settle in two batches", async () => {
     const prefix = "stg_esc_warm";
     const qg = createRedisQuotaGuard(redisUrl, {
       keyPrefix: prefix,
       defaultGwId: "gw-warm",
-      escrowWarmupCount: 24,
-      escrowIdleReleaseMs: 120,
-      escrowTtlMs: 10_000,
     });
     try {
       const orgId = nextOrgId();
@@ -275,12 +186,12 @@ describe("Tier-2 Escrow Leases + Instant Revocation Pub/Sub (real Redis)", () =>
       );
       expect(results.every((r) => r.status === "OK")).toBe(true);
       const afterReserveEvalSha = await getEvalShaCalls();
-      expect(afterReserveEvalSha - beforeEvalSha).toBeLessThanOrEqual(2);
+      expect(afterReserveEvalSha - beforeEvalSha).toBe(8);
 
       const stMid = await qg.inspectOrgState(orgId);
-      expect(stMid?.holdsCount).toBe(1);
-      expect(stMid?.inflight).toBe(1);
-      expect(stMid?.reservedAtoms).toBe(51_200n);
+      expect(stMid?.holdsCount).toBe(500);
+      expect(stMid?.inflight).toBe(500);
+      expect(stMid?.reservedAtoms).toBe(50_000n);
 
       const dup = await qg.reserve({
         organizationId: orgId,
@@ -297,7 +208,7 @@ describe("Tier-2 Escrow Leases + Instant Revocation Pub/Sub (real Redis)", () =>
         reqIds.map((requestId) => ({ orgId, requestId, ttlMs: 10_000 })),
       );
       expect(renewed.every(Boolean)).toBe(true);
-      expect(await getEvalShaCalls()).toBe(beforeRenew);
+      expect(await getEvalShaCalls()).toBe(beforeRenew + 1);
 
       const beforeSettleEval = await getEvalShaCalls();
       for (const slice of [reqIds.slice(0, 250), reqIds.slice(250)]) {
@@ -319,7 +230,7 @@ describe("Tier-2 Escrow Leases + Instant Revocation Pub/Sub (real Redis)", () =>
       const stPostSettle = await qg.inspectOrgState(orgId);
       expect(stPostSettle?.availAtoms).toBe(avail);
       expect(stPostSettle?.balanceVersion).toBe(ver);
-      expect(stPostSettle?.reservedAtoms).toBe(41_200n);
+      expect(stPostSettle?.reservedAtoms).toBe(0n);
 
       await waitFor(async () => {
         const st = await qg.inspectOrgState(orgId);
@@ -341,8 +252,6 @@ describe("Tier-2 Escrow Leases + Instant Revocation Pub/Sub (real Redis)", () =>
     const qg = createRedisQuotaGuard(redisUrl, {
       keyPrefix: prefix,
       defaultGwId: "gw-ks",
-      escrowWarmupCount: 24,
-      escrowIdleReleaseMs: 100,
     });
     try {
       const orgId = nextOrgId();
@@ -375,9 +284,9 @@ describe("Tier-2 Escrow Leases + Instant Revocation Pub/Sub (real Redis)", () =>
 
       const midOrg = await qg.inspectOrgState(orgId);
       const midKey = await qg.inspectKeySpend(keyId, wk);
-      expect(midOrg?.holdsCount).toBe(1);
+      expect(midOrg?.holdsCount).toBe(120);
       expect(midOrg?.reservedAtoms).toBe(midKey?.reservedAtoms);
-      expect(midKey!.reservedAtoms).toBeGreaterThanOrEqual(24_000n);
+      expect(midKey!.reservedAtoms).toBe(24_000n);
 
       avail -= 120n * 80n;
       ver += 1n;
@@ -395,7 +304,6 @@ describe("Tier-2 Escrow Leases + Instant Revocation Pub/Sub (real Redis)", () =>
           actualCostAtoms: 80n,
         })),
       );
-      await qg.releaseIdleEscrowLeases?.();
 
       const endOrg = await qg.inspectOrgState(orgId);
       const endKey = await qg.inspectKeySpend(keyId, wk);
@@ -415,18 +323,15 @@ describe("Tier-2 Escrow Leases + Instant Revocation Pub/Sub (real Redis)", () =>
     }
   });
 
-  test("Pub/Sub key revocation, pre-revoked key protection, unrevoke, and config invalidation work immediately across instances", async () => {
+  test("Redis key revocation, pre-revoked key protection, unrevoke, and config invalidation work immediately across instances", async () => {
     const prefix = "stg_esc_pubsub";
     const gw = createRedisQuotaGuard(redisUrl, {
       keyPrefix: prefix,
       defaultGwId: "gw-ps",
-      escrowWarmupCount: 24,
-      escrowIdleReleaseMs: 5_000,
     });
     const consoleQg = createRedisQuotaGuard(redisUrl, {
       keyPrefix: prefix,
       defaultGwId: "console-ps",
-      enableEscrowLeases: false,
     });
     try {
       const orgId = nextOrgId();
@@ -443,7 +348,7 @@ describe("Tier-2 Escrow Leases + Instant Revocation Pub/Sub (real Redis)", () =>
       });
       expect(firstLease.status).toBe("OK");
       await gw.releaseHold(orgId, "ps-1");
-      expect((await gw.inspectOrgState(orgId))?.holdsCount).toBe(1);
+      expect((await gw.inspectOrgState(orgId))?.holdsCount).toBe(0);
 
       const preRev = await gw.reserve({
         organizationId: orgId,
@@ -495,13 +400,11 @@ describe("Tier-2 Escrow Leases + Instant Revocation Pub/Sub (real Redis)", () =>
     }
   });
 
-  test("low-balance warm org falls back cleanly to exact RESERVE with 0 false 402s and 0 overdrafts", async () => {
+  test("low-balance warm org uses exact reservations with 0 false 402s and 0 overdrafts", async () => {
     const prefix = "stg_esc_lowbal";
     const qg = createRedisQuotaGuard(redisUrl, {
       keyPrefix: prefix,
       defaultGwId: "gw-lb",
-      escrowWarmupCount: 24,
-      escrowIdleReleaseMs: 100,
     });
     try {
       const orgId = nextOrgId();
@@ -535,7 +438,6 @@ describe("Tier-2 Escrow Leases + Instant Revocation Pub/Sub (real Redis)", () =>
           actualCostAtoms: 2_000n,
         })),
       );
-      await qg.releaseIdleEscrowLeases?.();
 
       const end = await qg.inspectOrgState(orgId);
       expect([end?.availAtoms, end?.reservedAtoms, end?.holdsCount, end?.inflight]).toEqual([
@@ -568,7 +470,6 @@ describe("Tier-2 Escrow Leases + Instant Revocation Pub/Sub (real Redis)", () =>
       expect(ok2).toHaveLength(5);
       await qg.releaseHold(org2, "lb2-0");
       await Promise.all(ok2.map((r) => qg.releaseHold(org2, r.lease.requestId)));
-      await qg.releaseIdleEscrowLeases?.();
       const end2 = await qg.inspectOrgState(org2);
       expect([end2?.reservedAtoms, end2?.holdsCount, end2?.inflight]).toEqual([0n, 0, 0]);
     } finally {
@@ -576,19 +477,15 @@ describe("Tier-2 Escrow Leases + Instant Revocation Pub/Sub (real Redis)", () =>
     }
   });
 
-  test("simulated SIGKILL leaves lease in holds:meta and sweepOrphanHolds reclaims 100% of reserved_atoms to 0", async () => {
+  test("simulated SIGKILL leaves request holds in holds:meta and sweepOrphanHolds reclaims 100% of reserved_atoms to 0", async () => {
     const prefix = "stg_esc_sigkill";
     const deadGw = createRedisQuotaGuard(redisUrl, {
       keyPrefix: prefix,
       defaultGwId: "gw-doomed",
-      escrowWarmupCount: 24,
-      escrowIdleReleaseMs: 60_000,
-      escrowTtlMs: 30_000,
     });
     const worker = createRedisQuotaGuard(redisUrl, {
       keyPrefix: prefix,
       defaultGwId: "worker-sweeper",
-      enableEscrowLeases: false,
     });
     try {
       const orgId = nextOrgId();
@@ -618,13 +515,13 @@ describe("Tier-2 Escrow Leases + Instant Revocation Pub/Sub (real Redis)", () =>
 
       const beforeSweepOrg = await worker.inspectOrgState(orgId);
       const beforeSweepKey = await worker.inspectKeySpend(keyId, wk);
-      expect(beforeSweepOrg?.holdsCount).toBe(1);
-      expect(beforeSweepOrg?.inflight).toBe(1);
+      expect(beforeSweepOrg?.holdsCount).toBe(100);
+      expect(beforeSweepOrg?.inflight).toBe(100);
       expect(beforeSweepOrg!.reservedAtoms).toBeGreaterThan(0n);
       expect(beforeSweepKey?.reservedAtoms).toBe(beforeSweepOrg?.reservedAtoms);
 
       const swept = await worker.sweepOrphanHolds({ deadGraceMs: 0 });
-      expect(swept).toEqual({ orgsScanned: 1, holdsSwept: 1 });
+      expect(swept).toEqual({ orgsScanned: 1, holdsSwept: 100 });
 
       const afterSweepOrg = await worker.inspectOrgState(orgId);
       const afterSweepKey = await worker.inspectKeySpend(keyId, wk);
@@ -641,19 +538,15 @@ describe("Tier-2 Escrow Leases + Instant Revocation Pub/Sub (real Redis)", () =>
     }
   });
 
-  test("symptom: cross-instance grant revocation or debt freeze via syncBalance immediately invalidates active escrow lease on gateway without affecting sibling warm orgs", async () => {
+  test("symptom: cross-instance grant revocation or debt freeze via syncBalance immediately prevents further spending on gateway without affecting sibling warm orgs", async () => {
     const prefix = "stg_esc_orginv";
     const gw = createRedisQuotaGuard(redisUrl, {
       keyPrefix: prefix,
       defaultGwId: "gw-orginv",
-      escrowWarmupCount: 24,
-      escrowIdleReleaseMs: 30_000,
-      escrowTtlMs: 30_000,
     });
     const consoleQg = createRedisQuotaGuard(redisUrl, {
       keyPrefix: prefix,
       defaultGwId: "console-orginv",
-      enableEscrowLeases: false,
     });
     try {
       const orgA = nextOrgId();
@@ -680,13 +573,12 @@ describe("Tier-2 Escrow Leases + Instant Revocation Pub/Sub (real Redis)", () =>
 
       const beforeA = await gw.inspectOrgState(orgA);
       const beforeB = await gw.inspectOrgState(orgB);
-      expect(beforeA?.holdsCount).toBe(1);
-      expect(beforeB?.holdsCount).toBe(1);
+      expect(beforeA?.holdsCount).toBe(0);
+      expect(beforeB?.holdsCount).toBe(0);
 
       await consoleQg.syncBalance(makeOrgSnap(orgA, 12_000_000n, wA.ver + 1n));
-      await Bun.sleep(100);
       const afterTopupA = await gw.inspectOrgState(orgA);
-      expect(afterTopupA?.holdsCount).toBe(1);
+      expect(afterTopupA?.availAtoms).toBe(12_000_000n);
 
       await consoleQg.syncBalance(makeOrgSnap(orgA, 1_000n, wA.ver + 2n));
       const droppedA = await waitFor(async () => {
@@ -704,7 +596,7 @@ describe("Tier-2 Escrow Leases + Instant Revocation Pub/Sub (real Redis)", () =>
       if (rejA.status === "REJECT") expect(rejA.reason).toBe("INSUFFICIENT_BALANCE");
 
       const siblingB = await gw.inspectOrgState(orgB);
-      expect(siblingB?.holdsCount).toBe(1);
+      expect(siblingB?.availAtoms).toBe(wB.avail);
 
       await consoleQg.syncBalance(makeOrgSnap(orgB, 0n, wB.ver + 1n, { frozenDebt: true }));
       await waitFor(async () => {

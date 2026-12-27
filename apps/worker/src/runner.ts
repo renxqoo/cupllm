@@ -1,5 +1,10 @@
 import type { QuotaGuard } from "@gateway/billing";
 import {
+  createSystemEventSpool,
+  flushSystemEvents,
+  restoreSystemEvents,
+  useSystemEventSpool,
+  reportSystemEvent,
   checkDbReadiness,
   getPartitionRunwayMonths,
   releaseAdvisorySessionLock,
@@ -24,6 +29,7 @@ import { runChannelHealthJob, type ConfigInvalidator } from "./channel-health-jo
 import { runOrphanHoldsSweep } from "./orphan-holds-job.ts";
 import { runPricingSyncJob } from "./pricing-sync-job.ts";
 import { runRollupsRefresh } from "./rollups-job.ts";
+import { deleteExpiredSystemEvents } from "./system-events-job.ts";
 import { runUsageMonitorJob } from "./usage-monitor-job.ts";
 
 export type WorkerRunnerOptions = {
@@ -35,6 +41,7 @@ export type WorkerRunnerOptions = {
   readonly leaderLockKey?: number | undefined;
   readonly orphanSweepIntervalMs?: number | undefined;
   readonly reconcileIntervalMs?: number | undefined;
+  readonly systemEventRestoreIntervalMs?: number | undefined;
   readonly rollupIntervalMs?: number | undefined;
   readonly billingMaintenanceIntervalMs?: number | undefined;
   readonly channelHealthIntervalMs?: number | undefined;
@@ -117,6 +124,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions): WorkerRunner {
     rollups: Promise.resolve(),
     holds: Promise.resolve(),
     maintenance: Promise.resolve(),
+    systemEvents: Promise.resolve(),
     health: Promise.resolve(),
     asyncTasks: Promise.resolve(),
     alerts: Promise.resolve(),
@@ -126,6 +134,8 @@ export function createWorkerRunner(options: WorkerRunnerOptions): WorkerRunner {
 
   let partitionRunwayMonths = 0;
   let orphanHoldsSweptTotal = 0;
+  let settlementsRecoveredTotal = 0;
+  let settlementsRefusedTotal = 0;
   let rollupRowsProcessedTotal = 0;
   let expiredGrantsTotal = 0;
   let softBudgetDisablesTotal = 0;
@@ -140,9 +150,19 @@ export function createWorkerRunner(options: WorkerRunnerOptions): WorkerRunner {
   let lastSweepAt: string | null = null;
   let lastMaintenanceAt: string | null = null;
 
+  const systemEventSpool = options.redisUrl
+    ? createSystemEventSpool(options.redisUrl, redisKeyPrefix)
+    : undefined;
+  if (systemEventSpool) useSystemEventSpool(db, systemEventSpool);
+
+  const reportJobFailure = (job: string, error: unknown): void =>
+    reportSystemEvent(db, { service: "worker", code: "worker_job_failed", subject: job, error });
+
   const invalidateConfig: ConfigInvalidator = async () => {
     if (quotaGuard) {
-      await quotaGuard.publishConfigEpoch().catch(() => 0);
+      await quotaGuard
+        .publishConfigEpoch()
+        .catch((error: unknown) => reportJobFailure("config_invalidation", error));
       return;
     }
     if (!options.redisUrl) return;
@@ -160,8 +180,8 @@ export function createWorkerRunner(options: WorkerRunnerOptions): WorkerRunner {
       const epochRaw = await pubClient.send("INCR", [`${redisKeyPrefix}:config:epoch`]);
       const epoch = Number(epochRaw) || 0;
       await publishConfigEpoch(pubClient, redisKeyPrefix, epoch);
-    } catch {
-      void 0;
+    } catch (error) {
+      reportJobFailure("config_invalidation", error);
     }
   };
 
@@ -285,14 +305,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions): WorkerRunner {
           await task();
         })
         .catch((error: unknown) => {
-          console.error(
-            JSON.stringify({
-              service: "worker",
-              lane,
-              level: "error",
-              error: error instanceof Error ? error.message : String(error),
-            }),
-          );
+          reportJobFailure(lane, error);
         })
         .finally(() => {
           pending = false;
@@ -333,6 +346,8 @@ export function createWorkerRunner(options: WorkerRunnerOptions): WorkerRunner {
 
     const holds = await runOrphanHoldsSweep(db, quotaGuard, { forceReconcile: true });
     orphanHoldsSweptTotal += holds.holdsSwept;
+    settlementsRecoveredTotal += holds.settlementsRecovered;
+    settlementsRefusedTotal += holds.settlementsRefused;
     lastSweepAt = new Date().toISOString();
 
     const maintenance = await runBillingMaintenance(db, quotaGuard, {
@@ -421,6 +436,8 @@ export function createWorkerRunner(options: WorkerRunnerOptions): WorkerRunner {
         `stg_worker_is_leader ${hasLeadership ? 1 : 0}`,
         `stg_worker_partition_runway_months ${partitionRunwayMonths}`,
         `stg_worker_orphan_holds_swept_total ${orphanHoldsSweptTotal}`,
+        `stg_worker_settlements_recovered_total ${settlementsRecoveredTotal}`,
+        `stg_worker_settlements_refused_total ${settlementsRefusedTotal}`,
         `stg_worker_rollup_rows_processed_total ${rollupRowsProcessedTotal}`,
         `stg_worker_expired_grants_total ${expiredGrantsTotal}`,
         `stg_worker_soft_budget_disables_total ${softBudgetDisablesTotal}`,
@@ -447,14 +464,12 @@ export function createWorkerRunner(options: WorkerRunnerOptions): WorkerRunner {
             const maintenance = await runBillingMaintenance(db, quotaGuard, {
               partitionRunwayMonths: targetRunway,
               requestLogRetentionDays: options.requestLogRetentionDays,
-            }).catch(() => null);
-            if (maintenance) {
-              expiredGrantsTotal += maintenance.expiredGrantCount;
-              partitionRunwayMonths = maintenance.partitionRunwayMonths;
-              lastMaintenanceAt = new Date().toISOString();
-            }
+            });
+            expiredGrantsTotal += maintenance.expiredGrantCount;
+            partitionRunwayMonths = maintenance.partitionRunwayMonths;
+            lastMaintenanceAt = new Date().toISOString();
           })
-          .catch(() => undefined);
+          .catch((error: unknown) => reportJobFailure("maintenance", error));
         lanes.maintenance = initWork;
         await initWork;
       } else {
@@ -475,9 +490,16 @@ export function createWorkerRunner(options: WorkerRunnerOptions): WorkerRunner {
         const shouldReconcile = nowMs - lastReconcileAtMs >= reconcileIntervalMs;
         const res = await runOrphanHoldsSweep(db, quotaGuard, { forceReconcile: shouldReconcile });
         orphanHoldsSweptTotal += res.holdsSwept;
+        settlementsRecoveredTotal += res.settlementsRecovered;
+        settlementsRefusedTotal += res.settlementsRefused;
         if (shouldReconcile || res.holdsSwept > 0) lastReconcileAtMs = nowMs;
         lastSweepAt = new Date().toISOString();
       });
+
+      if (systemEventSpool)
+        scheduleLane("systemEvents", options.systemEventRestoreIntervalMs ?? 5_000, () =>
+          restoreSystemEvents(db),
+        );
 
       scheduleLane("maintenance", options.billingMaintenanceIntervalMs ?? 60_000, async () => {
         const res = await runBillingMaintenance(db, quotaGuard, {
@@ -486,6 +508,7 @@ export function createWorkerRunner(options: WorkerRunnerOptions): WorkerRunner {
         });
         await deleteExpiredStoredResponses(db);
         await deleteExpiredResponseEvents(db);
+        await deleteExpiredSystemEvents(db);
         expiredGrantsTotal += res.expiredGrantCount;
         partitionRunwayMonths = res.partitionRunwayMonths;
         lastMaintenanceAt = new Date().toISOString();
@@ -552,6 +575,8 @@ export function createWorkerRunner(options: WorkerRunnerOptions): WorkerRunner {
       await Promise.all(Object.values(lanes));
       await leadershipCheck;
       await releaseLeadership();
+      await flushSystemEvents(db);
+      systemEventSpool?.close();
       if (pubClient) {
         pubClient.close();
         pubClient = null;

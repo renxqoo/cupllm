@@ -161,6 +161,10 @@ const statuses = {
     WARN: { label: '警告', tone: 'warning' },
     CRITICAL: { label: '严重', tone: 'danger' },
   },
+  systemEventSeverity: {
+    WARNING: { label: '警告', tone: 'warning' },
+    ERROR: { label: '错误', tone: 'danger' },
+  },
   usageMonitorStatus: {
     OPEN: { label: '待处理', tone: 'danger' },
     ACKNOWLEDGED: { label: '已确认', tone: 'warning' },

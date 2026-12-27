@@ -539,8 +539,9 @@ describe("v6 enterprise parity & security regressions", () => {
     );
     const m1RawKey = (await expectJson<{ secret_key: string }>(m1KeyRes, 201)).secret_key;
 
-    const infer = () =>
-      fetch(`${f.gatewayOrigin}/v1/chat/completions`, {
+    let answered = 0;
+    const infer = async () => {
+      const response = await fetch(`${f.gatewayOrigin}/v1/chat/completions`, {
         method: "POST",
         headers: {
           authorization: `Bearer ${m1RawKey}`,
@@ -551,6 +552,9 @@ describe("v6 enterprise parity & security regressions", () => {
           messages: [{ role: "user", content: "hi" }],
         }),
       });
+      if (response.status === 200) answered += 1;
+      return response;
+    };
 
     const firstOk = await infer();
     expect(firstOk.status).toBe(200);
@@ -612,8 +616,9 @@ describe("v6 enterprise parity & security regressions", () => {
         FROM public.usage_charges
         WHERE organization_id = ${teamOrgId}::uuid AND member_user_id = ${f.memberOneId}::uuid
       `;
-      return Number(row?.cnt ?? "0") >= 2 ? true : null;
+      return Number(row?.cnt ?? "0") === answered ? true : null;
     }, 5_000);
+    expect(answered).toBeGreaterThanOrEqual(2);
 
     const clientUsage = await expectJson<{
       items: { user_id: string | null; request_count: string; net_cost_atoms: string }[];
@@ -628,8 +633,8 @@ describe("v6 enterprise parity & security regressions", () => {
     );
     const m1ClientRow = clientUsage.items.find((item) => item.user_id === f.memberOneId);
     expect(m1ClientRow).toBeDefined();
-    expect(Number(m1ClientRow!.request_count)).toBeGreaterThanOrEqual(2);
-    expect(BigInt(m1ClientRow!.net_cost_atoms)).toBeGreaterThan(0n);
+    expect(Number(m1ClientRow!.request_count)).toBe(answered);
+    expect(BigInt(m1ClientRow!.net_cost_atoms)).toBe(BigInt(answered) * 2_000_000n);
 
     const adminUsage = await expectJson<{
       items: { user_id: string | null; request_count: string }[];

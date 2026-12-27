@@ -20,7 +20,10 @@ import { ShieldAlert } from 'lucide-react'
 import { toast } from 'sonner'
 import { type AdminOrg } from '@/api/orgs'
 import { describeError } from '@/lib/api-error'
+import { useCurrencies } from '@/hooks/use-currencies'
 import { OrgModelRateOverridesSection } from './org-model-rate-overrides-section'
+import { OrgOverdraftField } from './org-overdraft-field'
+import { parseOrgOverdraft, readOrgOverdraft } from './org-overdraft-helpers'
 
 type LimitMode = 'inherit' | 'unlimited' | 'custom'
 
@@ -47,6 +50,10 @@ export function OrgRiskControlPanel({ org }: { org: AdminOrg }) {
   const [tpmMode, setTpmMode] = useState<LimitMode>(() => toMode(org.tpm_limit))
   const [tpmCustom, setTpmCustom] = useState(
     org.tpm_limit && org.tpm_limit > 0 ? String(org.tpm_limit) : ''
+  )
+  const { registry } = useCurrencies()
+  const [overdraft, setOverdraft] = useState(() =>
+    readOrgOverdraft(org, registry)
   )
   const [cidrsText, setCidrsText] = useState(
     (org.allowed_ip_cidrs ?? []).join('\n')
@@ -93,6 +100,7 @@ export function OrgRiskControlPanel({ org }: { org: AdminOrg }) {
       return orgsApi.updateOrg(org.id, {
         rpm_limit: nextRpm,
         tpm_limit: nextTpm,
+        overdraft_limit_atoms: parseOrgOverdraft(overdraft, org, registry),
         allowed_ip_cidrs: cidrs,
         enforce_ip_allowlist_on_console: enforceConsole,
         ...(org.kind === 'TEAM'
@@ -197,6 +205,12 @@ export function OrgRiskControlPanel({ org }: { org: AdminOrg }) {
             )}
           </div>
         </div>
+
+        <OrgOverdraftField
+          currency={org.settlement_currency}
+          value={overdraft}
+          onChange={setOverdraft}
+        />
 
         <div className='space-y-1.5'>
           <Label htmlFor='org-ip-cidrs'>

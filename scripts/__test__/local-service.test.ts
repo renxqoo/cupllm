@@ -9,6 +9,7 @@ function launch(service: "gateway" | "worker" | "console-api", database: string)
   return Bun.spawnSync([process.execPath, "--no-env-file", "scripts/local-service.ts", service], {
     env: {
       DATABASE_URL: database,
+      REDIS_URL: "redis://127.0.0.1:1",
       WORKER_DB_MAX: "1",
     },
     stdout: "pipe",

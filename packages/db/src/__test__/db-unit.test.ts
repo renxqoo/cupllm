@@ -32,6 +32,7 @@ const EXPECTED_USER_TABLES = [
   "api_service_endpoints",
   "api_services",
   "async_tasks",
+  "auth_fallback_states",
   "channel_health_events",
   "channel_runtime_overrides",
   "channel_keys",
@@ -56,6 +57,7 @@ const EXPECTED_USER_TABLES = [
   "organizations",
   "payment_orders",
   "payment_refunds",
+  "pending_settlements",
   "plans",
   "platform_settings",
   "price_versions",
@@ -70,6 +72,8 @@ const EXPECTED_USER_TABLES = [
   "stored_response_events",
   "stored_responses",
   "subscriptions",
+  "system_event_receipts",
+  "system_events",
   "usage_charges",
   "usage_charges_archived_months",
   "usage_daily_rollups",
@@ -145,9 +149,9 @@ describe("fastUuidV7 and NIL_UUID", () => {
 });
 
 describe("migration manifest and checksum verification", () => {
-  test("contains 0001 through 0014 migrations matching SCHEMA_VERSION and verified SHA-256", async () => {
-    expect(SCHEMA_VERSION).toBe(2026122603);
-    expect(MIGRATION_MANIFEST.migrations).toHaveLength(14);
+  test("contains 0001 through 0021 migrations matching SCHEMA_VERSION and verified SHA-256", async () => {
+    expect(SCHEMA_VERSION).toBe(2026122706);
+    expect(MIGRATION_MANIFEST.migrations).toHaveLength(21);
     expect(MIGRATION_MANIFEST.migrations[0]?.version).toBe(2026122110);
     expect(MIGRATION_MANIFEST.migrations[1]?.version).toBe(2026122201);
     expect(MIGRATION_MANIFEST.migrations[2]?.version).toBe(2026122301);
@@ -162,9 +166,11 @@ describe("migration manifest and checksum verification", () => {
     expect(MIGRATION_MANIFEST.migrations[11]?.version).toBe(2026122601);
     expect(MIGRATION_MANIFEST.migrations[12]?.version).toBe(2026122602);
     expect(MIGRATION_MANIFEST.migrations[13]?.version).toBe(2026122603);
+    expect(MIGRATION_MANIFEST.migrations[14]?.version).toBe(2026122604);
+    expect(MIGRATION_MANIFEST.migrations[15]?.version).toBe(2026122701);
 
     const verified = await verifyMigrationChecksums();
-    expect(verified).toHaveLength(14);
+    expect(verified).toHaveLength(21);
     const paths: string[] = [];
     for (const entry of verified) {
       expect(entry.files).toHaveLength(1);
@@ -188,6 +194,13 @@ describe("migration manifest and checksum verification", () => {
       "./migrations/0012_v6_stored_responses.sql",
       "./migrations/0013_v6_conversations_and_background.sql",
       "./migrations/0014_v6_api_services.sql",
+      "./migrations/0015_v6_charge_spend_window.sql",
+      "./migrations/0016_v6_auth_fallback_state.sql",
+      "./migrations/0017_v6_paid_organizations.sql",
+      "./migrations/0018_v6_operational_visibility.sql",
+      "./migrations/0019_v6_delivery_receipts.sql",
+      "./migrations/0020_v6_settlement_recovery.sql",
+      "./migrations/0021_v6_compact_settlements.sql",
     ]);
 
     const sqlFiles = await Array.fromAsync(
@@ -203,10 +216,10 @@ describe("migration manifest and checksum verification", () => {
   });
 });
 
-describe("55-table Drizzle schema parity and explicit exports", () => {
-  test("exports exact 55 user tables matching 0001 through 0014 SQL tables and columns", async () => {
+describe("59-table Drizzle schema parity and explicit exports", () => {
+  test("exports exact 59 user tables matching 0001 through 0021 SQL tables and columns", async () => {
     const drizzleTables = Object.values(userTables);
-    expect(drizzleTables).toHaveLength(55);
+    expect(drizzleTables).toHaveLength(59);
 
     const drizzleNames: string[] = drizzleTables.map((table) => getTableName(table)).sort();
     expect(drizzleNames).toEqual(EXPECTED_USER_TABLES);

@@ -299,6 +299,7 @@ export type DeclarativeProviderConfig = {
   strip_custom_tool_type?: boolean;
   function_tools_only?: boolean;
   requires_signed_thinking?: boolean;
+  explicit_cache_control_only?: boolean;
   messages_compat?: MessagesCompatConfig;
   binary_response?: BinaryResponseConfig;
   model_list_probe?: ModelListProbeConfig;

@@ -100,6 +100,27 @@ async function seedOrgAndKey(currency: SettlementCurrency, topupAtoms: bigint) {
   return { orgId, keyId, rawKey, keyHash };
 }
 
+async function settledCharge(orgId: string) {
+  return waitFor(async () => {
+    const [row] = await db<
+      {
+        input_tokens: string;
+        cache_read_tokens: string;
+        output_tokens: string;
+        customer_cost_atoms: string;
+        error_code: string | null;
+      }[]
+    >`
+      SELECT input_tokens::text, cache_read_tokens::text, output_tokens::text,
+        customer_cost_atoms::text, error_code
+      FROM public.usage_charges
+      WHERE organization_id = ${orgId}::uuid AND status = 'SETTLED'
+      ORDER BY created_at DESC LIMIT 1
+    `;
+    return row ?? null;
+  });
+}
+
 async function seedCatalog(): Promise<void> {
   const [gptId, claudeId] = [fastUuidV7(), fastUuidV7()];
   await db`
@@ -403,9 +424,8 @@ describe("v6 Gateway + Worker real PG17 + Redis8.4 integration", () => {
       FROM public.usage_charges
       WHERE organization_id = ${ptsOrgId}::uuid AND status = 'SETTLED'
     `;
-    expect(BigInt(usdRow!.total_cost)).toBeGreaterThan(0n);
-    expect(BigInt(usdRow!.total_supplier)).toBeGreaterThan(0n);
-    expect(BigInt(ptsRow!.total_cost)).toBeGreaterThan(0n);
+    expect(usdRow).toEqual({ total_cost: "31800000", total_supplier: "25350000" });
+    expect(ptsRow).toEqual({ total_cost: "30301500" });
 
     await assertConserved();
     mock.scenarios.clear();
@@ -500,25 +520,13 @@ describe("v6 Gateway + Worker real PG17 + Redis8.4 integration", () => {
       void 0;
     }
 
-    const settledRow = await waitFor(async () => {
-      const [row] = await db<
-        {
-          status: string;
-          output_tokens: string;
-          customer_cost_atoms: string;
-          error_code: string | null;
-        }[]
-      >`
-        SELECT status, output_tokens::text, customer_cost_atoms::text, error_code
-        FROM public.usage_charges
-        WHERE organization_id = ${disconnectOrg.orgId}::uuid
-        ORDER BY created_at DESC
-        LIMIT 1
-      `;
-      return row?.status === "SETTLED" ? row : null;
-    });
+    const settledRow = await settledCharge(disconnectOrg.orgId);
     expect(BigInt(settledRow.output_tokens)).toBeGreaterThan(0n);
-    expect(BigInt(settledRow.customer_cost_atoms)).toBeGreaterThan(0n);
+    expect(BigInt(settledRow.customer_cost_atoms)).toBe(
+      BigInt(settledRow.input_tokens) * 3_000n +
+        BigInt(settledRow.cache_read_tokens) * 1_500n +
+        BigInt(settledRow.output_tokens) * 12_000n,
+    );
     expect(settledRow.error_code).toBe("client_aborted");
 
     mock.scenarios.clear();
@@ -527,7 +535,7 @@ describe("v6 Gateway + Worker real PG17 + Redis8.4 integration", () => {
   });
 
   test("low-balance request clamps max_tokens upstream and settles within available budget", async () => {
-    const tightOrg = await seedOrgAndKey("USD", 1_500_000n);
+    const tightOrg = await seedOrgAndKey("USD", 7_500_000n);
     mock.scenarios.set("gpt-4o", {
       promptTokensOverride: 100,
       outputTokens: 60,
@@ -541,16 +549,10 @@ describe("v6 Gateway + Worker real PG17 + Redis8.4 integration", () => {
     });
     expect(res.status).toBe(200);
     const upstreamMax = Number(mock.stats.lastRequestBody?.max_tokens ?? 0);
-    expect(upstreamMax).toBeGreaterThanOrEqual(16);
+    expect(upstreamMax).toBeGreaterThanOrEqual(512);
     expect(upstreamMax).toBeLessThan(4000);
 
-    await waitFor(async () => {
-      const [row] = await db<{ cnt: string }[]>`
-        SELECT count(*)::text AS cnt FROM public.usage_charges
-        WHERE organization_id = ${tightOrg.orgId}::uuid AND status = 'SETTLED'
-      `;
-      return Number(row?.cnt ?? "0") === 1 ? true : null;
-    });
+    expect((await settledCharge(tightOrg.orgId)).customer_cost_atoms).toBe("1020000");
     mock.scenarios.clear();
     await assertConserved();
   });
@@ -602,7 +604,7 @@ describe("v6 Gateway + Worker real PG17 + Redis8.4 integration", () => {
   });
 
   test("C3 & C5 & H5: fallback pricing clamp, graceful shutdown draining active SSE stream to PG, and apiKeyCache clear on reload", async () => {
-    const cheapBudgetOrg = await seedOrgAndKey("USD", 2_000_000n);
+    const cheapBudgetOrg = await seedOrgAndKey("USD", 15_000_000n);
     mock.scenarios.set("claude-sonnet", {
       promptTokensOverride: 50,
       outputTokens: 30,
@@ -621,8 +623,8 @@ describe("v6 Gateway + Worker real PG17 + Redis8.4 integration", () => {
     );
     expect(ignoreRes.status).toBe(200);
     const claudeSentMax = Number(mock.stats.lastRequestBody?.max_tokens ?? 0);
-    expect(claudeSentMax).toBeGreaterThanOrEqual(16);
-    expect(claudeSentMax).toBeLessThanOrEqual(100);
+    expect(claudeSentMax).toBeGreaterThanOrEqual(512);
+    expect(claudeSentMax).toBeLessThanOrEqual(1_000);
 
     const drainOrg = await seedOrgAndKey("USD", 10_000_000_000n);
     const drainGwCfg = buildGwConfig({ GATEWAY_INSTANCE_ID: "gw-c5-drain" });
@@ -651,13 +653,11 @@ describe("v6 Gateway + Worker real PG17 + Redis8.4 integration", () => {
       }
       await closePromise;
 
-      const [settled] = await db<{ status: string; customer_cost_atoms: string }[]>`
-        SELECT status, customer_cost_atoms::text FROM public.usage_charges
-        WHERE organization_id = ${drainOrg.orgId}::uuid
-        ORDER BY created_at DESC LIMIT 1
-      `;
-      expect(settled?.status).toBe("SETTLED");
-      expect(BigInt(settled!.customer_cost_atoms)).toBeGreaterThan(0n);
+      const settled = await settledCharge(drainOrg.orgId);
+      expect(settled).toMatchObject({
+        output_tokens: "5",
+        customer_cost_atoms: String(90_000n - BigInt(settled.cache_read_tokens) * 1_500n),
+      });
     } finally {
       drainSrv.stop(true);
       await drainGw.close().catch(() => undefined);
@@ -740,7 +740,13 @@ describe("v6 Gateway + Worker real PG17 + Redis8.4 integration", () => {
         FROM public.usage_daily_rollups
         WHERE channel_id = ${openaiChannelId}::uuid
       `;
-      expect(BigInt(rollupRow!.total_supplier)).toBeGreaterThan(0n);
+      const [ledgerRow] = await db<{ total_supplier: string }[]>`
+        SELECT sum(supplier_cost_usd_atoms)::text AS total_supplier
+        FROM public.usage_charges
+        WHERE channel_id = ${openaiChannelId}::uuid
+      `;
+      expect(BigInt(ledgerRow!.total_supplier)).toBeGreaterThan(0n);
+      expect(rollupRow!.total_supplier).toBe(ledgerRow!.total_supplier);
 
       await w1.stop();
       expect(w1.isLeader()).toBe(false);

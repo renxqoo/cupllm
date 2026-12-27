@@ -1,123 +1,20 @@
 import { describe, expect, test } from "bun:test";
-import { compileProviderBinding } from "@gateway/ai";
 import type { Operation } from "@gateway/ai/values";
-import type { ChannelRoutingPolicy } from "@gateway/contracts";
 import {
   compileRatingPlan,
   DEFAULT_CURRENCY_DECIMALS,
   perMillionRateToAtomRational,
 } from "@gateway/kernel";
-import { resolveChannelProvider } from "@gateway/providers";
 import { backfillCardCeilings } from "../pricing.ts";
+import { makeKey, makeModel, makeRoute } from "./routing-fixture.ts";
 import {
   GatewayRouter,
   parseRoutingExtensions,
   resolveModelSuffix,
   stripRoutingExtensions,
 } from "../routing.ts";
-import {
-  type CatalogChannel,
-  type CatalogChannelKey,
-  type CatalogModel,
-  type CatalogModelRoute,
-  type ChannelRuntimeOverride,
-  type GatewaySnapshot,
-} from "../snapshot.ts";
-
-function makeModel(publicId: string, allowedOperations: readonly Operation[] = []): CatalogModel {
-  return {
-    id: `model-${publicId}`,
-    publicId,
-    displayName: publicId,
-    providerFamily: "openai",
-    capabilities: ["chat"],
-    allowedOperations,
-    contextWindow: 128_000,
-    maxOutputTokens: 16_384,
-    enabled: true,
-  };
-}
-
-function makeKey(
-  id: string,
-  channelId: string,
-  overrides: Partial<CatalogChannelKey> = {},
-): CatalogChannelKey {
-  return {
-    id,
-    channelId,
-    label: id,
-    secret: `sk-${id}`,
-    secretHint: `...${id}`,
-    weight: 100,
-    enabled: true,
-    cooldownUntilMs: 0,
-    consecutiveFailures: 0,
-    lastErrorCode: null,
-    ...overrides,
-  };
-}
-
-function makeRoute(input: {
-  id: string;
-  model: CatalogModel;
-  channelId: string;
-  channelName: string;
-  preset?: string;
-  priority?: number;
-  weight?: number;
-  costMultiplierBps?: number;
-  routingPolicy?: ChannelRoutingPolicy;
-  runtimeOverride?: ChannelRuntimeOverride | null;
-  operations?: readonly Operation[];
-  keys?: CatalogChannelKey[];
-}): CatalogModelRoute {
-  const preset = input.preset ?? "openai";
-  const resolvedProvider = resolveChannelProvider(preset, {
-    base_url: `https://${input.channelName}.example.test`,
-    routing_policy: input.routingPolicy,
-  });
-  if (!resolvedProvider) throw new Error(`Unknown preset ${preset}`);
-  const channel: CatalogChannel = {
-    id: input.channelId,
-    name: input.channelName,
-    providerPreset: preset,
-    baseUrl: resolvedProvider.baseUrl,
-    routingPolicy: input.routingPolicy ?? {},
-    costMultiplierBps: input.costMultiplierBps ?? 10_000,
-    softBudgetUsdAtoms: null,
-    softBudgetWindow: null,
-    priority: input.priority ?? 100,
-    weight: input.weight ?? 100,
-    enabled: true,
-    autoDisabledReason: null,
-    runtimeOverride: input.runtimeOverride ?? null,
-    keys: input.keys ?? [makeKey(`${input.channelId}-k1`, input.channelId)],
-    resolvedProvider,
-  };
-  const binding = compileProviderBinding(resolvedProvider.provider, {
-    baseUrl: channel.baseUrl,
-    upstreamModel: input.model.publicId,
-    channelAdapterConfig: undefined,
-    routeAdapterOverrides: undefined,
-    requestPolicy: undefined,
-  });
-  return {
-    id: input.id,
-    modelId: input.model.id,
-    channelId: channel.id,
-    upstreamModelId: input.model.publicId,
-    priority: input.priority ?? 100,
-    weight: input.weight ?? 100,
-    operations: input.operations ?? [],
-    requestPolicy: undefined,
-    retryPolicy: undefined,
-    fallbackSubsidyPolicy: null,
-    enabled: true,
-    channel,
-    binding,
-  };
-}
+import { type CatalogModel, type CatalogModelRoute, type GatewaySnapshot } from "../snapshot.ts";
+import { CACHE_SETTINGS } from "./test-fixture.ts";
 
 const samplePricingPlan = compileRatingPlan({
   rateCards: [
@@ -152,6 +49,81 @@ const samplePricingPlan = compileRatingPlan({
 });
 
 describe("GatewayRouter strategies and OpenRouter extensions", () => {
+  test("symptom: a channel without an exchange rate or a cost price was picked as the cheapest", () => {
+    const model = makeModel("gpt-4o");
+    const route = (channelId: string, priority: number, costMultiplierBps = 10_000) =>
+      makeRoute({
+        id: `r-${channelId}`,
+        model,
+        channelId,
+        channelName: channelId,
+        priority,
+        costMultiplierBps,
+      });
+    const supplierCard = (id: string, currency: string, input: string, output: string) =>
+      backfillCardCeilings({
+        id,
+        side: "SUPPLIER",
+        currency,
+        basis: "PROVIDER_USAGE",
+        model: "gpt-4o",
+        operation: "*",
+        rates: {
+          input_tokens: perMillionRateToAtomRational(input, "USD"),
+          output_tokens: perMillionRateToAtomRational(output, "USD"),
+        },
+        ceilings: {},
+      });
+    const order = (
+      pricingPlan: ReturnType<typeof compileRatingPlan>,
+      routes: readonly CatalogModelRoute[],
+    ) =>
+      new GatewayRouter({ now: () => 1_000_000 })
+        .selectCandidatesForModel({
+          model,
+          routes,
+          pricingPlan,
+          currencyDecimals: DEFAULT_CURRENCY_DECIMALS,
+          operation: "chat",
+          strategy: "cost",
+          providerPrefs: undefined,
+        })
+        .map((candidate) => candidate.route.channelId);
+
+    const yuanForOneChannel = compileRatingPlan({
+      rateCards: [
+        supplierCard("price-usd", "USD", "2", "10"),
+        supplierCard("price-yuan", "CNY", "14", "70"),
+      ],
+      modifiers: [
+        {
+          id: "price-no-rate",
+          layer: "PRODUCT",
+          kind: "EXACT_RATE_CARD",
+          stacking: "EXCLUSIVE",
+          priority: 1,
+          enabled: true,
+          match: { side: "SUPPLIER", model: "gpt-4o", channel_id: "no-rate" },
+          rate_card: supplierCard("price-no-rate-card", "CNY", "14", "70"),
+        },
+      ],
+      currencyDecimals: DEFAULT_CURRENCY_DECIMALS,
+    });
+    expect(order(yuanForOneChannel, [route("no-rate", 100), route("known", 1)])).toEqual([
+      "known",
+      "no-rate",
+    ]);
+
+    const unpriced = compileRatingPlan({
+      rateCards: [],
+      currencyDecimals: DEFAULT_CURRENCY_DECIMALS,
+    });
+    expect(order(unpriced, [route("full", 90), route("discounted", 1, 8_000)])).toEqual([
+      "discounted",
+      "full",
+    ]);
+  });
+
   test("selects routes according to cost, latency, throughput, and priority strategies", () => {
     const model = makeModel("gpt-4o");
     const cheapSlow = makeRoute({
@@ -576,12 +548,21 @@ describe("GatewayRouter strategies and OpenRouter extensions", () => {
     const snap1: GatewaySnapshot = {
       loadedAtMs: clock,
       configEpoch: 1,
+      overdraftSuspended: true,
       settings: {
         defaultSettlementCurrency: "USD",
         globalMinBalanceUsdAtoms: 0n,
         globalMinBalanceCnyAtoms: null,
         globalMinBalancePointsAtoms: 0n,
         reservationOutputCapTokens: null,
+        reservationInputSafetyBps: 10_000,
+        reservationOutputSegmentTokens: 1_024,
+        reservationSessionEvidenceMode: "shadow",
+        ...CACHE_SETTINGS,
+        reservationMinOutputTokens: 16,
+        unpaidOrgMaxConcurrency: 3,
+        unpaidOrgStrictInput: true,
+        sessionKeyAffinityEnabled: true,
       },
       modelsByPublicId: new Map([[model.publicId, model]]),
       servicesBySlug: new Map(),

@@ -1,8 +1,21 @@
 import type { ModelError, Usage } from "@gateway/ai/values";
+import type { RequestNoticeCode } from "@gateway/contracts";
 import { protocolErrorResponse, type RequestFailure } from "../../error-response.ts";
 import type { DispatchCandidate } from "../../routing.ts";
 import type { RequestAccounting } from "../accounting.ts";
-import type { GatewayDeps, RequestContext, SettleSuccessInput } from "../types.ts";
+import {
+  answerFaultReason,
+  CLIENT_ABORTED,
+  GATEWAY_DRAINING,
+  isUpstreamFault,
+} from "../failures.ts";
+import { recordUpstreamFailure } from "./lifecycle.ts";
+import type {
+  AttemptRetrySignal,
+  GatewayDeps,
+  RequestContext,
+  SettleSuccessInput,
+} from "../types.ts";
 
 export type AttemptScope = {
   readonly ctx: RequestContext;
@@ -13,18 +26,6 @@ export type AttemptScope = {
 type AttemptTiming = {
   readonly latencyMs: number;
   readonly ttftMs?: number | undefined;
-};
-
-const CLIENT_ABORTED: RequestFailure = {
-  status: 499,
-  code: "client_aborted",
-  message: "Client disconnected",
-};
-
-export const GATEWAY_DRAINING: RequestFailure = {
-  status: 503,
-  code: "gateway_draining",
-  message: "Gateway is shutting down",
 };
 
 export function errorResponse(
@@ -133,13 +134,54 @@ export async function endInterruptedRequest(
   return undefined;
 }
 
+export function recordAdaptations(
+  {
+    deps,
+    ctx,
+    candidate,
+  }: Pick<AttemptScope, "ctx" | "candidate"> & { readonly deps: GatewayDeps },
+  adaptations: ReadonlySet<RequestNoticeCode> | undefined,
+): void {
+  if (!adaptations?.size) return;
+  deps.metrics.recordOutputAdaptation(candidate.route.channelId);
+  for (const code of [...adaptations].sort()) ctx.notices.push({ code });
+}
+
+export function recordAnswerHealth(
+  deps: GatewayDeps,
+  candidate: DispatchCandidate,
+  timing: { ttftMs: number; latencyMs: number; outputTokens: number },
+  failure: RequestFailure | null | undefined,
+  upstream?: Pick<AttemptRetrySignal, "reason" | "retryAfterMs">,
+) {
+  if (failure) {
+    if (upstream || isUpstreamFault(failure))
+      recordUpstreamFailure(deps, candidate, {
+        reason: answerFaultReason(failure.code),
+        ...upstream,
+        code: failure.code,
+      });
+    return;
+  }
+  deps.router.recordKeySuccess(candidate.channelKey.id);
+  deps.router.recordChannelSuccess(
+    candidate.route.channelId,
+    timing.ttftMs,
+    timing.outputTokens,
+    timing.latencyMs,
+  );
+}
+
 export async function settleAnswer(
   input: AttemptScope &
     AttemptTiming & {
       readonly deps: GatewayDeps;
       readonly primaryCandidate?: DispatchCandidate | undefined;
       readonly usage: Usage;
+      readonly estimateOutput?: SettleSuccessInput["estimateOutput"];
       readonly usageConflict?: ModelError | undefined;
+      readonly adaptations?: ReadonlySet<RequestNoticeCode> | undefined;
+      readonly measuredInput?: boolean | undefined;
       readonly responseBody?: SettleSuccessInput["responseBody"];
       readonly chargeId?: string | undefined;
       readonly responseId?: string | null | undefined;
@@ -154,18 +196,20 @@ export async function settleAnswer(
     candidate,
     primaryCandidate: input.primaryCandidate,
     usage: input.usage,
+    estimateOutput: input.estimateOutput,
     usageConflict: input.usageConflict,
+    measuredInput: input.measuredInput,
     responseBody: input.responseBody,
     latencyMs,
     ttftMs,
     responseId,
     ...(failure ? { errorCode: failure.code } : {}),
   });
-  const outputTokens = Number(input.usage.output_tokens ?? 0);
-  deps.router.recordKeySuccess(candidate.channelKey.id);
-  deps.router.recordChannelSuccess(candidate.route.channelId, ttftMs, outputTokens, latencyMs);
+  const outputTokens = Number(settled.usage.output_tokens ?? 0);
+  recordAnswerHealth(deps, candidate, { ttftMs, outputTokens, latencyMs }, failure);
+  recordAdaptations(input, input.adaptations);
   deps.metrics.recordTtft(ttftMs);
-  const { chargeId } = settled.result;
+  const { chargeId } = settled;
   recordFinalAttempt(ctx, candidate, { status, failure, latencyMs, ttftMs, chargeId, responseId });
   return settled;
 }

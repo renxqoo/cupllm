@@ -58,7 +58,11 @@ sequenceDiagram
     GW->>Up: Retry on next candidate
   end
   Up-->>GW: Unary response or SSE stream (renew hold lease every 10s)
-  GW-->>Client: Translate & stream response (anti-free-riding if client disconnects)
+  loop Before each metered stream delivery
+    GW->>Redis: Check hold, extend lease and save cumulative use
+    GW->>PG: Persist cumulative charge in pending_settlements
+    GW-->>Client: Release acknowledged stream prefix
+  end
   GW->>PG: Adaptive synchronous micro-batch settlement (wallet + usage_charges)
   GW->>Redis: Release hold & calibrate monotonic balance_version
 ```
@@ -126,8 +130,8 @@ flowchart TD
 - **`packages/kernel`**: Pure exact rational pricing engine (`CompiledRatingPlan`) and `USD`/`POINTS`/custom-currency integer atom math. Zero I/O (`node:`, `bun`, `fetch`, timers, `process` are forbidden).
 - **`packages/contracts`**: Shared Zod schemas, `GatewayError`, public inference path registry (`publicInferencePaths`), and console DTO types.
 - **`packages/runtime`**: HTTP/1.1 connection transport, SSRF IP/CIDR guard, versioned AES-256-GCM encryption keyring, AWS SigV4 and GCP Vertex OAuth signing, `applyApiSecurityHeaders`, and graceful shutdown `Lifecycle`.
-- **`packages/db`**: Single PostgreSQL 17 schema (13 checksummed migrations embedded in the binary), Drizzle definitions, pool presets, monthly partition runway helpers, and verified cold-month archival/drop.
-- **`packages/billing`**: Redis Lua ZSET+HASH `QuotaGuard` (with in-memory fallback for unit tests), adaptive synchronous micro-batch settlement, tiered wallet mutations, and `auditBillingConservation` (I1–I6).
+- **`packages/db`**: Single PostgreSQL 17 schema (16 checksummed migrations embedded in the binary), Drizzle definitions, pool presets, monthly partition runway helpers, and verified cold-month archival/drop.
+- **`packages/billing`**: Redis Lua ZSET+HASH `QuotaGuard` (the in-memory version is a test double; services require Redis), adaptive synchronous micro-batch settlement, tiered wallet mutations, and `auditBillingConservation` (I1–I6).
 - **`packages/payments`**: Unified Payment SPI (`stripe`, `alipay`, `wechat`, `epay`), invoice generation, redeem codes, and cross-currency referral rewards.
 - **`packages/providers`**: 31 built-in pure-TS provider presets, pure-TS PII guard, moderation webhook client, channel/balance probes, async task polling, and OpenRouter/LiteLLM pricing catalog parsers.
 - **`packages/console-ui`**: Shared UI components, forms, tables, and HTTP/error helpers used by both `front-client` and `front-admin`.

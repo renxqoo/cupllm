@@ -76,6 +76,8 @@ describe("Refund key-spend sync, usage-monitor, audit log, and async-task cancel
                 operation: "videos",
                 customer_currency: "USD",
                 customer_cost_atoms: "1000",
+                subsidy_atoms: "0",
+                spend_window_key: expectedWindowKey,
                 cash_deducted_atoms: "1000",
                 refunded_atoms: "0",
                 supplier_currency: "USD",
@@ -89,9 +91,6 @@ describe("Refund key-spend sync, usage-monitor, audit log, and async-task cancel
           }
           if (q.includes("FROM public.usage_charges") && q.includes("LIMIT 1")) {
             return [{ id: CHARGE_1 }];
-          }
-          if (q.includes("FROM public.api_keys") && q.includes("spend_limit_window")) {
-            return [{ spend_limit_window: "DAILY", spend_limit_atoms: "5000" }];
           }
           if (q.startsWith("UPDATE public.api_key_spend_buckets")) {
             const amount = String(values[0]);
@@ -497,16 +496,12 @@ describe("Refund key-spend sync, usage-monitor, audit log, and async-task cancel
                 refunded_atoms: "0",
                 day: "2026-12-21",
                 created_at_iso: createdIso,
+                spend_window_key: input.withKeySpend ? wk : null,
               },
             ];
           }
           if (q.includes("FROM public.usage_charges") && q.includes("LIMIT 1")) {
             return [{ id: CHARGE_1 }];
-          }
-          if (q.includes("FROM public.api_keys") && q.includes("spend_limit_window")) {
-            return input.withKeySpend
-              ? [{ spend_limit_window: "DAILY", spend_limit_atoms: "5000" }]
-              : [];
           }
           if (q.startsWith("UPDATE public.api_key_spend_buckets")) {
             return [

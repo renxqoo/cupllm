@@ -12,6 +12,13 @@ import m0011 from "./0011_v6_integrity_and_pricing_hardening.sql" with { type: "
 import m0012 from "./0012_v6_stored_responses.sql" with { type: "text" };
 import m0013 from "./0013_v6_conversations_and_background.sql" with { type: "text" };
 import m0014 from "./0014_v6_api_services.sql" with { type: "text" };
+import m0015 from "./0015_v6_charge_spend_window.sql" with { type: "text" };
+import m0016 from "./0016_v6_auth_fallback_state.sql" with { type: "text" };
+import m0017 from "./0017_v6_paid_organizations.sql" with { type: "text" };
+import m0018 from "./0018_v6_operational_visibility.sql" with { type: "text" };
+import m0019 from "./0019_v6_delivery_receipts.sql" with { type: "text" };
+import m0020 from "./0020_v6_settlement_recovery.sql" with { type: "text" };
+import m0021 from "./0021_v6_compact_settlements.sql" with { type: "text" };
 
 export const EMBEDDED_MIGRATION_SOURCES: Readonly<Record<string, string>> = {
   "./migrations/0001_v6_baseline.sql": m0001,
@@ -28,4 +35,11 @@ export const EMBEDDED_MIGRATION_SOURCES: Readonly<Record<string, string>> = {
   "./migrations/0012_v6_stored_responses.sql": m0012,
   "./migrations/0013_v6_conversations_and_background.sql": m0013,
   "./migrations/0014_v6_api_services.sql": m0014,
+  "./migrations/0015_v6_charge_spend_window.sql": m0015,
+  "./migrations/0016_v6_auth_fallback_state.sql": m0016,
+  "./migrations/0017_v6_paid_organizations.sql": m0017,
+  "./migrations/0018_v6_operational_visibility.sql": m0018,
+  "./migrations/0019_v6_delivery_receipts.sql": m0019,
+  "./migrations/0020_v6_settlement_recovery.sql": m0020,
+  "./migrations/0021_v6_compact_settlements.sql": m0021,
 };

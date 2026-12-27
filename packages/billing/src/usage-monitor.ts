@@ -13,6 +13,7 @@ import {
   type CurrencyDecimalsMap,
 } from "@gateway/kernel";
 import type { SQL } from "bun";
+import { report } from "./settlement-log.ts";
 
 export type UsageMonitorJobOptions = {
   readonly nowMs?: number | undefined;
@@ -468,15 +469,11 @@ async function runSingleWindowUsageMonitorEvaluation(
         pointsPerUsdFallback: pointsPerUsd,
       });
       if (effectiveMinAtoms === null) {
-        console.warn(
-          JSON.stringify({
-            service: "usage_monitor",
-            event: "spend_spike_threshold_fx_missing",
-            organization_id: row.organization_id,
-            from_currency: defaultSettlementCurrency,
-            to_currency: orgCurrency,
-          }),
-        );
+        report(db, {
+          code: "spend_spike_threshold_fx_missing",
+          subject: `${defaultSettlementCurrency}/${orgCurrency}`,
+          detail: { organization_id: row.organization_id },
+        });
       } else {
         const coldStartThreshold =
           effectiveMinAtoms * BigInt(Math.max(1, Math.ceil(spendSpikeMultiplier)));

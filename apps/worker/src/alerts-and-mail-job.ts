@@ -528,7 +528,7 @@ export async function runAlertsAndMailJob(
         SELECT id, next_attempt_at
         FROM public.mail_jobs
         WHERE status = 'PENDING'
-          AND next_attempt_at <= ${nowIso}::timestamptz
+          AND next_attempt_at < ${nowIso}::timestamptz + interval '1 millisecond'
         ORDER BY next_attempt_at ASC, id ASC
         LIMIT 50
         FOR UPDATE SKIP LOCKED

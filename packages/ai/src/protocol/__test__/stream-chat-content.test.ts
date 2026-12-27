@@ -63,8 +63,14 @@ test.each(["messages", "gemini", "responses"] as const)(
 );
 
 test.each(["messages", "gemini", "responses"] as const)(
-  "symptom: a Chat content part that cannot be expressed in %s is dropped from a stream",
+  "symptom: a Chat content part %s cannot express discarded the readable text around it",
   (target) => {
+    const thinking = { type: "thinking", thinking: [textPart("plan")] };
+    const { wire } = convertChatContent(target, [
+      [textPart("before"), thinking, textPart("after")],
+    ]);
+    expect(wire.toString()).toContain("before");
+    expect(wire.toString()).toContain("after");
     expect(() =>
       convertChatContent(target, [[{ type: "thinking", thinking: [textPart("plan")] }]]),
     ).toThrow(expect.objectContaining({ code: "conversion_loss", status: 502 }));

@@ -1,10 +1,12 @@
 import {
   createProviderRelayStream,
-  estimateTokensFromPlaintext,
+  encodeGeminiJsonArrayStream,
   isReviewedOperation,
+  isStreamEnd,
   UpstreamStreamError,
   type PreparedUpstreamRequest,
   type ProviderStream,
+  type SSEEvent,
 } from "@gateway/ai";
 import { ModelError, type Usage } from "@gateway/ai/values";
 import { GatewayError, type FastUpstreamResult } from "@gateway/contracts";
@@ -16,9 +18,23 @@ import {
   type AttemptResult,
   type GatewayDeps,
   type RequestContext,
+  type SettleSuccessInput,
 } from "../../types.ts";
+import { estimateDeliveredOutput, requestedOutputLimit } from "../../usage-bounds.ts";
+import { CLIENT_ABORTED } from "../../failures.ts";
+import { DISCONNECT_GRACE_MS } from "../lifecycle.ts";
 import { createStreamReadGuard } from "./stream-idle-wheel.ts";
-import { createStreamResponsePolicy, PolicyBlockError } from "./stream-policy.ts";
+import {
+  brokenStreamFrame,
+  classifyMidStreamError,
+  flushReviewedAnswer,
+  mapStreamRetryReason,
+} from "./broken-stream.ts";
+import {
+  createStreamResponsePolicy,
+  PolicyBlockError,
+  type StreamResponsePolicy,
+} from "./stream-policy.ts";
 
 import {
   endInterruptedRequest,
@@ -44,13 +60,63 @@ export type HandleStreamInput = {
 export const EMPTY_BYTES = new Uint8Array(0);
 const utf8Encoder = new TextEncoder();
 
-export function resolveStreamUsage(input: {
+function reportsInput(providerStream: ProviderStream): boolean {
+  try {
+    return providerStream.billingEvidence().usage?.input_tokens !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+export function hasBillableEvidence(providerStream: ProviderStream): boolean {
+  return providerStream.hasTargetOutput || reportsInput(providerStream);
+}
+
+function clientLeft(error: unknown): boolean {
+  return error instanceof ModelError && error.code === CLIENT_ABORTED.code;
+}
+
+export type StreamAnswer = Pick<
+  SettleSuccessInput,
+  | "usage"
+  | "usageConflict"
+  | "adaptations"
+  | "estimateOutput"
+  | "measuredInput"
+  | "reservedOutputTokens"
+>;
+
+export function readStreamAnswer(
+  { admitted, decoded }: Pick<RequestContext, "admitted" | "decoded">,
+  providerStream: ProviderStream,
+  completedCleanly: boolean,
+): StreamAnswer {
+  const estimateOutput = () =>
+    estimateDeliveredOutput(providerStream.targetOutput, requestedOutputLimit(admitted, decoded));
+  const usage = resolveStreamUsage({
+    providerStream,
+    estimatedInputTokens: decoded.estimatedInputTokens,
+    completedCleanly,
+    estimatedOutputTokens: estimateOutput(),
+  });
+  return {
+    usage,
+    usageConflict: providerStream.usageConflict,
+    adaptations: providerStream.adaptations,
+    estimateOutput,
+    reservedOutputTokens: Math.ceil(providerStream.targetOutput.reservedTokens),
+    measuredInput: reportsInput(providerStream),
+  };
+}
+
+function resolveStreamUsage(input: {
   providerStream: ProviderStream;
   estimatedInputTokens: number;
   completedCleanly: boolean;
-  deliveredAnyContent: boolean;
+  estimatedOutputTokens: number;
 }): Usage {
-  const { providerStream, estimatedInputTokens, completedCleanly, deliveredAnyContent } = input;
+  const { providerStream, completedCleanly } = input;
+  const estimatedInput = String(Math.max(1, input.estimatedInputTokens));
   let evidenceUsage: Usage | undefined;
   let outputFloor = 0n;
   try {
@@ -58,52 +124,25 @@ export function resolveStreamUsage(input: {
     evidenceUsage = evidence.usage;
     if (evidence.outputTokenFloor) outputFloor = BigInt(evidence.outputTokenFloor);
     if (
-      completedCleanly &&
+      (completedCleanly || providerStream.protocolComplete) &&
       evidence.finalOutputUsage &&
       evidenceUsage?.output_tokens !== undefined
     ) {
-      return {
-        ...evidenceUsage,
-        input_tokens: evidenceUsage.input_tokens ?? String(Math.max(1, estimatedInputTokens)),
-      };
+      return { ...evidenceUsage, input_tokens: evidenceUsage.input_tokens ?? estimatedInput };
     }
   } catch {
     evidenceUsage = undefined;
   }
-  const targetStats = providerStream.targetOutput;
-  const plaintextEstimate =
-    targetStats.chunks > 0
-      ? BigInt(estimateTokensFromPlaintext(targetStats.asciiChars, targetStats.nonAsciiChars))
-      : 0n;
-  const observedOut =
-    evidenceUsage?.output_tokens !== undefined ? BigInt(evidenceUsage.output_tokens) : 0n;
-  let finalOut = plaintextEstimate > observedOut ? plaintextEstimate : observedOut;
-  if (outputFloor > finalOut) finalOut = outputFloor;
-  const hasSubstantiveOutput =
-    targetStats.asciiChars > 0 || targetStats.nonAsciiChars > 0 || providerStream.hasTargetOutput;
-  if (deliveredAnyContent && hasSubstantiveOutput && finalOut === 0n) finalOut = 1n;
+  const observed = BigInt(evidenceUsage?.output_tokens ?? 0);
+  const delivered = BigInt(input.estimatedOutputTokens || (providerStream.hasTargetOutput ? 1 : 0));
+  const output = [observed, delivered, outputFloor].reduce((most, count) =>
+    count > most ? count : most,
+  );
   return {
     ...evidenceUsage,
-    input_tokens: evidenceUsage?.input_tokens ?? String(Math.max(1, estimatedInputTokens)),
-    output_tokens: finalOut.toString(),
+    input_tokens: evidenceUsage?.input_tokens ?? estimatedInput,
+    output_tokens: output.toString(),
   };
-}
-
-export function extractStreamResponseId(body: Record<string, unknown> | undefined): string | null {
-  if (!body) return null;
-  if (typeof body.id === "string" && body.id.length > 0) return body.id;
-  if (typeof body.responseId === "string" && body.responseId.length > 0) return body.responseId;
-  const nestedMessage = body.message;
-  if (nestedMessage && typeof nestedMessage === "object" && !Array.isArray(nestedMessage)) {
-    const id = (nestedMessage as Record<string, unknown>).id;
-    if (typeof id === "string" && id.length > 0) return id;
-  }
-  const nestedResponse = body.response;
-  if (nestedResponse && typeof nestedResponse === "object" && !Array.isArray(nestedResponse)) {
-    const id = (nestedResponse as Record<string, unknown>).id;
-    if (typeof id === "string" && id.length > 0) return id;
-  }
-  return null;
 }
 
 export function concatChunks(chunks: readonly Uint8Array[]): Uint8Array {
@@ -118,26 +157,6 @@ export function concatChunks(chunks: readonly Uint8Array[]): Uint8Array {
     offset += chunk.byteLength;
   }
   return out;
-}
-
-function mapStreamRetryReason(error: unknown): {
-  reason: "rate_limit" | "auth_error" | "upstream_5xx" | "stream_error";
-  retryAfterMs?: number;
-} {
-  if (error instanceof UpstreamStreamError) {
-    const rk = error.provider.retry_kind;
-    if (rk === "rate_limit") {
-      return {
-        reason: "rate_limit",
-        ...(error.provider.retry_after_ms !== undefined
-          ? { retryAfterMs: error.provider.retry_after_ms }
-          : {}),
-      };
-    }
-    if (rk === "auth_error" || rk === "quota_depleted") return { reason: "auth_error" };
-    return { reason: "upstream_5xx" };
-  }
-  return { reason: "stream_error" };
 }
 
 export function baseStreamHeaders(
@@ -168,6 +187,67 @@ function isTerminalClientError(error: unknown): boolean {
       error.code.startsWith("moderation_") ||
       error.code.startsWith("policy_"))
   );
+}
+
+const abandonedResponse = (): AttemptResult => ({
+  kind: "response",
+  response: new Response(null, { status: CLIENT_ABORTED.status }),
+});
+
+export async function settleAbandonedAnswer(
+  input: HandleStreamInput & {
+    readonly error: unknown;
+    readonly providerStream: ProviderStream;
+    readonly responseId: string | null;
+  },
+): Promise<AttemptResult | undefined> {
+  const { ctx, accounting, providerStream, attemptStartedAtMs, responseId } = input;
+  if (!ctx.clientSignal.aborted || accounting.isFinalized) return undefined;
+  if (!providerStream.hasTargetOutput && !clientLeft(input.error)) return undefined;
+  await settleAnswer({
+    ...input,
+    ...readStreamAnswer(ctx, providerStream, false),
+    latencyMs: performance.now() - attemptStartedAtMs,
+    responseId,
+    failure: CLIENT_ABORTED,
+  });
+  return abandonedResponse();
+}
+
+export async function endBrokenAnswer(
+  input: HandleStreamInput & {
+    readonly error: unknown;
+    readonly providerStream: ProviderStream;
+    readonly policy: StreamResponsePolicy;
+    readonly chunks: readonly Uint8Array[];
+    readonly responseId: string | null;
+    readonly ttftMs?: number | undefined;
+  },
+): Promise<AttemptResult | undefined> {
+  const { ctx, accounting, candidate, prepared, policy, providerStream } = input;
+  if (accounting.isFinalized || ctx.drainSignal.aborted || !providerStream.hasTargetOutput)
+    return undefined;
+  const reviewed = await flushReviewedAnswer(policy, input.error, ctx.clientSignal);
+  const failure = classifyMidStreamError(reviewed.error);
+  await settleAnswer({
+    ...input,
+    ...readStreamAnswer(ctx, providerStream, false),
+    latencyMs: performance.now() - input.attemptStartedAtMs,
+    failure,
+  });
+  if (reviewed.error instanceof PolicyBlockError)
+    return blockedAnswer(ctx, candidate, reviewed.error);
+  const chunks = [...input.chunks, ...reviewed.chunks, brokenStreamFrame(ctx, failure)];
+  const body = ctx.decoded.geminiStreamJsonArray
+    ? encodeGeminiJsonArrayStream(chunks)
+    : concatChunks(chunks);
+  return {
+    kind: "response",
+    response: new Response(body as BodyInit, {
+      status: 200,
+      headers: baseStreamHeaders(ctx, candidate, prepared.droppedFields),
+    }),
+  };
 }
 
 export async function handlePreFirstByteError(
@@ -226,6 +306,8 @@ export async function handleRelayStream(input: HandleStreamInput): Promise<Attem
 
   try {
     let bytes: Uint8Array;
+    let abandoned = false;
+    let failure: unknown;
     if (fastResult.fast) {
       if (fastResult.body.byteLength > deps.config.maxBodyBytes) {
         throw new GatewayError(
@@ -246,11 +328,15 @@ export async function handleRelayStream(input: HandleStreamInput): Promise<Attem
           reader,
           clientSignal: ctx.clientSignal,
           drainSignal: ctx.drainSignal,
+          disconnectGraceMs: () => (totalBytes > 0 ? 0 : DISCONNECT_GRACE_MS),
           abortUpstream: input.abortUpstream,
         });
         try {
           for (;;) {
-            const res = await readGuard.read(deps.config.streamIdleTimeoutMs);
+            const res =
+              totalBytes === 0
+                ? await readGuard.readFirst(attemptStartedAtMs + deps.config.firstContentTimeoutMs)
+                : await readGuard.read(deps.config.streamIdleTimeoutMs);
             if (res.done) break;
             totalBytes += res.value.byteLength;
             if (totalBytes > deps.config.maxBodyBytes) {
@@ -261,11 +347,19 @@ export async function handleRelayStream(input: HandleStreamInput): Promise<Attem
               );
             }
             parts.push(res.value);
+            if (ctx.clientSignal.aborted) {
+              abandoned = true;
+              input.abortUpstream?.(ctx.clientSignal.reason);
+              await reader.cancel().catch(() => undefined);
+              break;
+            }
           }
         } catch (err) {
           readGuard.dispose();
           await reader.cancel().catch(() => undefined);
-          throw err;
+          if (parts.length === 0 || ctx.drainSignal.aborted) throw err;
+          if (ctx.clientSignal.aborted) abandoned = true;
+          else failure = err;
         } finally {
           readGuard.dispose();
           try {
@@ -276,15 +370,30 @@ export async function handleRelayStream(input: HandleStreamInput): Promise<Attem
       }
     }
 
-    const { events, error } = decoder.read(bytes, true);
-    if (error) throw error;
-    for (const event of events) {
-      relay.observe(event);
+    const decodedFrames = decoder.read(bytes, !abandoned && failure === undefined);
+    const events: SSEEvent[] = [];
+    let answered = false;
+    try {
+      for (const event of decodedFrames.events) {
+        const { skip, businessOutput } = relay.observe(event);
+        answered ||= businessOutput;
+        if (!skip) events.push(event);
+      }
+      if (decodedFrames.error) throw decodedFrames.error;
+      if (failure !== undefined && !relay.terminal) throw failure;
+      if (!abandoned) relay.assertComplete();
+      failure = undefined;
+    } catch (error) {
+      if (!answered || isTerminalClientError(error)) throw error;
+      failure = error;
     }
-    relay.assertComplete(decoder.incomplete);
+    if (abandoned && events.length === 0)
+      throw new ModelError(499, "client_aborted", "Client disconnected");
+    if (failure === undefined) events.push(...relay.missingEnd());
     const outChunks: Uint8Array[] = [];
     let policyError: PolicyBlockError | null = null;
     if (
+      !abandoned &&
       isReviewedOperation(decoded.operation) &&
       (deps.config.piiGuardMode !== "off" || deps.moderationWebhook !== null)
     ) {
@@ -304,12 +413,13 @@ export async function handleRelayStream(input: HandleStreamInput): Promise<Attem
         for (let i = 0; i < events.length; i++) {
           const event = events[i]!;
           const rawChunk = event.wireBytes ?? utf8Encoder.encode(event.wire);
-          const isTerminal = event.data === "[DONE]" || i === events.length - 1;
+          const isTerminal =
+            failure === undefined && (isStreamEnd(event) || i === events.length - 1);
           for (const processed of await policy.consumeChunk(rawChunk, isTerminal)) {
             outChunks.push(processed);
           }
         }
-        for (const flushed of await policy.finalize(ctx.clientSignal)) {
+        for (const flushed of await policy.finalize()) {
           outChunks.push(flushed);
         }
       } catch (err) {
@@ -325,34 +435,31 @@ export async function handleRelayStream(input: HandleStreamInput): Promise<Attem
         outChunks.push(event.wireBytes ?? utf8Encoder.encode(event.wire));
       }
     }
+    const estimateOutput = () => estimateDeliveredOutput(relay.outputStats, undefined);
     const usage: Usage = {
       ...relay.media.usage,
       input_tokens: relay.media.usage?.input_tokens ?? String(decoded.estimatedInputTokens),
-      output_tokens:
-        relay.media.usage?.output_tokens ??
-        (relay.outputStats.chunks > 0
-          ? String(
-              estimateTokensFromPlaintext(
-                relay.outputStats.asciiChars,
-                relay.outputStats.nonAsciiChars,
-              ),
-            )
-          : "0"),
+      output_tokens: relay.media.usage?.output_tokens ?? String(estimateOutput()),
       ...(relay.media.imageCount !== undefined && relay.media.usage?.images === undefined
         ? { images: String(relay.media.imageCount) }
         : {}),
     };
     const latencyMs = performance.now() - attemptStartedAtMs;
+    const broken = failure === undefined ? undefined : classifyMidStreamError(failure);
     await settleAnswer({
       ...input,
       usage,
+      estimateOutput,
       usageConflict: relay.media.usageConflict,
+      adaptations: relay.adaptations,
       latencyMs,
-      failure: policyError ?? undefined,
+      failure: policyError ?? (ctx.clientSignal.aborted ? CLIENT_ABORTED : broken),
     });
     if (policyError) {
       return blockedAnswer(ctx, candidate, policyError);
     }
+    if (abandoned) return abandonedResponse();
+    if (broken) outChunks.push(brokenStreamFrame(ctx, broken));
     return {
       kind: "response",
       response: new Response(concatChunks(outChunks) as BodyInit, { status: 200, headers }),

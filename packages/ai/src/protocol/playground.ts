@@ -163,7 +163,7 @@ export function readPlaygroundResponse(
   if (operation === "chat") {
     const message = optionalObject(records(body.choices)[0]?.message);
     return {
-      text: readChatContent(message.content, false).join(""),
+      text: readChatContent(message.content).join(""),
       reasoning: text(message.reasoning_content),
     };
   }
@@ -211,7 +211,7 @@ export function readPlaygroundDelta(
   if (operation === "chat") {
     const delta = optionalObject(records(body.choices)[0]?.delta);
     return {
-      text: readChatContent(delta.content, false).join(""),
+      text: readChatContent(delta.content).join(""),
       reasoning: text(delta.reasoning_content),
     };
   }

@@ -1,3 +1,4 @@
+import { createTestAuthStore } from "./auth-store.ts";
 import { describe, expect, test } from "bun:test";
 import { createMemoryQuotaGuard } from "@gateway/billing";
 import { publicInferencePath } from "@gateway/contracts";
@@ -40,6 +41,7 @@ type ReqApp = { request(path: string, init?: RequestInit): Response | Promise<Re
 const makeConfig = (extraEnv?: Record<string, string>) =>
   loadConsoleConfig({
     DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+    REDIS_URL: "redis://127.0.0.1:1",
     KEY_PEPPER: TEST_KEY_PEPPER,
     ENCRYPTION_KEYS: TEST_ENCRYPTION_KEYS,
     CLIENT_ORIGIN: TEST_CLIENT_ORIGIN,
@@ -225,6 +227,8 @@ describe("Module 5B-3: async-tasks, playground, commerce, billing, observability
         return [];
       });
       const apps = createConsoleApps({
+        redis: null,
+        authFallback: createTestAuthStore(),
         config: makeConfig(),
         db,
         quotaGuard: createMemoryQuotaGuard(),
@@ -290,6 +294,8 @@ describe("Module 5B-3: async-tasks, playground, commerce, billing, observability
       return [];
     });
     const apps = createConsoleApps({
+      redis: null,
+      authFallback: createTestAuthStore(),
       config: makeConfig(),
       db,
       quotaGuard: createMemoryQuotaGuard(),
@@ -415,6 +421,8 @@ describe("Module 5B-3: async-tasks, playground, commerce, billing, observability
     });
 
     const apps = createConsoleApps({
+      redis: null,
+      authFallback: createTestAuthStore(),
       config: makeConfig({
         STRIPE_SECRET_KEY: "sk_test_cancel_key",
         STRIPE_WEBHOOK_SECRET: "whsec_test_secret",
@@ -659,10 +667,16 @@ describe("Module 5B-3: async-tasks, playground, commerce, billing, observability
     });
 
     const apps = createConsoleApps({
+      redis: null,
+      authFallback: createTestAuthStore(),
       config: makeConfig(),
       db,
       quotaGuard: createMemoryQuotaGuard(),
-      authRateLimiter: createAuthRateLimiter({ ipMaxAttempts: 100, ipWindowSec: 60 }),
+      authRateLimiter: createAuthRateLimiter({
+        fallback: createTestAuthStore(),
+        ipMaxAttempts: 100,
+        ipWindowSec: 60,
+      }),
       upstreamFetch: mockFetch(() => new Response("ok", { status: 200 })),
     });
 

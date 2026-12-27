@@ -409,12 +409,20 @@ describe("T7.2 Backend Verification (V7-1, V7-2, V7-3, V7-5, V4-6 & Control Plan
     expect(logs.items.length).toBeGreaterThan(0);
     const sampleReqId = logs.items[0]!.request_id;
     const logDetail = await expectJson<{
-      request_log: { request_id: string; attempts: unknown[] };
-      charge: { id: string; customer_cost_atoms: string } | null;
+      request_log: { request_id: string; charge_id: string | null; attempts: unknown[] };
+      charge: Record<string, unknown> | null;
     }>(await f.adminReq("GET", `/admin/v1/request-logs/${sampleReqId}`), 200);
     expect(logDetail.request_log.request_id).toBe(sampleReqId);
     expect(logDetail.request_log.attempts.length).toBeGreaterThan(0);
-    expect(logDetail.charge).not.toBeNull();
+    expect(logDetail.charge).toMatchObject({
+      id: logDetail.request_log.charge_id,
+      request_id: sampleReqId,
+      status: "SETTLED",
+      input_tokens: "100",
+      output_tokens: "50",
+      customer_cost_atoms: "400000",
+      supplier_cost_usd_atoms: "200000",
+    });
 
     const charges = await expectJson<{
       items: { id: string; supplier_cost_usd_atoms: string; subsidy_atoms: string }[];

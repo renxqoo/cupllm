@@ -161,10 +161,5 @@ export function isLegacyRequest(bindings: ToolBindings | undefined): boolean {
 }
 
 export function readFinishedInput(args: string, finish: Finish): string | undefined {
-  try {
-    return readCustomInput(args);
-  } catch (error) {
-    if (isIncomplete(finish)) return undefined;
-    throw error;
-  }
+  return readCustomInput(args) ?? (isIncomplete(finish) ? undefined : args);
 }

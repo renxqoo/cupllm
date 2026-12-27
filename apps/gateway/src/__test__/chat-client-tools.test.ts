@@ -94,8 +94,7 @@ test.each([
       custom: { name: "patch", input },
     });
     expect(finish).toBe("tool_calls");
-    expect(settled).toHaveLength(1);
-    expect(settled[0]!.customerCostAtoms).toBeGreaterThan(0n);
+    expect(settled.map((item) => item.customerCostAtoms)).toEqual([46_000n]);
   },
 );
 

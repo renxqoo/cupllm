@@ -1,7 +1,16 @@
-import type { InferenceLogAttempt } from "@gateway/db";
+import type { RequestNotice } from "@gateway/contracts";
+import {
+  isPgContention,
+  isPgUnavailable,
+  reportSystemEvent,
+  type InferenceLogAttempt,
+} from "@gateway/db";
 import type { SQL } from "bun";
 import type { InferenceLogMode } from "./config.ts";
 import type { GatewayMetrics } from "./metrics.ts";
+import type { RequestLogSpool } from "./request-log-spool.ts";
+
+const SPOOL_CHECK_MS = 5_000;
 
 export type InferenceRequestLogEntry = {
   readonly request_id: string;
@@ -22,12 +31,14 @@ export type InferenceRequestLogEntry = {
   readonly app_title: string | null;
   readonly tags: readonly string[];
   readonly attempts: readonly InferenceLogAttempt[];
+  readonly notices: readonly RequestNotice[];
 };
 
 export type RequestLogWriterOptions = {
   readonly db: SQL;
   readonly mode: InferenceLogMode;
   readonly metrics: GatewayMetrics;
+  readonly spool?: RequestLogSpool | undefined;
   readonly maxSize?: number | undefined;
   readonly batchSize?: number | undefined;
   readonly flushIntervalMs?: number | undefined;
@@ -41,6 +52,18 @@ export type RequestLogWriter = {
   close(): Promise<void>;
   pendingCount(): number;
 };
+
+export function keepsRequestLog(
+  mode: InferenceLogMode,
+  entry: Pick<InferenceRequestLogEntry, "http_status" | "error_code" | "notices">,
+): boolean {
+  if (mode !== "errors_only") return mode !== "off";
+  return (
+    entry.http_status >= 400 ||
+    entry.error_code !== null ||
+    entry.notices.some(({ code }) => code !== "request_fields_dropped")
+  );
+}
 
 function clampStatus(status: number): number {
   const truncated = Math.trunc(status);
@@ -102,11 +125,15 @@ function normalizeEntry(entry: InferenceRequestLogEntry): InferenceRequestLogEnt
       retry_kind: truncateText(a.retry_kind, 64),
       error_code: truncateText(a.error_code, 128),
     })),
+    notices: entry.notices.map(({ code, detail }) => {
+      const text = truncateText(detail?.replaceAll("\0", "").toWellFormed(), 500)?.toWellFormed();
+      return text ? { code, detail: text } : { code };
+    }),
   };
 }
 
 export function createRequestLogWriter(options: RequestLogWriterOptions): RequestLogWriter {
-  const { db, mode, metrics } = options;
+  const { db, mode, metrics, spool } = options;
   const maxSize = Math.max(1, Math.trunc(options.maxSize ?? 4096));
   const batchSize = Math.max(1, Math.min(maxSize, Math.trunc(options.batchSize ?? 256)));
   const flushIntervalMs = Math.max(50, Math.trunc(options.flushIntervalMs ?? 500));
@@ -114,9 +141,12 @@ export function createRequestLogWriter(options: RequestLogWriterOptions): Reques
   const ring: (InferenceRequestLogEntry | undefined)[] = Array.from({ length: maxSize });
   let head = 0;
   let count = 0;
+  let overwritten = 0;
   let timer: ReturnType<typeof setInterval> | null = null;
   let flushing: Promise<void> | null = null;
   let closed = false;
+  let restoring: Promise<void> | null = null;
+  let nextRestoreAtMs = 0;
 
   function popBatch(limit: number): InferenceRequestLogEntry[] {
     const take = Math.min(count, limit);
@@ -133,14 +163,17 @@ export function createRequestLogWriter(options: RequestLogWriterOptions): Reques
     return batch;
   }
 
-  async function writeBatch(batch: readonly InferenceRequestLogEntry[]): Promise<void> {
+  async function writeBatch(
+    batch: readonly InferenceRequestLogEntry[],
+    sql: SQL = db,
+  ): Promise<void> {
     if (batch.length === 0) return;
-    await db`
+    await sql`
       INSERT INTO public.inference_request_logs (
         request_id, started_at, charge_id, organization_id, api_key_id,
         operation, model_public_id, channel_id, http_status, duration_ms,
         ttft_ms, error_code, error_message, response_id, app_referer,
-        app_title, tags, attempts
+        app_title, tags, attempts, notices
       )
       SELECT
         x.request_id,
@@ -160,8 +193,9 @@ export function createRequestLogWriter(options: RequestLogWriterOptions): Reques
         x.app_referer,
         x.app_title,
         COALESCE(ARRAY(SELECT jsonb_array_elements_text(x.tags)), '{}'::text[]),
-        COALESCE(x.attempts, '[]'::jsonb)
-      FROM jsonb_to_recordset(${db.json(batch)}) AS x(
+        COALESCE(x.attempts, '[]'::jsonb),
+        COALESCE(x.notices, '[]'::jsonb)
+      FROM jsonb_to_recordset(${sql.json(batch)}) AS x(
         request_id uuid,
         started_at timestamptz,
         charge_id uuid,
@@ -179,9 +213,30 @@ export function createRequestLogWriter(options: RequestLogWriterOptions): Reques
         app_referer text,
         app_title text,
         tags jsonb,
-        attempts jsonb
+        attempts jsonb,
+        notices jsonb
+      )
+      WHERE ${sql === db}::boolean OR NOT EXISTS (
+        SELECT 1 FROM public.inference_request_logs l
+        WHERE l.request_id = x.request_id AND l.started_at = x.started_at
       )
     `;
+  }
+
+  async function setAside(
+    batch: readonly InferenceRequestLogEntry[],
+    error: unknown,
+  ): Promise<void> {
+    const outage = isPgUnavailable(error) || isPgContention(error);
+    const dropped =
+      outage && spool ? await spool.push(batch).catch(() => batch.length) : batch.length;
+    metrics.incrementRequestLogDropped(dropped);
+    reportSystemEvent(db, {
+      service: "gateway",
+      code: "request_log_flush_failed",
+      error,
+      detail: { dropped, waiting: Math.max(0, batch.length - dropped) },
+    });
   }
 
   function triggerFlush(drainAll: boolean): Promise<void> {
@@ -190,23 +245,19 @@ export function createRequestLogWriter(options: RequestLogWriterOptions): Reques
       return flushing.then(() => (count > 0 ? triggerFlush(true) : undefined));
     }
     if (count === 0) return Promise.resolve();
+    if (overwritten > 0) {
+      reportSystemEvent(db, {
+        service: "gateway",
+        code: "request_log_dropped",
+        detail: { dropped: overwritten },
+      });
+      overwritten = 0;
+    }
     const run = (async () => {
       while (count > 0) {
         const batch = popBatch(batchSize);
         if (batch.length === 0) break;
-        try {
-          await writeBatch(batch);
-        } catch (error) {
-          metrics.incrementRequestLogDropped(batch.length);
-          console.error(
-            JSON.stringify({
-              service: "gateway",
-              event: "request_log_flush_failed",
-              dropped: batch.length,
-              error: error instanceof Error ? error.message : String(error),
-            }),
-          );
-        }
+        await writeBatch(batch).catch((error: unknown) => setAside(batch, error));
         if (!drainAll && count < batchSize) break;
       }
     })().finally(() => {
@@ -219,17 +270,46 @@ export function createRequestLogWriter(options: RequestLogWriterOptions): Reques
     return run;
   }
 
+  function restore(): Promise<void> {
+    if (!spool) return Promise.resolve();
+    restoring ??= (async () => {
+      for (;;) {
+        const batch = await spool.peek(batchSize);
+        if (batch.length === 0) return;
+        try {
+          await db.begin("isolation level read committed", async (tx) => {
+            await tx`SELECT pg_advisory_xact_lock(hashtextextended('request_log_restore', 0))`;
+            const unique = new Map(
+              batch.map((entry) => [entry.request_id + "/" + entry.started_at, entry]),
+            );
+            await writeBatch(Array.from(unique.values()), tx);
+          });
+        } catch (error) {
+          if (isPgUnavailable(error) || isPgContention(error)) return;
+          await setAside(batch, error);
+        }
+        await spool.acknowledge(batch);
+      }
+    })()
+      .catch(() => undefined)
+      .finally(() => {
+        nextRestoreAtMs = Date.now() + SPOOL_CHECK_MS;
+        restoring = null;
+      });
+    return restoring;
+  }
+
   return {
     mode,
 
     enqueue(entry: InferenceRequestLogEntry): void {
-      if (mode === "off") return;
-      if (mode === "errors_only" && entry.http_status < 400 && entry.error_code === null) return;
+      if (!keepsRequestLog(mode, entry)) return;
       const normalized = normalizeEntry(entry);
       if (count === maxSize) {
         ring[head] = normalized;
         head = (head + 1) % maxSize;
         metrics.incrementRequestLogDropped(1);
+        overwritten += 1;
       } else {
         const tail = (head + count) % maxSize;
         ring[tail] = normalized;
@@ -244,17 +324,17 @@ export function createRequestLogWriter(options: RequestLogWriterOptions): Reques
       if (mode === "off" || timer) return;
       closed = false;
       timer = setInterval(() => {
-        if (!closed && count > 0) {
-          void triggerFlush(false);
-        }
+        if (closed) return;
+        if (count > 0) void triggerFlush(false);
+        if (Date.now() >= nextRestoreAtMs) void restore();
       }, flushIntervalMs);
       timer.unref();
     },
 
     async flush(): Promise<void> {
-      while (flushing || count > 0) {
-        await triggerFlush(true);
-      }
+      do await triggerFlush(true);
+      while (flushing || count > 0);
+      await restore();
     },
 
     async close(): Promise<void> {
@@ -264,6 +344,8 @@ export function createRequestLogWriter(options: RequestLogWriterOptions): Reques
         timer = null;
       }
       await triggerFlush(true);
+      await restoring;
+      spool?.close();
     },
 
     pendingCount(): number {

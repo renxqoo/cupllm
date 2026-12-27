@@ -1,5 +1,4 @@
 import { GatewayError } from "@gateway/contracts";
-import type { SettlementCurrency } from "@gateway/kernel";
 import type { SQL } from "bun";
 import type { VerifiedOAuthProfile } from "./oauth-providers.ts";
 import {
@@ -19,7 +18,7 @@ type UserLockRow = {
 export type ResolvedOAuthAccount = {
   readonly userId: string;
   readonly revokedKeyHashes: readonly string[];
-  readonly newPersonalOrg: { readonly id: string; readonly currency: SettlementCurrency } | null;
+  readonly emailNewlyVerified: boolean;
 };
 
 async function claimUnverifiedAccountTx(
@@ -27,10 +26,9 @@ async function claimUnverifiedAccountTx(
   byEmail: UserLockRow,
   profile: VerifiedOAuthProfile,
   referralCode: string | null,
-): Promise<Omit<ResolvedOAuthAccount, "userId">> {
+): Promise<readonly string[]> {
   const nowIso = new Date().toISOString();
   const revokedKeyHashes: string[] = [];
-  let newPersonalOrg: { readonly id: string; readonly currency: SettlementCurrency } | null = null;
 
   await tx`
     UPDATE public.users
@@ -152,16 +150,15 @@ async function claimUnverifiedAccountTx(
   `;
   if (personalOrgs.length === 0) {
     const currency = await readDefaultSettlementCurrency(tx);
-    const org = await createOrgWithWalletInTx(tx, {
+    await createOrgWithWalletInTx(tx, {
       ownerUserId: byEmail.id,
       name: defaultPersonalOrgName(profile.name),
       kind: "PERSONAL",
       settlementCurrency: currency,
       referredByOrgId: validRefOrgId,
     });
-    newPersonalOrg = { id: org.id, currency };
   }
-  return { revokedKeyHashes, newPersonalOrg };
+  return revokedKeyHashes;
 }
 
 export async function resolveOAuthAccountTx(
@@ -194,7 +191,7 @@ export async function resolveOAuthAccountTx(
         avatar_url = COALESCE(avatar_url, ${profile.avatarUrl})
       WHERE id = ${existingUser.id}::uuid
     `;
-    return { userId: existingUser.id, revokedKeyHashes: [], newPersonalOrg: null };
+    return { userId: existingUser.id, revokedKeyHashes: [], emailNewlyVerified: false };
   }
 
   const [byEmail] = await tx<UserLockRow[]>`
@@ -208,12 +205,8 @@ export async function resolveOAuthAccountTx(
       throw new GatewayError(403, "account_disabled", "User account is disabled");
     }
     let revokedKeyHashes: readonly string[] = [];
-    let newPersonalOrg: { readonly id: string; readonly currency: SettlementCurrency } | null =
-      null;
     if (!byEmail.email_verified) {
-      const claimed = await claimUnverifiedAccountTx(tx, byEmail, profile, referralCode);
-      revokedKeyHashes = claimed.revokedKeyHashes;
-      newPersonalOrg = claimed.newPersonalOrg;
+      revokedKeyHashes = await claimUnverifiedAccountTx(tx, byEmail, profile, referralCode);
     } else {
       await tx`
         UPDATE public.users
@@ -227,7 +220,7 @@ export async function resolveOAuthAccountTx(
       INSERT INTO public.oauth_accounts (user_id, provider, provider_account_id, email)
       VALUES (${byEmail.id}::uuid, ${profile.provider}, ${profile.providerAccountId}, ${profile.email})
     `;
-    return { userId: byEmail.id, revokedKeyHashes, newPersonalOrg };
+    return { userId: byEmail.id, revokedKeyHashes, emailNewlyVerified: !byEmail.email_verified };
   }
 
   const [created] = await tx<{ id: string }[]>`
@@ -238,7 +231,7 @@ export async function resolveOAuthAccountTx(
   const userId = created!.id;
   const currency = await readDefaultSettlementCurrency(tx);
   const referredByOrgId = await resolveReferralOrgId(tx, referralCode ?? undefined);
-  const org = await createOrgWithWalletInTx(tx, {
+  await createOrgWithWalletInTx(tx, {
     ownerUserId: userId,
     name: defaultPersonalOrgName(profile.name),
     kind: "PERSONAL",
@@ -249,5 +242,5 @@ export async function resolveOAuthAccountTx(
     INSERT INTO public.oauth_accounts (user_id, provider, provider_account_id, email)
     VALUES (${userId}::uuid, ${profile.provider}, ${profile.providerAccountId}, ${profile.email})
   `;
-  return { userId, revokedKeyHashes: [], newPersonalOrg: { id: org.id, currency } };
+  return { userId, revokedKeyHashes: [], emailNewlyVerified: true };
 }

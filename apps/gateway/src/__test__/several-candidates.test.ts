@@ -47,6 +47,8 @@ function setup(
         cashDeductedAtoms: item.customerCostAtoms,
       };
     },
+    databaseReady: async () => true,
+    checkpoint: async () => true,
     drain: async () => undefined,
   };
   const fixture = makeGatewayUnitFixture({
@@ -283,7 +285,7 @@ describe("content review of several candidates", () => {
 });
 
 test.each([1, 2, 4])(
-  "property: native Chat cannot settle a choice outside the requested range of %i",
+  "symptom: a native Chat answer was lost because its index is outside the requested range of %i",
   async (n) => {
     let index = n - 1;
     const fx = setup("openai", () =>
@@ -297,9 +299,11 @@ test.each([1, 2, 4])(
     const send = () => fx.send("chat", chatPath, { messages, n });
     expect((await send()).status).toBe(200);
     index = n;
-    const rejected = await send();
-    expect(rejected.status).toBe(503);
-    expect((await rejected.json()).error.code).toBe("invalid_upstream");
-    expect(fx.settled).toHaveLength(1);
+    const renumbered = await send();
+    expect(renumbered.status).toBe(200);
+    expect((await renumbered.json()).choices).toMatchObject([
+      { index: 0, message: { content: "answer" } },
+    ]);
+    expect(fx.settled).toHaveLength(2);
   },
 );

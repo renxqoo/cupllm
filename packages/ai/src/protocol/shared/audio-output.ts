@@ -1,4 +1,4 @@
-import { ModelError, optionalObject } from "../../values/errors.ts";
+import { optionalObject } from "../../values/errors.ts";
 import type { GeneratedAudio } from "../ir/output-details.ts";
 import type { AudioOutput } from "../ir/request.ts";
 import type { RequestDecodeContext } from "../ir/request-codec.ts";
@@ -25,16 +25,12 @@ export function readChatAudioOutput(
   return { voice, format: String(format) };
 }
 
-function conversionLoss(message: string): never {
-  throw new ModelError(502, "conversion_loss", message);
-}
-
-function pcmRate(mime: string): number {
+function pcmRate(mime: string): number | undefined {
   const [type, ...parameters] = mime.split(";").map((entry) => entry.trim().toLowerCase());
   const rate = Number(parameters.find((entry) => entry.startsWith("rate="))?.slice(5) ?? chatRate);
-  if (type !== "audio/l16" || !Number.isInteger(rate) || rate < 1 || rate > 384_000)
-    return conversionLoss(`Generated audio in ${mime} cannot be converted`);
-  return rate;
+  return type === "audio/l16" && Number.isInteger(rate) && rate >= 1 && rate <= 384_000
+    ? rate
+    : undefined;
 }
 
 function waveHeader(bytes: number, rate: number): Buffer {
@@ -54,21 +50,24 @@ function waveHeader(bytes: number, rate: number): Buffer {
   return header;
 }
 
-export function requireChatPcm({ mime, data }: GeneratedAudio): string {
-  if (pcmRate(mime) !== chatRate)
-    return conversionLoss(`Generated audio must use a ${chatRate} Hz sample rate`);
-  return data;
+export function isChatPcm({ mime }: GeneratedAudio): boolean {
+  return pcmRate(mime) === chatRate;
 }
 
-export function encodeChatAudio(parts: readonly GeneratedAudio[], format: string): string {
+export function encodeChatAudio(
+  parts: readonly GeneratedAudio[],
+  format: string,
+): string | undefined {
   const [first] = parts;
-  if (parts.length === 1 && format === "wav" && /^audio\/(?:x-)?wav$/i.test(first!.mime))
-    return first!.data;
-  if (format !== "wav") return joinPcm(parts.map(requireChatPcm)).toString("base64");
+  if (!first) return undefined;
+  if (parts.length === 1 && format === "wav" && /^audio\/(?:x-)?wav$/i.test(first.mime))
+    return first.data;
   const rates = new Set(parts.map((part) => pcmRate(part.mime)));
-  if (rates.size !== 1) return conversionLoss("Generated audio mixes sample rates");
+  const rate = pcmRate(first.mime);
+  if (rates.size !== 1 || rate === undefined) return undefined;
   const samples = joinPcm(parts.map((part) => part.data));
-  return Buffer.concat([waveHeader(samples.length, [...rates][0]!), samples]).toString("base64");
+  if (format !== "wav") return rate === chatRate ? samples.toString("base64") : undefined;
+  return Buffer.concat([waveHeader(samples.length, rate), samples]).toString("base64");
 }
 
 function joinPcm(parts: readonly string[]): Buffer {

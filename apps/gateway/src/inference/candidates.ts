@@ -1,3 +1,4 @@
+import { conversationSeed } from "@gateway/ai";
 import type { Operation } from "@gateway/ai/values";
 import { GatewayError } from "@gateway/contracts";
 import type { AuthenticatedApiKey } from "../auth.ts";
@@ -18,7 +19,22 @@ type SelectionInput = {
   readonly isStream: boolean;
   readonly routing: ParsedRoutingRequest;
   readonly filePin: FilePin | undefined;
+  readonly conversation?: string | undefined;
 };
+
+export function conversationIdentity(input: {
+  readonly snapshot: GatewaySnapshot;
+  readonly apiKey: AuthenticatedApiKey;
+  readonly operation: Operation;
+  readonly body: Record<string, unknown>;
+}): string | undefined {
+  const { snapshot, apiKey, operation, body } = input;
+  if (!snapshot.settings.sessionKeyAffinityEnabled) return undefined;
+  const seed = conversationSeed(operation, body);
+  return seed === undefined
+    ? undefined
+    : new Bun.CryptoHasher("sha256").update(`${apiKey.organizationId}\n${seed}`).digest("hex");
+}
 
 export function candidatesForModel(
   input: SelectionInput & { readonly model: CatalogModel; readonly ignorePreferences?: boolean },
@@ -33,6 +49,7 @@ export function candidatesForModel(
     isStream,
     strategy: routing.strategy,
     providerPrefs: input.ignorePreferences ? undefined : routing.providerPrefs,
+    conversation: input.conversation,
   });
   return filePin
     ? selected.filter(({ channelKey }) => channelKey.id === filePin.channelKeyId)

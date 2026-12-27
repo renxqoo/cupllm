@@ -13,6 +13,7 @@ import { ProviderBadge } from '@/components/display/provider-badge'
 import { ChargeRefundDialog } from './charge-refund-dialog'
 import { RequestLogAttemptTimeline } from './request-log-attempt-timeline'
 import { RequestLogChargeSection } from './request-log-charge-section'
+import { RequestLogNoticesSection } from './request-log-notices-section'
 
 function httpStatusBadgeClass(status: number): string {
   if (status >= 500) {
@@ -187,6 +188,8 @@ export function RequestLogDetailSheet({
                     ]}
                   />
                 </section>
+
+                <RequestLogNoticesSection notices={log.notices} />
 
                 <RequestLogAttemptTimeline
                   attempts={log.attempts}

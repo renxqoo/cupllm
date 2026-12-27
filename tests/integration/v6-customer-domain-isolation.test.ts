@@ -92,8 +92,8 @@ describe("V14-1 ~ V14-3: migration 0007 backfill, L2 admin isolation, and report
       `;
       const names = tables.map((t) => t.relname);
       expect(names).toContain("enterprise_applications");
-      expect(names.length).toBe(56);
-      expect(names.filter((n) => n !== "schema_migrations").length).toBe(55);
+      expect(names.length).toBe(60);
+      expect(names.filter((n) => n !== "schema_migrations").length).toBe(59);
     } finally {
       await mdb.close({ timeout: 2 }).catch(() => undefined);
     }

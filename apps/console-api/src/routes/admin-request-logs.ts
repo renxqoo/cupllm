@@ -1,4 +1,9 @@
-import { GatewayError, type InferenceLogAttemptContract } from "@gateway/contracts";
+import {
+  GatewayError,
+  requestNoticeCodeSchema,
+  type InferenceLogAttemptContract,
+  type RequestNotice,
+} from "@gateway/contracts";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { ConsoleDeps, ConsoleEnv } from "../deps.ts";
@@ -25,6 +30,7 @@ const adminRequestLogsQuerySchema = z
     status: z.coerce.number().int().min(100).max(599).optional(),
     http_status: z.coerce.number().int().min(100).max(599).optional(),
     error_code: z.string().trim().min(1).max(128).optional(),
+    notice: z.union([z.literal("any"), requestNoticeCodeSchema]).optional(),
     request_id: z.uuid().optional(),
     response_id: z.string().trim().min(1).max(256).optional(),
     from: z.iso.datetime({ offset: true }).optional(),
@@ -66,6 +72,7 @@ type RawRequestLogRow = {
   app_title: string | null;
   tags: string[] | null;
   attempts: InferenceLogAttemptContract[] | string;
+  notices: RequestNotice[] | string;
   cursor_ts?: string | undefined;
 };
 
@@ -76,6 +83,7 @@ function mapRequestLog(row: RawRequestLogRow) {
     ...rest,
     tags: Array.isArray(rest.tags) ? rest.tags : [],
     attempts: parseJsonField<InferenceLogAttemptContract[]>(rest.attempts, []),
+    notices: parseJsonField<RequestNotice[]>(rest.notices, []),
   };
 }
 
@@ -89,6 +97,7 @@ export function registerAdminRequestLogRoutes(app: Hono<ConsoleEnv>, deps: Conso
     }
     const modelFilter = query.model ?? query.model_public_id ?? null;
     const statusFilter = query.status ?? query.http_status ?? null;
+    const notice = query.notice ?? null;
     const beforeId = query.before_id ?? query.before_request_id ?? null;
 
     const rows = await deps.db<RawRequestLogRow[]>`
@@ -113,7 +122,8 @@ export function registerAdminRequestLogRoutes(app: Hono<ConsoleEnv>, deps: Conso
         l.app_referer,
         l.app_title,
         l.tags,
-        l.attempts
+        l.attempts,
+        l.notices
       FROM public.inference_request_logs l
       LEFT JOIN public.organizations o ON o.id = l.organization_id
       LEFT JOIN public.channels ch ON ch.id = l.channel_id
@@ -124,6 +134,11 @@ export function registerAdminRequestLogRoutes(app: Hono<ConsoleEnv>, deps: Conso
         AND (${query.operation ?? null}::text IS NULL OR l.operation = ${query.operation ?? null}::text)
         AND (${statusFilter}::integer IS NULL OR l.http_status = ${statusFilter}::integer)
         AND (${query.error_code ?? null}::text IS NULL OR l.error_code = ${query.error_code ?? null}::text)
+        AND (
+          ${notice}::text IS NULL
+          OR (${notice}::text = 'any' AND l.notices <> '[]'::jsonb)
+          OR l.notices @> jsonb_build_array(jsonb_build_object('code', ${notice}::text))
+        )
         AND (${query.request_id ?? null}::uuid IS NULL OR l.request_id = ${query.request_id ?? null}::uuid)
         AND (${query.response_id ?? null}::text IS NULL OR l.response_id = ${query.response_id ?? null}::text)
         AND (${query.from ?? null}::timestamptz IS NULL OR l.started_at >= ${query.from ?? null}::timestamptz)
@@ -175,7 +190,8 @@ export function registerAdminRequestLogRoutes(app: Hono<ConsoleEnv>, deps: Conso
         l.app_referer,
         l.app_title,
         l.tags,
-        l.attempts
+        l.attempts,
+        l.notices
       FROM public.inference_request_logs l
       LEFT JOIN public.organizations o ON o.id = l.organization_id
       LEFT JOIN public.channels ch ON ch.id = l.channel_id

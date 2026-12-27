@@ -1,3 +1,4 @@
+import type { SystemEventCode, SystemEventService } from "@gateway/contracts";
 import { sql } from "drizzle-orm";
 import {
   bigint,
@@ -7,6 +8,7 @@ import {
   integer,
   pgTable,
   text,
+  unique,
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
@@ -205,4 +207,53 @@ export const mailJobs = pgTable(
     check("mail_jobs_status_check", sql`${t.status} IN ('PENDING', 'SENT', 'FAILED')`),
     check("mail_jobs_attempts_check", sql`${t.attempts} >= 0`),
   ],
+);
+
+export const systemEvents = pgTable(
+  "system_events",
+  {
+    id: uuid("id")
+      .primaryKey()
+      .default(sql`gen_random_uuid()`),
+    service: text("service").$type<SystemEventService>().notNull(),
+    code: text("code").$type<SystemEventCode>().notNull(),
+    subject: text("subject").notNull().default(""),
+    message: text("message"),
+    detail: pgJsonb<Record<string, unknown>>("detail")
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    occurrences: bigint("occurrences", { mode: "bigint" })
+      .notNull()
+      .default(sql`1`),
+    firstSeenAt: pgTimestamptz("first_seen_at")
+      .notNull()
+      .default(sql`now()`),
+    lastSeenAt: pgTimestamptz("last_seen_at")
+      .notNull()
+      .default(sql`now()`),
+    resolvedAt: pgTimestamptz("resolved_at"),
+    resolvedByUserId: uuid("resolved_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+  },
+  (t) => [
+    unique("system_events_source_key").on(t.service, t.code, t.subject),
+    index("system_events_last_seen_idx").on(t.lastSeenAt.desc(), t.id.desc()),
+    index("system_events_open_idx")
+      .on(t.lastSeenAt.desc())
+      .where(sql`${t.resolvedAt} IS NULL`),
+    check("system_events_detail_check", sql`jsonb_typeof(${t.detail}) = 'object'`),
+    check("system_events_occurrences_check", sql`${t.occurrences} > 0`),
+  ],
+);
+
+export const systemEventReceipts = pgTable(
+  "system_event_receipts",
+  {
+    id: uuid("id").primaryKey(),
+    recordedAt: pgTimestamptz("recorded_at")
+      .notNull()
+      .default(sql`now()`),
+  },
+  (t) => [index("system_event_receipts_recorded_idx").on(t.recordedAt)],
 );

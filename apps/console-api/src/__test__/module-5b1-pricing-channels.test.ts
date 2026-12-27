@@ -1,3 +1,4 @@
+import { createTestAuthStore } from "./auth-store.ts";
 import { describe, expect, test } from "bun:test";
 import { createMemoryQuotaGuard } from "@gateway/billing";
 import { perMillionRateToAtomRational } from "@gateway/kernel";
@@ -599,7 +600,11 @@ describe("Module 5B-1: quickstart, currencies, channels, and onboarding hardenin
       return [];
     });
 
-    const limiter = createAuthRateLimiter({ ipMaxAttempts: 5, ipWindowSec: 60 });
+    const limiter = createAuthRateLimiter({
+      fallback: createTestAuthStore(),
+      ipMaxAttempts: 5,
+      ipWindowSec: 60,
+    });
     const baseQuota = createMemoryQuotaGuard();
     const quotaGuard = {
       ...baseQuota,
@@ -610,6 +615,7 @@ describe("Module 5B-1: quickstart, currencies, channels, and onboarding hardenin
     };
     const config = loadConsoleConfig({
       DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+      REDIS_URL: "redis://127.0.0.1:1",
       KEY_PEPPER: TEST_KEY_PEPPER,
       ENCRYPTION_KEYS: TEST_ENCRYPTION_KEYS,
       CLIENT_ORIGIN: TEST_CLIENT_ORIGIN,
@@ -618,7 +624,14 @@ describe("Module 5B-1: quickstart, currencies, channels, and onboarding hardenin
       ADMIN_BOOTSTRAP_TOKEN: "secret-boot-tok",
       GATEWAY_BASE_URL: "http://127.0.0.1:8080",
     });
-    const apps = createConsoleApps({ config, db, quotaGuard, authRateLimiter: limiter });
+    const apps = createConsoleApps({
+      redis: null,
+      authFallback: createTestAuthStore(),
+      config,
+      db,
+      quotaGuard,
+      authRateLimiter: limiter,
+    });
 
     const unauthPayload = {
       admin_email: "attacker@example.com",

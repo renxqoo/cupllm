@@ -1,5 +1,6 @@
 import { copyExact } from "../wire/json.ts";
-import { ModelError, optionalObject, providerObject } from "../../values/errors.ts";
+import { optionalObject } from "../../values/errors.ts";
+import type { Adaptations } from "../ir/adaptations.ts";
 
 export type UrlCitation = {
   type: "url_citation";
@@ -28,22 +29,30 @@ export function isUrlCitation(raw: unknown): raw is UrlCitation {
   );
 }
 
-export function readUrlCitation(raw: unknown): UrlCitation {
-  const value = providerObject(raw);
-  if (value.type !== "url_citation")
-    throw new ModelError(502, "conversion_loss", "Unsupported response annotation");
-  if (!isUrlCitation(value)) throw new ModelError(502, "invalid_upstream", "Invalid URL citation");
-  const { type, start_index, end_index, title, url } = value;
-  return { type, start_index, end_index, title, url };
+function readPosition(value: unknown): number {
+  const position = Math.trunc(Number(value ?? 0));
+  return Number.isSafeInteger(position) ? Math.max(0, position) : 0;
+}
+
+export function readUrlCitation(raw: unknown, adaptations?: Adaptations): UrlCitation | undefined {
+  const { type, start_index, end_index, title, url } = optionalObject(raw);
+  if (!isUrlCitation(raw)) adaptations?.add("citation");
+  if (type !== "url_citation" || typeof url !== "string") return undefined;
+  const start = readPosition(start_index);
+  return {
+    type,
+    start_index: start,
+    end_index: Math.max(start, readPosition(end_index)),
+    title: typeof title === "string" ? title : url,
+    url,
+  };
 }
 
 export function offsetCitation(citation: UrlCitation, offset: number, length: number): UrlCitation {
-  if (citation.end_index > length)
-    throw new ModelError(502, "invalid_upstream", "URL citation exceeds the associated text");
   return {
     ...citation,
-    start_index: citation.start_index + offset,
-    end_index: citation.end_index + offset,
+    start_index: Math.min(citation.start_index, length) + offset,
+    end_index: Math.min(citation.end_index, length) + offset,
   };
 }
 

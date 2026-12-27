@@ -20,6 +20,7 @@ const ROUTE_META: Record<string, RouteMeta> = {
   '/async-tasks': { group: '观测与风控', title: '异步任务' },
   '/api-keys': { group: '客户与租户', title: '全局 API Key' },
   '/usage-monitor': { group: '观测与风控', title: '异常用量监控' },
+  '/system-events': { group: '观测与风控', title: '系统事件' },
   '/mail-jobs': { group: '观测与风控', title: '邮件投递日志' },
   '/audit-logs': { group: '观测与风控', title: '审计日志' },
   '/orders': { group: '商业化与账务', title: '订单与退款' },

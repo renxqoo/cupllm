@@ -31,7 +31,13 @@ const recordings = [
   {
     provider: "deepseek",
     model: "deepseek-flash",
-    cancelledOutputTokens: "163",
+    cancelledCharge: {
+      input_tokens: "122",
+      cache_read_tokens: "0",
+      output_tokens: "163",
+      customer_cost_atoms: "116100",
+      supplier_cost_usd_atoms: "108360",
+    },
     customerRates: { input: "0.15", output: "0.60", cache_read: "0.003" },
     supplierRates: { input: "0.14", output: "0.56", cache_read: "0.002" },
     charge: {
@@ -46,7 +52,13 @@ const recordings = [
   {
     provider: "minimax",
     model: "MiniMax-M3.1-Flash",
-    cancelledOutputTokens: "87",
+    cancelledCharge: {
+      input_tokens: "122",
+      cache_read_tokens: "0",
+      output_tokens: "87",
+      customer_cost_atoms: "470000",
+      supplier_cost_usd_atoms: "376000",
+    },
     customerRates: { input: "1.00", output: "4.00", cache_read: "0.10" },
     supplierRates: { input: "0.80", output: "3.20", cache_read: "0.08" },
     charge: {
@@ -293,7 +305,7 @@ test.each([...recordings])(
 
 test.each([...recordings])(
   "$provider stream cancelled by the client closes the upstream and settles once",
-  async ({ provider, charge, cancelledOutputTokens }) => {
+  async ({ provider, cancelledCharge }) => {
     const { orgId, rawKey } = await seedCustomer();
     startReplay(`${provider}-cancelled.sse`, true);
     const controller = new AbortController();
@@ -317,13 +329,11 @@ test.each([...recordings])(
     controller.abort();
 
     await waitFor(async () => (upstream.closed === 1 ? true : null));
-    const settled = await settledCharge(orgId);
-    expect(settled).toMatchObject({
+    expect(await settledCharge(orgId)).toMatchObject({
+      ...cancelledCharge,
+      status: "SETTLED",
       error_code: "client_aborted",
-      output_tokens: cancelledOutputTokens,
     });
-    expect(BigInt(settled.customer_cost_atoms)).toBeGreaterThan(0n);
-    expect(BigInt(settled.customer_cost_atoms)).toBeLessThan(BigInt(charge.customer_cost_atoms));
     expect(upstream.requests).toHaveLength(1);
     await expectReleasedAndConserved(orgId);
   },

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { StreamTranslator } from "../convert/stream.ts";
 import { estimateRequestTokens, requestCharacters } from "../../index.ts";
-import { measureRequestInputTokens } from "../usage/characters.ts";
+import { measureRequestInputTokens } from "../usage/input-tokens.ts";
 import { decodeRequest, encodeRequest } from "../convert/request.ts";
 
 test("encodeRequest preserves reasoning history on Chat when reasoningField is configured", () => {

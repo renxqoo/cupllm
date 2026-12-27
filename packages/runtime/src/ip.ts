@@ -46,6 +46,13 @@ export function normalizeAddress(address: string): string {
   }
   return trimmed;
 }
+
+export function addressBlock(address: string): string {
+  const normalized = normalizeAddress(address);
+  if (normalized.includes("%") || isIP(normalized) !== 6) return normalized;
+  return `${(parseIpv6ToBigInt(normalized) >> 64n).toString(16)}::/64`;
+}
+
 export function validateCidr(value: string): string {
   const trimmed = value.trim();
   const parts = trimmed.split("/");

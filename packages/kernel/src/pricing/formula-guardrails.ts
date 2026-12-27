@@ -197,6 +197,13 @@ function buildDefaultProbes(input: {
       customMetrics: baseCustom,
     },
     {
+      label: `Output heavy (1 in / ${maxOutputTokens} out)`,
+      usage: { input_tokens: "1", output_tokens: String(maxOutputTokens), requests: "1" },
+      measurement: { estimatedInputTokens: 1, customMetrics: baseCustom },
+      outputBound: maxOutputTokens,
+      customMetrics: baseCustom,
+    },
+    {
       label: `Max bounds (${contextWindow} in / ${maxOutputTokens} out)`,
       usage: {
         input_tokens: String(contextWindow),

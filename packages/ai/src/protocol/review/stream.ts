@@ -13,6 +13,7 @@ import {
   geminiParts,
   messagesText,
   singleCandidate,
+  withSingleCandidate,
   withoutChoiceSourceText,
 } from "./frames.ts";
 import { createCandidateStreamReview } from "./candidates.ts";
@@ -25,7 +26,7 @@ import {
   readChatReasoning,
   takeStructuredReasoning,
 } from "../wire/conversation-text.ts";
-import { hasChoiceFinishReason, hasConversationCompletion } from "../wire/finish.ts";
+import { hasChoiceFinishReason, hasConversationCompletion, reportsError } from "../wire/finish.ts";
 import { copyExact, parseProviderJson } from "../wire/json.ts";
 import {
   SSEParser,
@@ -78,7 +79,8 @@ type Queued =
   | (ReviewedFrame & { completion: boolean; onCommit: boolean; bytes: number })
   | { lane: Lane; onCommit: boolean };
 
-const MODERATED_SUFFIX_BYTES = 4 * STREAM_TERMINAL_BUFFER_BYTES;
+const MODERATED_SUFFIX_BYTES = STREAM_TERMINAL_BUFFER_BYTES;
+const MAX_TEXT_PARTS = 16_384;
 
 function createConversationStreamReview<D extends TextReviewDecision>(
   protocol: ContentProtocol,
@@ -143,7 +145,7 @@ function createConversationStreamReview<D extends TextReviewDecision>(
   function laneFor(index: number | undefined, render: Render, atomic: boolean): Lane {
     const existing = index === undefined ? tailLane : messageLanes.get(index);
     if (existing) return existing;
-    if (lanes.length >= 128)
+    if (lanes.length >= MAX_TEXT_PARTS)
       throw new ModelError(502, "stream_interrupted", "Moderated stream has too many text parts");
     const lane = { render, atomic };
     lanes.push(lane);
@@ -321,13 +323,16 @@ function createConversationStreamReview<D extends TextReviewDecision>(
         publish(chunk, undefined, event?.data === "[DONE]");
         return result();
       }
-      const body = optionalObject(parseProviderJson(event.data));
+      const received = optionalObject(parseProviderJson(event.data));
+      const body = protocol === "messages" ? received : withSingleCandidate(received, index);
+      if (body !== received)
+        chunk = encodeSSE(body, event.event === "message" ? undefined : event.event);
       const kind = typeof body.type === "string" ? body.type : event.event;
       const completion =
         protocol === "completions"
           ? hasChoiceFinishReason(body)
           : hasConversationCompletion(protocol, body, kind);
-      if (event.event === "error" || body.error || kind === "error") {
+      if (event.event === "error" || reportsError(body.error) || kind === "error") {
         publish(chunk, false);
         return result();
       }
@@ -338,7 +343,7 @@ function createConversationStreamReview<D extends TextReviewDecision>(
         if (kind === "content_block_start") {
           highestMessageIndex = Math.max(highestMessageIndex, index);
           thoughts.startRun();
-          const text = block.type === "text" && typeof block.text === "string" ? block.text : "";
+          const text = typeof block.text === "string" ? block.text : "";
           const thinking =
             block.type === "thinking" && typeof block.thinking === "string" ? block.thinking : "";
           if (text || thinking || Array.isArray(block.citations)) {
@@ -393,11 +398,7 @@ function createConversationStreamReview<D extends TextReviewDecision>(
               event.event,
             ),
           );
-        } else if (
-          kind === "content_block_delta" &&
-          delta.type === "text_delta" &&
-          typeof delta.text === "string"
-        ) {
+        } else if (kind === "content_block_delta" && typeof delta.text === "string") {
           await review(
             delta.text,
             (approved) =>
@@ -419,7 +420,7 @@ function createConversationStreamReview<D extends TextReviewDecision>(
         return result();
       }
       if (protocol === "completions") {
-        const choice = withoutChoiceSourceText(singleCandidate(body.choices, index));
+        const choice = withoutChoiceSourceText(singleCandidate(body.choices));
         identity ??= typeof body.id === "string" ? body : undefined;
         const text = typeof choice.text === "string" ? choice.text : "";
         await review(text, (approved) => choiceFrame(body, choice, { text: approved }));
@@ -433,7 +434,7 @@ function createConversationStreamReview<D extends TextReviewDecision>(
         return result();
       }
       if (protocol === "chat") {
-        const source = singleCandidate(body.choices, index);
+        const source = singleCandidate(body.choices);
         const choice = withoutChoiceSourceText(source);
         const originalDelta = optionalObject(choice.delta);
         const { rest, structured, texts } = takeStructuredReasoning(originalDelta);
@@ -588,7 +589,7 @@ function createConversationStreamReview<D extends TextReviewDecision>(
       }
 
       identity ??= body;
-      const candidate = singleCandidate(body.candidates, index);
+      const candidate = singleCandidate(body.candidates);
       const content = optionalObject(candidate.content);
       const parts = Array.isArray(content.parts) ? content.parts : [];
       const includesText = parts.some((raw) => typeof optionalObject(raw).text === "string");
@@ -715,9 +716,8 @@ function createConversationStreamReview<D extends TextReviewDecision>(
           result.push(entry.chunk);
         }
       }
+      if (notice) result.push(...noticeFrames());
       result.push(...audio);
-      if (notice)
-        throw new ModelError(502, "invalid_upstream", "Missing completion for moderated output");
       return result;
     },
   };

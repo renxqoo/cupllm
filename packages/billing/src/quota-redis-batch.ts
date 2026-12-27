@@ -10,7 +10,7 @@ export type LuaRunner = (
   args: readonly (string | number)[],
 ) => Promise<unknown>;
 
-export type OrgKeysFn = (orgId: string) => readonly string[];
+type OrgKeysFn = (orgId: string) => readonly string[];
 
 export function orgBalanceArgs(b: B.HydratedOrgBalance): string[] {
   return [
@@ -34,12 +34,18 @@ export function memberAllocationArgs(m: B.HydratedMemberAllocation): string[] {
 
 export function parseReserveReply(reply: unknown, n: NormalizedReserve): B.ReserveResult {
   if (!Array.isArray(reply) || reply.length < 4) {
-    throw new B.QuotaUnavailableError("Bad RESERVE reply");
+    throw new B.QuotaUnavailableError("Invalid reservation result");
   }
   const [st, det] = [String(reply[0]), String(reply[1] ?? "")];
   const [nowMs, configEpoch] = [B.toNum(reply[2], "nowMs"), B.toNum(reply[3], "ep")];
   if (st === "OK") {
-    const lease = n.toLease(det || null, nowMs, configEpoch, B.toBigInt(reply[4] ?? "0", "v"));
+    const lease = n.toLease(
+      det || null,
+      nowMs,
+      configEpoch,
+      B.toBigInt(reply[4], "balanceVersion"),
+      B.toBigInt(reply[6], "overdraftAtoms"),
+    );
     const rateLimit = parseRateLimitPayload(reply[5], false);
     return rateLimit
       ? { status: "OK", nowMs, configEpoch, lease, rateLimit }
@@ -113,20 +119,18 @@ function isNewerMember(a: B.HydratedMemberAllocation, b: B.HydratedMemberAllocat
   );
 }
 
-export type SyncSettleEntry = { readonly idx: number; readonly req: B.SyncSettleRequest };
+type SyncSettleEntry = { readonly idx: number; readonly req: B.SyncSettleRequest };
 
-export type PreparedOrgSyncSettle = {
-  readonly bestOrg: B.HydratedOrgBalance;
+type PreparedOrgSyncSettle = {
   readonly keyIndex: Map<string, number>;
   readonly memIndex: Map<string, number>;
   readonly args: string[];
 };
 
-export function prepareOrgSyncSettlePayload(
+function prepareOrgSyncSettlePayload(
   prefix: string,
   orgId: string,
   entries: readonly SyncSettleEntry[],
-  escrowedPositions?: ReadonlySet<number>,
 ): PreparedOrgSyncSettle {
   let bestOrg = entries[0]!.req.orgBalance;
   const bestKeys = new Map<string, { ks: B.HydratedKeySpend; expSec: number }>();
@@ -161,12 +165,8 @@ export function prepareOrgSyncSettlePayload(
     orgId,
     ...orgBalanceArgs(bestOrg),
     `${entries.length}`,
-    ...entries.map((e, i) => (escrowedPositions?.has(i) ? "" : e.req.requestId)),
-    ...entries.map((e, i) =>
-      escrowedPositions?.has(i) || e.req.actualTokens === undefined
-        ? "-1"
-        : `${e.req.actualTokens}`,
-    ),
+    ...entries.map((e) => e.req.requestId),
+    ...entries.map((e) => (e.req.actualTokens === undefined ? "-1" : `${e.req.actualTokens}`)),
     `${keyList.length}`,
   ];
   for (const [, { ks, expSec }] of keyList) {
@@ -177,15 +177,14 @@ export function prepareOrgSyncSettlePayload(
     args.push(ma.userId, ...memberAllocationArgs(ma));
   }
 
-  return { bestOrg, keyIndex, memIndex, args };
+  return { keyIndex, memIndex, args };
 }
 
-export function parseOrgSyncSettleReply(
+function parseOrgSyncSettleReply(
   entries: readonly SyncSettleEntry[],
   keyIndex: ReadonlyMap<string, number>,
   memIndex: ReadonlyMap<string, number>,
   reply: readonly unknown[],
-  escrowedPositions?: ReadonlySet<number>,
 ): Map<number, B.SyncSettleResult> {
   const out = new Map<number, B.SyncSettleResult>();
   let curOrgVer = B.toBigInt(reply[0] ?? "-1", "pov");
@@ -219,7 +218,7 @@ export function parseOrgSyncSettleReply(
     }
 
     const res: B.SyncSettleResult = {
-      released: escrowedPositions?.has(i) ? true : B.toNum(relFlags[i] ?? 0, "rel") === 1,
+      released: B.toNum(relFlags[i] ?? 0, "rel") === 1,
       orgUpdated,
       keyUpdated,
     };
@@ -342,6 +341,8 @@ export function buildReserveBatchArgs(
       `${n.keyModelMaxConc}`,
       `${n.keyModelRpmLimit}`,
       `${n.keyModelTpmLimit}`,
+      `${n.overdraft}`,
+      `${n.overdraftLimit}`,
     );
   }
   return args;

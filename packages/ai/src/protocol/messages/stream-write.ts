@@ -2,13 +2,11 @@ import type { Usage } from "../../values/vocabulary.ts";
 import type { StreamDelta, StreamTool, StreamWriter, StreamWriterContext } from "../ir/stream.ts";
 import type { UrlCitation } from "../shared/citations.ts";
 import { OrderedStream } from "../shared/ordered-stream.ts";
-import { parseCallArguments } from "../shared/output-parts.ts";
 import type { StreamBlock } from "../shared/stream-blocks.ts";
 import { publicUsage } from "../usage/public.ts";
 import { encodeSSE } from "../wire/sse.ts";
 import { messagesCodeBlocks, messagesFileBlocks } from "./code-execution.ts";
 import { messagesStopReason } from "./finish.ts";
-import { unsupportedMedia } from "./response.ts";
 import { messagesSearchCall, messagesSearchResult } from "./search.ts";
 
 function event(type: string, body: Record<string, unknown> = {}): Uint8Array {
@@ -65,7 +63,7 @@ export function createMessagesStreamWriter(ctx: StreamWriterContext): StreamWrit
       const call = messagesSearchCall(delta.id ?? String(index), delta.query ?? "");
       return [...close(), ...completeBlock(index, call)];
     }
-    if (delta.image || delta.audio) throw unsupportedMedia();
+    if (delta.image || delta.audio) return output.omit(delta.image ? "image" : "audio");
     if (delta.files) {
       const [call, result] = messagesFileBlocks(delta.files);
       return [
@@ -104,7 +102,6 @@ export function createMessagesStreamWriter(ctx: StreamWriterContext): StreamWrit
     ];
   };
   const tool = (index: number, call: StreamTool, truncated: boolean) => {
-    if (!truncated) parseCallArguments(call.args);
     const args = call.args.trim() || truncated ? call.args : "{}";
     return [
       ...close(),

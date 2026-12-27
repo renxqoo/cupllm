@@ -1,3 +1,4 @@
+import { reportSystemEvent } from "@gateway/db";
 import {
   createGeminiJsonArrayStreamTransform,
   formatProtocolSseError,
@@ -7,15 +8,27 @@ import {
   type ProviderStream,
   type SSEEvent,
 } from "@gateway/ai";
-import { ModelError, type Usage } from "@gateway/ai/values";
+import type { Usage } from "@gateway/ai/values";
 import { BillingError } from "@gateway/billing";
 import type { RequestFailure } from "../../../error-response.ts";
 import type { DispatchCandidate } from "../../../routing.ts";
-import type { GatewayDeps } from "../../types.ts";
-import { GATEWAY_DRAINING, recordFinalAttempt, type AttemptScope } from "../outcome.ts";
+import type { GatewayDeps, SettleSuccessInput } from "../../types.ts";
+import { HOLD_EXHAUSTED, GATEWAY_DRAINING } from "../../failures.ts";
+import {
+  recordAdaptations,
+  recordAnswerHealth,
+  recordFinalAttempt,
+  type AttemptScope,
+} from "../outcome.ts";
+import { createStreamCheckpoints } from "./stream-checkpoint.ts";
 import type { StreamReadGuard } from "./stream-idle-wheel.ts";
 import type { StreamResponsePolicy } from "./stream-policy.ts";
-import { EMPTY_BYTES, resolveStreamUsage } from "./stream-relay.ts";
+import {
+  classifyMidStreamError,
+  flushReviewedAnswer,
+  mapStreamRetryReason,
+} from "./broken-stream.ts";
+import { EMPTY_BYTES, readStreamAnswer } from "./stream-relay.ts";
 
 export type ConversationReadableStreamInput = AttemptScope & {
   readonly deps: GatewayDeps;
@@ -39,27 +52,6 @@ const NO_OUTPUT: RequestFailure = {
   message: "Stream terminated without output",
 };
 
-function classifyMidStreamError(error: unknown): RequestFailure {
-  const httpStatus =
-    error instanceof BillingError
-      ? error.httpStatus
-      : error instanceof ModelError
-        ? error.code === "stream_idle_timeout"
-          ? 504
-          : error.status
-        : 502;
-  const errorCode =
-    error instanceof BillingError
-      ? error.code
-      : error instanceof UpstreamStreamError && typeof error.provider.code === "string"
-        ? error.provider.code
-        : error instanceof ModelError
-          ? error.code
-          : "upstream_stream_error";
-  const errorMessage = error instanceof Error ? error.message : "Upstream stream error";
-  return { status: httpStatus, code: errorCode, message: errorMessage };
-}
-
 export function createConversationReadableStream(input: ConversationReadableStreamInput): Response {
   const {
     deps,
@@ -81,13 +73,12 @@ export function createConversationReadableStream(input: ConversationReadableStre
   } = input;
 
   const { requestId, clientSignal, drainSignal } = ctx;
-  const { estimatedInputTokens, operation } = ctx.decoded;
+  const { operation } = ctx.decoded;
   const policyActive = policy.active;
   const reusableBatch: Uint8Array[] = [];
 
   deps.metrics.incrementActiveStreams();
   deps.metrics.recordTtft(ttftMs);
-  deps.router.recordKeySuccess(candidate.channelKey.id);
 
   let resolveStreamLifetime!: () => void;
   const streamLifetime = new Promise<void>((resolve) => {
@@ -97,7 +88,7 @@ export function createConversationReadableStream(input: ConversationReadableStre
 
   let streamClosed = false;
   let controllerClosed = false;
-  let drainErrorEmitted = false;
+  let errorEmitted = false;
   let completedCleanly = false;
   let abortedByClient = false;
   let deliveredBytes = initialOutChunks.length > 0;
@@ -149,30 +140,27 @@ export function createConversationReadableStream(input: ConversationReadableStre
     } catch {}
   };
 
-  const emitDrainErrorFrame = (): void => {
-    if (drainErrorEmitted || controllerClosed || clientSignal.aborted || !streamController) {
+  const emitErrorFrame = (failure: RequestFailure): void => {
+    if (errorEmitted || controllerClosed || clientSignal.aborted || !streamController) {
       return;
     }
-    drainErrorEmitted = true;
+    errorEmitted = true;
     try {
-      if (!initialFlushed) {
-        initialFlushed = true;
-        for (const chunk of initialOutChunks) {
-          deliveredBytes = true;
-          streamController.enqueue(chunk);
-        }
-        initialOutChunks.length = 0;
-      }
       streamController.enqueue(
-        formatProtocolSseError(
-          operation,
-          503,
-          "gateway_draining",
-          "Gateway is shutting down",
-          requestId,
-        ),
+        formatProtocolSseError(operation, failure.status, failure.code, failure.message, requestId),
       );
     } catch {}
+  };
+
+  const closeOnSettlementError = (): boolean => {
+    if (!settlementError) return false;
+    emitErrorFrame({
+      status: settlementError instanceof BillingError ? settlementError.httpStatus : 503,
+      code: settlementError instanceof BillingError ? settlementError.code : "settlement_failed",
+      message: settlementError instanceof Error ? settlementError.message : "Settlement failed",
+    });
+    closeController();
+    return true;
   };
 
   const onClientAbort = () => {
@@ -180,17 +168,36 @@ export function createConversationReadableStream(input: ConversationReadableStre
     closeController();
     void finalizeDetached();
   };
-  const onDrainAbort = () => {
-    void (async () => {
-      emitDrainErrorFrame();
-      await finalizeDetached(GATEWAY_DRAINING);
-      closeController();
-    })();
+  const stopStream = async (failure: RequestFailure): Promise<void> => {
+    if (finalizePromise) return finalizePromise;
+    emitErrorFrame(failure);
+    await finalizeDetached(failure);
+    closeController();
   };
+  const onDrainAbort = () => void stopStream(GATEWAY_DRAINING);
 
-  const finalizeDetached = (terminalError?: RequestFailure): Promise<void> => {
+  const currentAnswer = (): SettleSuccessInput => ({
+    candidate,
+    primaryCandidate,
+    ...readStreamAnswer(ctx, providerStream, completedCleanly),
+    latencyMs: performance.now() - attemptStartedAtMs,
+    ttftMs,
+    responseId: responseId.value,
+  });
+  const checkpoints = createStreamCheckpoints({
+    deps,
+    accounting,
+    answer: currentAnswer,
+    stop: (failure) => void stopStream(failure),
+  });
+
+  const finalizeDetached = (
+    terminalError?: RequestFailure,
+    providerFailure?: UpstreamStreamError,
+  ): Promise<void> => {
     if (finalizePromise) return finalizePromise;
     streamClosed = true;
+    const saved = checkpoints.close();
     const work = (async () => {
       let settledUsage: Usage | null = null;
       const effectiveError: RequestFailure | null =
@@ -206,7 +213,7 @@ export function createConversationReadableStream(input: ConversationReadableStre
             : null);
       try {
         readGuard.dispose();
-        await reader.cancel().catch(() => undefined);
+        await Promise.all([saved, reader.cancel().catch(() => undefined)]);
         try {
           reader.releaseLock();
         } catch {}
@@ -215,37 +222,25 @@ export function createConversationReadableStream(input: ConversationReadableStre
         }
         const latencyMs = performance.now() - attemptStartedAtMs;
         if (deliveredBytes || providerStream.hasTargetOutput) {
-          const usage = resolveStreamUsage({
-            providerStream,
-            estimatedInputTokens,
-            completedCleanly,
-            deliveredAnyContent: providerStream.hasTargetOutput,
-          });
-          settledUsage = usage;
+          const answer = currentAnswer();
+          settledUsage = answer.usage;
           const settled = await accounting.settleSuccess({
-            candidate,
-            primaryCandidate,
-            usage,
-            usageConflict: providerStream.usageConflict,
-            latencyMs,
-            ttftMs,
-            responseId: responseId.value,
+            ...answer,
             ...(effectiveError ? { errorCode: effectiveError.code } : {}),
           });
-          const outTokens = Number(usage.output_tokens ?? 0);
-          if (!effectiveError || effectiveError.status < 500) {
-            deps.router.recordChannelSuccess(
-              candidate.route.channelId,
-              ttftMs,
-              outTokens,
-              latencyMs,
-            );
-          } else if (effectiveError.code !== "gateway_draining") {
-            deps.router.recordChannelFailure(candidate.route.channelId);
-          }
+          recordAnswerHealth(
+            deps,
+            candidate,
+            { ttftMs, latencyMs, outputTokens: Number(settled.usage.output_tokens ?? 0) },
+            effectiveError,
+            providerFailure && providerFailure.provider.retry_kind !== "client_error"
+              ? mapStreamRetryReason(providerFailure)
+              : undefined,
+          );
+          recordAdaptations(input, answer.adaptations);
           recordFinalAttempt(ctx, candidate, {
             failure: effectiveError ?? undefined,
-            chargeId: settled.result.chargeId,
+            chargeId: settled.chargeId,
             latencyMs,
             ttftMs,
             responseId: responseId.value,
@@ -270,16 +265,13 @@ export function createConversationReadableStream(input: ConversationReadableStre
             failedCostAtoms = 0n;
           }
         }
-        console.error(
-          JSON.stringify({
-            service: "gateway",
-            event: "stream_settlement_failed",
-            requestId,
-            organizationId: ctx.apiKey.organizationId,
-            customerCostAtoms: failedCostAtoms.toString(),
-            error: error instanceof Error ? error.message : String(error),
-          }),
-        );
+        reportSystemEvent(deps.db, {
+          service: "gateway",
+          code: "stream_settlement_failed",
+          subject: ctx.apiKey.organizationId,
+          error,
+          detail: { request_id: requestId, customer_cost_atoms: failedCostAtoms },
+        });
         if (!accounting.isFinalized) {
           await accounting
             .releaseOnFailure({
@@ -322,13 +314,20 @@ export function createConversationReadableStream(input: ConversationReadableStre
         return;
       }
       if (!initialFlushed) {
+        const failure = await checkpoints.save();
+        if (finalizePromise) {
+          await finalizeDetached();
+          closeController();
+          return;
+        }
+        if (failure && failure !== HOLD_EXHAUSTED) return stopStream(failure);
         initialFlushed = true;
         for (const chunk of initialOutChunks) {
           deliveredBytes = true;
           controller.enqueue(chunk);
         }
         initialOutChunks.length = 0;
-        readGuard.pause();
+        if (failure) return stopStream(failure);
         return;
       }
       try {
@@ -342,23 +341,15 @@ export function createConversationReadableStream(input: ConversationReadableStre
           if (readRes.done) {
             readGuard.dispose();
             const { events, error } = decoder.read(EMPTY_BYTES, true);
-            if (error) throw error;
             reusableBatch.length = 0;
             if (policyActive) {
               await consumeEventsAsync(events, reusableBatch);
             } else {
               consumeEventsSync(events, reusableBatch);
             }
-            if (decoder.incomplete) {
-              throw new ModelError(502, "stream_interrupted", "Upstream stream truncated");
-            }
+            if (error) throw error;
             providerStream.assertComplete();
-            const usage = resolveStreamUsage({
-              providerStream,
-              estimatedInputTokens,
-              completedCleanly: true,
-              deliveredAnyContent: true,
-            });
+            const { usage } = readStreamAnswer(ctx, providerStream, true);
             const finalized = providerStream.finalize(usage);
             terminalChunks.push(...finalized);
             let finalOut: Iterable<Uint8Array>;
@@ -377,7 +368,7 @@ export function createConversationReadableStream(input: ConversationReadableStre
               finalOut = terminalChunks;
             }
             completedCleanly = true;
-            if (streamClosed || controllerClosed || drainErrorEmitted) {
+            if (streamClosed || controllerClosed || errorEmitted) {
               await finalizeDetached();
               closeController();
               return;
@@ -385,22 +376,7 @@ export function createConversationReadableStream(input: ConversationReadableStre
             clientSignal.removeEventListener("abort", onClientAbort);
             drainSignal.removeEventListener("abort", onDrainAbort);
             await finalizeDetached();
-            if (controllerClosed) return;
-            if (settlementError) {
-              const errStatus =
-                settlementError instanceof BillingError ? settlementError.httpStatus : 503;
-              const errCode =
-                settlementError instanceof BillingError
-                  ? settlementError.code
-                  : "settlement_failed";
-              const errMsg =
-                settlementError instanceof Error ? settlementError.message : "Settlement failed";
-              controller.enqueue(
-                formatProtocolSseError(operation, errStatus, errCode, errMsg, requestId),
-              );
-              closeController();
-              return;
-            }
+            if (controllerClosed || closeOnSettlementError()) return;
             for (let i = 0; i < reusableBatch.length; i++) controller.enqueue(reusableBatch[i]!);
             reusableBatch.length = 0;
             for (const chunk of finalOut) controller.enqueue(chunk);
@@ -408,23 +384,27 @@ export function createConversationReadableStream(input: ConversationReadableStre
             return;
           }
           const { events, error } = decoder.read(readRes.value, false);
-          if (error) throw error;
           reusableBatch.length = 0;
           if (policyActive) {
             await consumeEventsAsync(events, reusableBatch);
           } else {
             consumeEventsSync(events, reusableBatch);
           }
+          if (error) throw error;
           if (streamClosed || controllerClosed) {
             await finalizeDetached();
             closeController();
             return;
           }
+          if (events.length > 0) {
+            const failure = await checkpoints.save();
+            if (streamClosed || controllerClosed) return;
+            if (failure) return stopStream(failure);
+          }
           if (reusableBatch.length > 0) {
             deliveredBytes = true;
             for (let i = 0; i < reusableBatch.length; i++) controller.enqueue(reusableBatch[i]!);
             reusableBatch.length = 0;
-            readGuard.pause();
             return;
           }
         }
@@ -433,16 +413,21 @@ export function createConversationReadableStream(input: ConversationReadableStre
         clientSignal.removeEventListener("abort", onClientAbort);
         drainSignal.removeEventListener("abort", onDrainAbort);
         if (drainSignal.aborted && !clientSignal.aborted) {
-          emitDrainErrorFrame();
+          emitErrorFrame(GATEWAY_DRAINING);
           await finalizeDetached(GATEWAY_DRAINING);
           closeController();
           return;
         }
-        const alreadyClosed = streamClosed || controllerClosed || drainErrorEmitted;
-        const terminalError = classifyMidStreamError(error);
-        await finalizeDetached(terminalError);
-        if (!alreadyClosed && !clientSignal.aborted) {
+        const alreadyClosed = streamClosed || controllerClosed || errorEmitted;
+        const reviewed = await flushReviewedAnswer(policy, error, clientSignal);
+        const terminalError = classifyMidStreamError(reviewed.error);
+        await finalizeDetached(
+          terminalError,
+          reviewed.error instanceof UpstreamStreamError ? reviewed.error : undefined,
+        );
+        if (!alreadyClosed && !clientSignal.aborted && !closeOnSettlementError()) {
           try {
+            for (const chunk of [...reusableBatch, ...reviewed.chunks]) controller.enqueue(chunk);
             controller.enqueue(
               formatProtocolSseError(
                 operation,

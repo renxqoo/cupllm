@@ -4,6 +4,7 @@ import * as B from "./types.ts";
 
 const MAX_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff";
 const MAX_XID_STRIDE = 2_000;
+const ROLLUP_LOCK_KEY = 88421011;
 
 type ProbeRow = {
   safe_xmin: string;
@@ -33,6 +34,7 @@ export async function refreshUsageDailyRollups(
     throw new RangeError("batchLimit must be positive");
   const xidStride = BigInt(Math.max(1, Math.min(MAX_XID_STRIDE, Math.ceil(batchLimit / 5))));
   return db.begin("isolation level read committed", async (tx) => {
+    await tx`SELECT pg_advisory_xact_lock(${ROLLUP_LOCK_KEY})`;
     const [wmRow]: { value: unknown }[] =
       await tx`SELECT value FROM public.platform_settings WHERE key = 'usage_rollup_watermark' FOR UPDATE`;
     const wm = parseWm(wmRow?.value);
@@ -160,4 +162,55 @@ export async function drainUsageDailyRollups(db: SQL, batchLimit = 10_000) {
     watermark = res.watermark;
     if (!res.hasMore) return { totalProcessedRows, totalUpsertedBuckets, watermark };
   }
+}
+
+export type ChargeCosts = {
+  readonly supplierCurrency: string;
+  readonly supplierCostAtoms: bigint;
+  readonly supplierCostUsdAtoms: bigint;
+  readonly subsidyAtoms: bigint;
+};
+
+export async function correctChargeCostsInTx(
+  tx: SQL,
+  charge: { readonly id: string; readonly created_at_iso: string },
+  recorded: ChargeCosts,
+  actual: ChargeCosts,
+): Promise<void> {
+  const supplierUsdDelta = actual.supplierCostUsdAtoms - recorded.supplierCostUsdAtoms;
+  const subsidyDelta = actual.subsidyAtoms - recorded.subsidyAtoms;
+  if (
+    actual.supplierCurrency === recorded.supplierCurrency &&
+    supplierUsdDelta === 0n &&
+    subsidyDelta === 0n &&
+    actual.supplierCostAtoms === recorded.supplierCostAtoms
+  )
+    return;
+  await tx`SELECT pg_advisory_xact_lock_shared(${ROLLUP_LOCK_KEY})`;
+  await tx`
+    UPDATE public.usage_charges
+    SET supplier_currency = ${actual.supplierCurrency},
+        supplier_cost_atoms = ${`${actual.supplierCostAtoms}`}::bigint,
+        supplier_cost_usd_atoms = ${`${actual.supplierCostUsdAtoms}`}::bigint,
+        subsidy_atoms = ${`${actual.subsidyAtoms}`}::bigint
+    WHERE id = ${charge.id}::uuid AND created_at = ${charge.created_at_iso}::timestamptz
+  `;
+  const [wmRow]: { value: unknown }[] =
+    await tx`SELECT value FROM public.platform_settings WHERE key = 'usage_rollup_watermark'`;
+  const wm = parseWm(wmRow?.value);
+  await tx`
+    UPDATE public.usage_daily_rollups r
+    SET supplier_cost_usd_atoms = r.supplier_cost_usd_atoms + ${`${supplierUsdDelta}`}::bigint,
+        subsidy_atoms = r.subsidy_atoms + ${`${subsidyDelta}`}::bigint
+    FROM public.usage_charges uc
+    WHERE uc.id = ${charge.id}::uuid
+      AND uc.created_at = ${charge.created_at_iso}::timestamptz
+      AND (public.xid8_to_int8(uc.commit_xid), uc.id)
+        <= (${wm.last_commit_xid}::bigint, ${wm.last_id}::uuid)
+      AND r.day = (uc.created_at AT TIME ZONE 'UTC')::date
+      AND r.organization_id = uc.organization_id
+      AND r.api_key_id = coalesce(uc.api_key_id, ${NIL_UUID}::uuid)
+      AND r.model_id = uc.model_id
+      AND r.channel_id = coalesce(uc.channel_id, ${NIL_UUID}::uuid)
+  `;
 }

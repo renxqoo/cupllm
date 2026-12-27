@@ -11,10 +11,11 @@ import { ArrowUpRight, CheckCircle2, RefreshCw } from 'lucide-react'
 import { type PricingOperation } from '@/api/pricing'
 import { operationLabel } from '@/lib/pricing'
 import { statusLabel } from '@/lib/status'
+import { SYSTEM_EVENT_DESCRIPTIONS } from '@/lib/system-events'
 import { useTodoDrawer } from '@/context/todo-drawer-context'
 import { useCurrencies } from '@/hooks/use-currencies'
 
-type TodoFilterTab = 'all' | 'supply' | 'finance' | 'risk' | 'apps'
+type TodoFilterTab = 'all' | 'supply' | 'finance' | 'risk' | 'apps' | 'system'
 
 const CHANNEL_ISSUE_LABELS: Record<string, string> = {
   auto_disabled: '已熔断',
@@ -44,6 +45,7 @@ export function GlobalTodoDrawer() {
     (counts?.frozen_debt_organizations ?? 0)
   const riskCount = counts?.open_usage_monitor_findings ?? 0
   const appsCount = counts?.pending_enterprise_applications ?? 0
+  const systemCount = counts?.open_system_events ?? 0
   const totalCount = data?.total_count ?? 0
 
   const showSupply = (tab === 'all' || tab === 'supply') && supplyCount > 0
@@ -56,12 +58,15 @@ export function GlobalTodoDrawer() {
     (counts?.frozen_debt_organizations ?? 0) > 0
   const showApps = (tab === 'all' || tab === 'apps') && appsCount > 0
 
+  const showSystem = (tab === 'all' || tab === 'system') && systemCount > 0
+
   const tabs: { key: TodoFilterTab; label: string; count: number }[] = [
     { key: 'all', label: '全部', count: totalCount },
     { key: 'supply', label: '供给异常', count: supplyCount },
     { key: 'finance', label: '资金与复核', count: financeCount },
     { key: 'risk', label: '风控告警', count: riskCount },
     { key: 'apps', label: '组织申请', count: appsCount },
+    { key: 'system', label: '系统事件', count: systemCount },
   ]
 
   function closeAndNavigate() {
@@ -126,7 +131,7 @@ export function GlobalTodoDrawer() {
       footer={
         <div className='flex w-full items-center justify-between gap-2'>
           <span className='font-mono-tabular text-[12px] text-[var(--text-muted)]'>
-            实时同步 · 覆盖 5 类平台巡检源
+            实时同步 · 覆盖 6 类平台巡检源
           </span>
           <Button
             type='button'
@@ -153,7 +158,7 @@ export function GlobalTodoDrawer() {
             当前无待处理平台异常
           </p>
           <p className='text-[12px] text-[var(--text-muted)]'>
-            渠道池、异步任务复核、用量监控、欠费账务与组织审批均处于健康状态。
+            渠道池、异步任务复核、用量监控、欠费账务、组织审批与系统自身均处于健康状态。
           </p>
         </div>
       )}
@@ -424,6 +429,55 @@ export function GlobalTodoDrawer() {
                 </Button>
               </div>
             ))}
+          </div>
+        </section>
+      )}
+
+      {showSystem && data && (
+        <section className='space-y-2.5'>
+          <div className='flex items-center justify-between'>
+            <div className='flex items-center gap-2 text-[12.5px] font-semibold text-[var(--text-primary)]'>
+              <span className='size-2 rounded-full bg-[var(--status-danger)]' />
+              <span>系统事件</span>
+              <Badge variant='destructive' className='font-mono-tabular'>
+                {systemCount}
+              </Badge>
+            </div>
+            <Link
+              to='/system-events'
+              onClick={closeAndNavigate}
+              className='btn-nowrap inline-flex items-center gap-0.5 text-[12px] font-medium text-[var(--brand-text)] hover:underline'
+            >
+              前往系统事件
+              <ArrowUpRight className='size-3.5' />
+            </Link>
+          </div>
+          <div className='divide-y divide-[var(--border-subtle)] overflow-hidden rounded-xl border border-[var(--border-subtle)]'>
+            {data.open_system_events.map((event) => {
+              const { title, impact } = SYSTEM_EVENT_DESCRIPTIONS[event.code]
+              return (
+                <div
+                  key={event.id}
+                  className='space-y-1 bg-[var(--bg-surface)] p-3.5'
+                >
+                  <div className='flex items-center gap-2'>
+                    <span className='text-[13px] font-semibold text-[var(--text-primary)]'>
+                      {title}
+                    </span>
+                    <Badge
+                      variant={
+                        event.severity === 'ERROR' ? 'destructive' : 'warning'
+                      }
+                    >
+                      {event.occurrences.toLocaleString()} 次
+                    </Badge>
+                  </div>
+                  <p className='text-[11.5px] text-[var(--text-muted)]'>
+                    {impact}
+                  </p>
+                </div>
+              )
+            })}
           </div>
         </section>
       )}

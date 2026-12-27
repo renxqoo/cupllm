@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, test } from "bun:test";
-import { SCHEMA_VERSION } from "@gateway/db";
+import { SCHEMA_VERSION, flushSystemEvents } from "@gateway/db";
 import { encryptWithKeyring, parseEncryptionKeyring } from "@gateway/runtime";
 import type { SQL } from "bun";
 import { runAlertsAndMailJob, sendViaSmtp } from "../alerts-and-mail-job.ts";
@@ -11,56 +11,16 @@ import { runPricingSyncJob } from "../pricing-sync-job.ts";
 import { runRollupsRefresh } from "../rollups-job.ts";
 import { createWorkerHttpHandler, type WorkerRunner } from "../runner.ts";
 
+const REQUIRED_ENV = {
+  DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+  REDIS_URL: "redis://127.0.0.1:1",
+};
+
 describe("Worker config, HTTP endpoints, and soft-budget guard", () => {
-  test("loadWorkerConfig validates defaults, DB max range 3..16 (default 8), and pricing sync source", () => {
-    const cfg = loadWorkerConfig({
-      DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
-    });
-    expect(cfg.port).toBe(8082);
-    expect(cfg.dbMaxConnections).toBe(8);
-    expect(cfg.rollupIntervalMs).toBe(1_000);
-    expect(cfg.orphanSweepIntervalMs).toBe(30_000);
-    expect(cfg.partitionRunwayTargetMonths).toBe(3);
-
-    expect(
-      loadWorkerConfig({
-        DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
-        WORKER_DB_MAX: "3",
-      }).dbMaxConnections,
-    ).toBe(3);
-
-    expect(
-      loadWorkerConfig({
-        DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
-        WORKER_DB_MAX: "16",
-      }).dbMaxConnections,
-    ).toBe(16);
-
-    expect(() =>
-      loadWorkerConfig({
-        DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
-        WORKER_DB_MAX: "17",
-      }),
-    ).toThrow(RangeError);
-
-    expect(() =>
-      loadWorkerConfig({
-        DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
-        WORKER_DB_MAX: "2",
-      }),
-    ).toThrow(RangeError);
-
-    expect(() =>
-      loadWorkerConfig({
-        DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
-        WORKER_PRICING_SYNC_SOURCE: "unknown",
-      }),
-    ).toThrow(TypeError);
-  });
-
   test("loadWorkerConfig prioritizes WORKER_HEALTH_PORT and WORKER_HEALTH_HOST over PORT and HOST to avoid colliding with gateway on 8080", () => {
     const sharedEnvCfg = loadWorkerConfig({
       DATABASE_URL: "postgres://u:p@127.0.0.1:55442/stg_local",
+      REDIS_URL: "redis://127.0.0.1:1",
       HOST: "0.0.0.0",
       PORT: "8080",
       WORKER_HEALTH_HOST: "127.0.0.1",
@@ -71,6 +31,7 @@ describe("Worker config, HTTP endpoints, and soft-budget guard", () => {
 
     const fallbackCfg = loadWorkerConfig({
       DATABASE_URL: "postgres://u:p@127.0.0.1:55442/stg_local",
+      REDIS_URL: "redis://127.0.0.1:1",
       HOST: "127.0.0.1",
       PORT: "9092",
     });
@@ -300,9 +261,11 @@ describe("Worker config, HTTP endpoints, and soft-budget guard", () => {
     const goodSecret = encryptWithKeyring("sk-ok", keyring, `channel_key:${chId}:${keyOkId}`);
     const badSecret = encryptWithKeyring("sk-bad", otherKeyring, `channel_key:${chId}:${keyBadId}`);
 
-    const mockSql = (async (strings: TemplateStringsArray) => {
+    const events: { code: string; subject: string }[] = [];
+    const mockSql = (async (strings: TemplateStringsArray, rows: typeof events) => {
       const q = strings.join("?").replace(/\s+/g, " ").trim();
       queries.push(q);
+      if (q.includes("public.system_events")) events.push(...rows);
       if (q.startsWith("SELECT k.id AS key_id")) {
         return [
           {
@@ -330,6 +293,7 @@ describe("Worker config, HTTP endpoints, and soft-budget guard", () => {
       }
       return [];
     }) as unknown as SQL;
+    Object.assign(mockSql, { json: (value: unknown) => value });
 
     try {
       const res = await probeCooledDownKeys(mockSql, {
@@ -337,6 +301,8 @@ describe("Worker config, HTTP endpoints, and soft-budget guard", () => {
         quotaGuard: null,
         allowPrivateUpstream: true,
       });
+      await flushSystemEvents(mockSql);
+      expect(events).toMatchObject([{ code: "channel_key_decrypt_failed", subject: keyBadId }]);
       expect(res.keysProbed).toBe(1);
       expect(res.keysRecovered).toBe(1);
       expect(queries[0]).toContain("AND k.cooldown_until <= now()");
@@ -488,7 +454,7 @@ describe("Worker config, HTTP endpoints, and soft-budget guard", () => {
   test("symptom: worker alert signing secret reuses static default or raw KEY_PEPPER and starts without secrets in production", () => {
     const keyPepper = "worker-test-pepper-value";
     const derivedCfg = loadWorkerConfig({
-      DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+      ...REQUIRED_ENV,
       NODE_ENV: "production",
       KEY_PEPPER: keyPepper,
     });
@@ -499,7 +465,7 @@ describe("Worker config, HTTP endpoints, and soft-budget guard", () => {
 
     expect(() =>
       loadWorkerConfig({
-        DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+        ...REQUIRED_ENV,
         NODE_ENV: "production",
       }),
     ).toThrow(/ALERT_SIGNING_SECRET|KEY_PEPPER/);

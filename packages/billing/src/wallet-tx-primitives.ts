@@ -6,10 +6,13 @@ import {
 } from "@gateway/db";
 import type { SettlementCurrency } from "@gateway/kernel";
 import type { SQL } from "bun";
+import { report } from "./settlement-log.ts";
 import { readOrgBalanceInTx } from "./hydration.ts";
 import {
   BillingError,
   type HydratedOrgBalance,
+  type HydratedMemberAllocation,
+  type HydratedKeySpend,
   type QuotaGuard,
   assertLuaSafeAtoms,
   cmpAsc,
@@ -37,6 +40,9 @@ export type WalletDeltaOptions = {
 export type ExistingTransactionRow = {
   id: string;
   organization_id: string;
+  kind: WalletTransactionKind;
+  reference_type: string | null;
+  reference_id: string | null;
   cash_delta_atoms: string;
   grant_delta_atoms: string;
   grant_breakdown: WalletTransactionGrantBreakdownItem[] | string;
@@ -82,12 +88,49 @@ export function ceilProportion(total: bigint, part: bigint, whole: bigint): bigi
 }
 
 export async function syncBalanceSnapshots(
+  db: SQL,
   quotaGuard: QuotaGuard | null | undefined,
   snapshots: readonly HydratedOrgBalance[],
 ): Promise<void> {
-  if (quotaGuard && snapshots.length > 0) {
-    await Promise.all(snapshots.map((snapshot) => quotaGuard.syncBalance(snapshot)));
-  }
+  if (!quotaGuard || !snapshots.length) return;
+  await Promise.all(
+    snapshots.map(async (snapshot) => {
+      try {
+        await quotaGuard.syncBalance(snapshot);
+      } catch (error) {
+        report(db, { code: "redis_sync_failed", subject: snapshot.organizationId, error });
+      }
+    }),
+  );
+}
+
+export async function syncChargeSnapshots(
+  db: SQL,
+  guard: QuotaGuard | null,
+  snapshots: {
+    orgSnap?: HydratedOrgBalance | null;
+    keySnap: HydratedKeySpend | null;
+    memberSnap: HydratedMemberAllocation | null;
+  },
+) {
+  if (!guard) return;
+  const { orgSnap, keySnap, memberSnap } = snapshots;
+  const sync = async (write: () => Promise<unknown>) => {
+    try {
+      await write();
+    } catch (error) {
+      report(db, {
+        code: "redis_sync_failed",
+        error,
+        subject: orgSnap?.organizationId ?? memberSnap?.organizationId ?? keySnap?.apiKeyId,
+      });
+    }
+  };
+  await Promise.all([
+    orgSnap && sync(() => guard.syncBalance(orgSnap)),
+    keySnap && sync(() => guard.hydrateKey(keySnap)),
+    memberSnap && sync(() => guard.syncMemberAllocation(memberSnap)),
+  ]);
 }
 
 export async function lockWalletsAsc(
@@ -175,7 +218,7 @@ export async function readNonUsageIdempotency(
   idempotencyKey: string,
 ): Promise<ExistingTransactionRow | undefined> {
   const [existing]: ExistingTransactionRow[] =
-    await tx`SELECT id, organization_id, cash_delta_atoms::text, grant_delta_atoms::text, grant_breakdown, subscription_id FROM public.wallet_transactions WHERE idempotency_key = ${idempotencyKey} AND kind <> 'USAGE_BATCH'`;
+    await tx`SELECT id, organization_id, cash_delta_atoms::text, grant_delta_atoms::text, grant_breakdown, subscription_id, kind, reference_type, reference_id FROM public.wallet_transactions WHERE idempotency_key = ${idempotencyKey} AND kind <> 'USAGE_BATCH'`;
   if (existing && existing.organization_id !== organizationId) {
     failBilling("IDEMPOTENCY_KEY_CONFLICT", "Idempotency key belongs to another organization", 409);
   }
@@ -199,6 +242,6 @@ export async function runOrgMutation<T extends Record<string, unknown>>(
     const applied = out.applied ?? !existingTx;
     return { ...out, applied, snapshot: await readOrgBalanceInTx(tx, key.organizationId) };
   });
-  await syncBalanceSnapshots(quotaGuard, [result.snapshot]);
+  await syncBalanceSnapshots(db, quotaGuard, [result.snapshot]);
   return result;
 }

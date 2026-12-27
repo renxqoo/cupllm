@@ -1,4 +1,9 @@
-import { fastUuidV7, type ChannelHealthEventKind, type ChannelRoutingPolicy } from "@gateway/db";
+import {
+  reportSystemEvent,
+  fastUuidV7,
+  type ChannelHealthEventKind,
+  type ChannelRoutingPolicy,
+} from "@gateway/db";
 import { parseJsonField } from "@gateway/kernel";
 import {
   fetchProviderBalance,
@@ -115,15 +120,13 @@ export async function probeCooledDownKeys(
       } catch (error) {
         decryptFailed = true;
         failureCode = "key_decrypt_failed";
-        console.error(
-          JSON.stringify({
-            service: "worker",
-            event: "channel_key_decrypt_failed",
-            channel_id: row.channel_id,
-            key_id: row.key_id,
-            error: error instanceof Error ? error.message : String(error),
-          }),
-        );
+        reportSystemEvent(db, {
+          service: "worker",
+          code: "channel_key_decrypt_failed",
+          subject: row.key_id,
+          error,
+          detail: { channel_id: row.channel_id },
+        });
       }
       if (!decryptFailed && secret !== null) {
         const policy = parsePolicy(row.routing_policy);

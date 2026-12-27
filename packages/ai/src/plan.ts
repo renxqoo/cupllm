@@ -9,7 +9,7 @@ import { selectEndpointPath } from "./provider/declarative.ts";
 import { planProviderTokenCount } from "./provider/token-count.ts";
 
 import { stringifyExact } from "./protocol/wire/json.ts";
-import { measureRequestInputTokens } from "./protocol/usage/characters.ts";
+import { measureRequestInputTokens } from "./protocol/usage/input-tokens.ts";
 import { validateRequestPolicy } from "./protocol/policy/parameters.ts";
 import {
   assertProviderDestination,

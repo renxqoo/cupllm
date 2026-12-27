@@ -332,6 +332,24 @@ describe("Stage 2A: GW-3 FastLinearPlan equivalence for reasoning_tokens and cac
     expect(planUsesCharacterPricing(plan, "char-tts")).toBe(true);
   });
 
+  test("symptom: the fast path billed unpriced cache tokens differently from the exact evaluator", () => {
+    const tokens = { input_tokens: "1000", output_tokens: "0" };
+    const writes = { cache_write_tokens: "500", cache_write_5m_tokens: "300" };
+    const cases: readonly (readonly [typeof plainSnap, Usage, bigint])[] = [
+      [plainSnap, { ...tokens, cached_input_tokens: "200" }, 1_440_000n],
+      [plainSnap, { ...tokens, cache_write_tokens: "500" }, 1_800_000n],
+      [plainSnap, { ...tokens, cache_write_5m_tokens: "500" }, 1_800_000n],
+      [plainSnap, { ...tokens, ...writes, cache_write_1h_tokens: "200" }, 1_800_000n],
+      [single5mSnap, { ...tokens, ...writes, cache_write_1h_tokens: "200" }, 1_575_000n],
+      [single5mSnap, { ...tokens, ...writes }, 1_575_000n],
+      [single5mSnap, { ...tokens, cache_write_tokens: "500" }, 1_625_000n],
+    ];
+    for (const [snap, usage, atoms] of cases) {
+      expect(evaluateSnapshotAtoms(snap, usage), JSON.stringify(usage)).toBe(atoms);
+      expect(evaluateSnapshotCost(snap, usage).total_atoms, JSON.stringify(usage)).toBe(atoms);
+    }
+  });
+
   test("bails out cleanly on invalid reasoning_tokens > output_tokens and mismatched/incomplete cache writes", () => {
     const invalidCases: { snap: typeof splitSnap; usage: Usage }[] = [
       {

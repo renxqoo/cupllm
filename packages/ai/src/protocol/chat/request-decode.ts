@@ -1,3 +1,4 @@
+import type { Protocol } from "../../values/vocabulary.ts";
 import type { Loss } from "../ir/loss.ts";
 import type { RequestDecodeContext } from "../ir/request-codec.ts";
 import type { Part, ToolResultBlock } from "../ir/request.ts";
@@ -216,4 +217,8 @@ export function decodeChatRequest(source: JsonObject, ctx: RequestDecodeContext)
   decodeTools(body, ctx);
   const format = readOutputFormat(body.response_format, ctx, true);
   if (format) ctx.result.outputFormat = format;
+}
+
+export function readIncludeChatUsage(protocol: Protocol, body: JsonObject): boolean {
+  return protocol === "chat" && optionalObject(body.stream_options).include_usage === true;
 }

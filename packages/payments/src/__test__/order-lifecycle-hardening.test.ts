@@ -185,6 +185,7 @@ describe("Order refund, webhook, checkout, and invoice hardening regressions", (
           id: "77777777-7777-4777-8777-777777777777",
           payment_order_id: TEST_ORDER_ID,
           provider: "stripe",
+          request_key: "req-admin-inflight-1",
           external_refund_id: "req-admin-inflight-1",
           kind: "REFUND",
           fiat_cents: 400,

@@ -1,7 +1,16 @@
 import { operations as ALL_OPERATIONS, type Operation } from "@gateway/ai/values";
 import type { FallbackSubsidyPolicy } from "@gateway/db";
-import { parseJsonField } from "@gateway/kernel";
-import type { PlatformSettings } from "./snapshot-types.ts";
+import {
+  BILLING_POLICY_RANGES,
+  type IntegerSettingRange,
+  isWithinSettingRange,
+  parseJsonField,
+  type BillingPolicyIntegerKey,
+  NEW_DEBT_LIMIT_USD_ATOMS,
+  RESERVATION_MODES,
+  type ReservationMode,
+} from "@gateway/kernel";
+import type { OverdraftSettings, PlatformSettings } from "./snapshot-types.ts";
 
 export { parseJsonField };
 
@@ -106,6 +115,35 @@ export function parseFallbackSubsidyPolicy(
   };
 }
 
+function parseOverdraftSettings(settings: ReadonlyMap<string, unknown>): OverdraftSettings {
+  const integer = (
+    key: "overdraft_topup_ratio_bps" | "overdraft_topup_hold_days",
+    strictest: number,
+  ): number => {
+    const { min, max, fallback } = BILLING_POLICY_RANGES[key];
+    if (!settings.has(key)) return fallback;
+    return parseOptionalBoundedIntSetting(settings.get(key), min, max) ?? strictest;
+  };
+  const debtKey = "overdraft_daily_new_debt_limit_usd_atoms";
+  const debtLimit = settings.has(debtKey)
+    ? (parseNonNegativeAtomsValue(settings.get(debtKey)) ?? 0n)
+    : NEW_DEBT_LIMIT_USD_ATOMS.fallback;
+  const limits = settings.get("overdraft_limit_by_currency");
+  return {
+    limitAtomsByCurrency: new Map(
+      Object.entries(limits && typeof limits === "object" ? limits : {}).map(
+        ([currency, value]) => [currency, parseNonNegativeAtomsValue(value) ?? 0n],
+      ),
+    ),
+    topupRatioBps: integer("overdraft_topup_ratio_bps", 0),
+    topupHoldDays: integer(
+      "overdraft_topup_hold_days",
+      BILLING_POLICY_RANGES.overdraft_topup_hold_days.max,
+    ),
+    dailyNewDebtLimitUsdAtoms: debtLimit > NEW_DEBT_LIMIT_USD_ATOMS.max ? 0n : debtLimit,
+  };
+}
+
 export function parsePlatformSettings(
   settingRows: readonly { key: string; value: unknown }[],
 ): PlatformSettings {
@@ -113,6 +151,13 @@ export function parsePlatformSettings(
     settingRows.map((row) => [row.key, parseJsonField(row.value, row.value)]),
   );
   const rawCurrency = settingsMap.get("default_settlement_currency");
+  const billingPolicy = (key: BillingPolicyIntegerKey): number => {
+    const range: IntegerSettingRange = BILLING_POLICY_RANGES[key];
+    const value = parseOptionalBoundedIntSetting(settingsMap.get(key), 0, range.max);
+    return value !== null && isWithinSettingRange(value, range) ? value : range.fallback;
+  };
+  const reservationMode = (key: string): ReservationMode =>
+    RESERVATION_MODES.find((mode) => mode === settingsMap.get(key)) ?? "shadow";
   return {
     defaultSettlementCurrency:
       typeof rawCurrency === "string" && rawCurrency.length > 0 ? rawCurrency : "USD",
@@ -135,6 +180,16 @@ export function parsePlatformSettings(
       64,
       1_000_000,
     ),
+    reservationInputSafetyBps: billingPolicy("reservation_input_safety_bps"),
+    reservationOutputSegmentTokens: billingPolicy("reservation_output_segment_tokens"),
+    reservationSessionEvidenceMode: reservationMode("reservation_session_evidence_mode"),
+    reservationCacheMode: reservationMode("reservation_cache_mode"),
+    reservationCacheRecoverHits: billingPolicy("reservation_cache_recover_hits"),
+    overdraft: parseOverdraftSettings(settingsMap),
+    reservationMinOutputTokens: billingPolicy("reservation_min_output_tokens"),
+    unpaidOrgMaxConcurrency: billingPolicy("unpaid_org_max_concurrency"),
+    unpaidOrgStrictInput: settingsMap.get("unpaid_org_strict_input") !== false,
+    sessionKeyAffinityEnabled: settingsMap.get("session_key_affinity_enabled") !== false,
     defaultOrgRpm: parseOptionalBoundedIntSetting(
       settingsMap.get("default_org_rpm"),
       1,

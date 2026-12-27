@@ -10,7 +10,7 @@ import {
 
 export type WorkerConfig = {
   readonly databaseUrl: string;
-  readonly redisUrl: string | undefined;
+  readonly redisUrl: string;
   readonly redisKeyPrefix: string;
   readonly port: number;
   readonly host: string;
@@ -52,6 +52,8 @@ export function loadWorkerConfig(
   if (!databaseUrl) {
     throw new Error("DATABASE_URL is required");
   }
+  const redisUrl = env.REDIS_URL?.trim();
+  if (!redisUrl) throw new Error("REDIS_URL is required");
   const rawKeys = env.ENCRYPTION_KEYS?.trim();
   const portRaw = env.WORKER_HEALTH_PORT ?? env.PORT;
   const hostRaw = env.WORKER_HEALTH_HOST?.trim() || env.HOST?.trim();
@@ -59,7 +61,7 @@ export function loadWorkerConfig(
 
   return {
     databaseUrl,
-    redisUrl: env.REDIS_URL?.trim() || undefined,
+    redisUrl,
     redisKeyPrefix: env.REDIS_KEY_PREFIX?.trim() || "stg",
     port: parseIntInRange(portRaw, 8082, 0, 65535, portVarName),
     host: hostRaw || "0.0.0.0",

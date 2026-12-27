@@ -94,6 +94,9 @@ function makeApiKeyDbRow(overrides: {
     org_tpm_limit: null,
     org_allowed_ip_cidrs: [],
     org_disabled: false,
+    org_overdraft_limit_atoms: null,
+    org_matured_topup_atoms: "0",
+    org_charged_back: false,
   };
 }
 
@@ -116,7 +119,7 @@ describe("v6 deep-review gateway isolation and async calibration regressions", (
       return [];
     });
 
-    const apiKeyCache = createApiKeyCache(db, 30_000);
+    const apiKeyCache = createApiKeyCache(db, { ttlMs: 30_000 });
     const quotaGuard = { isKeyRevoked: async () => false } as unknown as QuotaGuard;
     const touched: string[] = [];
 
@@ -167,7 +170,7 @@ describe("v6 deep-review gateway isolation and async calibration regressions", (
 
     const { db, queries } = createRecordingSql((sql, params) => {
       if (sql.includes("FROM public.api_keys")) {
-        const hash = params[0];
+        const hash = params.at(-1);
         if (hash === memberHash) {
           return [
             makeApiKeyDbRow({
@@ -253,6 +256,7 @@ describe("v6 deep-review gateway isolation and async calibration regressions", (
       quotaGuard: createMemoryQuotaGuard(),
       config: loadGatewayConfig({
         DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+        REDIS_URL: "redis://127.0.0.1:1",
         ENCRYPTION_KEYS: TEST_KEYRING,
         KEY_PEPPER: TEST_KEY_PEPPER,
       }),
@@ -336,7 +340,7 @@ describe("v6 deep-review gateway isolation and async calibration regressions", (
     const calibrationState: { resultJson: Record<string, unknown> | null } = { resultJson: null };
     const { db, queries } = createRecordingSql((sql, params) => {
       if (sql.includes("FROM public.api_keys") && !sql.includes("FROM public.async_tasks")) {
-        const hash = params[0];
+        const hash = params.at(-1);
         if (hash === memberHash) {
           return [
             makeApiKeyDbRow({
@@ -465,6 +469,9 @@ describe("v6 deep-review gateway isolation and async calibration regressions", (
             operation: "videos",
             customer_currency: "USD",
             customer_cost_atoms: "10000000000",
+            refunded_atoms: "0",
+            subsidy_atoms: "0",
+            spend_window_key: null,
             supplier_currency: "USD",
             supplier_cost_atoms: "0",
             supplier_cost_usd_atoms: "0",
@@ -528,6 +535,7 @@ describe("v6 deep-review gateway isolation and async calibration regressions", (
       nowMs: () => Date.parse("2026-06-05T12:00:00.000Z"),
       config: loadGatewayConfig({
         DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+        REDIS_URL: "redis://127.0.0.1:1",
         ENCRYPTION_KEYS: TEST_KEYRING,
         KEY_PEPPER: TEST_KEY_PEPPER,
       }),

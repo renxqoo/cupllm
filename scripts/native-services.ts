@@ -176,6 +176,8 @@ async function startRedis(service: Service) {
     service.directory,
     "--appendonly",
     "yes",
+    "--appendfsync",
+    "always",
     "--maxmemory",
     "256mb",
     "--maxmemory-policy",

@@ -1,9 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { GatewayError } from "@gateway/contracts";
 import type { OAuthProvider } from "@gateway/db";
-import { createConsoleRedis, type ConsoleRedis } from "./redis.ts";
-
-const MAX_MEMORY_OAUTH_STATES = 10_000;
+import type { AuthFallbackStore } from "./auth-fallback-store.ts";
+import type { ConsoleRedis } from "./redis.ts";
 
 export type StoredOAuthState = {
   readonly provider: OAuthProvider;
@@ -23,46 +22,12 @@ export type OAuthStateStore = {
 
 export type CreateOAuthStateStoreOptions = {
   readonly redis?: ConsoleRedis | null | undefined;
-  readonly redisUrl?: string | undefined;
   readonly redisKeyPrefix: string;
+  readonly fallback: Pick<AuthFallbackStore, "put" | "take">;
 };
 
 export function createOAuthStateStore(options: CreateOAuthStateStoreOptions): OAuthStateStore {
-  const ownsRedis = options.redis === undefined && Boolean(options.redisUrl);
-  const redis: ConsoleRedis | null =
-    options.redis !== undefined
-      ? options.redis
-      : options.redisUrl
-        ? createConsoleRedis(options.redisUrl)
-        : null;
-
-  if (!redis) {
-    const entries = new Map<string, { payload: StoredOAuthState; expiresAtMs: number }>();
-    return {
-      async set(state, payload, ttlSec) {
-        const now = Date.now();
-        for (const [k, v] of entries) {
-          if (v.expiresAtMs <= now) entries.delete(k);
-        }
-        while (entries.size >= MAX_MEMORY_OAUTH_STATES) {
-          const oldest = entries.keys().next().value;
-          if (oldest === undefined) break;
-          entries.delete(oldest);
-        }
-        entries.set(state, { payload, expiresAtMs: now + ttlSec * 1000 });
-      },
-      async consume(state) {
-        const hit = entries.get(state);
-        if (!hit) return null;
-        entries.delete(state);
-        if (hit.expiresAtMs <= Date.now()) return null;
-        return hit.payload;
-      },
-      async close() {
-        entries.clear();
-      },
-    };
-  }
+  const { redis, fallback } = options;
 
   let closed = false;
   const keyFor = (state: string) => `${options.redisKeyPrefix}:oauth_state:${state}`;
@@ -72,19 +37,22 @@ export function createOAuthStateStore(options: CreateOAuthStateStoreOptions): OA
       if (closed) {
         throw new GatewayError(503, "oauth_state_unavailable", "OAuth state store closed");
       }
-      await redis.send("SET", [
-        keyFor(state),
-        JSON.stringify(payload),
-        "EX",
-        Math.max(1, Math.trunc(ttlSec)),
-      ]);
+      const lifetimeSec = Math.trunc(ttlSec);
+      if (lifetimeSec <= 0) return;
+      const key = keyFor(state);
+      if (!redis) return fallback.put(key, payload, lifetimeSec);
+      await redis
+        .send("SET", [key, JSON.stringify(payload), "EX", lifetimeSec])
+        .catch(() => fallback.put(key, payload, lifetimeSec));
     },
     async consume(state) {
       if (closed) {
         throw new GatewayError(503, "oauth_state_unavailable", "OAuth state store closed");
       }
-      const raw = await redis.send("GETDEL", [keyFor(state)]);
-      if (typeof raw !== "string" || raw.length === 0) return null;
+      const key = keyFor(state);
+      const raw = await redis?.send("GETDEL", [key]).catch(() => null);
+      if (typeof raw !== "string" || raw.length === 0)
+        return (await fallback.take(key)) as StoredOAuthState | null;
       try {
         return JSON.parse(raw) as StoredOAuthState;
       } catch {
@@ -93,9 +61,6 @@ export function createOAuthStateStore(options: CreateOAuthStateStoreOptions): OA
     },
     async close() {
       closed = true;
-      if (ownsRedis) {
-        await redis.close();
-      }
     },
   };
 }

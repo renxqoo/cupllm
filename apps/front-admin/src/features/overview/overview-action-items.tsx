@@ -71,6 +71,15 @@ export function OverviewActionItems({
             </span>
           </Link>
         )}
+        {data && data.counts.open_system_events > 0 && (
+          <Link
+            to='/system-events'
+            className='inline-flex items-center gap-1.5 rounded-full border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-2.5 py-0.5 text-[12px] font-medium whitespace-nowrap text-[var(--status-danger)] transition-opacity hover:opacity-85'
+          >
+            <span className='size-1.5 rounded-full bg-[var(--status-danger)]' />
+            <span>系统事件 {data.counts.open_system_events}</span>
+          </Link>
+        )}
         {data && data.counts.frozen_debt_organizations > 0 && (
           <Link
             to='/orgs'

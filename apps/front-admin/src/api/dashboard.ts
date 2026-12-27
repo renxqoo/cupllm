@@ -1,3 +1,4 @@
+import { type SystemEventView } from '@gateway/contracts/console-types'
 import { http } from './client'
 import {
   type CurrencyRollupSummary,
@@ -66,6 +67,17 @@ export type ActionItemPendingEnterpriseApp = {
   created_at: string
 }
 
+export type ActionItemSystemEvent = Pick<
+  SystemEventView,
+  | 'id'
+  | 'service'
+  | 'code'
+  | 'severity'
+  | 'subject'
+  | 'occurrences'
+  | 'last_seen_at'
+>
+
 export type OverviewActionItemsResponse = {
   total_count: number
   counts: {
@@ -74,12 +86,14 @@ export type OverviewActionItemsResponse = {
     open_usage_monitor_findings: number
     frozen_debt_organizations: number
     pending_enterprise_applications?: number
+    open_system_events: number
   }
   unhealthy_channels: ActionItemUnhealthyChannel[]
   manual_review_async_tasks: ActionItemManualReviewTask[]
   open_usage_monitor_findings: ActionItemOpenFinding[]
   frozen_debt_organizations: ActionItemFrozenDebtOrg[]
   pending_enterprise_applications?: ActionItemPendingEnterpriseApp[]
+  open_system_events: ActionItemSystemEvent[]
 }
 
 export type AnalyticsGroupBy = 'day' | 'model' | 'channel' | 'org' | 'currency'

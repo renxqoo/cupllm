@@ -300,6 +300,25 @@ describe("V11 Formula & Multi-Resource Pricing Kernel (V11-1..V11-6, V11-10)", (
     expect(high.total_atoms).toBe(expectedHigh);
   });
 
+  test.each([3, 257, 4096, 16384])(
+    "formula publishing rejects negative prices at one input token and %i output tokens",
+    (maxOutputTokens) => {
+      const preview = (expr: string) =>
+        previewAndValidateFormula({
+          spec: { version: 1, mode: "expression", expr, reserve_expr: "10" },
+          side: "SUPPLIER",
+          currency: "USD",
+          operation: "chat",
+          contextWindow: 128_000,
+          maxOutputTokens,
+        });
+      expect(preview("input_tokens * 0.000002 + output_tokens * 0.000001").valid).toBe(true);
+      const negative = preview("input_tokens * 0.000002 - output_tokens * 0.000001");
+      expect(negative.valid).toBe(false);
+      expect(negative.errors.join()).toContain("Output heavy");
+    },
+  );
+
   test("V11-4 & V11-5: simplex-corner reservation without over-hold, guardrail rejections, and reserve_expr", () => {
     const card: RateCard = {
       id: "rc-cache-res",

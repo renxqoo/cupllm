@@ -1,3 +1,4 @@
+import { createTestAuthStore } from "./auth-store.ts";
 import { createMemoryQuotaGuard } from "@gateway/billing";
 import type { SQL } from "bun";
 import { createConsoleApps, type ConsoleAppsInstance } from "../app.ts";
@@ -46,6 +47,7 @@ export function createTestConsoleApps(
 ): ConsoleAppsInstance {
   const config = loadConsoleConfig({
     DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+    REDIS_URL: "redis://127.0.0.1:1",
     KEY_PEPPER: TEST_KEY_PEPPER,
     ENCRYPTION_KEYS: TEST_ENCRYPTION_KEYS,
     CLIENT_ORIGIN: TEST_CLIENT_ORIGIN,
@@ -59,6 +61,8 @@ export function createTestConsoleApps(
     db,
     quotaGuard: createMemoryQuotaGuard(),
     authRateLimiter: options?.authRateLimiter,
+    redis: null,
+    authFallback: createTestAuthStore(),
   });
 }
 

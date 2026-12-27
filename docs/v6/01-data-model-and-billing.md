@@ -134,13 +134,13 @@ sequenceDiagram
 
   C->>GW: POST /v1/* (Bearer sk_...)
   GW->>GW: 1. 解析路由偏好 + 内存 CompiledPricingPlan 估算 max_est_atoms + 按预算钳制 max_tokens
-  GW->>R: 2. Lua RESERVE(org, key, member?, reqId, max_est, limits, exp=+30s, gwId, cfgEpoch)
+  GW->>R: 2. Lua RESERVE_BATCH(org, key, member?, reqId, max_est, limits, exp=+30s, gwId, cfgEpoch)
   alt 欠费冻结 / Key吊销 / 组织余额不足 / 成员配额不足 / 超限额或限流
     R-->>GW: REJECT(reason)
     GW-->>C: 401 / 402 / 429 (零上游派发)
   else STALE_EXPIRY / CACHE_MISS / KEY_OR_MEMBER_CACHE_MISS
     GW->>PG: REPEATABLE READ 单次水化余额 + Key 消费 + 成员配额
-    GW->>R: Lua HYDRATE_IF_NEWER -> 重试 RESERVE
+    GW->>R: Lua HYDRATE_IF_NEWER -> 重试 RESERVE_BATCH
   else 预占成功
     R-->>GW: OK
     GW->>U: 3. 多 Key 智能路由派发 (流式每 10s 续租 hold +30s; 首字前无损切换)
@@ -163,7 +163,7 @@ sequenceDiagram
 - 在 `main` 中，企业成员配额通过拆分 `wallet_lots` 子批次实现，极大增加了账本与过期回收复杂度。
 - 在 `v6` 中，成员子配额作为 **组织总钱包之上的二级消费上限护栏**（与 API Key 消费上限同构）：
   - 成员消费仍直接扣除所属组织的统一钱包（套餐 → 赠金 → 现金），保持 I1–I4 极简不分裂；
-  - 绑定 `member_user_id` 的 API Key 在 Redis `RESERVE` 时同时校验 `allocated_atoms - spent_atoms - reserved_atoms >= max_est_atoms` 且 `now < expires_at_ms`；
+  - 绑定 `member_user_id` 的 API Key 在 Redis `RESERVE_BATCH` 时同时校验 `allocated_atoms - spent_atoms - reserved_atoms >= max_est_atoms` 且 `now < expires_at_ms`；
   - PG 同步微批结算在同一事务内原子更新 `enterprise_member_allocations.spent_atoms += customer_cost_atoms` 并递增 `allocation_version`（退款时原子扣减 `spent_atoms`，`GREATEST(0, spent_atoms - refund)`）；
   - 管理员可随时分配、批量分配、调额或撤销成员配额，并发下 **0 笔超额刷穿**，且对普通个人/无子配额组织 **零额外数据库写入**。
 

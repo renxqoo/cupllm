@@ -59,13 +59,13 @@ function resolveRequestedFormat(
 }
 
 function decodeEncodedBytes(raw: string, encoding: "hex" | "base64"): Uint8Array | null {
-  const trimmed = raw.trim();
+  const trimmed = raw.replace(/^data:[^,]*,/, "").replace(/\s+/g, "");
   if (!trimmed) return null;
   if (encoding === "hex") {
     if (trimmed.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(trimmed)) return null;
     return Buffer.from(trimmed, "hex");
   }
-  if (trimmed.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed)) return null;
+  if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(trimmed)) return null;
   const bytes = Buffer.from(trimmed, "base64");
   return bytes.byteLength > 0 ? bytes : null;
 }
@@ -128,16 +128,20 @@ export function decodeProviderBinaryResponse(
   const reportedFormat = config.reported_format_path
     ? getAtPath(responseJson, assertSafeFieldPath(config.reported_format_path))
     : undefined;
-  const mismatchedFormat =
-    reportedFormat !== undefined &&
-    reportedFormat !== null &&
-    !matchesNormalizedSetting(reportedFormat, format);
-  if (!bytes || mismatchedFormat) {
+  if (!bytes)
     throw new ModelError(
       502,
       "invalid_upstream",
-      "Upstream returned invalid or mismatched binary response",
+      "Upstream returned an unreadable binary response",
     );
-  }
-  return { bytes, contentType: config.formats[format]! };
+  const delivered =
+    typeof reportedFormat === "string" && reportedFormat.trim()
+      ? reportedFormat.trim().toLowerCase()
+      : format;
+  return {
+    bytes,
+    contentType: Object.hasOwn(config.formats, delivered)
+      ? config.formats[delivered]!
+      : "application/octet-stream",
+  };
 }

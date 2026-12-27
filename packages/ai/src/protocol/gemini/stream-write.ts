@@ -1,6 +1,6 @@
 import type { StreamWriter, StreamWriterContext } from "../ir/stream.ts";
 import { OrderedStream } from "../shared/ordered-stream.ts";
-import { hasParsableArguments, parseCallArguments } from "../shared/output-parts.ts";
+import { parseCallArguments } from "../shared/output-parts.ts";
 import { sealReasoning } from "../shared/reasoning-seal.ts";
 import { ThinkingHistory } from "../shared/stream-blocks.ts";
 import { publicUsage } from "../usage/public.ts";
@@ -52,8 +52,8 @@ export function createGeminiStreamWriter(ctx: StreamWriterContext): StreamWriter
         ];
       },
       tool(_index, tool, truncated) {
-        if (truncated && !hasParsableArguments(tool.args)) return [];
         const args = parseCallArguments(tool.args);
+        if (!args) return truncated ? [] : output.omit("tool_arguments");
         const frame = candidate([{ functionCall: { id: tool.id, name: tool.name, args } }]);
         return [encodeSSE(trackExactChild(frame, args))];
       },

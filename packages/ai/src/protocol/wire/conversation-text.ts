@@ -1,24 +1,28 @@
-import { ModelError, optionalObject, providerObject, text } from "../../values/errors.ts";
+import { optionalObject, text } from "../../values/errors.ts";
+import type { Adaptations } from "../ir/adaptations.ts";
 import { copyExact } from "./json.ts";
 
-export function requireResponseText(value: unknown): string {
-  if (typeof value !== "string")
-    throw new ModelError(502, "conversion_loss", "Invalid response text");
-  return value;
+export function readResponseText(value: unknown, adaptations?: Adaptations): string {
+  if (typeof value === "string") return value;
+  if (value !== null && value !== undefined) adaptations?.add("text");
+  return "";
 }
 
-export function readChatContent(content: unknown, requireTextParts = true): string[] {
-  if (typeof content === "string") return [content];
+export function readUnknownText(part: Record<string, unknown>, adaptations?: Adaptations): string {
+  adaptations?.add("unknown_content");
+  return /reason|think|thought/i.test(text(part.type)) ? "" : text(part.text);
+}
+
+export function readChatContent(content: unknown, adaptations?: Adaptations): string[] {
   if (!Array.isArray(content)) {
-    if (requireTextParts && content !== null && content !== undefined)
-      throw new ModelError(502, "conversion_loss", "Unsupported Chat response content");
-    return [];
+    const value = readResponseText(content, adaptations);
+    return typeof content === "string" ? [value] : [];
   }
   return content.flatMap((raw) => {
-    const part = requireTextParts ? providerObject(raw) : optionalObject(raw);
+    const part = optionalObject(raw);
     if (part.type === "text" && typeof part.text === "string") return [part.text];
-    if (requireTextParts) throw new ModelError(502, "conversion_loss", "Unsupported response part");
-    return [];
+    const value = readUnknownText(part, adaptations);
+    return value ? [value] : [];
   });
 }
 
@@ -53,7 +57,7 @@ const conventionalReasoningFields = ["reasoning_content", "reasoning"] as const;
 export function readChatReasoning(
   message: Record<string, unknown>,
   path?: readonly string[],
-  requireText = false,
+  adaptations?: Adaptations,
 ): string | undefined {
   if (!path) {
     const field = conventionalReasoningFields.find((name) => text(message[name]));
@@ -66,8 +70,7 @@ export function readChatReasoning(
     if (configured === undefined) break;
   }
   if (typeof configured === "string") return configured;
-  if (requireText && configured !== undefined && configured !== null)
-    throw new ModelError(502, "conversion_loss", "Conversion cannot preserve upstream reasoning");
+  if (configured !== undefined && configured !== null) adaptations?.add("reasoning");
   return undefined;
 }
 
@@ -117,15 +120,9 @@ export function nestChatPath(path: readonly string[], value: unknown): Record<st
   return result as Record<string, unknown>;
 }
 
-export function readMessagesText(part: Record<string, unknown>, delta = false, convert = false) {
+export function readMessagesText(part: Record<string, unknown>, delta = false) {
   if (part.type === (delta ? "text_delta" : "text"))
-    return {
-      type: "text",
-      value:
-        convert && (delta || part.text !== undefined)
-          ? requireResponseText(part.text)
-          : text(part.text),
-    } as const;
+    return { type: "text", value: text(part.text) } as const;
   if (part.type === (delta ? "thinking_delta" : "thinking"))
     return { type: "reasoning", value: text(part.thinking) } as const;
 }

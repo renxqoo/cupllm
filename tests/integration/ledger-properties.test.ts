@@ -453,7 +453,6 @@ test("property: the Redis quota guard and the in-memory guard answer and count a
     const memory = createMemoryQuotaGuard();
     const remote = createRedisQuotaGuard(infra.redisUrl, {
       keyPrefix: `stg_parity_${seed}`,
-      enableEscrowLeases: false,
     });
     try {
       const operations = guardOperations(random);
@@ -483,7 +482,6 @@ test("counted requests and reservations share one rate in both quota guards", as
   const memory = createMemoryQuotaGuard();
   const remote = createRedisQuotaGuard(infra.redisUrl, {
     keyPrefix: "stg_counted",
-    enableEscrowLeases: false,
   });
   try {
     for (const guard of [memory, remote]) {

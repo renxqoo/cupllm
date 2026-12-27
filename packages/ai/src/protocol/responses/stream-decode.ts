@@ -1,8 +1,8 @@
 import { readInterpreterCall } from "./code-interpreter.ts";
 import { responsesIncompleteFinish } from "./finish.ts";
-import { ModelError, providerObject as object, optionalObject, text } from "../../values/errors.ts";
+import { ModelError, optionalObject, text } from "../../values/errors.ts";
 import { isExtendedClientToolCall } from "./tools.ts";
-import { ResponsesStreamContent } from "./stream-content.ts";
+import { readIndex, ResponsesStreamContent } from "./stream-content.ts";
 import {
   readResponsesToolFrame,
   responsesStreamError,
@@ -10,9 +10,16 @@ import {
   type ResponsesToolFrame,
 } from "./stream-tools.ts";
 import { isResponsesTerminalEvent } from "../wire/finish.ts";
+import { readUnknownText } from "../wire/conversation-text.ts";
 import { observePlaintext } from "../usage/plaintext.ts";
 import { readSearchQuery } from "../shared/citations.ts";
 import type { StreamDecoder, StreamDecoderContext } from "../ir/stream.ts";
+
+function endsIncomplete(type: string, body: Record<string, unknown>): boolean {
+  if (type !== "response.completed") return type === "response.incomplete";
+  const { status } = optionalObject(body.response);
+  return status !== undefined && status !== "completed";
+}
 
 export function createResponsesStreamDecoder({
   observed,
@@ -20,6 +27,7 @@ export function createResponsesStreamDecoder({
   toolNames,
   maxAggregate,
   thinkingDisplay,
+  adaptations,
 }: StreamDecoderContext): StreamDecoder {
   const convert = sink !== undefined;
   let content: ResponsesStreamContent | undefined;
@@ -28,7 +36,9 @@ export function createResponsesStreamDecoder({
   const hostedCalls = new Set<number>();
   return {
     providerError: (rawType, body) =>
-      responsesStreamError(rawType, body, isResponsesTerminalEvent(rawType)),
+      isResponsesTerminalEvent(rawType) && observed.chunks > 0
+        ? undefined
+        : responsesStreamError(body),
     citations: () => (convert ? content?.citations() : undefined),
     decode(_event, body, rawType, _trackSourceContent, pushDelta) {
       const responsesTerminal = isResponsesTerminalEvent(rawType);
@@ -41,11 +51,11 @@ export function createResponsesStreamDecoder({
         body.delta.length > 0;
       let addsThought = false;
       let truncatedTools: number[] | undefined;
-      const index = Number(body.output_index ?? 0);
+      const index = readIndex(body.output_index);
       const lanes = (content ??= new ResponsesStreamContent(
         maxAggregate,
         convert,
-        observed,
+        adaptations,
         thinkingDisplay,
       ));
       const observeContent: Parameters<ResponsesStreamContent["consume"]>[3] = (
@@ -60,11 +70,13 @@ export function createResponsesStreamDecoder({
         if (render) pushDelta(delta);
       };
       const observeTool = (
-        outputIndex: number,
+        reportedIndex: number,
         frame: ResponsesToolFrame,
         terminalSnapshot = false,
       ) => {
-        const argumentsByIndex = (toolArguments ??= new ResponsesToolArguments(maxAggregate));
+        toolArguments ??= new ResponsesToolArguments(maxAggregate, adaptations);
+        const argumentsByIndex = toolArguments;
+        const outputIndex = argumentsByIndex.place(reportedIndex, frame, terminalSnapshot);
         const tool = sink?.tool(outputIndex);
         const { addition, full, startsTool, alreadyClosed } = argumentsByIndex.observe(
           outputIndex,
@@ -80,7 +92,7 @@ export function createResponsesStreamDecoder({
             (alreadyClosed && frame.arguments !== tool.args) ||
             (terminalSnapshot && !frame.arguments.startsWith(tool.args)))
         )
-          throw new ModelError(502, "conversion_loss", "Responses tool changed after streaming");
+          adaptations.add("tool_identity");
         hasNamedTool ||= Boolean(frame.name?.trim());
         if (startsTool) observePlaintext(observed, frame.name ?? "");
         observePlaintext(observed, addition);
@@ -122,8 +134,8 @@ export function createResponsesStreamDecoder({
             hasClientToolCall = true;
             namedCustomTool ||= item.type === "custom_tool_call";
           }
-          if (convert)
-            throw new ModelError(502, "conversion_loss", "Unsupported Responses output item");
+          const value = convert ? readUnknownText(item, adaptations) : "";
+          if (value) observeContent({ type: "text", index: outputIndex, text: value }, 0);
         }
       };
       lanes.consume(rawType, body, index, observeContent);
@@ -139,43 +151,41 @@ export function createResponsesStreamDecoder({
         rawType === "response.output_item.added" ||
         (rawType === "response.output_item.done" && body.item !== undefined)
       ) {
-        observeItem(index, object(body.item));
+        observeItem(index, optionalObject(body.item));
       }
       if (responsesTerminal) {
-        const { output: items } = optionalObject(body.response);
-        if (items !== undefined && !Array.isArray(items))
-          throw new ModelError(502, "invalid_upstream", "Invalid Responses output array");
-        if (items) {
-          lanes.assertSnapshotIncludes(items);
-          toolArguments?.assertSnapshotIncludes(items);
-        }
-        items?.forEach((raw, outputIndex) => {
-          const item = object(raw);
+        const { output } = optionalObject(body.response);
+        const items: unknown[] = Array.isArray(output) ? output : [];
+        items.forEach((raw, outputIndex) => {
+          const item = optionalObject(raw);
           const frame = readResponsesToolFrame("response.output_item.done", { item });
-          if (!frame) observeItem(outputIndex, item);
-          else {
-            if (!frame.name || typeof item.arguments !== "string")
-              throw new ModelError(502, "invalid_upstream", "Invalid Responses function call");
-            observeTool(outputIndex, frame, true);
-          }
+          if (!frame && item.type === "message")
+            lanes.finalMessage(item, outputIndex, observeContent);
+          else if (!frame && item.type === "reasoning")
+            lanes.finalReasoning(item, outputIndex, observeContent);
+          else if (!frame) observeItem(outputIndex, item);
+          else observeTool(outputIndex, frame, true);
         });
       }
       const files = responsesTerminal ? lanes.generatedFiles() : [];
       if (files.length)
         pushDelta({ type: "files", index: Number.MAX_SAFE_INTEGER, text: "", files });
-      if (responsesTerminal && convert && toolArguments?.hasToolWithoutIdentity())
-        throw new ModelError(
-          502,
-          "conversion_loss",
-          "Responses tool arguments are missing their tool call",
-        );
+      if (responsesTerminal && convert && toolArguments?.hasToolWithoutIdentity()) {
+        if (!observed.chunks)
+          throw new ModelError(
+            502,
+            "conversion_loss",
+            "Responses tool arguments are missing their tool call",
+          );
+        adaptations.add("tool_identity");
+      }
       return {
         terminal: responsesTerminal,
         ...(hasClientToolCall && { nonTextOutput: { other: true as const } }),
         hasSourceText,
         hasNamedTool,
         addsThought,
-        finish: rawType === "response.incomplete" ? responsesIncompleteFinish(body) : undefined,
+        finish: endsIncomplete(rawType, body) ? responsesIncompleteFinish(body) : undefined,
         ...(truncatedTools ? { truncatedTools } : {}),
         ...(rawType === "response.output_item.done"
           ? { closedBlock: Number(body.index ?? body.output_index ?? 0) }

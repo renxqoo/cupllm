@@ -17,6 +17,13 @@ import {
 } from '@/api/ops'
 import { useCurrencies } from '@/hooks/use-currencies'
 import { PageLayout } from '@/components/page/page-layout'
+import {
+  parseBillingPolicyForm,
+  readBillingPolicyForm,
+} from './billing-policy-helpers'
+import { BillingPolicySection } from './billing-policy-section'
+import { parseOverdraftForm, readOverdraftForm } from './overdraft-helpers'
+import { OverdraftPolicySection } from './overdraft-policy-section'
 import { parseRiskControlSettingsInput } from './risk-control-settings-helpers'
 import { RiskControlSettingsSection } from './risk-control-settings-section'
 import {
@@ -75,6 +82,12 @@ function RiskSettingsForm({
   )
   const [reservationOutputCap, setReservationOutputCap] = useState(
     String(settings.reservation_output_cap_tokens ?? 16_384)
+  )
+  const [billingPolicy, setBillingPolicy] = useState(() =>
+    readBillingPolicyForm(settings)
+  )
+  const [overdraft, setOverdraft] = useState(() =>
+    readOverdraftForm(settings, registry)
   )
   const [defaultOrgRpm, setDefaultOrgRpm] = useState(
     settings.default_org_rpm ? String(settings.default_org_rpm) : ''
@@ -172,6 +185,8 @@ function RiskSettingsForm({
         { allowZero: true, registry }
       ),
       reservation_output_cap_tokens: resCap,
+      ...parseBillingPolicyForm(billingPolicy),
+      ...parseOverdraftForm(overdraft, settings, registry),
       ...riskSettings,
       enterprise_onboarding_mode: enterpriseOnboardingMode,
     }
@@ -284,11 +299,20 @@ function RiskSettingsForm({
               </span>
             </div>
             <p className='text-[12px] text-[var(--text-muted)]'>
-              未显式传 max_tokens 的请求按此上限计算单次最大预扣金额。
+              未显式传 max_tokens 的请求按此上限预扣，回答长度也不会超过它。
             </p>
           </div>
         </div>
       </SectionCard>
+
+      <BillingPolicySection value={billingPolicy} onChange={setBillingPolicy} />
+
+      <OverdraftPolicySection
+        value={billingPolicy}
+        onChange={setBillingPolicy}
+        overdraft={overdraft}
+        onOverdraftChange={setOverdraft}
+      />
 
       <RiskControlSettingsSection
         defaultOrgRpm={defaultOrgRpm}

@@ -104,8 +104,10 @@ describe("answers with several candidates", () => {
     ]);
   });
 
-  test("candidates nobody asked for are not dropped silently", () => {
-    expect(() => decodeResponse(geminiAnswer, "gemini", "gemini")).toThrow("one Gemini candidate");
+  test("symptom: an answer was lost because the upstream added a candidate nobody asked for", () => {
+    const { parts, alternatives } = decodeResponse(geminiAnswer, "gemini", "gemini");
+    expect(parts).toEqual([{ type: "text", text: "one" }]);
+    expect(alternatives).toBeUndefined();
   });
 });
 
@@ -251,21 +253,22 @@ describe("streams with several candidates", () => {
     },
   );
 
-  test("a candidate that never finishes makes the stream incomplete", () => {
-    expect(() =>
-      translate("chat", "gemini", [delta(0, "a"), finish(0), delta(1, "x"), "[DONE]"]),
-    ).toThrow("did not finish every requested choice");
+  test("DONE completes a candidate without a finish reason, a cut off stream does not", () => {
+    const { bodies } = translate("chat", "gemini", [
+      delta(0, "a"),
+      finish(0),
+      delta(1, "x"),
+      "[DONE]",
+    ]);
+    expect([geminiText(bodies, 0), geminiText(bodies, 1)]).toEqual(["a", "x"]);
     expect(() => translate("gemini", "chat", [part(0, "a", "STOP"), part(1, "x")])).toThrow(
       "incomplete stream",
     );
   });
 
-  test("output after a candidate finished and unknown candidates are refused", () => {
-    expect(() => translate("chat", "chat", [finish(0), delta(0, "late")])).toThrow(
-      "after completed output",
-    );
-    expect(() => translate("chat", "chat", [delta(2, "x")])).toThrow("exceeds requested count");
-    expect(() => translate("gemini", "chat", [part(2, "x")])).toThrow("exceeds requested count");
+  test("symptom: an answer was lost because text followed the finish reason", () => {
+    const { bodies } = translate("chat", "chat", [finish(0), delta(0, "late"), "[DONE]"]);
+    expect(chatText(bodies, 0)).toBe("late");
   });
 });
 
@@ -314,44 +317,61 @@ test.each(["chat", "gemini"] as const)(
 );
 
 test.each([-1, 0.5, 2])(
-  "property: invalid candidate index %p cannot become a new lane",
+  "symptom: an answer was lost because the upstream numbered its candidate %p",
   (index) => {
-    const invalid = expect.objectContaining({ status: 502, code: "invalid_upstream" });
     for (const source of ["chat", "gemini"] as const) {
       const gemini = source === "gemini";
       const answer = gemini
         ? part(index, "x", "STOP")
         : { choices: [{ index, message: { content: "x" } }] };
-      expect(() =>
-        decodeResponse(
-          answer,
-          source,
-          gemini ? "gemini" : "openai",
-          undefined,
-          undefined,
-          undefined,
-          2,
-        ),
-      ).toThrow(invalid);
-      expect(() =>
-        translate(
-          source,
-          gemini ? "chat" : "gemini",
-          gemini ? [answer] : [delta(index, "x"), finish(index), "[DONE]"],
-        ),
-      ).toThrow(invalid);
+      const completion = decodeResponse(
+        answer,
+        source,
+        gemini ? "gemini" : "openai",
+        undefined,
+        undefined,
+        undefined,
+        2,
+      );
+      expect(completion).toMatchObject({ index: 0, parts: [{ type: "text", text: "x" }] });
+      const { bodies } = translate(
+        source,
+        gemini ? "chat" : "gemini",
+        gemini ? [answer] : [delta(index, "x"), finish(index), "[DONE]"],
+      );
+      expect((gemini ? chatText : geminiText)(bodies, 0)).toBe("x");
     }
   },
 );
 
 test.each([1, 2, 3])(
-  "property: an index equal to candidate count %i is outside both conversion paths",
+  "symptom: an answer was lost because its index equals the candidate count %i",
   (count) => {
-    const invalid = expect.objectContaining({ status: 502, code: "invalid_upstream" });
     const answer = part(count, "x", "STOP");
-    expect(() =>
+    expect(
       decodeResponse(answer, "gemini", "gemini", undefined, undefined, undefined, count),
-    ).toThrow(invalid);
-    expect(() => translate("gemini", "chat", [answer], count)).toThrow(invalid);
+    ).toMatchObject({ index: 0, parts: [{ type: "text", text: "x" }] });
+    expect(chatText(translate("gemini", "chat", [answer], count).bodies, 0)).toBe("x");
   },
 );
+
+for (const source of ["chat", "gemini"] as const)
+  for (const target of ["chat", "gemini"] as const)
+    test.each([0, 1, 7])(
+      `a single ${source} candidate starting at %i stays isolated across ${target} frames`,
+      (index) => {
+        const other = index === 0 ? 1 : 0;
+        const frames =
+          source === "chat"
+            ? [
+                delta(index, "first"),
+                delta(other, "other"),
+                delta(index, "last"),
+                finish(index),
+                "[DONE]",
+              ]
+            : [part(index, "first"), part(other, "other"), part(index, "last", "STOP")];
+        const { bodies } = translate(source, target, frames, 1);
+        expect((target === "chat" ? chatText : geminiText)(bodies, 0)).toBe("firstlast");
+      },
+    );

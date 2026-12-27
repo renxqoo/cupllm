@@ -402,6 +402,8 @@ describe("Worker async-tasks starvation, timeout sweep, and batch-once calibrati
             operation: "videos",
             customer_currency: "USD",
             customer_cost_atoms: "1500000000",
+            subsidy_atoms: "0",
+            spend_window_key: null,
             cash_deducted_atoms: "1500000000",
             refunded_atoms: "0",
             supplier_currency: "USD",

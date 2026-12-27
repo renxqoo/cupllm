@@ -87,7 +87,9 @@ test("symptom: Chat argument fragments are lost when the eager tool identity arr
     { content_block: { id: "real_id", name: "read" } },
     { delta: { partial_json: '{"path":' } },
   ]);
-  expect(() => send(0, { arguments: '"other"}' }, "other_id")).toThrow("identity");
+  expect(send(0, { arguments: '"other"}' }, "other_id")).toMatchObject([
+    { delta: { partial_json: '"other"}' } },
+  ]);
 });
 
 function toolStream() {

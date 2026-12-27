@@ -1,3 +1,4 @@
+import { reportSystemEvent } from "@gateway/db";
 import { compileProviderBinding, type RequestPolicy } from "@gateway/ai";
 import type { ChannelRoutingPolicy, RouteRetryPolicyContract } from "@gateway/contracts";
 import type {
@@ -17,6 +18,7 @@ import {
   queryPricingMetadata,
   queryPricingRules,
 } from "./pricing-loader.ts";
+import { reachedDailyNewDebtLimit } from "./overdraft.ts";
 import type { ModelRateLimitOverride } from "./rate-limit-headers.ts";
 import { buildServiceIndex, queryServices, serviceRoutes } from "./services/catalog.ts";
 import {
@@ -125,6 +127,7 @@ type RateLimitOverrideRow = {
 };
 
 function hydrateChannelKeys(
+  db: SQL,
   keyRows: readonly ChannelKeyRow[],
   keyring: EncryptionKeyring,
 ): Map<string, CatalogChannelKey[]> {
@@ -138,15 +141,13 @@ function hydrateChannelKeys(
         `channel_key:${row.channel_id}:${row.id}`,
       );
     } catch (error) {
-      console.error(
-        JSON.stringify({
-          service: "gateway",
-          event: "channel_key_decrypt_failed",
-          channel_id: row.channel_id,
-          key_id: row.id,
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
+      reportSystemEvent(db, {
+        service: "gateway",
+        code: "channel_key_decrypt_failed",
+        subject: row.id,
+        error,
+        detail: { channel_id: row.channel_id },
+      });
       continue;
     }
     const cooldownMs = row.cooldown_until ? Date.parse(row.cooldown_until) : 0;
@@ -215,6 +216,19 @@ export async function loadGatewaySnapshot(
         'global_min_balance_cny_atoms',
         'global_min_balance_points_atoms',
         'reservation_output_cap_tokens',
+        'reservation_input_safety_bps',
+        'reservation_output_segment_tokens',
+        'reservation_session_evidence_mode',
+        'reservation_cache_mode',
+        'reservation_cache_recover_hits',
+        'overdraft_limit_by_currency',
+        'overdraft_topup_ratio_bps',
+        'overdraft_topup_hold_days',
+        'overdraft_daily_new_debt_limit_usd_atoms',
+        'reservation_min_output_tokens',
+        'unpaid_org_max_concurrency',
+        'unpaid_org_strict_input',
+        'session_key_affinity_enabled',
         'default_org_rpm',
         'default_org_tpm',
         'gateway_ip_auth_fail_limit',
@@ -258,7 +272,7 @@ export async function loadGatewaySnapshot(
   ]);
   const pricingTables = { ...pricingMetadata, ...pricingRules };
   const settings = parsePlatformSettings(settingRows);
-  const keysByChannel = hydrateChannelKeys(keyRows, keyring);
+  const keysByChannel = hydrateChannelKeys(db, keyRows, keyring);
 
   const overridesByChannel = new Map<string, ChannelRuntimeOverride>();
   for (const row of overrideRows) {
@@ -402,9 +416,20 @@ export async function loadGatewaySnapshot(
         }
       : compileGatewayPricing(pricingTables, modelsById);
 
+  const loadedAtMs = Date.now();
+  const overdraftSuspended =
+    settings.reservationCacheMode !== "on" ||
+    (await reachedDailyNewDebtLimit(db, {
+      limitUsdAtoms: settings.overdraft.dailyNewDebtLimitUsdAtoms,
+      pricingPlan,
+      currencyDecimals,
+      atMs: loadedAtMs,
+    }));
+
   return {
-    loadedAtMs: Date.now(),
+    loadedAtMs,
     configEpoch,
+    overdraftSuspended,
     settings,
     modelsByPublicId,
     modelsById,

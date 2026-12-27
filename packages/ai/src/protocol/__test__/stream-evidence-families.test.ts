@@ -49,7 +49,7 @@ test("mutating any byte of one Chat completion frame preserves the next encoded 
   }
 });
 
-test("visible text after stop or length is rejected as trailing content and fails the stream", () => {
+test("symptom: a finished answer was lost because more text followed stop or length", () => {
   for (const finish of ["stop", "length"]) {
     for (const batches of [["x"], ["early", "雪", "🙂"]]) {
       const translator = new StreamTranslator("chat", "chat", "openai", "m");
@@ -57,10 +57,9 @@ test("visible text after stop or length is rejected as trailing content and fail
         frame(translator, { choices: [{ index: 0, delta: { content } }] });
       frame(translator, { choices: [{ index: 0, delta: {}, finish_reason: finish }] });
       expect(translator.failed).toBe(false);
-      expect(() =>
-        frame(translator, { choices: [{ index: 0, delta: { content: "late" } }] }),
-      ).toThrow(expect.objectContaining({ status: 502, code: "unexpected_trailing_event" }));
-      expect(translator.failed).toBe(true);
+      const { chunks } = frame(translator, { choices: [{ index: 0, delta: { content: "late" } }] });
+      expect(Buffer.concat(chunks).toString()).toContain("late");
+      expect(() => translator.assertComplete()).not.toThrow();
     }
   }
 });

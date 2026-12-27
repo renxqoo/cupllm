@@ -1,5 +1,6 @@
 import type { ModelError } from "../../values/errors.ts";
 import type { Usage } from "../../values/vocabulary.ts";
+import type { Adaptations } from "./adaptations.ts";
 import type { ToolBindings, ToolNames } from "./request.ts";
 import type { UrlCitation } from "../shared/citations.ts";
 import type { StreamOutput } from "../shared/stream-output.ts";
@@ -50,6 +51,7 @@ export interface StreamSink {
 }
 
 export interface StreamDecoderContext {
+  readonly adaptations: Adaptations;
   readonly candidate: number;
   readonly sink: StreamSink | undefined;
   readonly toolNames: ToolNames | undefined;

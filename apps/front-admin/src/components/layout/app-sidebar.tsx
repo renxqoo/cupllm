@@ -45,6 +45,7 @@ export function AppSidebar() {
       open_usage_monitor_findings: counts.open_usage_monitor_findings,
       pending_enterprise_applications:
         counts.pending_enterprise_applications ?? 0,
+      open_system_events: counts.open_system_events,
     }
   }, [actionItemsQuery.data])
 

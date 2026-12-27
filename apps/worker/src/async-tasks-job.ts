@@ -6,6 +6,7 @@ import {
   type SucceededAsyncTask,
 } from "@gateway/billing";
 import {
+  reportSystemEvent,
   loadCompiledPricingPlan,
   type AsyncTaskOperation,
   type AsyncTaskStatus,
@@ -120,6 +121,7 @@ async function postponeCalibration(db: SQL, taskId: string): Promise<void> {
   await db`
     UPDATE public.async_tasks SET updated_at = now()
     WHERE id = ${taskId}::uuid AND status = 'SUCCEEDED'
+      AND NOT (result_json ? 'billing_calibration')
   `;
 }
 
@@ -199,16 +201,16 @@ export async function runAsyncTasksJob(
           nowMs: nowFn(),
         });
         if (calibrated) tasksCalibrated += 1;
+        else await postponeCalibration(db, task.id);
       } catch (error) {
         await postponeCalibration(db, task.id);
-        console.error(
-          JSON.stringify({
-            service: "worker",
-            event: "async_task_calibration_failed",
-            task_id: task.id,
-            error: error instanceof Error ? error.message : String(error),
-          }),
-        );
+        reportSystemEvent(db, {
+          service: "worker",
+          code: "async_task_calibration_failed",
+          subject: task.model_public_id,
+          error,
+          detail: { task_id: task.id },
+        });
       }
     }
   }
@@ -241,14 +243,12 @@ export async function runAsyncTasksJob(
         }
       }
     } catch (error) {
-      console.error(
-        JSON.stringify({
-          service: "worker",
-          event: "async_task_refund_failed",
-          task_id: taskId,
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
+      reportSystemEvent(db, {
+        service: "worker",
+        code: "async_task_refund_failed",
+        subject: taskId,
+        error,
+      });
     }
   }
 

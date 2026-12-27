@@ -38,6 +38,10 @@ Expose production-consumed pure helpers from `@gateway/ai`:
 
 ### Layer 2: Exact Formula DSL & Reservation Engine (`packages/kernel`)
 
+A structured price with no cache rate charges those tokens at the applicable input rate. A declared zero keeps that class free. The simple-to-formula conversion resolves each tier independently and preserves explicit zeroes. A formula already stored in the catalog uses only its declared terms.
+
+For compatible 5-minute and 1-hour write counters, the total and either part determine the other part by subtraction. The ledger assigns an aggregate with no split to the 5-minute column. A 12-hour counter belongs to the aggregate and cannot be mixed with the 5-minute and 1-hour counters. The tier driver counts the aggregate once. These billing rules leave the provider response unchanged.
+
 #### 2.1 Schema (`price_versions.pricing_spec.formula`)
 
 ```ts
@@ -105,13 +109,15 @@ export type FormulaSpec = {
 
 1. **Async Task Final-State Calibration (`packages/billing/src/async-task-calibration.ts`)**:
    - When an async task (`videos` / `batches`) reaches `SUCCEEDED` and the active pricing card has `formula.async_calibrate === true`:
-     - Re-evaluates actual cost from the terminal usage and response-sourced `custom.*` metrics. `attrs`, `req.*`, and request-sourced `custom.*` always come from `async_tasks.request_pricing_context`, recorded when the task was created. Without that record the original charge stands (`NOT_APPLICABLE`).
+     - Re-evaluates actual cost from the terminal usage and response-sourced `custom.*` metrics. `service_tier`, `attrs`, `req.*`, and request-sourced `custom.*` always come from `async_tasks.request_pricing_context`, recorded when the task was created. Without that record the original charge stands (`NOT_APPLICABLE`).
      - A cost-plus formula also uses terminal evidence required by the baseline supplier card. The request context stores the three cards' request metrics separately. Missing terminal evidence leaves the original charge in place.
      - The gateway and the worker use the same function (`calibrateSucceededAsyncTask`), so it does not matter which one sees the task finish first.
      - Locks `async_tasks` row `FOR UPDATE`; idempotent via `result_json.billing_calibration`.
-     - `actual < initial`: issues partial refund via `refundUsageChargeInTx` (`idempotencyKey = "async_calibrate_refund:" + taskId`), syncs Redis.
+     - `actual` is the final price after the fallback subsidy. The subsidy is `min(original, floor(original × final price ÷ quoted price))`, where the quoted price is the initial charge plus the original subsidy.
+     - `actual < initial`: issues partial refund of the part that earlier refunds have not covered via `refundUsageChargeInTx` (`idempotencyKey = "async_calibrate_refund:" + taskId`), syncs Redis.
      - `actual > initial`: inserts delta `usage_charges` row + 3-tier waterfall deduction + `USAGE_BATCH` `wallet_transactions` (`idempotencyKey = "async_calibrate_charge:" + taskId`) + key/member spend update, syncs Redis.
-     - `actual === initial`: records `status: "EXACT"` in `result_json.billing_calibration`.
+     - `actual === initial`: records `status: "EXACT"` in `result_json.billing_calibration`. If earlier refunds already cover the reduction, records `ALREADY_REFUNDED` and moves no money.
+     - Every outcome updates the actual supplier cost and subsidy on the original charge, and on its `usage_daily_rollups` row if the charge was already aggregated.
      - `FAILED` (`UPSTREAM_SYSTEM`): retains full automatic refund of the unrefunded amount.
 2. **Public `/v1/models` Pricing Summary**:
    - For formula cards: uses `formula.display_summary.prompt` / `completion` when provided; otherwise derives equivalent per-token display rates via 1M-token marginal probes (`[1M in, 0 out] - [0, 0]` and `[0 in, 1M out] - [0, 0]`).

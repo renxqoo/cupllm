@@ -1,3 +1,4 @@
+import { reportSystemEvent } from "@gateway/db";
 import {
   calibrateSucceededAsyncTask,
   recordAsyncTaskPoll,
@@ -33,14 +34,13 @@ export async function calibrateTask(
       nowMs: deps.nowMs(),
     });
   } catch (error) {
-    console.error(
-      JSON.stringify({
-        service: "gateway",
-        event: "async_task_calibration_failed",
-        task_id: task.id,
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    );
+    reportSystemEvent(deps.db, {
+      service: "gateway",
+      code: "async_task_calibration_failed",
+      subject: task.model_public_id,
+      error,
+      detail: { task_id: task.id },
+    });
   }
   return (await loadAsyncTaskById(deps.db, task.id)) ?? task;
 }

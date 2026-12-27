@@ -1,6 +1,7 @@
+import type { OutputAdaptation } from "../protocol/ir/adaptations.ts";
 import { type ThinkingDisplay } from "../protocol/ir/request.ts";
 import { type StreamNonTextOutput } from "../protocol/ir/stream.ts";
-import { StreamTranslator } from "../protocol/convert/stream.ts";
+import { parseProviderSseObject, StreamTranslator } from "../protocol/convert/stream.ts";
 import { type ToolNames } from "../protocol/ir/request.ts";
 import { type ToolBindings } from "../protocol/ir/request.ts";
 import {
@@ -13,7 +14,7 @@ import { clearStreamMediaUsage } from "../protocol/usage/stream.ts";
 import { cacheWriteUsage, clearCacheWriteUsage } from "../protocol/usage/usage.ts";
 import { isUsageConflict, preferReliableUsage } from "../protocol/usage/recover.ts";
 import { isNamedStreamFailure } from "../protocol/wire/finish.ts";
-import { copyExact, parseProviderJson } from "../protocol/wire/json.ts";
+import { copyExact } from "../protocol/wire/json.ts";
 import { type SSEEvent } from "../protocol/wire/sse.ts";
 import {
   UpstreamStreamError,
@@ -24,7 +25,7 @@ import {
   type MatchedProviderError,
 } from "./declarative.ts";
 import { type MergedProviderOverrides } from "./request-config.ts";
-import { ModelError, providerObject } from "../values/errors.ts";
+import { ModelError } from "../values/errors.ts";
 import { type Protocol, type Usage, type UsageDialect } from "../values/vocabulary.ts";
 
 export type StreamBillingEvidence = {
@@ -53,6 +54,7 @@ export type ProviderStreamOptions = {
   includeChatUsage: boolean;
   estimatedInputTokens?: number | undefined;
   candidates?: number | undefined;
+  maxAggregateBytes?: number | undefined;
   observeResponse?: (
     body: Record<string, unknown> | undefined,
     event: string,
@@ -319,14 +321,6 @@ function readRecoveredBillingEvidence(
   };
 }
 
-export function parseProviderSseObject(event: SSEEvent): Record<string, unknown> | undefined {
-  try {
-    return providerObject(parseProviderJson(event.data));
-  } catch (error) {
-    if (!isNamedStreamFailure(event.event)) throw error;
-  }
-}
-
 export function createProviderStream(options: ProviderStreamOptions) {
   const { overrides, upstreamStatus } = options;
   const translator = new StreamTranslator(
@@ -344,6 +338,7 @@ export function createProviderStream(options: ProviderStreamOptions) {
       includeChatUsage: options.includeChatUsage,
       estimatedInputTokens: options.estimatedInputTokens,
       candidates: options.candidates,
+      ...(options.maxAggregateBytes !== undefined && { maxAggregate: options.maxAggregateBytes }),
     },
   );
   const errorRules = overrides.error_rules;
@@ -381,9 +376,8 @@ export function createProviderStream(options: ProviderStreamOptions) {
       !event.data.includes('"response.failed"')
     ) {
       if (observe) {
-        if (!translator.terminal || translator.source === "gemini") {
-          parsedBody ??= providerObject(parseProviderJson(event.data));
-        }
+        if (!translator.terminal || translator.source === "gemini")
+          parsedBody ??= parseProviderSseObject(event);
         observe(parsedBody, event.event);
       }
       return translator.consume(
@@ -398,9 +392,10 @@ export function createProviderStream(options: ProviderStreamOptions) {
       if (observe) observe(undefined, event.event);
       return translator.consume(event, trackSourceContent);
     }
-    const error =
-      evaluateErrorRules(upstreamStatus, providerBody, errorRules) ??
-      classifyProviderResponseError(upstreamStatus, providerBody, event.event);
+    const error = translator.answered
+      ? undefined
+      : (evaluateErrorRules(upstreamStatus, providerBody, errorRules) ??
+        classifyProviderResponseError(upstreamStatus, providerBody, event.event));
     if (observe) observe(providerBody, event.event, error ?? undefined);
     if (error) {
       failedFrame = providerBody;
@@ -495,6 +490,9 @@ export function createProviderStream(options: ProviderStreamOptions) {
     },
     get usageConflict(): ModelError | undefined {
       return translator.usageConflict;
+    },
+    get adaptations(): ReadonlySet<OutputAdaptation> {
+      return translator.adaptations;
     },
     finalize(usage: Usage | undefined): Uint8Array[] {
       return translator.finalize(usage);

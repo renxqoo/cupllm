@@ -11,6 +11,7 @@ import {
   triggerReferralReward,
 } from "@gateway/payments";
 import type { SQL } from "bun";
+import { registerRefundDeliveryCases } from "./v6-refund-delivery-cases.ts";
 
 export type StripeRefundMockMode = "succeeded" | "pending" | "fail" | "slow_succeeded";
 
@@ -247,6 +248,8 @@ export function registerPaymentsR2Tests(getCtx: () => PaymentsR2Context): void {
     await assertConserved();
   });
 
+  registerRefundDeliveryCases(getCtx);
+
   test("C3: 2-phase refund serializes concurrent admins, handles PENDING+async webhook, and compensates PSP failure with I1-I6=0", async () => {
     const {
       db,
@@ -359,6 +362,19 @@ export function registerPaymentsR2Tests(getCtx: () => PaymentsR2Context): void {
       });
       expect(pendRetry.applied).toBe(false);
       expect(pendRetry.refundStatus).toBe("PENDING");
+      for (const change of [{ fiatCents: 599 }, { kind: "CHARGEBACK" as const }]) {
+        await expect(
+          initiateOrderRefund(db, redis, {
+            paymentOrderId: ord.order.id,
+            fiatCents: 600,
+            kind: "REFUND",
+            reason: "mismatched retry",
+            idempotencyKey: `idem-c3-pend-${pi}`,
+            adapter: svc.getAdapter("stripe"),
+            ...change,
+          }),
+        ).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_CONFLICT" });
+      }
       expect((await redis.inspectOrgState(orgId))?.availAtoms).toBe(0n);
       expect((await getInvoice(db, { invoiceId: paid.invoiceId! })).status).toBe("ISSUED");
 

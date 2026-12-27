@@ -1,3 +1,4 @@
+import type { Adaptations } from "../ir/adaptations.ts";
 import { type ThinkingDisplay } from "../ir/request.ts";
 import { readUpstreamRefusal } from "../shared/output-parts.ts";
 import { readOpenAILogprobs } from "../shared/logprobs.ts";
@@ -10,12 +11,16 @@ import {
   readUrlCitation,
   type UrlCitation,
 } from "../shared/citations.ts";
-import { type PlaintextStats } from "../usage/plaintext.ts";
-import { requireResponseText } from "../wire/conversation-text.ts";
+import { readResponseText, readUnknownText } from "../wire/conversation-text.ts";
 import { ModelError, optionalObject, text } from "../../values/errors.ts";
 import { createHash, type Hash } from "node:crypto";
 
 const maxResponsesContentLanes = 4096;
+
+export function readIndex(value: unknown): number {
+  const index = Number(value ?? 0);
+  return Number.isSafeInteger(index) && index >= 0 ? index : 0;
+}
 
 type TextSpan = { offset: number; length: number };
 type ResponseLane = {
@@ -40,6 +45,15 @@ type OnResponsesContent = (
   render?: boolean,
 ) => void;
 
+function continues(value: string, seen: { length: number; hash?: Hash }): boolean {
+  return (
+    seen.hash !== undefined &&
+    value.length >= seen.length &&
+    seen.hash.copy().digest("hex") ===
+      createHash("sha256").update(value.slice(0, seen.length), "utf16le").digest("hex")
+  );
+}
+
 export class ResponsesStreamContent {
   private readonly lanes = new Map<string, ResponseLane>();
   private readonly reasoningLanes = new Map<number, ReasoningLane>();
@@ -51,7 +65,7 @@ export class ResponsesStreamContent {
   constructor(
     private readonly maxBytes: number,
     private readonly converting: boolean,
-    private readonly observedOutput: PlaintextStats,
+    private readonly adaptations: Adaptations,
     private readonly thinkingDisplay?: ThinkingDisplay,
   ) {}
 
@@ -62,13 +76,6 @@ export class ResponsesStreamContent {
   }
 
   private lane(output: number, content: number): ResponseLane {
-    if (
-      !Number.isSafeInteger(output) ||
-      output < 0 ||
-      !Number.isSafeInteger(content) ||
-      content < 0
-    )
-      throw new ModelError(502, "invalid_upstream", "Invalid Responses content index");
     const key = `${output}:${content}`;
     const existing = this.lanes.get(key);
     if (existing) return existing;
@@ -96,13 +103,11 @@ export class ResponsesStreamContent {
     lane.length += text.length;
     if (this.converting) {
       const previous = lane.spans.at(-1);
-      const continuation = lane.endsWithHighSurrogate && (text.charCodeAt(0) & 0xfc00) === 0xdc00;
-      if (continuation && previous && previous.offset + previous.length !== this.cursor)
-        throw new ModelError(
-          502,
-          "conversion_loss",
-          "Responses Unicode character spans output lanes",
-        );
+      const continuation =
+        lane.endsWithHighSurrogate &&
+        (text.charCodeAt(0) & 0xfc00) === 0xdc00 &&
+        previous !== undefined &&
+        previous.offset + previous.length === this.cursor;
       let length = continuation ? -1 : 0;
       for (const _ of text) length++;
       if (previous && previous.offset + previous.length === this.cursor) previous.length += length;
@@ -122,12 +127,14 @@ export class ResponsesStreamContent {
     output: number,
     onContent: OnResponsesContent,
   ): void {
-    const content = Number(body.content_index ?? 0);
+    const content = readIndex(body.content_index);
     if (type === "response.output_text.delta") {
-      const value = !this.converting ? text(body.delta) : requireResponseText(body.delta);
+      const value = readResponseText(body.delta, this.adaptations);
       if (value) {
         this.observeText(output, content, value);
-        const logprobs = this.converting ? readOpenAILogprobs(body.logprobs) : undefined;
+        const logprobs = this.converting
+          ? readOpenAILogprobs(body.logprobs, this.adaptations)
+          : undefined;
         onContent(
           { type: "text", index: output, text: value, ...(logprobs ? { logprobs } : {}) },
           content,
@@ -140,7 +147,7 @@ export class ResponsesStreamContent {
     else if (type === "response.refusal.done")
       this.refusal(output, content, body.refusal, true, onContent);
     else if (type === "response.output_text.annotation.added")
-      this.citation(output, content, Number(body.annotation_index ?? 0), body.annotation);
+      this.citation(output, content, readIndex(body.annotation_index), body.annotation);
     else if (type === "response.content_part.added" || type === "response.content_part.done") {
       const part = optionalObject(body.part);
       if (part.type === "reasoning_text")
@@ -151,7 +158,7 @@ export class ResponsesStreamContent {
       type === "response.reasoning_summary_text.delta"
     ) {
       const kind = type === "response.reasoning_text.delta" ? "reasoning" : "reasoning_summary";
-      const part = kind === "reasoning" ? content : Number(body.summary_index ?? 0);
+      const part = kind === "reasoning" ? content : readIndex(body.summary_index);
       const value = text(body.delta);
       if (value) {
         const render = this.observeReasoning(output, part, kind, value);
@@ -166,7 +173,7 @@ export class ResponsesStreamContent {
     )
       this.reasoningPartSnapshot(
         output,
-        Number(body.summary_index ?? 0),
+        readIndex(body.summary_index),
         "reasoning_summary",
         type === "response.reasoning_summary_text.done"
           ? body.text
@@ -177,8 +184,6 @@ export class ResponsesStreamContent {
 
   private observeReasoning(output: number, part: number, kind: ReasoningKind, value: string) {
     if (kind === "reasoning" && this.thinkingDisplay === "summarized") return false;
-    if (!Number.isSafeInteger(output) || output < 0 || !Number.isSafeInteger(part) || part < 0)
-      throw new ModelError(502, "invalid_upstream", "Invalid Responses reasoning index");
     let lane = this.reasoningLanes.get(output);
     if (lane && lane.kind !== kind) return false;
     if (!lane) {
@@ -209,13 +214,10 @@ export class ResponsesStreamContent {
     if (lane && lane.kind !== kind) return;
     const previous = lane?.parts.get(index);
     const length = previous?.length ?? 0;
-    if (
-      previous &&
-      (value.length < length ||
-        previous.hash.copy().digest("hex") !==
-          createHash("sha256").update(value.slice(0, length), "utf16le").digest("hex"))
-    )
-      throw new ModelError(502, "conversion_loss", "Responses reasoning changed after streaming");
+    if (previous && !continues(value, previous)) {
+      this.adaptations.add("final_snapshot");
+      return;
+    }
     const suffix = value.slice(length);
     if (suffix && this.observeReasoning(output, index, kind, suffix))
       onContent({ type: "reasoning", index: output, text: suffix }, index, kind);
@@ -244,19 +246,19 @@ export class ResponsesStreamContent {
     const citations: UrlCitation[] = [];
     for (const lane of this.lanes.values()) {
       for (const citation of lane.citations.values()) {
-        offsetCitation(citation, 0, lane.codePoints);
+        const { start_index: start, end_index: end } = offsetCitation(citation, 0, lane.codePoints);
         let preceding = 0;
         const span = lane.spans.find(({ length }) => {
-          if (citation.start_index < preceding + length) return true;
+          if (start < preceding + length) return true;
           preceding += length;
           return false;
         });
-        if (span && citation.end_index > preceding + span.length)
-          throw new ModelError(502, "conversion_loss", "Chat cannot preserve a split URL citation");
+        const limit = span ? preceding + span.length : lane.codePoints;
+        if (end > limit) this.adaptations.add("citation");
         const offset = span
           ? span.offset - preceding
           : (lane.spans.at(-1)?.offset ?? 0) + (lane.spans.at(-1)?.length ?? 0) - lane.codePoints;
-        citations.push(offsetCitation(citation, offset, lane.codePoints));
+        citations.push(offsetCitation(citation, offset, limit));
       }
     }
     return citations.sort((a, b) => a.start_index - b.start_index);
@@ -264,21 +266,20 @@ export class ResponsesStreamContent {
 
   private citation(output: number, content: number, index: number, raw: unknown): void {
     if (!this.converting) return;
-    if (!Number.isSafeInteger(index) || index < 0)
-      throw new ModelError(502, "invalid_upstream", "Invalid Responses annotation index");
     if (isFileCitation(raw)) {
-      const file = readFileCitation(raw);
+      const file = readFileCitation(raw, this.adaptations);
+      if (!file) return;
       if (!this.files.has(file.id))
         this.retain(file.id.length + file.container.length + Buffer.byteLength(file.name) + 64);
       this.files.set(file.id, file);
       return;
     }
     const lane = this.lane(output, content);
-    const citation = readUrlCitation(raw);
+    const citation = readUrlCitation(raw, this.adaptations);
+    if (!citation) return;
     const previous = lane.citations.get(index);
     if (previous) {
-      if (JSON.stringify(previous) !== JSON.stringify(citation))
-        throw new ModelError(502, "invalid_upstream", "Responses URL citation changed");
+      if (JSON.stringify(previous) !== JSON.stringify(citation)) this.adaptations.add("citation");
       return;
     }
     this.retain(citationBytes(citation));
@@ -292,11 +293,13 @@ export class ResponsesStreamContent {
     snapshot: boolean,
     onContent: OnResponsesContent,
   ): void {
-    const value = readUpstreamRefusal(raw);
+    const value = readUpstreamRefusal(raw, this.adaptations);
     if (!value && !snapshot) return;
     const lane = this.lane(output, content);
-    if (snapshot && !value.startsWith(lane.refusal))
-      throw new ModelError(502, "conversion_loss", "Responses refusal changed after streaming");
+    if (snapshot && !value.startsWith(lane.refusal)) {
+      this.adaptations.add("final_snapshot");
+      return;
+    }
     const suffix = snapshot ? value.slice(lane.refusal.length) : value;
     if (!suffix) return;
     this.retain(Buffer.byteLength(suffix));
@@ -311,19 +314,16 @@ export class ResponsesStreamContent {
     onContent: OnResponsesContent,
   ): void {
     if (typeof value !== "string") {
-      if (this.converting && value !== undefined) requireResponseText(value);
+      readResponseText(value, this.adaptations);
       return;
     }
     const lane = value ? this.lane(output, content) : this.lanes.get(`${output}:${content}`);
     if (!lane) return;
     const start = lane.length;
-    if (
-      value.length < start ||
-      (lane.hash &&
-        lane.hash.copy().digest("hex") !==
-          createHash("sha256").update(value.slice(0, start), "utf16le").digest("hex"))
-    )
-      throw new ModelError(502, "conversion_loss", "Responses text changed after streaming");
+    if (lane.hash && !continues(value, lane)) {
+      this.adaptations.add("final_snapshot");
+      return;
+    }
     const suffix = value.slice(start);
     if (!suffix) return;
     this.observeText(output, content, suffix);
@@ -342,45 +342,54 @@ export class ResponsesStreamContent {
       this.textSnapshot(output, content, part.text, onContent);
       if (!this.converting) return;
       if (part.annotations !== undefined && !Array.isArray(part.annotations))
-        throw new ModelError(502, "invalid_upstream", "Invalid Responses annotations");
+        this.adaptations.add("citation");
       if (Array.isArray(part.annotations))
         part.annotations.forEach((citation, index) =>
           this.citation(output, content, index, citation),
         );
-    } else if (this.converting) {
-      throw new ModelError(502, "conversion_loss", "Unsupported Responses output part");
+    } else if (this.converting)
+      this.textSnapshot(output, content, readUnknownText(part, this.adaptations), onContent);
+  }
+
+  private streamedOutput(output: number, content: number, value: string): number {
+    if (!value || this.lanes.has(`${output}:${content}`)) return output;
+    const streamed = [...this.lanes.values()].find(
+      (lane) => lane.content === content && continues(value, lane),
+    );
+    return streamed?.output ?? output;
+  }
+
+  private streamedReasoning(output: number, item: Record<string, unknown>): number {
+    if (this.reasoningLanes.has(output)) return output;
+    for (const [streamed, { kind, parts }] of this.reasoningLanes) {
+      const final = kind === "reasoning_summary" ? item.summary : item.content;
+      const first = parts.get(0);
+      const value = Array.isArray(final) ? text(optionalObject(final[0]).text) : "";
+      if (first && continues(value, first)) return streamed;
     }
+    return output;
+  }
+
+  finalReasoning(
+    item: Record<string, unknown>,
+    output: number,
+    onContent: OnResponsesContent,
+  ): void {
+    this.reasoningSnapshot(this.streamedReasoning(output, item), item, onContent);
+  }
+
+  finalMessage(item: Record<string, unknown>, output: number, onContent: OnResponsesContent): void {
+    const [first] = Array.isArray(item.content) ? item.content : [];
+    this.message(item, this.streamedOutput(output, 0, text(optionalObject(first).text)), onContent);
   }
 
   message(item: Record<string, unknown>, output: number, onContent: OnResponsesContent): void {
-    if (!Array.isArray(item.content))
-      throw new ModelError(502, "conversion_loss", "Invalid Responses message content");
+    if (!Array.isArray(item.content)) {
+      this.adaptations.add("unknown_content");
+      return;
+    }
     item.content.forEach((part, content) =>
       this.part(optionalObject(part), output, content, onContent),
     );
-  }
-
-  assertSnapshotIncludes(items: readonly unknown[]): void {
-    const missing = () =>
-      new ModelError(502, "conversion_loss", "Responses terminal snapshot omitted stream output");
-    for (const lane of this.lanes.values()) {
-      const item = optionalObject(items[lane.output]);
-      const part = Array.isArray(item.content) ? optionalObject(item.content[lane.content]) : {};
-      if (
-        item.type !== "message" ||
-        (lane.hash && (part.type !== "output_text" || typeof part.text !== "string")) ||
-        (lane.refusal && (part.type !== "refusal" || typeof part.refusal !== "string")) ||
-        (lane.citations.size > 0 && part.type !== "output_text")
-      )
-        throw missing();
-    }
-    for (const [index, lane] of this.reasoningLanes) {
-      const item = optionalObject(items[index]);
-      const parts = lane.kind === "reasoning_summary" ? item.summary : item.content;
-      if (item.type !== "reasoning" || !Array.isArray(parts)) throw missing();
-      for (const part of lane.parts.keys()) {
-        if (typeof optionalObject(parts[part]).text !== "string") throw missing();
-      }
-    }
   }
 }

@@ -1,4 +1,5 @@
-import { isIncomplete } from "../ir/finish.ts";
+import type { Adaptations } from "../ir/adaptations.ts";
+import { isIncomplete, settleFinish } from "../ir/finish.ts";
 import {
   newCallId,
   type CompletionCandidate,
@@ -8,28 +9,31 @@ import {
 import { parseProviderJson } from "../wire/json.ts";
 import type { TokenLogprob } from "../ir/output-details.ts";
 import type { ThinkingDisplay } from "../ir/request.ts";
-import { requireResponseText } from "../wire/conversation-text.ts";
-import { ModelError, providerObject, text } from "../../values/errors.ts";
+import { readResponseText } from "../wire/conversation-text.ts";
+import { isPlainObject, ModelError, text } from "../../values/errors.ts";
 import { characterCount, offsetCitation, readUrlCitation, type UrlCitation } from "./citations.ts";
 import { jsonArguments } from "./tools.ts";
 
-export function readUpstreamRefusal(value: unknown): string {
-  if (typeof value !== "string")
-    throw new ModelError(502, "invalid_upstream", "Invalid upstream refusal");
-  return value;
+export function readUpstreamRefusal(value: unknown, adaptations: Adaptations): string {
+  if (typeof value === "string") return value;
+  if (value !== null && value !== undefined) adaptations.add("refusal");
+  return "";
 }
 
 export class OutputParts {
   readonly parts: OutputPart[] = [];
 
-  constructor(private readonly thinkingDisplay?: ThinkingDisplay) {}
+  constructor(
+    private readonly adaptations: Adaptations,
+    private readonly thinkingDisplay?: ThinkingDisplay,
+  ) {}
 
   text(
     value: unknown,
     annotations?: TextOutputPart["annotations"],
     logprobs?: TokenLogprob[],
   ): void {
-    const content = requireResponseText(value);
+    const content = readResponseText(value, this.adaptations);
     if (content || annotations?.length)
       this.parts.push({
         type: "text",
@@ -40,7 +44,7 @@ export class OutputParts {
   }
 
   refusal(value: unknown): void {
-    const refusal = readUpstreamRefusal(value);
+    const refusal = readUpstreamRefusal(value, this.adaptations);
     if (refusal) this.parts.push({ type: "refusal", text: refusal });
   }
 
@@ -74,8 +78,10 @@ export function collectCitations(parts: readonly OutputPart[]): UrlCitation[] {
   for (const part of parts) {
     if (part.type !== "text") continue;
     const length = characterCount(part.text);
-    for (const raw of part.annotations ?? [])
-      annotations.push(offsetCitation(readUrlCitation(raw), offset, length));
+    for (const raw of part.annotations ?? []) {
+      const citation = readUrlCitation(raw);
+      if (citation) annotations.push(offsetCitation(citation, offset, length));
+    }
     offset += length;
   }
   return annotations;
@@ -85,17 +91,27 @@ export function collectLogprobs(parts: readonly OutputPart[]): TokenLogprob[] {
   return parts.flatMap((part) => (part.type === "text" ? (part.logprobs ?? []) : []));
 }
 
-export function parseCallArguments(args: string): Record<string, unknown> {
-  return providerObject(parseProviderJson(args.trim() ? args : "{}"));
+export function parseCallArguments(args: string): Record<string, unknown> | undefined {
+  try {
+    const value = parseProviderJson(args.trim() ? args : "{}");
+    return isPlainObject(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function hasParsableArguments(args: string): boolean {
-  try {
-    parseCallArguments(args);
-    return true;
-  } catch {
-    return false;
-  }
+  return parseCallArguments(args) !== undefined;
+}
+
+export function omitMedia(
+  kind: "audio" | "image",
+  answered: boolean,
+  adaptations: Adaptations,
+): void {
+  if (!answered)
+    throw new ModelError(502, "conversion_loss", `The client protocol cannot carry the ${kind}`);
+  adaptations.add(kind);
 }
 
 export function withoutRefusals<T extends CompletionCandidate>(completion: T): T {
@@ -109,13 +125,19 @@ export function withoutRefusals<T extends CompletionCandidate>(completion: T): T
   };
 }
 
-export function withoutTruncatedCall<T extends CompletionCandidate>(completion: T): T {
-  const last = completion.parts.at(-1);
-  if (
-    !isIncomplete(completion.finish) ||
-    last?.type !== "call" ||
-    hasParsableArguments(last.arguments)
-  )
-    return completion;
-  return { ...completion, parts: completion.parts.slice(0, -1) };
+export function withoutBrokenCalls<T extends CompletionCandidate>(
+  completion: T,
+  adaptations: Adaptations,
+): T {
+  const parts = completion.parts.filter(
+    (part) => part.type !== "call" || hasParsableArguments(part.arguments),
+  );
+  if (parts.length === completion.parts.length) return completion;
+  if (!isIncomplete(completion.finish)) {
+    if (!parts.length)
+      throw new ModelError(502, "conversion_loss", "Upstream tool arguments are not a JSON object");
+    adaptations.add("tool_arguments");
+  }
+  const called = parts.some(({ type }) => type === "call");
+  return { ...completion, parts, finish: settleFinish(completion.finish, called) };
 }

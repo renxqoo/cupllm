@@ -332,9 +332,11 @@ test.each([["thought"], ["trace", "thought"], ["private", "v2", "trace", "though
       const data = JSON.stringify({
         choices: [{ delta: message(malformed), finish_reason: null }],
       });
-      expect(() => translator.consume({ event: "message", data, id: "", wire: "" })).toThrow(
-        expect.objectContaining({ status: 502, code: "conversion_loss" }),
-      );
+      const { chunks } = translator.consume({ event: "message", data, id: "", wire: "" });
+      const wire = Buffer.concat(chunks).toString();
+      expect(wire).toContain("answer");
+      expect(wire).not.toContain("thought");
+      expect([...translator.adaptations]).toEqual(["reasoning"]);
     }
   },
 );
@@ -406,5 +408,5 @@ test("symptom: a finished answer fails because the upstream uses its own finish 
     "content_filter",
     "stop",
   ]);
-  expect(() => chat("network_error")).toThrow();
+  expect(chat("network_error")).toBe("length");
 });

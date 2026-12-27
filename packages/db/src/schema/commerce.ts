@@ -195,17 +195,21 @@ export const paymentRefunds = pgTable(
       .notNull()
       .references(() => paymentOrders.id, { onDelete: "restrict" }),
     provider: text("provider").$type<PaymentProvider>().notNull(),
+    requestKey: text("request_key"),
     externalRefundId: text("external_refund_id").notNull(),
     kind: text("kind").$type<PaymentRefundKind>().notNull(),
     fiatCents: integer("fiat_cents").notNull(),
     creditAtoms: bigint("credit_atoms", { mode: "bigint" }).notNull(),
     bonusClawbackAtoms: bigint("bonus_clawback_atoms", { mode: "bigint" }).notNull().default(0n),
     status: text("status").$type<PaymentRefundStatus>().notNull(),
+    dispatchPayload: pgJsonb<Record<string, unknown>>("dispatch_payload"),
+    dispatchStartedAt: pgTimestamptz("dispatch_started_at"),
     createdAt: pgTimestamptz("created_at")
       .notNull()
       .default(sql`now()`),
   },
   (t) => [
+    unique("payment_refunds_provider_request_uidx").on(t.provider, t.requestKey),
     unique("payment_refunds_provider_external_uidx").on(t.provider, t.externalRefundId),
     index("payment_refunds_order_idx").on(t.paymentOrderId),
     check(
@@ -216,6 +220,10 @@ export const paymentRefunds = pgTable(
     check("payment_refunds_fiat_cents_check", sql`${t.fiatCents} > 0`),
     check("payment_refunds_credit_atoms_check", sql`${t.creditAtoms} >= 0`),
     check("payment_refunds_bonus_clawback_check", sql`${t.bonusClawbackAtoms} >= 0`),
+    check(
+      "payment_refunds_dispatch_check",
+      sql`${t.dispatchPayload} IS NULL OR (${t.status} = 'PENDING' AND jsonb_typeof(${t.dispatchPayload}) = 'object')`,
+    ),
     check("payment_refunds_status_check", sql`${t.status} IN ('PENDING', 'SUCCEEDED', 'FAILED')`),
   ],
 );

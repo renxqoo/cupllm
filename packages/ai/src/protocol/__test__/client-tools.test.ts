@@ -406,10 +406,8 @@ describe("answers", () => {
     });
   });
 
-  test("a finished custom call without an input is an upstream error", () => {
-    expect(() => restore("stop")).toThrow(
-      expect.objectContaining({ status: 502, code: "conversion_loss" }),
-    );
+  test("symptom: a finished custom call without an input discarded the text before it", () => {
+    expect(restore("stop")).toMatchObject({ text: "Working", finish: "tool_calls" });
   });
 });
 

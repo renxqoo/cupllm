@@ -239,6 +239,31 @@ export function registerV10P1P2Tests(getFixture: () => V10Fixture): void {
     expect(alreadyErr.error.code).toBe("email_already_verified");
   });
 
+  test.each([0, 1, 61, 500, 999])(
+    "mail queued %i microseconds into the worker millisecond is sent exactly once in that run",
+    async (offset) => {
+      const f = getFixture();
+      const [mail] = await f.db<{ id: string }[]>`
+      INSERT INTO public.mail_jobs (recipient_email, template, subject, next_attempt_at)
+      VALUES ('same-ms@example.com', 'PASSWORD_RESET', 'Reset', '2026-01-01T00:00:00.464Z'::timestamptz + ${offset}::integer * interval '1 microsecond')
+      RETURNING id
+    `;
+      const sentAt = async (iso: string) => {
+        const sent: string[] = [];
+        await runAlertsAndMailJob(f.workerDb, {
+          nowMs: Date.parse(iso),
+          mailSender: async (msg) => {
+            sent.push(msg.id);
+          },
+        });
+        return sent;
+      };
+      expect(await sentAt("2026-01-01T00:00:00.463Z")).toEqual([]);
+      expect(await sentAt("2026-01-01T00:00:00.464Z")).toEqual([mail!.id]);
+      expect(await sentAt("2026-01-01T00:00:00.465Z")).toEqual([]);
+    },
+  );
+
   test("V10-10: playground presets round-trip via org preferences with MEMBER read-only RBAC", async () => {
     const f = getFixture();
     const owner = await f.registerClient("v10-pg-owner@example.com", "PG Owner");

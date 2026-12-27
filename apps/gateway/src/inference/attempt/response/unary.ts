@@ -1,8 +1,8 @@
 import {
   countImageArtifacts,
   createProviderUnaryBody,
-  estimateTokensFromPlaintext,
   extractResponseText,
+  hasGeneratedResponseOutput,
   inspectProviderUnaryResponse,
   isProviderFailureResponse,
   isReviewedOperation,
@@ -14,11 +14,19 @@ import {
   reviewedSections,
   splitCandidates,
   stringifyExact,
+  emptyPlaintextStats,
   type PlaintextStats,
   type PreparedUpstreamRequest,
   type ReviewedOperation,
 } from "@gateway/ai";
-import { isImageOperation, ModelError, object, type Usage } from "@gateway/ai/values";
+import {
+  isImageOperation,
+  ModelError,
+  object,
+  protocols,
+  type Operation,
+  type Usage,
+} from "@gateway/ai/values";
 import { GatewayError, readBounded, type FastUpstreamResult } from "@gateway/contracts";
 import { fastUuidV7 } from "@gateway/db";
 import { formatAtomsToDecimal } from "@gateway/kernel";
@@ -42,8 +50,19 @@ import {
 } from "../../types.ts";
 
 import { endInterruptedRequest, endRequest, errorResponse, settleAnswer } from "../outcome.ts";
+import { answerFaultReason, CLIENT_ABORTED } from "../../failures.ts";
+import { estimateDeliveredOutput, requestedOutputLimit } from "../../usage-bounds.ts";
 
 const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
+const utf8ReplacingDecoder = new TextDecoder("utf-8");
+
+function decodeAnswer(bytes: Uint8Array): { text: string; replaced: boolean } {
+  try {
+    return { text: utf8FatalDecoder.decode(bytes), replaced: false };
+  } catch {
+    return { text: utf8ReplacingDecoder.decode(bytes), replaced: true };
+  }
+}
 
 export type HandleUnaryInput = {
   readonly deps: GatewayDeps;
@@ -60,9 +79,23 @@ export type HandleUnaryInput = {
   readonly attemptSignal: AbortSignal;
 };
 
-function isJsonContentType(contentType: string): boolean {
+export function isJsonContentType(contentType: string): boolean {
   const mime = contentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
   return mime === "application/json" || mime.endsWith("+json");
+}
+
+const JSON_ONLY_OPERATIONS: ReadonlySet<Operation> = new Set([
+  ...protocols,
+  "completions",
+  "embeddings",
+  "rerank",
+  "moderations",
+  "images",
+  "image_edits",
+]);
+
+function answersWithJson(operation: Operation, contentType: string): boolean {
+  return JSON_ONLY_OPERATIONS.has(operation) || isJsonContentType(contentType);
 }
 
 function mapRetryKind(retryKind: string): "rate_limit" | "auth_error" | "upstream_5xx" {
@@ -87,6 +120,17 @@ function videoDurationFields(
   };
 }
 
+function estimateUnaryOutput(
+  { upstreamProtocol, mergedOverrides }: PreparedUpstreamRequest,
+  rawJson: Record<string, unknown>,
+  outputLimit: number | undefined,
+): number {
+  if (!upstreamProtocol) return 0;
+  const stats: PlaintextStats = emptyPlaintextStats();
+  observeUnaryPlaintext(stats, upstreamProtocol, rawJson, mergedOverrides.chatReasoningPath);
+  return estimateDeliveredOutput(stats, outputLimit);
+}
+
 function buildFallbackUsage(
   rawUsage: Usage | undefined,
   estimatedInputTokens: number,
@@ -95,6 +139,7 @@ function buildFallbackUsage(
   prepared: PreparedUpstreamRequest,
   imageCount: number | undefined,
   isVideo: boolean,
+  estimateOutput: () => number,
 ): Usage {
   const videoFields = videoDurationFields(rawUsage, rawJson, clientBody, isVideo);
   const protocol = prepared.upstreamProtocol;
@@ -121,21 +166,14 @@ function buildFallbackUsage(
       ...videoFields,
     };
   }
-  let estimatedOut = Number(rawUsage?.reasoning_tokens ?? 0);
-  if (protocol) {
-    const stats: PlaintextStats = { asciiChars: 0, nonAsciiChars: 0, chunks: 0 };
-    observeUnaryPlaintext(stats, protocol, rawJson, prepared.mergedOverrides.chatReasoningPath);
-    if (stats.chunks > 0) {
-      estimatedOut = Math.max(
-        estimatedOut,
-        estimateTokensFromPlaintext(stats.asciiChars, stats.nonAsciiChars),
-      );
-    }
-  }
+  const estimatedOut =
+    rawUsage?.output_tokens === undefined
+      ? Math.max(Number(rawUsage?.reasoning_tokens ?? 0), estimateOutput())
+      : 0;
   return {
     ...rawUsage,
     input_tokens: rawUsage?.input_tokens ?? String(Math.max(0, estimatedInputTokens)),
-    output_tokens: rawUsage?.output_tokens ?? String(Math.max(0, estimatedOut)),
+    output_tokens: rawUsage?.output_tokens ?? String(estimatedOut),
     ...(imageCount !== undefined && rawUsage?.images === undefined
       ? { images: String(imageCount) }
       : {}),
@@ -260,13 +298,22 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
   const successStatus = upstreamStatus >= 200 && upstreamStatus < 300 ? upstreamStatus : 200;
   const isNullBodyStatus = successStatus === 204 || successStatus === 205;
 
-  if (!isJsonContentType(upstreamContentType) || (isNullBodyStatus && respBytes.byteLength === 0)) {
+  if (
+    !answersWithJson(decoded.operation, upstreamContentType) ||
+    (isNullBodyStatus && respBytes.byteLength === 0)
+  ) {
     const usage: Usage = {
       input_tokens: String(decoded.estimatedInputTokens),
       output_tokens: "0",
       ...(decoded.inputCharacters !== undefined ? { characters: decoded.inputCharacters } : {}),
     };
-    const settled = await settleAnswer({ ...input, usage, latencyMs, status: successStatus });
+    const settled = await settleAnswer({
+      ...input,
+      usage,
+      latencyMs,
+      status: successStatus,
+      failure: ctx.clientSignal.aborted ? CLIENT_ABORTED : undefined,
+    });
     const headers: Record<string, string> = {
       "content-type": sanitizeUpstreamContentType(
         upstreamContentType,
@@ -293,24 +340,31 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
   }
 
   let rawJson: Record<string, unknown>;
+  const { text: answerText, replaced: replacedBytes } = decodeAnswer(respBytes);
   try {
-    rawJson = object(parseProviderJson(utf8FatalDecoder.decode(respBytes)));
+    rawJson = object(parseProviderJson(answerText));
   } catch {
     return {
       kind: "retry",
       status: 502,
       code: "invalid_upstream_json",
       message: "Upstream returned invalid JSON payload",
-      reason: "upstream_5xx",
+      reason: "invalid_answer",
     };
   }
 
+  const source = prepared.upstreamProtocol ?? decoded.operation;
+  const answered = hasGeneratedResponseOutput(
+    rawJson,
+    source,
+    prepared.mergedOverrides.chatReasoningPath,
+  );
   const inspected = inspectProviderUnaryResponse(prepared, {
     status: upstreamStatus,
     headers: upstreamHeaders,
     body: rawJson,
   });
-  if (inspected.error) {
+  if (inspected.error && !answered) {
     if (inspected.error.retry_kind === "client_error") {
       const status = upstreamStatus >= 400 ? upstreamStatus : 400;
       const failure = {
@@ -337,8 +391,7 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
     };
   }
 
-  const source = prepared.upstreamProtocol ?? decoded.operation;
-  if (isProviderFailureResponse(rawJson, source)) {
+  if (!answered && isProviderFailureResponse(rawJson, source)) {
     return {
       kind: "retry",
       status: 502,
@@ -360,7 +413,7 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
     rawUsage = unary.readUsage(decoded.operation);
     const rendered = unary.render(decoded.operation, candidate.model.publicId, rawUsage);
     clientJson = rendered.body;
-    responseModified = rendered.modified;
+    responseModified = rendered.modified || replacedBytes;
     binaryResponse = rendered.binaryResponse;
   } catch (error) {
     if (error instanceof ModelError) {
@@ -377,7 +430,7 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
         status: error.status,
         code: error.code,
         message: error.message,
-        reason: "upstream_5xx",
+        reason: answerFaultReason(error.code),
       };
     }
     throw error;
@@ -386,6 +439,8 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
   const imageCount = isImageOperation(decoded.operation)
     ? countImageArtifacts(clientJson.data)
     : undefined;
+  const estimateOutput = () =>
+    estimateUnaryOutput(prepared, rawJson, requestedOutputLimit(ctx.admitted, decoded));
   const usage = buildFallbackUsage(
     rawUsage,
     decoded.estimatedInputTokens,
@@ -394,6 +449,7 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
     prepared,
     imageCount,
     decoded.operation === "videos",
+    estimateOutput,
   );
 
   let blocked: RequestFailure | undefined;
@@ -468,20 +524,25 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
     ...input,
     chargeId: plannedChargeId,
     usage,
+    estimateOutput,
     usageConflict: unary.usageConflict,
+    adaptations: replacedBytes
+      ? new Set([...unary.adaptations, "invalid_utf8" as const])
+      : unary.adaptations,
+    measuredInput: rawUsage?.input_tokens !== undefined && rawUsage.output_tokens !== undefined,
     responseBody: rawJson,
     latencyMs,
     responseId,
     status: successStatus,
-    failure: blocked,
+    failure: blocked ?? (ctx.clientSignal.aborted ? CLIENT_ABORTED : undefined),
   });
 
   if (persistedTask !== null) {
-    if (settled.result.chargeId && settled.result.chargeId !== persistedTask.charge_id) {
-      await updateAsyncTaskChargeId(deps.db, persistedTask.id, settled.result.chargeId).catch(
+    if (settled.chargeId && settled.chargeId !== persistedTask.charge_id) {
+      await updateAsyncTaskChargeId(deps.db, persistedTask.id, settled.chargeId).catch(
         () => undefined,
       );
-      persistedTask = { ...persistedTask, charge_id: settled.result.chargeId };
+      persistedTask = { ...persistedTask, charge_id: settled.chargeId };
     }
     clientJson = formatPublicAsyncTask(persistedTask) as unknown as Record<string, unknown>;
     responseModified = true;

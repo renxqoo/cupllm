@@ -77,7 +77,7 @@ describe('V11-12 Admin 3-Mode Pricing (Simple + Extra Items -> Convert to Formul
     await expect
       .element(exprInput)
       .toHaveValue(
-        'input_tokens / 1e6 * 2 + output_tokens / 1e6 * 8 + requests * 0.01'
+        'input_tokens / 1e6 * 2 + output_tokens / 1e6 * 8 + cached_input_tokens / 1e6 * 2 + cache_write_tokens / 1e6 * 2 + requests * 0.01'
       )
   })
 

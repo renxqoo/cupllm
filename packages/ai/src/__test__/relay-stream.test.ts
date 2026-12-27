@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { Operation } from "../values/vocabulary.ts";
 import { mergeAdapterOverrides } from "../provider/declarative.ts";
 import {
+  countImageArtifacts,
   type DeclarativeProviderConfig,
   createProviderRelayStream,
   type SSEEvent,
@@ -41,22 +42,61 @@ test("a Completions relay forwards text and holds every frame from the finish ch
     stream.observe(frame({ choices: [{ index: 0, text: "", finish_reason: "stop" }] })).hold,
   ).toBe(true);
   expect(stream.observe(done).hold).toBe(true);
-  expect(stream.outputStats).toEqual({ asciiChars: 1, nonAsciiChars: 0, chunks: 1 });
-  expect(() => stream.assertComplete(false)).not.toThrow();
+  expect(stream.outputStats).toEqual({
+    asciiChars: 1,
+    nonAsciiChars: 0,
+    chunks: 1,
+    reservedTokens: 1.5,
+  });
+  expect(() => stream.assertComplete()).not.toThrow();
 });
 
-test("a relay rejects data after its DONE sentinel", () => {
+test("symptom: a finished relay answer was lost because the upstream kept talking after DONE", () => {
   const stream = relay("completions");
+  stream.observe(frame({ choices: [{ index: 0, text: "a", finish_reason: "stop" }] }));
   stream.observe(done);
-  expect(() => stream.observe(frame({ choices: [{ index: 0, text: "late" }] }))).toThrow(
-    expect.objectContaining({ status: 502, code: "unexpected_trailing_event" }),
+  for (const late of [
+    frame({ choices: [{ index: 0, text: "late" }] }),
+    frame({ error: { message: "late" } }),
+    sse("not JSON"),
+  ])
+    expect(stream.observe(late).skip).toBe(true);
+  expect(stream.outputStats.chunks).toBe(1);
+  expect(() => stream.assertComplete()).not.toThrow();
+});
+
+test("symptom: a finished relay answer was lost because the upstream never sent DONE", () => {
+  const stream = relay("completions");
+  stream.observe(frame({ choices: [{ index: 0, text: "a", finish_reason: "stop" }] }));
+  expect(() => stream.assertComplete()).not.toThrow();
+  expect(stream.missingEnd().map(({ data }) => data)).toEqual(["[DONE]"]);
+});
+
+test("symptom: one unreadable relay frame discarded the whole answer", () => {
+  const stream = relay("completions");
+  expect(stream.observe(sse("not JSON")).skip).toBe(true);
+  expect(stream.observe(frame({ choices: [{ index: 0, text: "a" }], error: {} })).skip).toBe(false);
+  expect(() => stream.observe(frame({ error: { message: "overloaded" } }))).toThrow(
+    expect.objectContaining({ code: "upstream_stream_error" }),
   );
+});
+
+test("symptom: a delivered image was counted as missing because of how it was encoded", () => {
+  for (const image of [
+    { b64_json: "data:image/png;base64,QUJD" },
+    { b64_json: "QUI" },
+    { b64_json: "QUJD\nQUJD" },
+    { b64_json: "-_-_" },
+    { url: "data:image/png;base64,QUJD" },
+  ])
+    expect(countImageArtifacts([image, { url: "https://cdn.test/2.png" }])).toBe(2);
+  expect(countImageArtifacts([{ b64_json: "" }, { url: "not a link" }, {}])).toBe(0);
 });
 
 test("a relay that ends before its terminal event cannot complete", () => {
   const stream = relay("completions");
   stream.observe(frame({ choices: [{ index: 0, text: "a" }] }));
-  expect(() => stream.assertComplete(false)).toThrow(
+  expect(() => stream.assertComplete()).toThrow(
     expect.objectContaining({ code: "stream_interrupted" }),
   );
 });

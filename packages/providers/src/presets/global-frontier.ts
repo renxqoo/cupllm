@@ -73,6 +73,7 @@ export const anthropicPreset = {
   config: {
     base_dialect: "anthropic_messages",
     requires_signed_thinking: true,
+    explicit_cache_control_only: true,
     usage_dialect: "anthropic",
     model_profiles: anthropicModelProfiles(["data", "url"]),
     stream_framing: "sse",

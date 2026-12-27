@@ -1,4 +1,4 @@
-import { ModelError, optionalObject, providerObject as object, text } from "../../values/errors.ts";
+import { optionalObject, text } from "../../values/errors.ts";
 import { readFinish, type Finish } from "../ir/finish.ts";
 import type { ToolBindings } from "../ir/request.ts";
 import type {
@@ -14,6 +14,7 @@ import {
   collectCitations,
   collectLogprobs,
   joinedText,
+  omitMedia,
   OutputParts,
 } from "../shared/output-parts.ts";
 import { encodeThinkingBlock } from "../shared/thinking.ts";
@@ -27,12 +28,12 @@ import { chatFinishes, chatFinishReason } from "./finish.ts";
 function readCalls(message: Record<string, unknown>, output: OutputParts): void {
   if (Array.isArray(message.tool_calls) && message.tool_calls.length)
     for (const raw of message.tool_calls) {
-      const call = object(raw);
-      const fn = object(call.function);
-      output.call(call.id, fn.name, fn.arguments);
+      const call = optionalObject(raw);
+      const fn = optionalObject(call.function ?? call.custom);
+      output.call(call.id, fn.name, fn.arguments ?? fn.input);
     }
   else if (message.function_call) {
-    const { name, arguments: args } = object(message.function_call);
+    const { name, arguments: args } = optionalObject(message.function_call);
     output.call(undefined, name, args);
   }
 }
@@ -51,7 +52,7 @@ function encodeCall(
 function encodeChoice(
   { parts, finish }: CompletionCandidate,
   index: number,
-  { created, audioFormat = "pcm16", toolBindings }: ResponseEncodeContext,
+  { created, audioFormat = "pcm16", toolBindings, adaptations }: ResponseEncodeContext,
 ) {
   const legacy = isLegacyRequest(toolBindings);
   const refusal = joinedText(parts, "refusal");
@@ -60,6 +61,9 @@ function encodeChoice(
   const logprobs = collectLogprobs(parts);
   const images = parts.flatMap((part) => (part.type === "image" ? [part] : []));
   const sound = parts.flatMap((part) => (part.type === "audio" ? [part] : []));
+  const audio = encodeChatAudio(sound, audioFormat);
+  if (sound.length && audio === undefined)
+    omitMedia("audio", parts.length > sound.length, adaptations);
   const calls = parts.flatMap((part) =>
     part.type === "call" ? encodeCall(part, finish, toolBindings) : [],
   );
@@ -78,11 +82,11 @@ function encodeChoice(
       ...(reasoning ? { reasoning_content: reasoning } : {}),
       ...(thinkingBlocks.length ? { thinking_blocks: thinkingBlocks } : {}),
       ...(images.length ? { images: images.map(chatImage) } : {}),
-      ...(sound.length
+      ...(audio
         ? {
             audio: {
               id: `audio_${crypto.randomUUID()}`,
-              data: encodeChatAudio(sound, audioFormat),
+              data: audio,
               expires_at: created,
               transcript: "",
             },
@@ -102,21 +106,15 @@ function encodeChoice(
 }
 
 export const chatResponseCodec: ResponseCodec = {
-  decode(_body, choices, { reasoningPath, thinkingDisplay }) {
-    if (choices.length !== 1)
-      throw new ModelError(
-        502,
-        "conversion_loss",
-        "Conversion requires exactly one completion choice",
-      );
-    const choice = object(choices[0]);
-    const message = object(choice.message);
+  decode(_body, choices, { reasoningPath, thinkingDisplay, adaptations }) {
+    const choice = optionalObject(choices[0]);
+    const message = optionalObject(choice.message);
     const sound = optionalObject(message.audio);
-    const output = new OutputParts(thinkingDisplay);
-    output.reasoning(readChatReasoning(message, reasoningPath, true));
-    const content = readChatContent(message.content);
-    const logprobs = readOpenAILogprobs(optionalObject(choice.logprobs).content);
-    const citations = readChatCitations(message.annotations);
+    const output = new OutputParts(adaptations, thinkingDisplay);
+    output.reasoning(readChatReasoning(message, reasoningPath, adaptations));
+    const content = readChatContent(message.content, adaptations);
+    const logprobs = readOpenAILogprobs(optionalObject(choice.logprobs).content, adaptations);
+    const citations = readChatCitations(message.annotations, adaptations);
     if (citations.length) {
       const answer = content.join("");
       const length = characterCount(answer);
@@ -132,9 +130,10 @@ export const chatResponseCodec: ResponseCodec = {
     output.text(text(sound.transcript));
     for (const image of readChatImages(message.images))
       output.parts.push({ type: "image", ...image });
-    if (message.refusal !== undefined && message.refusal !== null) output.refusal(message.refusal);
+    output.refusal(message.refusal);
     readCalls(message, output);
-    return { parts: output.parts, finish: readFinish(choice.finish_reason, chatFinishes) };
+    const { parts } = output;
+    return { parts, finish: readFinish(choice.finish_reason, chatFinishes, parts.length > 0) };
   },
   encode({ id, index, parts, finish, usage, alternatives = [] }, ctx) {
     const { created, model } = ctx;

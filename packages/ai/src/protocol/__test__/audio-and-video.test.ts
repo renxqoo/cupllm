@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { decodeRequest, encodeRequest } from "../convert/request.ts";
 import { decodeResponse, encodeResponse } from "../convert/response.ts";
 import { StreamTranslator } from "../convert/stream.ts";
-import { estimateRequestTokens } from "../usage/characters.ts";
+import { estimateRequestTokens } from "../usage/input-tokens.ts";
 
 type Json = ReturnType<typeof JSON.parse>;
 
@@ -156,7 +156,7 @@ describe("audio output", () => {
         undefined,
         "pcm16",
       );
-    expect(() => encode(16_000)).toThrow("24000 Hz");
+    expect(() => encode(16_000)).toThrow("cannot carry the audio");
     expect(() => encode(24_000)).not.toThrow();
   });
 

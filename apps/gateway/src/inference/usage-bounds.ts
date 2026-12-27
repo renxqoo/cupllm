@@ -1,0 +1,124 @@
+import { estimateTokensFromPlaintext, type PlaintextStats } from "@gateway/ai";
+import { isConversationalOperation, type Usage } from "@gateway/ai/values";
+import type { CatalogModel } from "../snapshot.ts";
+import type { AdmittedRequest, DecodedInferenceRequest } from "./types.ts";
+
+const DEFAULT_TOOL_CALLS = 100;
+const MAX_QUANTITY = BigInt(Number.MAX_SAFE_INTEGER);
+const INPUT_DETAILS = [
+  "image_input_tokens",
+  "audio_input_tokens",
+  "video_input_tokens",
+  "cached_input_tokens",
+  "cache_write_tokens",
+  "cache_write_5m_tokens",
+  "cache_write_1h_tokens",
+  "cache_write_12h_tokens",
+] as const;
+
+export type UsageLimits = {
+  readonly requestedOutput: bigint;
+  readonly modelOutput: bigint;
+  readonly input: bigint;
+  readonly estimatedInput: bigint;
+};
+
+export type AcceptedUsage = {
+  readonly usage: Usage;
+  readonly conflict?: string | undefined;
+  readonly reported?: Usage | undefined;
+};
+
+function parseQuantity(raw: string | undefined): bigint {
+  return raw && /^\d+$/.test(raw) ? BigInt(raw) : 0n;
+}
+
+export function recordedQuantity(raw: string | undefined): bigint {
+  const quantity = parseQuantity(raw);
+  return quantity > MAX_QUANTITY ? 0n : quantity;
+}
+
+export function requestedOutputLimit(
+  { effectiveOutputBound }: Pick<AdmittedRequest, "effectiveOutputBound">,
+  { candidates }: Pick<DecodedInferenceRequest, "candidates">,
+): number | undefined {
+  return effectiveOutputBound === "ceiling" ? undefined : effectiveOutputBound * candidates;
+}
+
+export function estimateDeliveredOutput(
+  { asciiChars, nonAsciiChars, chunks }: PlaintextStats,
+  outputLimit: number | undefined,
+): number {
+  if (chunks === 0) return 0;
+  const estimated = estimateTokensFromPlaintext(asciiChars, nonAsciiChars);
+  return outputLimit === undefined ? estimated : Math.min(estimated, outputLimit);
+}
+
+export function resolveUsageLimits(
+  admitted: Pick<AdmittedRequest, "effectiveOutputBound">,
+  decoded: Pick<
+    DecodedInferenceRequest,
+    "operation" | "candidates" | "estimatedInputTokens" | "reservationMeasurement"
+  >,
+  model: Pick<CatalogModel, "contextWindow" | "maxOutputTokens">,
+): UsageLimits | null {
+  if (!isConversationalOperation(decoded.operation)) return null;
+  const { authorizedHostedTools, maxTotalToolCalls } = decoded.reservationMeasurement;
+  const turns = authorizedHostedTools?.size ? 1 + (maxTotalToolCalls ?? DEFAULT_TOOL_CALLS) : 1;
+  const modelOutput = model.maxOutputTokens * decoded.candidates;
+  return {
+    requestedOutput: BigInt(requestedOutputLimit(admitted, decoded) ?? modelOutput),
+    modelOutput: BigInt(modelOutput),
+    input: BigInt(model.contextWindow) * BigInt(turns),
+    estimatedInput: BigInt(decoded.estimatedInputTokens),
+  };
+}
+
+export function totalInput(usage: Usage): bigint {
+  const {
+    cache_write_tokens: writes,
+    cache_write_5m_tokens: writes5m,
+    cache_write_1h_tokens: writes1h,
+    cache_write_12h_tokens: writes12h,
+  } = usage;
+  const partitioned = parseQuantity(writes5m) + parseQuantity(writes1h) + parseQuantity(writes12h);
+  const total = parseQuantity(writes);
+  return (
+    parseQuantity(usage.input_tokens) +
+    parseQuantity(usage.cached_input_tokens) +
+    (total > partitioned ? total : partitioned)
+  );
+}
+
+export function acceptUsage(
+  usage: Usage,
+  limits: UsageLimits | null,
+  estimateOutput: (() => number) | undefined,
+): AcceptedUsage {
+  if (!limits) return { usage };
+  const conflicts: string[] = [];
+  let accepted = usage;
+  if (totalInput(usage) > limits.input) {
+    conflicts.push("input exceeds the context window");
+    accepted = { ...accepted, input_tokens: limits.estimatedInput.toString() };
+    for (const dimension of INPUT_DETAILS) delete accepted[dimension];
+  }
+  const output = parseQuantity(usage.output_tokens);
+  if (output > limits.modelOutput) {
+    conflicts.push("output exceeds the model limit");
+    const estimated = BigInt(Math.max(0, Math.trunc(estimateOutput?.() ?? 0)));
+    const bounded = estimated < limits.requestedOutput ? estimated : limits.requestedOutput;
+    accepted = { ...accepted, output_tokens: bounded.toString() };
+    delete accepted.audio_output_tokens;
+    delete accepted.image_output_tokens;
+    delete accepted.reasoning_tokens;
+  } else if (output > limits.requestedOutput) {
+    conflicts.push("output exceeds the requested limit");
+  }
+  if (conflicts.length === 0) return { usage };
+  return {
+    usage: accepted,
+    conflict: conflicts.join("; "),
+    ...(accepted === usage ? {} : { reported: usage }),
+  };
+}

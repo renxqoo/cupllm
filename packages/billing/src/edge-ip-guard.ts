@@ -1,5 +1,5 @@
 import { RedisClient } from "bun";
-import { LUA_RL_HELPERS, RL_WINDOW_MS, evaluateSlidingWindow } from "./rate-limit-math.ts";
+import { LUA_RL_HELPERS } from "./rate-limit-math.ts";
 import { DEFAULT_KEY_PREFIX, assertNoPipe } from "./types.ts";
 
 export type EdgeIpCheckResult =
@@ -89,103 +89,6 @@ return {0, count, 0}`;
 
 const EDGE_CHECK_SHA = new Bun.CryptoHasher("sha1").update(EDGE_CHECK_SCRIPT).digest("hex");
 const EDGE_FAIL_SHA = new Bun.CryptoHasher("sha1").update(EDGE_AUTH_FAIL_SCRIPT).digest("hex");
-
-export function createMemoryEdgeIpGuard(options?: {
-  readonly now?: (() => number) | undefined;
-}): EdgeIpGuard {
-  const clock = options?.now ?? (() => Date.now());
-  const blockedUntil = new Map<string, number>();
-  const authFails = new Map<string, number>();
-  const ipRpm = new Map<string, number>();
-  let ops = 0;
-
-  const prune = (nowMs: number) => {
-    const minB = Math.floor(nowMs / RL_WINDOW_MS) - 1;
-    for (const [k, exp] of blockedUntil) {
-      if (exp <= nowMs) blockedUntil.delete(k);
-    }
-    for (const k of authFails.keys()) {
-      if (Number(k.slice(k.lastIndexOf(":") + 1)) < minB) authFails.delete(k);
-    }
-    for (const k of ipRpm.keys()) {
-      if (Number(k.slice(k.lastIndexOf(":") + 1)) < minB) ipRpm.delete(k);
-    }
-    if (blockedUntil.size > MAX_MEMORY_ENTRIES) blockedUntil.clear();
-    if (authFails.size > MAX_MEMORY_ENTRIES) authFails.clear();
-    if (ipRpm.size > MAX_MEMORY_ENTRIES) ipRpm.clear();
-  };
-
-  return {
-    async checkBeforeAuth(ip, opts) {
-      const nowMs = Math.trunc(opts.nowMs ?? clock());
-      if ((++ops & 255) === 0) prune(nowMs);
-      const exp = blockedUntil.get(ip);
-      if (exp !== undefined) {
-        if (exp > nowMs) {
-          return {
-            allowed: false,
-            reason: "ip_auth_blocked",
-            retryAfterMs: exp - nowMs,
-          };
-        }
-        blockedUntil.delete(ip);
-      }
-      const lim = Math.trunc(opts.ipRpmLimit);
-      if (lim <= 0) return { allowed: true };
-      const b = Math.floor(nowMs / RL_WINDOW_MS);
-      const ck = `${ip}:${b}`;
-      const pk = `${ip}:${b - 1}`;
-      const ev = evaluateSlidingWindow(
-        BigInt(ipRpm.get(pk) ?? 0),
-        BigInt(ipRpm.get(ck) ?? 0),
-        1n,
-        BigInt(lim),
-        nowMs,
-      );
-      if (!ev.allowed) {
-        return {
-          allowed: false,
-          reason: "ip_rate_limit_exceeded",
-          retryAfterMs: ev.retryAfterMs,
-          limit: ev.limit,
-          remaining: 0,
-          resetMs: ev.resetMs,
-        };
-      }
-      ipRpm.set(ck, (ipRpm.get(ck) ?? 0) + 1);
-      return { allowed: true, limit: ev.limit, remaining: ev.remaining, resetMs: ev.resetMs };
-    },
-
-    async recordAuthFailure(ip, opts) {
-      const failLimit = Math.trunc(opts.failLimit);
-      const blockSec = Math.max(10, Math.trunc(opts.blockSec));
-      if (failLimit <= 0) return { blocked: false, count: 0, retryAfterMs: 0 };
-      const nowMs = Math.trunc(opts.nowMs ?? clock());
-      if ((++ops & 255) === 0) prune(nowMs);
-      const b = Math.floor(nowMs / RL_WINDOW_MS);
-      const elapsed = ((nowMs % RL_WINDOW_MS) + RL_WINDOW_MS) % RL_WINDOW_MS;
-      const ck = `${ip}:${b}`;
-      const pk = `${ip}:${b - 1}`;
-      const cur = (authFails.get(ck) ?? 0) + 1;
-      authFails.set(ck, cur);
-      const prev = authFails.get(pk) ?? 0;
-      const effNum = prev * (RL_WINDOW_MS - elapsed) + cur * RL_WINDOW_MS;
-      const count = Math.floor(effNum / RL_WINDOW_MS);
-      if (effNum >= failLimit * RL_WINDOW_MS) {
-        const ms = blockSec * 1_000;
-        blockedUntil.set(ip, nowMs + ms);
-        return { blocked: true, count, retryAfterMs: ms };
-      }
-      return { blocked: false, count, retryAfterMs: 0 };
-    },
-
-    async close() {
-      blockedUntil.clear();
-      authFails.clear();
-      ipRpm.clear();
-    },
-  };
-}
 
 export function createRedisEdgeIpGuard(
   redisUrlOrClient: string | RedisClient,

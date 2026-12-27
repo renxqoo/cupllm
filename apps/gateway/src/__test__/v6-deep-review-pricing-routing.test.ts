@@ -341,6 +341,8 @@ describe("v6 deep-review pricing, cooldown persistence, and deployment config re
             cashDeductedAtoms: item.customerCostAtoms,
           };
         },
+        databaseReady: async () => true,
+        checkpoint: async () => true,
         drain: async () => undefined,
       };
       const snapshotWithPlan = { ...fx.snapshot, pricingPlan: plan };
@@ -390,6 +392,7 @@ describe("v6 deep-review pricing, cooldown persistence, and deployment config re
         drainSignal: new AbortController().signal,
         handoffStreamLifecycle: () => undefined,
         attempts: [],
+        notices: [],
         recordRequestLog: () => undefined,
       });
       const out = await accounting.settleSuccess({
@@ -458,6 +461,7 @@ describe("v6 deep-review pricing, cooldown persistence, and deployment config re
       nowMs: () => clock,
       config: loadGatewayConfig({
         DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+        REDIS_URL: "redis://127.0.0.1:1",
         ENCRYPTION_KEYS: TEST_KEYRING,
         KEY_PEPPER: TEST_KEY_PEPPER,
       }),
@@ -486,6 +490,7 @@ describe("v6 deep-review pricing, cooldown persistence, and deployment config re
       nowMs: () => clock,
       config: loadGatewayConfig({
         DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+        REDIS_URL: "redis://127.0.0.1:1",
         ENCRYPTION_KEYS: TEST_KEYRING,
         KEY_PEPPER: TEST_KEY_PEPPER,
       }),
@@ -533,3 +538,114 @@ describe("v6 deep-review pricing, cooldown persistence, and deployment config re
     expect(caddy).not.toContain("Pragma");
   });
 });
+
+test.each([
+  { specialFirst: true, currency: "CNY" },
+  { specialFirst: false, currency: "CNY" },
+  { specialFirst: true, currency: "USD" },
+  { specialFirst: false, currency: "USD" },
+] as const)(
+  "account pricing on a shared channel must not hide or underreserve the plain key ($currency, special first $specialFirst)",
+  async ({ specialFirst, currency }) => {
+    const fx = makeGatewayUnitFixture({ upstreamBaseUrl: "http://127.0.0.1:1/v1" });
+    try {
+      const { model, snapshot, apiKeyRecord, deps } = fx;
+      const route = snapshot.routesByModelId.get(model.id)![0]!;
+      const special = { model, route, channelKey: route.channel.keys[0]! };
+      const plain = {
+        model,
+        route,
+        channelKey: { ...special.channelKey, id: crypto.randomUUID() },
+      };
+      const candidates = specialFirst ? [special, plain] : [plain, special];
+      const card = backfillCardCeilings(
+        {
+          id: "base",
+          side: "CUSTOMER",
+          currency: "USD",
+          basis: "PROVIDER_USAGE",
+          model: model.publicId,
+          operation: "chat",
+          rates: {
+            input_tokens: { numerator: "1000", denominator: "1" },
+            output_tokens: { numerator: "2000", denominator: "1" },
+          },
+          ceilings: {},
+        },
+        model,
+      );
+      const pricingPlan = compileRatingPlan({
+        rateCards: [card],
+        currencyDecimals: DEFAULT_CURRENCY_DECIMALS,
+        modifiers: [
+          {
+            id: "account",
+            layer: "PRODUCT",
+            kind: "EXACT_RATE_CARD",
+            stacking: "EXCLUSIVE",
+            priority: 10,
+            enabled: true,
+            match: {
+              side: "CUSTOMER",
+              model: model.publicId,
+              operation: "chat",
+              upstream_account_id: special.channelKey.id,
+            },
+            rate_card: {
+              ...card,
+              currency,
+              id: "special",
+              rates: {
+                input_tokens: { numerator: "500", denominator: "1" },
+                output_tokens: { numerator: "1000", denominator: "1" },
+              },
+            },
+          },
+        ],
+      });
+      const requestId = crypto.randomUUID();
+      const admitted = await admitInferenceRequest({
+        deps,
+        apiKey: apiKeyRecord,
+        snapshot: { ...snapshot, pricingPlan },
+        model,
+        candidates,
+        primaryCandidate: candidates[0],
+        decoded: {
+          requestId,
+          operation: "chat",
+          isStream: false,
+          clientBody: { model: model.publicId },
+          clientHeaders: new Headers(),
+          rawModel: model.publicId,
+          routing: {
+            primaryModel: model.publicId,
+            fallbackModels: [],
+            strategy: "priority",
+            enableThinking: false,
+            providerPrefs: undefined,
+          },
+          estimatedInputTokens: 100,
+          requestedOutputBound: 100,
+          candidates: 1,
+          requiredOutputTokens: 0,
+          reservationMeasurement: { estimatedInputTokens: 100 },
+          startedAtMs: performance.now(),
+        },
+      });
+      try {
+        const allowed = currency === "CNY" ? [plain] : candidates;
+        expect(admitted.candidates.map((c) => c.channelKey.id)).toEqual(
+          allowed.map((c) => c.channelKey.id),
+        );
+        expect(admitted.primaryCandidate?.channelKey.id).toBe(allowed[0]!.channelKey.id);
+        expect(admitted.maxEstAtoms).toBe(300000n);
+      } finally {
+        admitted.stopRenew();
+        await fx.quotaGuard.releaseHold(apiKeyRecord.organizationId, requestId);
+      }
+    } finally {
+      fx.close();
+    }
+  },
+);

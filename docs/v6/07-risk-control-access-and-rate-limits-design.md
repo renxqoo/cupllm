@@ -23,7 +23,7 @@
 
 - **零财务守恒退化**：所有被 IP 白名单、L0 撞库封禁或任意限流维度拒绝的请求，均不得产生任何账单、钱包扣款或残留 Redis 预扣，全链路保持 `I1–I6 === 0`。
 - **零脏计数与零并发泄漏**：多维度限流必须在单次 Redis Lua 中完成「全部通过才写入、任一超限全部不写」的原子判定；所有并发槽位绑定 Hold 生命周期，进程 `SIGKILL` 后由 Worker 自动清扫归零。
-- **零热路径吞吐回退**：未配置限流规则的高频租户继续命中 Tier-2 Escrow Lease；未配置覆盖表的 Key 不产生额外 Redis Key 与 RTT；两段式 TPM 校正复用现有 `SYNC_SETTLE_BATCH` / `RELEASE_HOLD` / `SWEEP_EXPIRED`，**0 额外 Redis RTT**。
+- 所有请求按请求 ID 在 Redis 中预扣。同组织并发准入由 Lua 合批，结算和 TPM 校正共用一次 Redis 调用。
 - **工程与代码规范**：零代码/SQL/Lua 注释，零 `any`，单文件 `<= 800` 行，100% 前后端 API 覆盖率测试与 OpenAPI 契约同步，迁移必须登记到 `packages/db/src/migrations/manifest.json`。
 
 ---
@@ -109,7 +109,7 @@ flowchart TD
     Auth -->|通过| IpAllow["IP 白名单校验<br/>org.allowed_ip_cidrs ∩ key.allowed_ip_cidrs"]
     IpAllow -->|未命中| R403["403 ip_not_allowed<br/>写日志 + 供 usageMonitor 告警"]
     IpAllow -->|放行| Route["模型解析 + 路由候选 + 预估 Token/费用"]
-    Route --> Lua["单次原子 Redis Lua RESERVE / RESERVE_BATCH<br/>同时校验 L1(Org) + L2(Key) + L3(Org×Model & Key×Model)<br/>的 RPM / TPM / Concurrency + 余额/配额"]
+    Route --> Lua["单次原子 Redis Lua RESERVE_BATCH<br/>同时校验 L1(Org) + L2(Key) + L3(Org×Model & Key×Model)<br/>的 RPM / TPM / Concurrency + 余额/配额"]
     Lua -->|任一超限| R429["429 (0 脏计数)<br/>+ Retry-After + x-ratelimit-*"]
     Lua -->|全部通过| Up["派发上游推理"]
     Up --> End["结算 / 失败释放 / SIGKILL 清扫<br/>释放全部并发槽位 + 0 额外 RTT 回补 TPM 差额"]
@@ -129,7 +129,7 @@ flowchart TD
 2. **单 IP 全局突发总 RPM 护栏（默认关闭，运维秒级可开）**：
    - 配置项：`gateway_ip_rpm_limit`（默认 **`0`** 关闭，范围 `0..1000000`）。
    - 开启（`> 0`）后，在鉴权前按 `${prefix}:edge:iprpm:${clientIp}:${minBucket}` 执行加权双桶滑动窗口校验，超限直接返回 **`HTTP 429`**，`error.code = "ip_rate_limit_exceeded"` + `Retry-After` + `x-ratelimit-*-requests`。
-3. **Redis 不可用降级**：L0 使用与 `QuotaGuard` 相同的 Redis 客户端；无 Redis 本地单机模式自动回退到有界内存计数实现（`MemoryEdgeIpGuard`，`maxEntries = 50_000` 防 OOM）。
+3. **Redis 不可用降级**：L0 使用与 `QuotaGuard` 相同的 Redis 客户端；服务启动必须配置 `REDIS_URL`，不提供内存计数回退。运行中 Redis 不可用时 L0 放行，请求随后在额度预占处返回 `503 quota_unavailable`。
 
 ### 4.3 L1 / L2 / L3 三层业务限流与优先级矩阵
 
@@ -244,7 +244,7 @@ flowchart TD
      - `tpm_est`：准入时实际计入 TPM 桶的 `estTokens`
      - `tpm_mask`：4 位整数掩码（`1=org_tpm`, `2=key_tpm`, `4=om_tpm`, `8=km_tpm`），精确标记哪些 TPM 桶被扣过。
 2. **结算时差额校正（`SYNC_SETTLE` / `SYNC_SETTLE_BATCH`）**：
-   - Gateway 结算项新增 `actualTokens?: bigint`（等于 `inputTokens + outputTokens + cacheReadTokens + cacheWrite5mTokens + cacheWrite1hTokens + reasoningTokens`）。
+   - Gateway 结算项新增 `actualTokens?: bigint`（等于 `inputTokens + outputTokens + cacheReadTokens + cacheWrite5mTokens + cacheWrite1hTokens`）。
    - Lua 释放 Hold 时读取 `tpm_b, tpm_est, tpm_mask`，计算 `delta = actualTokens - tpm_est`：
      - 若 `tpm_mask > 0` 且 `delta != 0`：对掩码命中的每个 TPM 桶 key `${bucketKey}:${tpm_b}`，仅当该 key 仍存在（未过 125s 过期窗）时执行 `INCRBY delta`，若结果 `< 0` 则钳制为 `0`（避免并发跨桶出现负计数）。
      - **实测效果**：预估 `65,536` tokens、实际只用 `200` tokens 时，结算瞬间立即退回 `65,336` tokens 至原分钟桶；若实际超预估（如流式追加）则补扣正差额；全程**0 额外 Redis RTT**。
@@ -252,9 +252,7 @@ flowchart TD
    - 未进入结算（如上游 503/超时、鉴权后失败、Gateway `SIGKILL` 后由 Worker `SWEEP_EXPIRED` 清理）时，等价于 `actualTokens = 0`：
      - 立即释放 `org_conc`、`key_conc`、`org_model_conc`（`omc == '1'`）、`key_model_conc`（`kmc == '1'`）；
      - 立即从 `tpm_mask` 命中的未过期桶全额退回 `-tpm_est`（下限钳制 `0`）。
-4. **Tier-2 Escrow Lease 协同边界**：
-   - [packages/billing/src/escrow-lease.ts](../../packages/billing/src/escrow-lease.ts) 的 `isEligible()` 扩展判断：仅当 `orgRpm == 0 && orgTpm == 0n && keyRpm == 0 && keyTpm == 0n && orgModelRpm == 0 && orgModelTpm == 0n && orgModelConc == 0 && keyModelRpm == 0 && keyModelTpm == 0n && keyModelConc == 0 && keyMaxConc == 0 && memberUserId == ""` 时走本地租约。
-   - 一旦命中任一细粒度限流策略，自动走 Redis `RESERVE` / `RESERVE_BATCH` 精准合批路径，保证多 Gateway 节点下跨实例严格不超限。
+4. 每个网关均使用 Redis 的逐请求预扣记录。结算延期时只保留资金占用，释放并发名额。到期清扫和新请求准入共用同一规则，待结算记录仍存在时保留资金。
 
 ### 5.4 标准 HTTP 限流响应头契约
 
@@ -342,7 +340,7 @@ Gateway 在以下响应中输出标准 Header：
 ## 7. 分阶段实施路线图（实现前审阅顺序）
 
 1. **Phase 1 — 底座与迁移**：`packages/runtime/src/ip.ts` 硬化 + `0006_v6_risk_control.sql` + Drizzle Schema + `manifest.json` + `@gateway/contracts` Zod 契约。
-2. **Phase 2 — Billing & Lua 多维引擎**：扩展 `QuotaGuard`（Redis + Memory）、`RESERVE` / `RESERVE_BATCH` / `SYNC_SETTLE` / `SYNC_SETTLE_BATCH` / `RELEASE_HOLD` / `SWEEP_EXPIRED`、精确 `retry_after_ms`、两段式 TPM 回补、`escrow-lease.ts` 边界、`usage-monitor.ts` `IP_BLOCK_BURST`。
+2. **Phase 2 — Billing & Lua 多维引擎**：扩展 `QuotaGuard`（Redis + Memory）、`RESERVE_BATCH` / `SYNC_SETTLE` / `SYNC_SETTLE_BATCH` / `RELEASE_HOLD` / `SWEEP_EXPIRED`、精确 `retry_after_ms`、两段式 TPM 回补、`usage-monitor.ts` `IP_BLOCK_BURST`。
 3. **Phase 3 — Gateway 执行面**：`main.ts` 透传 `peerIp`、L0 `EdgeIpGuard`、鉴权加载 `allowed_ip_cidrs` 与组织三态限额、`Snapshot` 加载模型默认与 `rate_limit_overrides`、标准 `Retry-After` & `x-ratelimit-*` 响应头、Prometheus 指标与热失效。
 4. **Phase 4 — Console API 控制面**：`main.ts` 透传 `peerIp`、替换 `getClientIp()`、`/api/v1/orgs/:orgId/*` 白名单守卫 + 防自锁校验 + 超管紧急解锁 + 全量 CRUD 端点 + `openapi.json` 重生成。
 5. **Phase 5 — 双前端 UI 与全量验收**：`front-admin` + `front-client` 渐进式表单、编写覆盖 [08. 确定性验收基准集](./08-risk-control-deterministic-acceptance.md) 全部 `V13-1 ~ V13-12` 的单测与真实 PG/Redis 集成测试、全量 `bun run verify` 与双前端构建单测通过。

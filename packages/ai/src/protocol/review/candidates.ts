@@ -1,6 +1,6 @@
 import { ModelError, optionalObject } from "../../values/errors.ts";
 import { splitCandidates } from "../wire/candidates.ts";
-import { hasChoiceFinishReason, hasConversationCompletion } from "../wire/finish.ts";
+import { hasChoiceFinishReason, hasConversationCompletion, reportsError } from "../wire/finish.ts";
 import { parseProviderJson } from "../wire/json.ts";
 import { SSEParser, createTerminalBuffer, encodeSSE } from "../wire/sse.ts";
 import type { ReviewedFrame, StreamTextReview, TextReviewDecision } from "./stream.ts";
@@ -46,7 +46,7 @@ export function createCandidateStreamReview<D extends TextReviewDecision>(
         event?.data && event.data !== "[DONE]"
           ? optionalObject(parseProviderJson(event.data))
           : undefined;
-      const parts = body && !body.error ? splitCandidates(body, operation) : [];
+      const parts = body && !reportsError(body.error) ? splitCandidates(body, operation) : [];
       if (!parts.length) {
         if (!terminal && !finishing) return reviewFor(0).consume(chunk, false);
         trailer.push(chunk);

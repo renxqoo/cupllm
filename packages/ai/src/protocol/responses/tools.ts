@@ -1,11 +1,12 @@
-import { ModelError, object, optionalObject } from "../../values/errors.ts";
-import { copyExact, parseProviderJson, stringifyExact, trackExactChild } from "../wire/json.ts";
+import { object, optionalObject } from "../../values/errors.ts";
+import { copyExact, stringifyExact, trackExactChild } from "../wire/json.ts";
 import {
   customToolSchema,
   describeCustomTool,
   readCustomInput,
   wrapCustomInput,
 } from "../shared/custom-tools.ts";
+import { parseCallArguments } from "../shared/output-parts.ts";
 import type { ConversionMode, ToolBindings, ToolIdentity } from "../ir/request.ts";
 
 const toolNamePattern = /^[A-Za-z0-9_-]{1,64}$/;
@@ -400,8 +401,6 @@ export function responsesToolItem(
   status: "in_progress" | "completed" | "incomplete" = "completed",
 ): Record<string, unknown> {
   const tool = bindings?.get(name);
-  if (bindings && !tool)
-    throw new ModelError(502, "conversion_loss", "Upstream called an undeclared Responses tool");
   const done = status === "completed";
   if (tool?.type === "custom_tool_call")
     return {
@@ -410,22 +409,11 @@ export function responsesToolItem(
       call_id: callId,
       name: tool.name,
       ...(tool.namespace && { namespace: tool.namespace }),
-      input: done ? readCustomInput(args) : "",
+      input: done ? (readCustomInput(args) ?? args) : "",
       status,
     };
   if (tool?.type === "tool_search_call") {
-    let value: Record<string, unknown> = {};
-    if (done) {
-      try {
-        value = object(parseProviderJson(args));
-      } catch {
-        throw new ModelError(
-          502,
-          "conversion_loss",
-          "Invalid arguments for a bridged Responses tool",
-        );
-      }
-    }
+    const value = (done && parseCallArguments(args)) || {};
     return trackExactChild(
       {
         id: `tsc_${index}`,

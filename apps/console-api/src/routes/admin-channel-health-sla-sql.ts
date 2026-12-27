@@ -127,6 +127,7 @@ export type ChannelHealthSlaQueryResult = {
   readonly subsidyAggs: SubsidyAggRow[];
   readonly logFails: LogAttemptFailRow[];
   readonly latestEvents: RawHealthEventRow[];
+  readonly adaptedRows: { channel_id: string; adapted_requests: string }[];
 };
 
 export async function queryChannelHealthSlaData(
@@ -142,8 +143,9 @@ export async function queryChannelHealthSlaData(
   const { windowStartIso, slotSec, slotCount, filterChannelId, filterModel } = input;
   const maxSlotIdx = slotCount - 1;
 
-  const [channels, keyRows, routes, overrides, unifiedRows, latestEvents] = await Promise.all([
-    db<SummaryChannelRow[]>`
+  const [channels, keyRows, routes, overrides, unifiedRows, latestEvents, adaptedRows] =
+    await Promise.all([
+      db<SummaryChannelRow[]>`
       SELECT
         id, name, provider_preset, enabled, auto_disabled_reason,
         soft_budget_usd_atoms::text, soft_budget_currency, soft_budget_window,
@@ -152,7 +154,7 @@ export async function queryChannelHealthSlaData(
       WHERE (${filterChannelId}::uuid IS NULL OR id = ${filterChannelId}::uuid)
       ORDER BY priority DESC, created_at ASC
     `,
-    db<KeyDetailRow[]>`
+      db<KeyDetailRow[]>`
       SELECT
         id,
         channel_id,
@@ -168,7 +170,7 @@ export async function queryChannelHealthSlaData(
       WHERE (${filterChannelId}::uuid IS NULL OR channel_id = ${filterChannelId}::uuid)
       ORDER BY weight DESC, created_at ASC
     `,
-    db<RouteJoinRow[]>`
+      db<RouteJoinRow[]>`
       SELECT
         r.id AS route_id,
         r.model_id,
@@ -189,7 +191,7 @@ export async function queryChannelHealthSlaData(
         AND (${filterModel}::text IS NULL OR m.public_id = ${filterModel}::text)
       ORDER BY r.priority DESC, r.weight DESC, m.public_id ASC, c.name ASC
     `,
-    db<ChannelRuntimeOverrideView[]>`
+      db<ChannelRuntimeOverrideView[]>`
       SELECT
         channel_id, forced_status, weight_override, priority_override, reason,
         to_char(expires_at AT TIME ZONE 'UTC', ${TS_ISO_FMT}) AS expires_at,
@@ -199,7 +201,7 @@ export async function queryChannelHealthSlaData(
       WHERE (expires_at IS NULL OR expires_at > now())
         AND (${filterChannelId}::uuid IS NULL OR channel_id = ${filterChannelId}::uuid)
     `,
-    db<UnifiedSlaAggRow[]>`
+      db<UnifiedSlaAggRow[]>`
       WITH window_log_fails AS MATERIALIZED (
         SELECT
           l.request_id,
@@ -340,7 +342,7 @@ export async function queryChannelHealthSlaData(
         coalesce((SELECT jsonb_agg(row_to_json(u)) FROM subsidy_aggs u), '[]'::jsonb) AS subsidy_aggs,
         coalesce((SELECT jsonb_agg(row_to_json(f)) FROM log_fail_aggs f), '[]'::jsonb) AS log_fails
     `,
-    db<RawHealthEventRow[]>`
+      db<RawHealthEventRow[]>`
       SELECT DISTINCT ON (channel_id)
         id, channel_id, channel_key_id, event_type, http_status, latency_ms, error_code, detail,
         to_char(created_at AT TIME ZONE 'UTC', ${TS_ISO_FMT}) AS created_at
@@ -348,7 +350,21 @@ export async function queryChannelHealthSlaData(
       WHERE (${filterChannelId}::uuid IS NULL OR channel_id = ${filterChannelId}::uuid)
       ORDER BY channel_id, created_at DESC, id DESC
     `,
-  ]);
+      db<{ channel_id: string; adapted_requests: string }[]>`
+      SELECT channel_id, count(*)::text AS adapted_requests
+      FROM public.inference_request_logs
+      WHERE started_at >= ${windowStartIso}::timestamptz
+        AND channel_id IS NOT NULL
+        AND notices <> '[]'::jsonb
+        AND jsonb_path_exists(
+          notices,
+          '$[*] ? (@.code != "request_fields_dropped" && @.code != "customer_unpriced" && @.code != "supplier_unpriced")'
+        )
+        AND (${filterChannelId}::uuid IS NULL OR channel_id = ${filterChannelId}::uuid)
+        AND (${filterModel}::text IS NULL OR model_public_id = ${filterModel}::text)
+      GROUP BY channel_id
+    `,
+    ]);
 
   const unified = unifiedRows[0];
   return {
@@ -362,6 +378,7 @@ export async function queryChannelHealthSlaData(
     subsidyAggs: parseJsonField<SubsidyAggRow[]>(unified?.subsidy_aggs, []),
     logFails: parseJsonField<LogAttemptFailRow[]>(unified?.log_fails, []),
     latestEvents,
+    adaptedRows,
   };
 }
 

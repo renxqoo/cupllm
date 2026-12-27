@@ -45,6 +45,8 @@ describe("T6.3a Console API: Multimodal /api/v1/models, Sync & Multi-Currency Ov
         display_name: "Omni Media V6",
         provider_family: "openai",
         capabilities: ["chat", "images", "videos"],
+        context_window: 200_000,
+        max_output_tokens: 32_000,
       }),
       201,
     );
@@ -255,6 +257,7 @@ describe("T6.3a Console API: Multimodal /api/v1/models, Sync & Multi-Currency Ov
         default_settlement_currency: "CNY",
         reporting_base_currency: "CNY",
         signup_bonus_cny_atoms: "1000000000",
+        signup_bonus_requires_verified_email: false,
       }),
       200,
     );

@@ -484,12 +484,18 @@ describe("generated images", () => {
     expect(events.at(-1)!.response.output[1].result).toHaveLength(large.length);
   });
 
+  test("symptom: an image Claude cannot carry discarded the text beside it", () => {
+    expect(reply("gemini", "messages", answer).content).toEqual([{ type: "text", text: "Here" }]);
+    const alone = structuredClone(answer);
+    alone.candidates[0].content.parts.shift();
+    expect(() => reply("gemini", "messages", alone)).toThrow(
+      expect.objectContaining({ status: 502, code: "conversion_loss" }),
+    );
+  });
+
   test("Claude cannot carry one, so asking for it fails before any upstream call", () => {
     const body = { contents, generationConfig: { responseModalities: ["IMAGE"] } };
     expect(() => convert("gemini", "messages", body)).toThrow(loss);
-    expect(() => reply("gemini", "messages", answer)).toThrow(
-      expect.objectContaining({ status: 502, code: "conversion_loss" }),
-    );
   });
 });
 

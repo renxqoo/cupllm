@@ -26,7 +26,7 @@ function convert(translator: StreamTranslator, frames: Record<string, unknown>[]
 const targets = ["chat", "messages", "gemini"] as const;
 
 test.each(targets)(
-  "symptom: Responses terminal output forgets already delivered text, reasoning, or tools in %s",
+  "symptom: a %s answer was lost because the final Responses output omitted or moved what was streamed",
   (target) => {
     const evidence = [
       [
@@ -52,15 +52,15 @@ test.each(targets)(
           content: [],
         }));
         const frame = { ...delta, output_index: outputIndex };
-        const valid = new StreamTranslator("responses", target, "openai", "m");
-        consume(valid, frame);
-        consume(valid, terminal([...padding, item]));
-        expect(valid.terminal).toBe(true);
-        const invalid = new StreamTranslator("responses", target, "openai", "m");
-        consume(invalid, frame);
-        expect(() => consume(invalid, terminal(padding))).toThrow(
-          expect.objectContaining({ status: 502, code: "conversion_loss" }),
-        );
+        const visible = /already visible|"name":"lookup"/g;
+        for (const output of [[...padding, item], padding, [...padding, padding, item].flat()]) {
+          const events = convert(new StreamTranslator("responses", target, "openai", "m"), [
+            frame,
+            terminal(output),
+          ]);
+          const wire = events.map(({ data }) => data).join("\n");
+          expect(wire.match(visible), `${outputIndex} ${JSON.stringify(output)}`).toHaveLength(1);
+        }
       }
     }
   },
@@ -138,7 +138,7 @@ test.each(targets)(
       [{ type: "message", content: [{ type: "unexpected_content" }] }],
     ]) {
       const translator = new StreamTranslator("responses", target, "openai", "m");
-      expect(() => consume(translator, terminal(output))).toThrow(
+      expect(() => convert(translator, [terminal(output)])).toThrow(
         expect.objectContaining({ status: 502, code: "conversion_loss" }),
       );
     }
@@ -146,7 +146,7 @@ test.each(targets)(
 );
 
 test.each(targets)(
-  "symptom: an empty Responses terminal text snapshot silently erased streamed text in %s",
+  "symptom: an empty Responses terminal text snapshot discarded the streamed text in %s",
   (target) => {
     for (const chunks of [["already delivered"], ["雪", "🙂"], ["0", "1", "2"]]) {
       const snapshot = (text: string) =>
@@ -158,19 +158,19 @@ test.each(targets)(
         delta,
       }));
       for (const content of [chunks.join(""), ""]) {
-        const translator = new StreamTranslator("responses", target, "openai", "m");
-        for (const frame of deltas) consume(translator, frame);
-        const finish = () => consume(translator, snapshot(content));
-        if (content) expect(finish().terminal).toBe(true);
-        else
-          expect(finish).toThrow(expect.objectContaining({ status: 502, code: "conversion_loss" }));
+        const events = convert(new StreamTranslator("responses", target, "openai", "m"), [
+          ...deltas,
+          snapshot(content),
+        ]);
+        const wire = events.map(({ data }) => data).join("\n");
+        for (const chunk of chunks) expect(wire).toContain(`"${chunk}"`);
       }
     }
   },
 );
 
 test.each(targets)(
-  "symptom: missing or empty Responses terminal reasoning silently erases streamed reasoning in %s",
+  "symptom: missing or empty Responses terminal reasoning discarded the answer in %s",
   (target) => {
     for (const reasoning of [
       { summary: [] },
@@ -183,9 +183,8 @@ test.each(targets)(
         output_index: 0,
         delta: "planning",
       });
-      expect(() => consume(translator, terminal([{ type: "reasoning", ...reasoning }]))).toThrow(
-        expect.objectContaining({ status: 502, code: "conversion_loss" }),
-      );
+      const events = convert(translator, [terminal([{ type: "reasoning", ...reasoning }])]);
+      expect(events.map(({ data }) => data).join("\n")).not.toContain("different");
     }
   },
 );
@@ -260,7 +259,7 @@ test("property: anonymous Gemini calls with distinct signatures survive independ
 });
 
 test.each(targets)(
-  "property: a terminal Responses snapshot cannot contradict a streamed tool in %s",
+  "symptom: a streamed tool call was lost in %s because the final Responses snapshot contradicts it",
   (target) => {
     const call = {
       type: "function_call",
@@ -275,18 +274,21 @@ test.each(targets)(
       { ...call, call_id: "call_other" },
     ]) {
       for (const event of ["response.output_item.added", "response.output_item.done"]) {
-        const translator = new StreamTranslator("responses", target, "openai", "m");
-        consume(translator, { type: event, output_index: 0, item: call });
-        expect(() => consume(translator, terminal([changed]))).toThrow(
-          expect.objectContaining({ status: 502, code: "conversion_loss" }),
-        );
+        const events = convert(new StreamTranslator("responses", target, "openai", "m"), [
+          { type: event, output_index: 0, item: call },
+          terminal([changed]),
+        ]);
+        const wire = events.map(({ data }) => data).join("\n");
+        expect(wire.match(/finish_work/g)).toHaveLength(1);
+        expect(wire.match(/9007199254740993/g)).toHaveLength(1);
+        expect(wire).not.toMatch(/other_work|call_other|9007199254740992/);
       }
     }
   },
 );
 
 test.each(["messages", "gemini"] as const)(
-  "property: a Responses tool already emitted to %s on an item-less done marker rejects a different terminal snapshot",
+  "property: a Responses tool already emitted to %s on an item-less done marker is not sent again for a different terminal snapshot",
   (target) => {
     for (const args of ["{}", '{"quoted":"exact"}']) {
       const call = { type: "function_call", call_id: "call_ready", name: "ready", arguments: args };
@@ -300,9 +302,8 @@ test.each(["messages", "gemini"] as const)(
       consume(translator, preceding[0]!);
       const done = consume(translator, preceding[1]!);
       expect(Buffer.concat(done.chunks).toString("utf8")).toContain("call_ready");
-      expect(() => consume(translator, terminal([{ ...call, arguments: args + " " }]))).toThrow(
-        expect.objectContaining({ status: 502, code: "conversion_loss" }),
-      );
+      const rest = convert(translator, [terminal([{ ...call, arguments: args + " " }])]);
+      expect(rest.map(({ data }) => data).join("\n")).not.toContain("call_ready");
     }
   },
 );

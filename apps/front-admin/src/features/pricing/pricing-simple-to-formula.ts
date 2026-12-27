@@ -79,6 +79,25 @@ function appendOutputAndReasoningTerms(
   }
 }
 
+function appendCacheTerms(
+  terms: string[],
+  inRateExpr: string | null,
+  cacheRateExpr: string | null,
+  write5mRate: string,
+  write1hRate: string
+) {
+  const add = (dimension: Dimension, rate: string | null) => {
+    if (rate) terms.push(`${dimension} / 1e6 * ${rate}`)
+  }
+  add('cached_input_tokens', cacheRateExpr || inRateExpr)
+  if (!write5mRate && !write1hRate) {
+    add('cache_write_tokens', inRateExpr)
+    return
+  }
+  add('cache_write_5m_tokens', write5mRate || inRateExpr)
+  add('cache_write_1h_tokens', write1hRate || inRateExpr)
+}
+
 export function convertSimpleValuesToFormula(input: {
   operation: PricingOperation
   textFields: SimpleTextFieldsLike
@@ -105,22 +124,39 @@ export function convertSimpleValuesToFormula(input: {
   if (modality === 'text') {
     const tf = input.textFields
     const globalReasoning = tf.textReasoning.trim()
+    const cachesPrompts =
+      input.operation !== 'embeddings' && input.operation !== 'rerank'
+    const appendCache = (inRate: string | null, cacheRate: string | null) =>
+      appendCacheTerms(
+        terms,
+        cachesPrompts ? inRate : null,
+        cacheRate,
+        tf.textCacheWrite5m.trim(),
+        tf.textCacheWrite1h.trim()
+      )
     if (input.cliffEnabled && input.cliffRows.length >= 2) {
       const driverExpr = buildCliffDriverExpr(input.cliffDriver)
+      const inputRate = (row: CliffRow) =>
+        row.input.trim() || tf.textInput.trim()
+      const outputRate = (row: CliffRow) =>
+        row.output.trim() || tf.textOutput.trim()
       const inRateExpr = buildCliffIfExpr(
         input.cliffRows,
         driverExpr,
-        (r) => r.input
+        inputRate
       )
       const outRateExpr = buildCliffIfExpr(
         input.cliffRows,
         driverExpr,
-        (r) => r.output
+        outputRate
       )
       const cacheRateExpr = buildCliffIfExpr(
         input.cliffRows,
         driverExpr,
-        (r) => r.cacheRead
+        (r) =>
+          r.cacheRead.trim() ||
+          tf.textCacheRead.trim() ||
+          (cachesPrompts ? inputRate(r) : '')
       )
       const hasCliffReasoning = input.cliffRows.some(
         (r) => r.reasoning.trim().length > 0
@@ -129,7 +165,7 @@ export function convertSimpleValuesToFormula(input: {
         ? buildCliffIfExpr(
             input.cliffRows,
             driverExpr,
-            (r) => r.reasoning.trim() || globalReasoning || r.output.trim()
+            (r) => r.reasoning.trim() || globalReasoning || outputRate(r)
           )
         : globalReasoning || null
       if (inRateExpr) {
@@ -140,9 +176,7 @@ export function convertSimpleValuesToFormula(input: {
         displayCompletion = input.cliffRows[0]?.output.trim() ?? ''
       }
       appendOutputAndReasoningTerms(terms, outRateExpr, reasoningRateExpr)
-      if (cacheRateExpr) {
-        terms.push(`cached_input_tokens / 1e6 * ${cacheRateExpr}`)
-      }
+      appendCache(inRateExpr, cacheRateExpr)
     } else {
       const inRate = tf.textInput.trim()
       const outRate = tf.textOutput.trim()
@@ -158,15 +192,7 @@ export function convertSimpleValuesToFormula(input: {
         outRate || null,
         globalReasoning || null
       )
-      if (tf.textCacheRead.trim()) {
-        terms.push(`cached_input_tokens / 1e6 * ${tf.textCacheRead.trim()}`)
-      }
-    }
-    if (tf.textCacheWrite5m.trim()) {
-      terms.push(`cache_write_5m_tokens / 1e6 * ${tf.textCacheWrite5m.trim()}`)
-    }
-    if (tf.textCacheWrite1h.trim()) {
-      terms.push(`cache_write_1h_tokens / 1e6 * ${tf.textCacheWrite1h.trim()}`)
+      appendCache(inRate || null, tf.textCacheRead.trim() || null)
     }
     if (input.operation === 'rerank' && tf.searchUnitRate.trim()) {
       terms.push(`search_units * ${tf.searchUnitRate.trim()}`)

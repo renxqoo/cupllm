@@ -1,7 +1,7 @@
 import { optionalObject } from "../../values/errors.ts";
 import type { Protocol } from "../../values/vocabulary.ts";
 import type { StreamDecoder } from "../ir/stream.ts";
-import { assertSingleCandidate, splitCandidates } from "../wire/candidates.ts";
+import { CandidateSlots, placeCandidates } from "../wire/candidates.ts";
 import type { ConvertedStream } from "./converted-stream.ts";
 
 export interface CandidateLane {
@@ -9,6 +9,13 @@ export interface CandidateLane {
   readonly converted: ConvertedStream | undefined;
   seen: boolean;
   finishMarker: string | undefined;
+  called: boolean;
+}
+
+export interface CandidateFrames {
+  readonly frames: readonly CandidateFrame[];
+  readonly body: Record<string, unknown>;
+  readonly changed: boolean;
 }
 
 export interface CandidateFrame {
@@ -19,28 +26,35 @@ export interface CandidateFrame {
 export class CandidateLanes {
   private readonly lanes = new Map<number, CandidateLane>();
   private readonly first: CandidateLane;
+  private readonly slots: CandidateSlots;
 
   constructor(
     private readonly source: Protocol,
     readonly count: number,
-    private readonly open: (index: number) => Omit<CandidateLane, "seen" | "finishMarker">,
+    private readonly open: (index: number) => Pick<CandidateLane, "decoder" | "converted">,
   ) {
+    this.slots = new CandidateSlots(count);
     this.first = this.lane(0);
   }
 
-  split(body: Record<string, unknown>): CandidateFrame[] {
-    if (this.count === 1) {
-      assertSingleCandidate(body, this.source);
-      this.first.seen = true;
-      return [{ lane: this.first, body }];
+  split(source: Record<string, unknown>): CandidateFrames {
+    const { body, parts, changed } = placeCandidates(source, this.source, this.slots, false);
+    if (!parts.length) {
+      if (this.count === 1 && !changed) this.first.seen = true;
+      return { frames: [{ lane: this.first, body }], body, changed };
     }
-    const parts = splitCandidates(body, this.source, this.count);
-    if (!parts.length) return [{ lane: this.first, body }];
-    return parts.map(({ index, body: part }) => {
+    const frames = parts.map(({ index, body: part }) => {
       const lane = this.lane(index);
       lane.seen = true;
       return { lane, body: part };
     });
+    return { frames, body, changed };
+  }
+
+  unfinished(): { index: number; called: boolean }[] {
+    return [...this.lanes]
+      .filter(([, lane]) => lane.seen && lane.finishMarker === undefined)
+      .map(([index, { called }]) => ({ index, called }));
   }
 
   get complete(): boolean {
@@ -66,7 +80,7 @@ export class CandidateLanes {
   private lane(index: number): CandidateLane {
     const existing = this.lanes.get(index);
     if (existing) return existing;
-    const lane = { ...this.open(index), seen: false, finishMarker: undefined };
+    const lane = { ...this.open(index), seen: false, finishMarker: undefined, called: false };
     this.lanes.set(index, lane);
     return lane;
   }

@@ -298,7 +298,7 @@ export function RequestLogsPanel({ orgId }: { orgId: string }) {
           loading={logsQuery.isPending}
           emptyText={
             <span>
-              当前筛选条件下暂无推理请求日志（网关默认仅记录异常/失败请求的排障诊断日志，全部成功调用明细与计费请查看「
+              当前筛选条件下暂无推理请求日志（网关默认只记录失败和需要排查的请求，全部成功调用明细与计费请查看「
               <Link
                 to='/usage'
                 className='font-medium text-[var(--brand-text)] underline underline-offset-4'

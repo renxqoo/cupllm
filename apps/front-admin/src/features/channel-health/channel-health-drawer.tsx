@@ -310,6 +310,13 @@ export function ChannelHealthDrawer({
             </div>
           </div>
 
+          {(channel.adapted_requests ?? 0) > 0 && (
+            <div className='rounded-xl border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-4 py-3 text-[12.5px] text-[var(--status-warning)]'>
+              窗口内有 {formatCount(channel.adapted_requests!)}{' '}
+              个请求的上游回答不规范，网关修正后送达；可在请求日志的「有处理说明」中查看原因。
+            </div>
+          )}
+
           {channel.timeline && channel.timeline.length > 0 && (
             <div className='token-card space-y-2.5 p-4'>
               <div className='flex items-center justify-between text-[12px]'>

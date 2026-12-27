@@ -1,4 +1,4 @@
-import { ModelError, optionalObject } from "../../values/errors.ts";
+import { optionalObject } from "../../values/errors.ts";
 import { copyExact } from "../wire/json.ts";
 import { encodeSSE } from "../wire/sse.ts";
 import { withoutGeminiSourceText } from "./response.ts";
@@ -27,12 +27,17 @@ export function chatDelta(body: ObjectValue, choice: ObjectValue, delta: ObjectV
   return choiceFrame(body, choice, { delta });
 }
 
-export function singleCandidate(raw: unknown, expected: number): ObjectValue {
-  const candidates = Array.isArray(raw) ? raw : [];
-  const candidate = optionalObject(candidates[0]);
-  if (candidates.length > 1 || Number(candidate.index ?? expected) !== expected)
-    throw new ModelError(502, "invalid_upstream", "Reviewed stream has an unexpected candidate");
-  return candidate;
+export function singleCandidate(raw: unknown): ObjectValue {
+  return optionalObject(Array.isArray(raw) ? raw[0] : undefined);
+}
+
+export function withSingleCandidate(body: ObjectValue, index: number): ObjectValue {
+  const field = Array.isArray(body.candidates) ? "candidates" : "choices";
+  const entries = body[field];
+  if (!Array.isArray(entries) || !entries.length) return body;
+  const first = optionalObject(entries[0]);
+  if (entries.length === 1 && Number(first.index ?? index) === index) return body;
+  return copyExact(body, { ...body, [field]: [copyExact(first, { ...first, index })] });
 }
 
 export function withoutChoiceSourceText(source: ObjectValue): ObjectValue {

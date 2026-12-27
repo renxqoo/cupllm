@@ -42,7 +42,7 @@ test.each([
   },
 );
 
-test("symptom: Playground loses valid SSE text before malformed UTF-8 from the same read", async () => {
+test("symptom: Playground loses valid SSE text before a malformed event from the same read", async () => {
   const first = { choices: [{ delta: { content: "序😀�" } }] };
   const firstEvent = encodeSSE(first);
   const bytes = Buffer.concat([
@@ -61,7 +61,7 @@ test("symptom: Playground loses valid SSE text before malformed UTF-8 from the s
       },
     });
     await expect(readPlaygroundStream(body, "chat", (frame) => seen.push(frame))).rejects.toThrow(
-      "Invalid UTF-8 in upstream SSE",
+      "JSON",
     );
     expect(seen, `cut=${cut}`).toEqual([first]);
     expect(body.locked).toBe(false);

@@ -15,7 +15,7 @@ export type ModerationFailurePolicy = "fail_open" | "fail_closed";
 
 export type GatewayConfig = {
   readonly databaseUrl: string;
-  readonly redisUrl: string | undefined;
+  readonly redisUrl: string;
   readonly redisKeyPrefix: string;
   readonly port: number;
   readonly host: string;
@@ -40,6 +40,8 @@ export type GatewayConfig = {
   readonly privateUpstreamCidrs: readonly string[];
   readonly trustedProxyCidrs: readonly string[];
   readonly maxBodyBytes: number;
+  readonly maxInFlightBodyBytes: number;
+  readonly requestBodyIdleTimeoutMs: number;
   readonly maxInFlight: number;
   readonly connectTimeoutMs: number;
   readonly firstContentTimeoutMs: number;
@@ -49,7 +51,6 @@ export type GatewayConfig = {
   readonly settlementTimeoutMs: number;
   readonly snapshotRefreshMs: number;
   readonly apiKeyCacheTtlMs: number;
-  readonly minClampedOutputTokens: number;
   readonly responseStoreTtlDays: number;
   readonly conversationStorageBytes: number;
   readonly defaultRoutingStrategy: RoutingStrategy;
@@ -124,7 +125,10 @@ export function loadGatewayConfig(
   if (!keyPepper) {
     throw new Error("KEY_PEPPER is required");
   }
-  const redisUrl = env.REDIS_URL?.trim() || undefined;
+  const redisUrl = env.REDIS_URL?.trim();
+  if (!redisUrl) {
+    throw new Error("REDIS_URL is required");
+  }
   const moderationWebhookUrl = env.MODERATION_WEBHOOK_URL?.trim() || undefined;
   const instanceId =
     env.GATEWAY_INSTANCE_ID?.trim() || `gw-${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
@@ -144,6 +148,13 @@ export function loadGatewayConfig(
   );
 
   const maxInFlight = parseIntInRange(env.MAX_IN_FLIGHT, 4096, 1, 100_000, "MAX_IN_FLIGHT");
+  const maxBodyBytes = parseIntInRange(
+    env.MAX_BODY_BYTES,
+    64 * 1024 * 1024,
+    4096,
+    128 * 1024 * 1024,
+    "MAX_BODY_BYTES",
+  );
   const defaultUpstreamMaxConnections = Math.min(65_535, Math.max(1024, maxInFlight));
 
   return {
@@ -190,12 +201,20 @@ export function loadGatewayConfig(
     allowPrivateUpstream: parseBool(env.ALLOW_PRIVATE_UPSTREAM, false),
     privateUpstreamCidrs: parseCidrList(env.PRIVATE_UPSTREAM_CIDRS),
     trustedProxyCidrs: parseCidrList(env.TRUSTED_PROXY_CIDRS),
-    maxBodyBytes: parseIntInRange(
-      env.MAX_BODY_BYTES,
-      16 * 1024 * 1024,
-      4096,
-      128 * 1024 * 1024,
-      "MAX_BODY_BYTES",
+    maxBodyBytes,
+    maxInFlightBodyBytes: parseIntInRange(
+      env.MAX_IN_FLIGHT_BODY_BYTES,
+      256 * 1024 * 1024,
+      2 * maxBodyBytes,
+      8 * 1024 * 1024 * 1024,
+      "MAX_IN_FLIGHT_BODY_BYTES",
+    ),
+    requestBodyIdleTimeoutMs: parseIntInRange(
+      env.REQUEST_BODY_IDLE_TIMEOUT_MS,
+      60_000,
+      500,
+      240_000,
+      "REQUEST_BODY_IDLE_TIMEOUT_MS",
     ),
     maxInFlight,
     connectTimeoutMs: parseIntInRange(
@@ -247,13 +266,6 @@ export function loadGatewayConfig(
       500,
       300_000,
       "API_KEY_CACHE_TTL_MS",
-    ),
-    minClampedOutputTokens: parseIntInRange(
-      env.MIN_CLAMPED_OUTPUT_TOKENS,
-      16,
-      1,
-      4096,
-      "MIN_CLAMPED_OUTPUT_TOKENS",
     ),
     responseStoreTtlDays: parseIntInRange(
       env.RESPONSE_STORE_TTL_DAYS,

@@ -1,3 +1,4 @@
+import { flushSystemEvents } from "@gateway/db";
 import { createMemoryQuotaGuard } from "@gateway/billing";
 import { parseEncryptionKeyring } from "@gateway/runtime";
 import type { SQL } from "bun";
@@ -5,13 +6,24 @@ import { expect, test } from "bun:test";
 import { forEachSeed } from "../../../../tests/support/random.ts";
 import { createSnapshotStore } from "../snapshot.ts";
 
+function settingsDb(read: () => Promise<unknown[]>) {
+  const events: { code: string; occurrences: number }[] = [];
+  const db = (async (strings: TemplateStringsArray, rows: typeof events) => {
+    const sql = strings.join("");
+    if (sql.includes("platform_settings")) return read();
+    if (sql.includes("public.system_events")) events.push(...rows);
+    return [];
+  }) as unknown as SQL;
+  Object.assign(db, { json: (value: unknown) => value });
+  return { db, events };
+}
+
 function createGatedStore() {
   const settings = { reservation_output_cap_tokens: 64 };
   const firstRead = Promise.withResolvers<void>();
   const firstReadStarted = Promise.withResolvers<void>();
   let settingsReads = 0;
-  const db = (async (strings: TemplateStringsArray) => {
-    if (!strings.join("").includes("platform_settings")) return [];
+  const { db, events } = settingsDb(async () => {
     settingsReads += 1;
     const rows = Object.entries(settings).map(([key, value]) => ({ key, value }));
     if (settingsReads === 1) {
@@ -19,7 +31,7 @@ function createGatedStore() {
       await firstRead.promise;
     }
     return rows;
-  }) as unknown as SQL;
+  });
   const store = createSnapshotStore({
     db,
     keyring: parseEncryptionKeyring(`v1:${"ab".repeat(32)}`),
@@ -29,6 +41,8 @@ function createGatedStore() {
   });
   return {
     store,
+    db,
+    events,
     settings,
     firstRead,
     firstReadStarted: firstReadStarted.promise,
@@ -66,6 +80,8 @@ test("a failed load does not reject the reload queued behind it", async () => {
   await expect(older).rejects.toThrow("connection reset");
   expect((await newer).settings.reservationOutputCapTokens).toBe(128);
   await gated.store.close();
+  await flushSystemEvents(gated.db);
+  expect(gated.events).toMatchObject([{ code: "snapshot_reload_failed", occurrences: 1 }]);
 });
 
 test("closing during a load finishes queued reloads without reading the database again", async () => {
@@ -84,13 +100,13 @@ test("property: a reload shows every change made before it and the served settin
   await forEachSeed(200, async (random) => {
     let version = 1000;
     const reads: { value: number; settle: PromiseWithResolvers<void> }[] = [];
-    const db = (async (strings: TemplateStringsArray) => {
-      if (!strings.join("").includes("platform_settings")) return [];
+    let failed = 0;
+    const { db, events } = settingsDb(async () => {
       const read = { value: version, settle: Promise.withResolvers<void>() };
       reads.push(read);
       await read.settle.promise;
       return [{ key: "reservation_output_cap_tokens", value: read.value }];
-    }) as unknown as SQL;
+    });
     const store = createSnapshotStore({
       db,
       keyring: parseEncryptionKeyring(`v1:${"ab".repeat(32)}`),
@@ -101,8 +117,10 @@ test("property: a reload shows every change made before it and the served settin
     const served = () => store.get().settings.reservationOutputCapTokens ?? 0;
     const finishRead = () => {
       const read = reads.shift();
-      if (random.chance(0.2)) read?.settle.reject(new Error("connection reset"));
-      else read?.settle.resolve();
+      if (random.chance(0.2)) {
+        if (read) failed++;
+        read?.settle.reject(new Error("connection reset"));
+      } else read?.settle.resolve();
     };
     const reloads: Promise<void>[] = [];
     let highest = 0;
@@ -138,5 +156,11 @@ test("property: a reload shows every change made before it and the served settin
     reads.shift()!.settle.resolve();
     expect((await latest).settings.reservationOutputCapTokens).toBe(version);
     await store.close();
+    await flushSystemEvents(db);
+    expect(
+      events
+        .filter((event) => event.code === "snapshot_reload_failed")
+        .reduce((sum, event) => sum + event.occurrences, 0),
+    ).toBe(failed);
   });
 });

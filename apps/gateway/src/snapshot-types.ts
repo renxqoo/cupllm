@@ -3,7 +3,12 @@ import type { Operation } from "@gateway/ai/values";
 import type { QuotaGuard } from "@gateway/billing";
 import type { ChannelRoutingPolicy, RouteRetryPolicyContract } from "@gateway/contracts";
 import type { ChannelForcedStatus, ChannelSoftBudgetWindow, OrgProviderSort } from "@gateway/db";
-import type { CompiledRatingPlan, CurrencyDecimalsMap, SettlementCurrency } from "@gateway/kernel";
+import type {
+  CompiledRatingPlan,
+  CurrencyDecimalsMap,
+  ReservationMode,
+  SettlementCurrency,
+} from "@gateway/kernel";
 import type { ResolvedChannelProvider } from "@gateway/providers";
 import type { EncryptionKeyring } from "@gateway/runtime";
 import type { SQL } from "bun";
@@ -90,12 +95,29 @@ export type CatalogServiceEndpoint = {
   readonly retrySafe: boolean;
 };
 
+export type OverdraftSettings = {
+  readonly limitAtomsByCurrency: ReadonlyMap<string, bigint>;
+  readonly topupRatioBps: number;
+  readonly topupHoldDays: number;
+  readonly dailyNewDebtLimitUsdAtoms: bigint;
+};
+
 export type PlatformSettings = {
   readonly defaultSettlementCurrency: SettlementCurrency;
   readonly globalMinBalanceUsdAtoms: bigint;
   readonly globalMinBalanceCnyAtoms: bigint | null;
   readonly globalMinBalancePointsAtoms: bigint;
   readonly reservationOutputCapTokens: number | null;
+  readonly reservationInputSafetyBps: number;
+  readonly reservationOutputSegmentTokens: number;
+  readonly reservationSessionEvidenceMode: ReservationMode;
+  readonly reservationCacheMode: ReservationMode;
+  readonly reservationCacheRecoverHits: number;
+  readonly overdraft: OverdraftSettings;
+  readonly reservationMinOutputTokens: number;
+  readonly unpaidOrgMaxConcurrency: number;
+  readonly unpaidOrgStrictInput: boolean;
+  readonly sessionKeyAffinityEnabled: boolean;
   readonly defaultOrgRpm?: number | null | undefined;
   readonly defaultOrgTpm?: bigint | null | undefined;
   readonly gatewayIpAuthFailLimit?: number | undefined;
@@ -115,6 +137,7 @@ export type OrgRoutingPreference = {
 export type GatewaySnapshot = {
   readonly loadedAtMs: number;
   readonly configEpoch: number;
+  readonly overdraftSuspended: boolean;
   readonly settings: PlatformSettings;
   readonly modelsByPublicId: ReadonlyMap<string, CatalogModel>;
   readonly modelsById: ReadonlyMap<string, CatalogModel>;

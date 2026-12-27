@@ -1,5 +1,11 @@
 import type { ReservationQuote } from "../values.ts";
-import type { AttrValue, Dimension, HostedToolDimension, Operation } from "@gateway/ai/values";
+import type {
+  AttrValue,
+  CacheWriteScope,
+  Dimension,
+  HostedToolDimension,
+  Operation,
+} from "@gateway/ai/values";
 
 export type Rational = {
   numerator: string;
@@ -261,6 +267,7 @@ export type CostBreakdown = {
 export type SnapshotReservationMeasurement = {
   inputCharacters?: string | undefined;
   estimatedInputTokens?: number | undefined;
+  cacheWrites?: CacheWriteScope | undefined;
   candidates?: number | undefined;
   tokenizerBoundApplied?: boolean;
   visibleInputTokens?: number | undefined;

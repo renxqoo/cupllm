@@ -162,7 +162,7 @@ afterAll(async () => {
 });
 
 describe("v6 PostgreSQL 17 baseline schema, triggers, and partition lifecycle", () => {
-  test("migrateDatabase initializes exact 29 tables, seeds platform_settings, builds 4 partitions, and is idempotent", async () => {
+  test("migrateDatabase initializes exactly 60 tables, seeds platform_settings, builds 4 partitions, and is idempotent", async () => {
     expect(await getSchemaVersion(db)).toBeNull();
     const beforeReady = await checkDbReadiness(db);
     expect(beforeReady.ok).toBe(false);
@@ -189,12 +189,12 @@ describe("v6 PostgreSQL 17 baseline schema, triggers, and partition lifecycle", 
       ORDER BY c.relname
     `;
     const tableNames = tableRows.map((row) => row.relname);
-    expect(tableNames).toHaveLength(56);
+    expect(tableNames).toHaveLength(60);
     expect(tableNames).toContain("schema_migrations");
     expect(tableNames).toContain("pricing_snapshots");
     expect(tableNames).toContain("rate_limit_overrides");
     expect(tableNames).toContain("enterprise_applications");
-    expect(tableNames.filter((name) => name !== "schema_migrations")).toHaveLength(55);
+    expect(tableNames.filter((name) => name !== "schema_migrations")).toHaveLength(59);
 
     const settingsRows = await db<{ key: string }[]>`
       SELECT key FROM public.platform_settings ORDER BY key

@@ -132,7 +132,7 @@ sudo useradd --system --no-create-home --shell /usr/sbin/nologin llm-worker
    - `wal_compression = lz4`
    - `max_connections = 200` (or higher depending on node count)
    - `shared_buffers = 2GB` (tune to ~25% RAM on dedicated DB hosts)
-2. Run schema migrations using the schema owner role:
+2. For upgrades, follow the [settlement recovery checks](operations.md#upgrade-checks-for-settlement-recovery) before migrating. Migration 0021 changes the pending payload format. Drain older Gateways and stop every older Worker first, even on schema 2026122706. Earlier Workers cannot read the new Redis journal. Start the updated Worker before resuming Gateway traffic. Run migrations using the schema owner role.
    ```sh
    DATABASE_URL="postgres://<owner>:<pass>@postgres.internal:5432/stg_prod?sslmode=verify-full" \
      /opt/super-token-gateway/dist/bin/stg-server migrate
@@ -150,10 +150,13 @@ Configure Redis for quota durability without silent key eviction:
 
 ```text
 save ""
-appendonly no
+appendonly yes
+appendfsync always
 maxmemory 256mb
 maxmemory-policy noeviction
 ```
+
+PostgreSQL and Redis both store metered stream checkpoints. Redis can hold the only copy of a final charge during a database outage. Keep its data directory on persistent storage. Use `always` for acknowledged stream checkpoints. The Gateway batches concurrent writes to share the disk sync cost. Existing external Redis instances must be configured separately. Verify storage latency and capacity under load. With `everysec`, a Redis host failure can lose the last second of writes.
 
 > **Important**: Never use LRU/LFU eviction (`allkeys-lru`, `volatile-lru`) on the CupLLM Redis instance. Evicting active quota hold hashes disrupts in-flight reservation tracking until the Worker reconciles against PostgreSQL.
 

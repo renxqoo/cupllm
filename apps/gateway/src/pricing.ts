@@ -28,6 +28,7 @@ import {
 
 export { backfillCardCeilings, resolveNativeSupplierCurrency };
 import {
+  accountPricingKey,
   computeTimeCacheKey,
   getPlanResolutionCache,
   putBounded,
@@ -46,7 +47,7 @@ export type ModelPricingMeta = {
 export type SupplierCostEvaluation = {
   readonly supplierCurrency: CurrencyCode;
   readonly supplierCostAtoms: bigint;
-  readonly supplierCostUsdAtoms: bigint;
+  readonly supplierCostUsdAtoms: bigint | null;
 };
 
 export type BudgetClampDecision =
@@ -105,12 +106,7 @@ export function resolveCustomerPricingSnapshot(input: {
     const execModeKey = cache.hasExecutionModeModifiers ? (input.executionMode ?? "SYNC") : "";
     const tierKey = cache.hasServiceTierModifiers ? (input.serviceTier ?? "standard") : "";
     const regionKey = cache.hasRegionModifiers ? (input.region ?? "") : "";
-    const acctLower =
-      input.upstreamAccountId && cache.targetedUpstreamAccountIds.size > 0
-        ? input.upstreamAccountId.toLowerCase()
-        : "";
-    const upstreamAcctKey =
-      acctLower && cache.targetedUpstreamAccountIds.has(acctLower) ? acctLower : "";
+    const upstreamAcctKey = accountPricingKey(cache, input.upstreamAccountId);
     const attrsKey = cache.hasAttrsOrMatrix ? serializeAttrsCacheKey(input.attrs) : "";
     cacheKey = `${input.modelPublicId}\x1f${input.operation}\x1f${input.currency}\x1f${orgKey}\x1f${groupKey}\x1f${channelKey}\x1f${execModeKey}\x1f${tierKey}\x1f${regionKey}\x1f${upstreamAcctKey}\x1f${attrsKey}\x1f${timeKey}`;
     if (cache.customer.has(cacheKey)) {
@@ -169,12 +165,7 @@ export function resolveSupplierPricingSnapshot(input: {
     const execModeKey = cache.hasExecutionModeModifiers ? (input.executionMode ?? "SYNC") : "";
     const tierKey = cache.hasServiceTierModifiers ? (input.serviceTier ?? "standard") : "";
     const regionKey = cache.hasRegionModifiers ? (input.region ?? "") : "";
-    const acctLower =
-      input.upstreamAccountId && cache.targetedUpstreamAccountIds.size > 0
-        ? input.upstreamAccountId.toLowerCase()
-        : "";
-    const upstreamAcctKey =
-      acctLower && cache.targetedUpstreamAccountIds.has(acctLower) ? acctLower : "";
+    const upstreamAcctKey = accountPricingKey(cache, input.upstreamAccountId);
     const attrsKey = cache.hasAttrsOrMatrix ? serializeAttrsCacheKey(input.attrs) : "";
     cacheKey = `${input.modelPublicId}\x1f${input.operation}\x1f${channelKey}\x1f${execModeKey}\x1f${tierKey}\x1f${regionKey}\x1f${upstreamAcctKey}\x1f${attrsKey}\x1f${timeKey}`;
     if (cache.supplier.has(cacheKey)) {
@@ -454,17 +445,22 @@ export function rankRouteSupplierCostUsdAtoms(input: {
       sampleUsage = { [dims[0]!]: "1" };
     }
   }
-  const evaluated = evaluateSupplierCost({
-    plan: input.plan,
-    supplierSnapshot,
-    usage: sampleUsage,
-    costMultiplierBps: input.costMultiplierBps,
-    ratedAtMs: input.ratedAtMs,
-    currencyDecimals: input.currencyDecimals,
-    inputCharacters: sampleChars,
-  });
-  if (cacheKey !== null) putBounded(cache.routeRank, cacheKey, evaluated.supplierCostUsdAtoms);
-  return evaluated.supplierCostUsdAtoms;
+  let costUsdAtoms: bigint | null;
+  try {
+    costUsdAtoms = evaluateSupplierCost({
+      plan: input.plan,
+      supplierSnapshot,
+      usage: sampleUsage,
+      costMultiplierBps: input.costMultiplierBps,
+      ratedAtMs: input.ratedAtMs,
+      currencyDecimals: input.currencyDecimals,
+      inputCharacters: sampleChars,
+    }).supplierCostUsdAtoms;
+  } catch {
+    costUsdAtoms = null;
+  }
+  if (cacheKey !== null) putBounded(cache.routeRank, cacheKey, costUsdAtoms);
+  return costUsdAtoms;
 }
 
 export function buildPricingSnapshotSummary(

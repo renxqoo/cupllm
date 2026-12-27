@@ -24,7 +24,7 @@ import {
   type OAuthStateStore,
   type StoredOAuthState,
 } from "./oauth-store.ts";
-import { maybeApplySignupBonusInTx, syncSignupBonusBalanceBestEffort } from "./org-provisioning.ts";
+import { awardSignupBonusInTx, syncSignupBonusBalanceBestEffort } from "./signup-bonus.ts";
 import {
   appendSetCookie,
   clearHostOnlyCookie,
@@ -203,12 +203,8 @@ export function registerOAuthRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): v
       }
       const outcome = await deps.db.begin("isolation level read committed", async (tx) => {
         const resolved = await resolveOAuthAccountTx(tx, profile, stored.referralCode);
-        const signupBonusSnapshot = resolved.newPersonalOrg
-          ? await maybeApplySignupBonusInTx(
-              tx,
-              resolved.newPersonalOrg.id,
-              resolved.newPersonalOrg.currency,
-            )
+        const signupBonusSnapshot = resolved.emailNewlyVerified
+          ? await awardSignupBonusInTx(tx, { userId: resolved.userId, ip })
           : null;
         await revokePriorSessionCookie({
           sql: tx,
@@ -234,13 +230,13 @@ export function registerOAuthRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): v
       if (outcome.revokedKeyHashes.length > 0) {
         await deps.invalidator.revokeApiKeyHashes(outcome.revokedKeyHashes);
       }
-      await syncSignupBonusBalanceBestEffort(deps.quotaGuard, outcome.signupBonusSnapshot);
+      await syncSignupBonusBalanceBestEffort(deps.db, deps.quotaGuard, outcome.signupBonusSnapshot);
       deps.metrics.oauthLogins += 1;
       appendSetCookie(c, clearNonceCookie);
       appendSetCookie(c, outcome.cookieHeader);
       return c.redirect(resolveCallbackRedirectTarget(stored, deps.config.clientOrigins[0]), 302);
     } catch (error) {
-      const response = handleConsoleError(c, error);
+      const response = handleConsoleError(c, error, deps.db);
       response.headers.append("Set-Cookie", clearNonceCookie);
       return response;
     }

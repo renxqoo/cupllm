@@ -4,6 +4,7 @@ import {
   convertAtomsWithFx,
   currencyDecimals as resolveCurrencyDecimals,
   isCurrencyCode,
+  scaleRationalByDecimalsDiff,
   type CurrencyCode,
   type CurrencyDecimalsMap,
 } from "../money.ts";
@@ -12,6 +13,7 @@ import { parseJsonField } from "./hydration.ts";
 import {
   UNIT_RATIONAL,
   formatDecimalRational,
+  ceilRational,
   multiplyRational,
   perMillionRateToAtomRational,
   perUnitRateToAtomRational,
@@ -188,27 +190,40 @@ export function convertAtomsByActiveFx(input: ConvertAtomsByActiveFxInput): bigi
   });
 }
 
+type UsdRateInput = {
+  readonly currency: CurrencyCode;
+  readonly ratedAtMs: number;
+  readonly decimals?: CurrencyDecimalsMap | undefined;
+};
+
+export function resolveUsdAtomRate(
+  plan: CompiledRatingPlan,
+  input: UsdRateInput,
+): ExactRational | null {
+  const { currency, ratedAtMs, decimals } = input;
+  if (currency === "USD") return UNIT_RATIONAL;
+  const fx = findActiveFx(plan, currency, "USD", ratedAtMs);
+  if (!fx) return null;
+  if (decimals === plan.currencyDecimals) return fx.atomRate;
+  return scaleRationalByDecimalsDiff(
+    fx.rate,
+    resolveCurrencyDecimals(currency, decimals),
+    resolveCurrencyDecimals("USD", decimals),
+  );
+}
+
+export function applyUsdAtomRate(atoms: bigint, rate: ExactRational | null): bigint | null {
+  if (!rate) return null;
+  if (rate === UNIT_RATIONAL) return atoms;
+  if (atoms < 0n) throw new RangeError("atoms must be nonnegative");
+  return ceilRational({ numerator: atoms * rate.numerator, denominator: rate.denominator });
+}
+
 export function convertAtomsToUsd(
   plan: CompiledRatingPlan,
-  input: {
-    readonly atoms: bigint;
-    readonly currency: CurrencyCode;
-    readonly ratedAtMs: number;
-    readonly decimals?: CurrencyDecimalsMap | undefined;
-  },
-): bigint {
-  const { atoms, currency, ratedAtMs, decimals } = input;
-  if (currency === "USD") return atoms;
-  const fx = findActiveFx(plan, currency, "USD", ratedAtMs);
-  if (!fx) return 0n;
-  return convertAtomsWithFx({
-    atoms,
-    rateNumerator: fx.rate.numerator,
-    rateDenominator: fx.rate.denominator,
-    baseDecimals: resolveCurrencyDecimals(currency, decimals),
-    quoteDecimals: resolveCurrencyDecimals("USD", decimals),
-    rounding: "ceil",
-  });
+  input: UsdRateInput & { readonly atoms: bigint },
+): bigint | null {
+  return applyUsdAtomRate(input.atoms, resolveUsdAtomRate(plan, input));
 }
 
 export function convertSignedAtomsByActiveFx(

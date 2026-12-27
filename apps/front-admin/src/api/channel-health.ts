@@ -168,6 +168,7 @@ export type ChannelHealthSummaryItem = {
   subsidy_loss_by_currency?: Record<string, string>
   failures?: ChannelFailureBreakdown
   timeline?: ChannelHealthStatusSlot[]
+  adapted_requests?: number
   last_event: ChannelHealthEvent | null
 }
 

@@ -5,6 +5,7 @@ export type NavBadgeKey =
   | 'manual_review_async_tasks'
   | 'open_usage_monitor_findings'
   | 'pending_enterprise_applications'
+  | 'open_system_events'
 
 export type NavBadgeTone = 'danger' | 'warning' | 'brand'
 

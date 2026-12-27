@@ -1,5 +1,6 @@
-import { optionalObject, ModelError, providerObject as object, text } from "../../values/errors.ts";
+import { optionalObject, text } from "../../values/errors.ts";
 import { readFinish } from "../ir/finish.ts";
+import type { Adaptations } from "../ir/adaptations.ts";
 import type { GeneratedAudio, GeneratedImage } from "../ir/output-details.ts";
 import type { CompletionCandidate, OutputPart, ResponseCodec } from "../ir/response.ts";
 import { characterCount, offsetCitation } from "../shared/citations.ts";
@@ -9,11 +10,12 @@ import {
   joinedText,
   OutputParts,
   parseCallArguments,
+  withoutBrokenCalls,
   withoutRefusals,
-  withoutTruncatedCall,
 } from "../shared/output-parts.ts";
 import { sealReasoning } from "../shared/reasoning-seal.ts";
 import { publicUsage } from "../usage/public.ts";
+import { readUnknownText } from "../wire/conversation-text.ts";
 import { blockedPrompt } from "../wire/finish.ts";
 import { trackExactChild } from "../wire/json.ts";
 import { GeminiCodeRuns, geminiCodeParts } from "./code-execution.ts";
@@ -70,8 +72,13 @@ export function applyGrounding(parts: OutputPart[], metadata: unknown): void {
   );
 }
 
-function encodeCandidate(source: CompletionCandidate, index: number, exactArgs: object[]) {
-  const { parts, finish } = withoutTruncatedCall(withoutRefusals(source));
+function encodeCandidate(
+  source: CompletionCandidate,
+  index: number,
+  exactArgs: object[],
+  adaptations: Adaptations,
+) {
+  const { parts, finish } = withoutBrokenCalls(withoutRefusals(source), adaptations);
   const queries: string[] = [];
   const encoded: Record<string, unknown>[] = [];
   for (const part of parts)
@@ -80,7 +87,7 @@ function encodeCandidate(source: CompletionCandidate, index: number, exactArgs: 
         if (part.query) queries.push(part.query);
         break;
       case "call": {
-        const args = parseCallArguments(part.arguments);
+        const args = parseCallArguments(part.arguments) ?? {};
         exactArgs.push(args);
         encoded.push({ functionCall: { id: part.id, name: part.name, args } });
         break;
@@ -117,21 +124,19 @@ function encodeCandidate(source: CompletionCandidate, index: number, exactArgs: 
 }
 
 export const geminiResponseCodec: ResponseCodec = {
-  decode(body, candidates, { thinkingDisplay }) {
+  decode(body, candidates, { thinkingDisplay, adaptations }) {
     if (blockedPrompt(body)) return { parts: [], finish: "content_filter" };
-    if (candidates.length !== 1)
-      throw new ModelError(502, "conversion_loss", "Conversion requires one Gemini candidate");
-    const output = new OutputParts(thinkingDisplay);
-    const candidate = object(candidates[0]);
+    const output = new OutputParts(adaptations, thinkingDisplay);
+    const candidate = optionalObject(candidates[0]);
     const runs = new GeminiCodeRuns();
     const { parts } = optionalObject(candidate.content);
     for (const raw of Array.isArray(parts) ? parts : []) {
-      const part = object(raw);
+      const part = optionalObject(raw);
       if (typeof part.text === "string") {
         if (part.thought === true) output.reasoning(part.text);
         else output.text(part.text);
       } else if (part.functionCall) {
-        const call = object(part.functionCall);
+        const call = optionalObject(part.functionCall);
         const id = text(call.id);
         const signature = part.thoughtSignature ?? part.thought_signature;
         output.call(signedGeminiCallId(id, signature) ?? id, call.name, call.args);
@@ -142,21 +147,25 @@ export const geminiResponseCodec: ResponseCodec = {
         if (finished) for (const run of finished) output.parts.push({ type: "code", ...run });
         else if (image) output.parts.push({ type: "image", ...image });
         else if (audio) output.parts.push({ type: "audio", ...audio });
-        else throw new ModelError(502, "conversion_loss", "Unsupported Gemini response part");
+        else output.text(readUnknownText(part, adaptations));
       }
     }
     for (const run of runs.unanswered()) output.parts.push({ type: "code", ...run });
-    const logprobs = readGeminiLogprobs(candidate.logprobsResult);
+    const logprobs = readGeminiLogprobs(candidate.logprobsResult, adaptations);
     const answer = output.parts.find((part) => part.type === "text");
     if (logprobs && answer?.type === "text") answer.logprobs = logprobs;
     applyGrounding(output.parts, candidate.groundingMetadata);
-    return { parts: output.parts, finish: readFinish(candidate.finishReason, geminiFinishes) };
+    const answered = output.parts.length > 0;
+    return {
+      parts: output.parts,
+      finish: readFinish(candidate.finishReason, geminiFinishes, answered),
+    };
   },
-  encode({ index, parts, finish, usage, alternatives = [] }) {
+  encode({ index, parts, finish, usage, alternatives = [] }, { adaptations }) {
     const exactArgs: object[] = [];
     const body = {
       candidates: [{ index, parts, finish }, ...alternatives].map((candidate, position) =>
-        encodeCandidate(candidate, candidate.index ?? position, exactArgs),
+        encodeCandidate(candidate, candidate.index ?? position, exactArgs, adaptations),
       ),
       ...(usage ? { usageMetadata: publicUsage(usage, "gemini") } : {}),
     };

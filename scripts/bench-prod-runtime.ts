@@ -148,12 +148,18 @@ export type IsolatedPgCluster = {
   readonly user: string;
   readonly dataDir: string;
   readonly durability: PgDurabilitySettings;
-  createDatabase(dbName: string): Promise<{ readonly url: string; readonly db: SQL }>;
+  createDatabase(
+    dbName: string,
+    throughVersion?: number,
+  ): Promise<{ readonly url: string; readonly db: SQL }>;
   dropDatabase(dbName: string): Promise<void>;
   stop(): Promise<void>;
 };
 
-export async function startIsolatedPg17(tempDir: string): Promise<IsolatedPgCluster> {
+export async function startIsolatedPg17(
+  tempDir: string,
+  profileStatements = false,
+): Promise<IsolatedPgCluster> {
   const dataDir = join(tempDir, "pgdata");
   const user = "v6_bench_pg";
   const port = await findFreePort();
@@ -184,6 +190,9 @@ export async function startIsolatedPg17(tempDir: string): Promise<IsolatedPgClus
       "full_page_writes = on",
       "synchronous_commit = on",
       "wal_compression = lz4",
+      ...(profileStatements
+        ? ["shared_preload_libraries = 'pg_stat_statements'", "track_wal_io_timing = on"]
+        : []),
       "",
     ].join("\n"),
   );
@@ -235,7 +244,7 @@ export async function startIsolatedPg17(tempDir: string): Promise<IsolatedPgClus
     user,
     dataDir,
     durability,
-    async createDatabase(dbName: string) {
+    async createDatabase(dbName: string, throughVersion?: number) {
       const adm = createDbPool(adminUrl, "migration");
       try {
         await adm.unsafe(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
@@ -245,7 +254,7 @@ export async function startIsolatedPg17(tempDir: string): Promise<IsolatedPgClus
       }
       const url = `postgres://${user}@127.0.0.1:${port}/${dbName}`;
       const db = createDbPool(url, "migration");
-      await migrateDatabase(db);
+      await migrateDatabase(db, throughVersion);
       return { url, db };
     },
     async dropDatabase(dbName: string) {
@@ -278,7 +287,7 @@ export type IsolatedRedis = {
   stop(): Promise<void>;
 };
 
-export async function startIsolatedRedis(tempDir: string): Promise<IsolatedRedis> {
+export async function startIsolatedRedis(tempDir: string, durable = false): Promise<IsolatedRedis> {
   const port = await findFreePort();
   const url = `redis://127.0.0.1:${port}`;
   const proc = Bun.spawn(
@@ -291,7 +300,17 @@ export async function startIsolatedRedis(tempDir: string): Promise<IsolatedRedis
       "--save",
       "",
       "--appendonly",
-      "no",
+      durable ? "yes" : "no",
+      ...(durable
+        ? [
+            "--appendfsync",
+            "always",
+            "--maxmemory-policy",
+            "noeviction",
+            "--latency-monitor-threshold",
+            "1",
+          ]
+        : []),
       "--dir",
       tempDir,
     ],
@@ -423,6 +442,7 @@ export async function seedBenchCatalogAndTenants(input: {
   readonly quotaGuard: QuotaGuard;
   readonly upstreamBaseUrl: string;
   readonly orgCount: number;
+  readonly organizationId?: (index: number) => string;
   readonly dailySpendLimitAtoms: bigint | null;
   readonly orgMaxConcurrency: number;
   readonly topupAtoms?: bigint | undefined;
@@ -500,7 +520,7 @@ export async function seedBenchCatalogAndTenants(input: {
   const tenants: BenchTenant[] = [];
 
   for (let i = 0; i < orgCount; i++) {
-    const orgId = fastUuidV7();
+    const orgId = input.organizationId?.(i) ?? fastUuidV7();
     const keyId = fastUuidV7();
     const slug = `bench-org-${String(i).padStart(4, "0")}`;
     const rawKey = `sk_bench_${String(i).padStart(4, "0")}_${crypto.randomUUID().replaceAll("-", "")}`;

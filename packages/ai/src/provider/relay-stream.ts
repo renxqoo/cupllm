@@ -1,9 +1,17 @@
 import { ModelError } from "../values/errors.ts";
 import type { Operation, UsageDialect } from "../values/vocabulary.ts";
 import { splitCandidates } from "../protocol/wire/candidates.ts";
-import { hasChoiceFinishReason, isNamedStreamFailure } from "../protocol/wire/finish.ts";
-import { observeCompletionsPlaintext, type PlaintextStats } from "../protocol/usage/plaintext.ts";
-import type { SSEEvent } from "../protocol/wire/sse.ts";
+import {
+  hasChoiceFinishReason,
+  isNamedStreamFailure,
+  reportsError,
+} from "../protocol/wire/finish.ts";
+import {
+  emptyPlaintextStats,
+  observeCompletionsPlaintext,
+  type PlaintextStats,
+} from "../protocol/usage/plaintext.ts";
+import { isStreamEnd, type SSEEvent } from "../protocol/wire/sse.ts";
 import {
   evaluateErrorRules,
   classifyProviderResponseError,
@@ -12,13 +20,15 @@ import {
   UpstreamStreamError,
 } from "./declarative.ts";
 import { createProviderMediaStream } from "./media.ts";
-import { parseProviderSseObject } from "./stream.ts";
+import type { Adaptations, OutputAdaptation } from "../protocol/ir/adaptations.ts";
+import { parseProviderSseObject } from "../protocol/convert/stream.ts";
 import { safeProviderIdentifier } from "./response-observation.ts";
 import type { MergedProviderOverrides } from "./request-config.ts";
 
 export type RelayedFrame = {
   parsed: Record<string, unknown> | undefined;
   hold: boolean;
+  skip: boolean;
   businessOutput: boolean;
 };
 
@@ -36,16 +46,19 @@ export function createProviderRelayStream(
 ) {
   const media = createProviderMediaStream(operation, usageDialect, overrides);
   const { error_rules: errorRules, media_stream_terminal: mediaTerminal } = overrides;
-  const outputStats: PlaintextStats = { asciiChars: 0, nonAsciiChars: 0, chunks: 0 };
+  const outputStats: PlaintextStats = emptyPlaintextStats();
   let terminal = false;
   let terminalEvent: string | undefined;
   let holding = false;
+  const seen = new Set<number>();
   const finished = new Set<number>();
+  const adaptations: Adaptations = new Set();
   let sawDone = false;
   let failedFrame: Record<string, unknown> | undefined;
 
-  function parseFrame(event: SSEEvent): Record<string, unknown> {
+  function parseFrame(event: SSEEvent): Record<string, unknown> | undefined {
     const parsed = parseProviderSseObject(event);
+    if (!parsed && !isNamedStreamFailure(event.event)) return undefined;
     const providerError =
       evaluateErrorRules(upstreamStatus, parsed, errorRules) ??
       classifyProviderResponseError(upstreamStatus, parsed, event.event);
@@ -55,7 +68,7 @@ export function createProviderRelayStream(
       providerError ||
       isNamedStreamFailure(event.event) ||
       isNamedStreamFailure(parsed.type) ||
-      parsed.error
+      reportsError(parsed.error)
     ) {
       failedFrame = parsed;
       if (providerError)
@@ -63,6 +76,16 @@ export function createProviderRelayStream(
       throw new ModelError(502, "upstream_stream_error", "Upstream reported a media stream error");
     }
     return parsed;
+  }
+
+  function answered(): boolean {
+    return terminal || (finished.size >= candidates && finished.size === seen.size);
+  }
+
+  function reportsFailure(event: SSEEvent): boolean {
+    if (isNamedStreamFailure(event.event)) return true;
+    const body = event.data ? parseProviderSseObject(event) : undefined;
+    return body !== undefined && (isNamedStreamFailure(body.type) || reportsError(body.error));
   }
 
   return {
@@ -78,12 +101,10 @@ export function createProviderRelayStream(
       return failedFrame;
     },
     observe(event: SSEEvent): RelayedFrame {
-      if (event.data && sawDone) {
-        throw new ModelError(
-          502,
-          "unexpected_trailing_event",
-          "Upstream sent media data after terminal completion",
-        );
+      if (event.repaired) adaptations.add("repaired_event");
+      if (sawDone || (answered() && reportsFailure(event))) {
+        if (event.data) adaptations.add("trailing_event");
+        return { parsed: undefined, hold: true, businessOutput: false, skip: true };
       }
       if (isNamedStreamFailure(event.event) && !event.data.trimStart().startsWith("{")) {
         observeResponse?.(undefined, event.event);
@@ -95,12 +116,16 @@ export function createProviderRelayStream(
       }
       const namedTerminal = matchesMediaStreamTerminal(mediaTerminal, event.event);
       let parsed: Record<string, unknown> | undefined;
-      if (event.data === "[DONE]") {
+      if (isStreamEnd(event)) {
         observeResponse?.(undefined, "[DONE]");
         terminal = true;
         sawDone = true;
       } else if (event.data && (!namedTerminal || event.data.trimStart().startsWith("{"))) {
         parsed = parseFrame(event);
+        if (!parsed && !namedTerminal) {
+          adaptations.add("unreadable_event");
+          return { parsed: undefined, hold: holding, businessOutput: false, skip: true };
+        }
       }
       const before = outputStats.chunks;
       if (parsed && operation === "completions") observeCompletionsPlaintext(outputStats, parsed);
@@ -111,16 +136,30 @@ export function createProviderRelayStream(
           namedTerminal || event.event !== "message" ? event.event : parsed?.type,
         );
       if (parsed && operation === "completions")
-        for (const { index, body } of splitCandidates(parsed, operation))
+        for (const { index, body } of splitCandidates(parsed, operation)) {
+          seen.add(index);
           if (hasChoiceFinishReason(body)) finished.add(index);
+        }
       holding ||= terminal || imageResult || finished.size >= candidates;
       return {
         parsed,
         hold: holding,
         businessOutput: businessOutput || outputStats.chunks > before,
+        skip: false,
       };
     },
-    assertComplete(incompleteFrame: boolean): void {
+    missingEnd(): SSEEvent[] {
+      if (operation !== "completions" || sawDone) return [];
+      return [{ event: "message", data: "[DONE]", id: "", wire: "data: [DONE]\n\n" }];
+    },
+    get adaptations(): ReadonlySet<OutputAdaptation> {
+      return adaptations;
+    },
+    assertComplete(): void {
+      if (!terminal && answered()) {
+        adaptations.add("missing_end");
+        terminal = true;
+      }
       if (
         operation === "completions" &&
         outputStats.chunks > 0 &&
@@ -134,7 +173,7 @@ export function createProviderRelayStream(
           ),
         );
       }
-      if (!terminal || incompleteFrame) {
+      if (!terminal) {
         throw new ModelError(
           502,
           "stream_interrupted",

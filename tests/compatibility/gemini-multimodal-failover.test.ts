@@ -545,7 +545,10 @@ describe("D4. Gemini, multimodal endpoints, and lossless failover / anti-free-ri
     expect(charge.status).toBe("SETTLED");
     expect(charge.error_code).toBe("client_aborted");
     expect(BigInt(charge.output_tokens)).toBeGreaterThan(0n);
-    expect(BigInt(charge.customer_cost_atoms)).toBeGreaterThan(0n);
+    expect(BigInt(charge.customer_cost_atoms)).toBe(
+      (BigInt(charge.input_tokens) + BigInt(charge.cache_read_tokens)) * 3_000n +
+        BigInt(charge.output_tokens) * 12_000n,
+    );
     expect(h.mock.stats.requestsByKey["sk-failover-pri-1"]).toBe(1);
     expect(h.mock.stats.requestsByKey["sk-failover-sec-1"] ?? 0).toBe(0);
     await h.assertNoLeakedHolds(discOrg.orgId);
@@ -584,7 +587,10 @@ describe("D4. Gemini, multimodal endpoints, and lossless failover / anti-free-ri
     const charge = await h.waitForLatestSettledCharge(truncOrg.orgId);
     expect(charge.status).toBe("SETTLED");
     expect(BigInt(charge.output_tokens)).toBeGreaterThan(0n);
-    expect(BigInt(charge.customer_cost_atoms)).toBeGreaterThan(0n);
+    expect(BigInt(charge.customer_cost_atoms)).toBe(
+      (BigInt(charge.input_tokens) + BigInt(charge.cache_read_tokens)) * 3_000n +
+        BigInt(charge.output_tokens) * 12_000n,
+    );
 
     await h.assertNoLeakedHolds(truncOrg.orgId);
     await h.assertConserved();

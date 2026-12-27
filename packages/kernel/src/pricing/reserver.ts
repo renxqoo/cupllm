@@ -6,7 +6,12 @@ import {
 } from "../reservation.ts";
 import { DomainError } from "../errors.ts";
 import { flatPartitionedOutputUpperBound } from "./media-partition.ts";
-import { hostedToolDimensions, type Dimension, type Usage } from "@gateway/ai/values";
+import {
+  type CacheWriteScope,
+  hostedToolDimensions,
+  type Dimension,
+  type Usage,
+} from "@gateway/ai/values";
 import {
   computeCliffDriverSum,
   evaluateCompiledSnapshotInternal,
@@ -226,6 +231,22 @@ function canTightenTextInput(
   return true;
 }
 
+const markedCacheWrites: Record<CacheWriteScope, readonly (typeof textInputDimensions)[number][]> =
+  {
+    none: ["input_tokens", "cached_input_tokens"],
+    "5m": ["input_tokens", "cached_input_tokens", "cache_write_tokens", "cache_write_5m_tokens"],
+    any: textInputDimensions,
+  };
+
+export function reservableInputDimensions(
+  active: readonly string[],
+  scope: CacheWriteScope = "any",
+): (typeof textInputDimensions)[number][] {
+  const priced = textInputDimensions.filter((dimension) => active.includes(dimension));
+  const reachable = priced.filter((dimension) => markedCacheWrites[scope].includes(dimension));
+  return reachable.length > 0 ? reachable : priced;
+}
+
 export function quoteCompiledSnapshotReservation(
   compiled: CompiledSnapshot,
   measurement: SnapshotReservationMeasurement,
@@ -333,7 +354,7 @@ export function quoteCompiledSnapshotReservation(
     const hasBothTtl =
       activeTextDims.includes("cache_write_5m_tokens") &&
       activeTextDims.includes("cache_write_1h_tokens");
-    for (const dim of activeTextDims) {
+    for (const dim of reservableInputDimensions(card.activeDimensions, measurement.cacheWrites)) {
       const candidate: Usage = { ...stripped, [dim]: est };
       if (dim === "cache_write_12h_tokens") candidate.cache_write_tokens = est;
       if (hasBothTtl && (dim === "cache_write_5m_tokens" || dim === "cache_write_1h_tokens")) {

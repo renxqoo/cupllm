@@ -1,4 +1,4 @@
-import { type SettlementCurrency } from '@gateway/kernel'
+import { type ReservationMode, type SettlementCurrency } from '@gateway/kernel'
 import { http } from './client'
 
 export type ArchivedUsageMonth = {
@@ -42,6 +42,21 @@ export type PlatformSettingsMap = {
   global_min_balance_points_atoms?: string
   default_min_balance_atoms?: string
   reservation_output_cap_tokens?: number
+  reservation_input_safety_bps?: number
+  reservation_output_segment_tokens?: number
+  reservation_min_output_tokens?: number
+  reservation_session_evidence_mode?: ReservationMode
+  reservation_cache_mode?: ReservationMode
+  reservation_cache_recover_hits?: number
+  overdraft_limit_by_currency?: Record<string, string>
+  overdraft_topup_ratio_bps?: number
+  overdraft_topup_hold_days?: number
+  overdraft_daily_new_debt_limit_usd_atoms?: string
+  unpaid_org_max_concurrency?: number
+  unpaid_org_strict_input?: boolean
+  session_key_affinity_enabled?: boolean
+  signup_bonus_requires_verified_email?: boolean
+  signup_bonus_ip_daily_limit?: number
   smtp_enabled?: boolean
   smtp_host?: string | null
   smtp_port?: number | null
@@ -78,6 +93,21 @@ export type UpdatePlatformSettingsInput = {
   global_min_balance_points_atoms?: string
   default_min_balance_atoms?: string
   reservation_output_cap_tokens?: number
+  reservation_input_safety_bps?: number
+  reservation_output_segment_tokens?: number
+  reservation_min_output_tokens?: number
+  reservation_session_evidence_mode?: ReservationMode
+  reservation_cache_mode?: ReservationMode
+  reservation_cache_recover_hits?: number
+  overdraft_limit_by_currency?: Record<string, string>
+  overdraft_topup_ratio_bps?: number
+  overdraft_topup_hold_days?: number
+  overdraft_daily_new_debt_limit_usd_atoms?: string
+  unpaid_org_max_concurrency?: number
+  unpaid_org_strict_input?: boolean
+  session_key_affinity_enabled?: boolean
+  signup_bonus_requires_verified_email?: boolean
+  signup_bonus_ip_daily_limit?: number
   smtp_enabled?: boolean
   smtp_host?: string | null
   smtp_port?: number | null

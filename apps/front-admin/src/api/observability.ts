@@ -1,3 +1,7 @@
+import {
+  type RequestNotice,
+  type RequestNoticeCode,
+} from '@gateway/contracts/console-types'
 import { http } from './client'
 import { segment, type JsonObject, type KeysetCursor } from './shared'
 
@@ -35,6 +39,7 @@ export type AdminRequestLog = {
   app_title: string | null
   tags: string[]
   attempts: RequestLogAttempt[]
+  notices: RequestNotice[]
 }
 
 export type RequestLogsCursor = {
@@ -256,6 +261,7 @@ export const observabilityApi = {
     operation?: string
     http_status?: number
     error_code?: string
+    notice?: 'any' | RequestNoticeCode
     request_id?: string
     response_id?: string
     from?: string

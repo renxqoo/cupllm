@@ -102,6 +102,9 @@ Chat `input_audio` is converted only when the model profile lists the format in 
 Each channel can hold multiple upstream credentials in `public.channel_keys` (encrypted with `ENCRYPTION_KEYS`).
 
 - **Per-Key 429 Cooldown Isolation**: When an individual key receives HTTP `429` or repeated transient errors, only that key enters cooldown (`cooldown_until` persisted asynchronously to PostgreSQL) while sibling keys in the same channel continue serving traffic.
+- **One Key per Conversation**: Requests with cache markers or earlier answers keep using the same healthy key of a channel, because most providers cache per account. Other requests rotate by weight. The conversation moves to another key while its key cools down, then returns. Turn this off with the `session_key_affinity_enabled` platform setting.
+- A 429 uses a positive `Retry-After` or provider rule clamped to 1–300 seconds. Otherwise cooldown starts at 30 seconds and doubles up to 300. Authentication and upstream quota errors (including 401, 402 and 403) cool the key for 300 seconds. A second consecutive transient failure within five minutes starts a 15-second cooldown, doubling up to 120 seconds. A completed successful answer clears failure state. A stream cut short by the provider counts as a failure even after it sent output. An answer in a format the Gateway cannot read is retried but does not penalize the key or channel. Cancellation, billing failures and local policy blocks do not penalize a key.
+- The Gateway keeps recent channel performance locally (32 outcomes and smoothed latency/throughput), writes key cooldowns, consecutive failures and last error codes asynchronously to `channel_keys`, and records attempt duration, status, error and retry reason in request logs according to the logging mode. Probes are a separate source of health events.
 - **Health Probes & Soft Budget Protection**: `apps/worker` periodically probes channels (`WORKER_CHANNEL_HEALTH_MS`), inspects upstream balances where supported, records `channel_health_events`, and automatically disables channels that exceed their configured soft budget.
 - **Runtime Overrides**: Operators can temporarily pin a channel's `forced_status` (`DISABLED`, `DRAINING`, etc.), `priority_override`, or `weight_override` with an optional expiry (`channel_runtime_overrides`) without editing base routes.
 
@@ -111,12 +114,12 @@ Each channel can hold multiple upstream credentials in `public.channel_keys` (en
 
 Configured globally via `DEFAULT_ROUTING_STRATEGY`, at the organization level via `org_routing_preferences`, or per-request via suffixes and `provider.sort`:
 
-| Strategy     | Behavior                                                                                                        |
-| ------------ | --------------------------------------------------------------------------------------------------------------- |
-| `priority`   | Highest effective priority first, then routes that natively speak the client protocol, then weight (default)    |
-| `cost`       | Lowest real-time supplier cost in USD atoms (computed via `CompiledRatingPlan` × channel `cost_multiplier_bps`) |
-| `latency`    | Lowest observed EWMA Time-To-First-Token (`ewmaTtftMs`)                                                         |
-| `throughput` | Highest observed EWMA tokens-per-second (`ewmaTps`)                                                             |
+| Strategy     | Behavior                                                                                                                                                 |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `priority`   | Highest effective priority first, then routes that natively speak the client protocol, then weight (default)                                             |
+| `cost`       | Lowest real-time supplier cost in USD atoms (computed via `CompiledRatingPlan` × channel `cost_multiplier_bps`). Channels with an unknown cost come last |
+| `latency`    | Lowest observed EWMA Time-To-First-Token (`ewmaTtftMs`)                                                                                                  |
+| `throughput` | Highest observed EWMA tokens-per-second (`ewmaTps`)                                                                                                      |
 
 ### Precedence Order
 
@@ -154,11 +157,12 @@ Implemented in `apps/gateway/src/routing-policy.ts` and stripped from outbound p
 
 ## Lossless Failover & Fallback Subsidy
 
-- **Pre-First-Byte Failover**: On network errors, timeouts, `429`, or `5xx` **before any response byte has been sent to the client**, CupLLM switches to the next eligible key or channel seamlessly without returning an error or double-charging.
+- **Pre-First-Byte Failover**: On network errors, timeouts, `429`, or `5xx` **before the upstream produced any content**, CupLLM switches to the next eligible key or channel seamlessly without returning an error or double-charging.
 - **Protocol Fit**: Among routes that tie on the chosen strategy and on priority, a route that speaks the client's protocol natively is ranked ahead of one that needs conversion, regardless of weight. Raise a converting route's priority to override this.
+- **Attempt Limit**: A request is sent upstream at most `retry_policy.max_attempts` times (1–10, default `3`). Every attempt that reached an upstream counts, whatever its error, including `429` and `401`. Raise the limit on routes whose channel pool needs more failover steps. API services always use the default.
 - **Conversion Fallback**: When a request cannot be prepared for a route (`conversion_loss`, `unsupported_capability`, `unmetered_*`, and similar local 4xx checks), CupLLM skips all keys of that route without contacting the upstream or affecting its health, and tries the next route. The attempt is logged with `retry_kind: "incompatible"`. If no route fits, the client receives the first route's original error; if a compatible route was tried and failed upstream, the upstream failure is reported instead. A configured fallback subsidy applies to this kind of fallback too.
 - **Post-First-Byte Integrity**: Once SSE bytes have been sent to the client, CupLLM does not switch providers mid-stream (preventing corrupted responses); if the stream terminates early or the client disconnects, settlement accounts accurately for delivered output.
-- **Fallback Subsidy**: When a failover route is more expensive than the originally selected route, optional platform subsidy caps absorb the difference cleanly while tracking `subsidy_atoms` in billing conservation.
+- **Fallback Subsidy**: When a failover route is more expensive than the originally selected route, optional platform subsidy caps absorb the difference cleanly while tracking `subsidy_atoms` in billing conservation. The hourly cap is counted in Redis, so all Gateway instances share it and a restart does not reset it.
 
 ---
 

@@ -6,17 +6,18 @@ import {
   type MapTitle,
   type UrlCitation,
 } from "../shared/citations.ts";
-import { ModelError, providerObject } from "../../values/errors.ts";
+import { optionalObject } from "../../values/errors.ts";
+import type { Adaptations } from "../ir/adaptations.ts";
 
-export function readChatCitations(raw: unknown): UrlCitation[] {
+export function readChatCitations(raw: unknown, adaptations: Adaptations): UrlCitation[] {
   if (raw === null || raw === undefined) return [];
-  if (!Array.isArray(raw))
-    throw new ModelError(502, "invalid_upstream", "Invalid Chat annotations");
-  return raw.map((value) => {
-    const annotation = providerObject(value);
-    if (annotation.type !== "url_citation")
-      throw new ModelError(502, "conversion_loss", "Unsupported Chat annotation");
-    return readUrlCitation({ ...providerObject(annotation.url_citation), type: annotation.type });
+  if (!Array.isArray(raw)) {
+    adaptations.add("citation");
+    return [];
+  }
+  return raw.flatMap((value) => {
+    const { type, url_citation: citation } = optionalObject(value);
+    return readUrlCitation({ ...optionalObject(citation), type }, adaptations) ?? [];
   });
 }
 

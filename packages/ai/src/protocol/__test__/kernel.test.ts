@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { SSEParser } from "../wire/sse.ts";
 import { extractUsage, parseProviderJson, stringifyExact } from "../../index.ts";
+import { parseClientJson } from "../wire/json.ts";
 
 describe("precise cost and usage evidence", () => {
   test("uses original numeric literals rather than rounded JSON.parse quantities", () => {
@@ -106,14 +107,16 @@ describe("bounded SSE parser", () => {
       expect(parser.incomplete).toBe(false);
     }
   });
-  test("never turns incomplete EOF into a completed event", () => {
+  test("symptom: the last event was lost when the stream ended without a blank line", () => {
     for (const sep of ["\n", "\r", "\r\n"]) {
       const partial = new TextEncoder().encode(`event: message${sep}data: [DONE]${sep}`);
       for (let cut = 0; cut <= partial.byteLength; cut++) {
         const parser = new SSEParser();
         expect(parser.feed(partial.subarray(0, cut))).toEqual([]);
-        expect(parser.feed(partial.subarray(cut), true)).toEqual([]);
-        expect(parser.incomplete).toBe(true);
+        expect(parser.feed(partial.subarray(cut), true).map(({ data }) => data)).toEqual([
+          "[DONE]",
+        ]);
+        expect(parser.incomplete).toBe(false);
       }
       const complete = new SSEParser().feed(Buffer.concat([partial, Buffer.from(sep)]), true);
       expect(complete.map((event) => event.data)).toEqual(["[DONE]"]);
@@ -141,7 +144,12 @@ describe("bounded SSE parser", () => {
 });
 
 test("JSON structure budgets reject nesting before recursive reviver and classify upstream corruption", () => {
-  expect(() => parseProviderJson("[".repeat(65) + "0" + "]".repeat(65))).toThrow("nesting");
+  const nested = (depth: number) => "[".repeat(depth) + "0" + "]".repeat(depth);
+  expect(() => parseProviderJson(nested(1_000))).not.toThrow();
+  expect(() => parseProviderJson(nested(1_001))).toThrow("nesting");
+  expect(() => parseClientJson(nested(65))).toThrow(
+    expect.objectContaining({ status: 400, code: "invalid_request" }),
+  );
   expect(() => parseProviderJson("{ broken")).toThrow("malformed JSON");
   expect(parseProviderJson('{"text":"escaped \\\" [{braces}]","value":0}')).toEqual({
     text: 'escaped \\" [{braces}]'.replace('\\"', '"'),

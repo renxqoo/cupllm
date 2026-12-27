@@ -35,6 +35,7 @@ const TS_US = "2026-12-24T12:00:00.123456Z";
 const makeTestConfig = (env: Record<string, string> = {}) =>
   loadConsoleConfig({
     DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+    REDIS_URL: "redis://127.0.0.1:1",
     KEY_PEPPER: TEST_KEY_PEPPER,
     ENCRYPTION_KEYS: TEST_ENCRYPTION_KEYS,
     CLIENT_ORIGIN: TEST_CLIENT_ORIGIN,
@@ -183,7 +184,7 @@ describe("v6 deep-review consistency, pricing, security, and pagination regressi
       syncedBalances.push(`${snap.organizationId}:${snap.currency}`);
       return origSync(snap);
     };
-    const apps = createConsoleApps({ config: makeTestConfig(), db, quotaGuard });
+    const apps = createConsoleApps({ redis: null, config: makeTestConfig(), db, quotaGuard });
 
     const lockoutRes = await apps.clientApp.fetch(
       new Request(`http://localhost/api/v1/orgs/${ORG_ID}`, {
@@ -346,6 +347,7 @@ describe("v6 deep-review consistency, pricing, security, and pagination regressi
     });
 
     const apps = createConsoleApps({
+      redis: null,
       config: makeTestConfig(),
       db,
       quotaGuard: createMemoryQuotaGuard(),

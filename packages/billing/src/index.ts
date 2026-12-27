@@ -21,7 +21,6 @@ export {
 export { auditBillingConservation } from "./conservation.ts";
 export { isOrganizationCurrencyLocked } from "./currency-switch.ts";
 export {
-  createMemoryEdgeIpGuard,
   createRedisEdgeIpGuard,
   type EdgeIpAuthFailureResult,
   type EdgeIpCheckResult,
@@ -66,7 +65,11 @@ export {
   type SlidingWindowEval,
 } from "./rate-limit-math.ts";
 export { drainUsageDailyRollups, refreshUsageDailyRollups } from "./rollups.ts";
-export { createSettlementBatcher, settleChargeBatch } from "./settlement.ts";
+export {
+  createSettlementBatcher,
+  recoverPendingSettlements,
+  settleChargeBatch,
+} from "./settlement.ts";
 export {
   BillingError,
   DEFAULT_GATEWAY_HEARTBEAT_TTL_SEC,
@@ -108,6 +111,7 @@ export {
   type SettlementItemResult,
   type SettlementResult,
   type SpendWindowKey,
+  type SubsidyBudgetRequest,
   type SweepOrphanHoldsResult,
   type SwitchOrganizationCurrencyInput,
   type SwitchOrganizationCurrencyResult,

@@ -255,11 +255,14 @@ const text = (chunks: Uint8Array[]) =>
 const content = (value: string) => ({ choices: [{ index: 0, delta: { content: value } }] });
 const finish = { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] };
 
-test("symptom: a passthrough Chat stream with an unrequested choice index was relayed unchecked", () => {
+test("symptom: a passthrough Chat stream was refused because its only choice had the wrong index", () => {
   const stream = open("chat");
-  expect(() =>
-    stream.consume(frame({ choices: [{ index: 1, delta: { content: "x" } }] }), false),
-  ).toThrow(expect.objectContaining({ status: 502, code: "invalid_upstream" }));
+  const { chunks } = stream.consume(
+    frame({ choices: [{ index: 1, delta: { content: "x" } }] }),
+    false,
+  );
+  expect(text(chunks)).toContain('"choices":[{"index":0,"delta":{"content":"x"}}]');
+  expect([...stream.adaptations]).toEqual(["candidate_index"]);
 });
 
 test("a passthrough stream presents the public model name instead of the upstream one", () => {
@@ -271,12 +274,31 @@ test("a passthrough stream presents the public model name instead of the upstrea
   expect(output).not.toContain("vendor-internal");
 });
 
-test("symptom: a passthrough Messages stream accepted DONE before its completion event", () => {
+test("a passthrough Messages stream that ends before any content is not completed by DONE", () => {
   const stream = open("messages");
   stream.consume(frame({ type: "message_start", message: { usage: { input_tokens: 1 } } }), false);
-  expect(() => stream.consume(sse("[DONE]"), false)).toThrow(
-    expect.objectContaining({ status: 502, code: "invalid_upstream" }),
+  expect(stream.consume(sse("[DONE]"), false).chunks).toEqual([]);
+  expect(() => stream.assertComplete()).toThrow(
+    expect.objectContaining({ status: 502, code: "stream_truncated" }),
   );
+});
+
+test("symptom: a passthrough Messages answer was lost when DONE replaced its closing events", () => {
+  const stream = open("messages");
+  for (const body of [
+    { type: "message_start", message: { usage: { input_tokens: 1 } } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hi" } },
+  ])
+    stream.consume(frame(body), false);
+  stream.consume(sse("[DONE]"), false);
+  stream.assertComplete();
+  const types = text(stream.finalize(undefined)).match(/"type":"(content|message)_[a-z_]+"/g);
+  expect(types).toEqual([
+    '"type":"content_block_stop"',
+    '"type":"message_delta"',
+    '"type":"message_stop"',
+  ]);
 });
 
 test("a frame matching an error rule fails with the rule's classification and keeps the frame", () => {
@@ -349,7 +371,7 @@ test.each([
     { candidates: [{ finishReason: "MAX_TOKENS" }], usageMetadata: { candidatesTokenCount: 2 } },
   ],
 ] as const)(
-  "property: %s stream paths accepted a conflicting finish reason after a valid finish reason",
+  "symptom: a finished %s answer was lost because the upstream repeated its finish reason differently",
   (protocol, initial, usageTrailer, conflictingFinish) => {
     for (const mode of ["passthrough", "converted"] as const) {
       const target = mode === "converted" ? (protocol === "chat" ? "responses" : "chat") : protocol;
@@ -362,9 +384,8 @@ test.each([
       expect(() => consume(usageTrailer), mode).not.toThrow();
       const repeat = protocol === "gemini" ? { ...initial, ...usageTrailer } : initial;
       expect(() => consume(repeat), mode).not.toThrow();
-      expect(() => consume(conflictingFinish), mode).toThrow(
-        expect.objectContaining({ status: 502, code: "unexpected_trailing_event" }),
-      );
+      expect(() => consume(conflictingFinish), mode).not.toThrow();
+      expect(() => stream.assertComplete(), mode).not.toThrow();
     }
   },
 );

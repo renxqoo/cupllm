@@ -13,7 +13,7 @@ import {
   getActiveRuntimeOverride,
   isRouteEligible,
   rankRouteOrder,
-  rankSupplierCost,
+  compareSupplierCost,
   type DispatchCandidate,
   type ProviderRoutingPreferences,
 } from "./routing-policy.ts";
@@ -49,6 +49,7 @@ type RouteSelectionInput = {
   strategy: RoutingStrategy;
   providerPrefs: ProviderRoutingPreferences | undefined;
   nowMs?: number | undefined;
+  conversation?: string | undefined;
 };
 
 export class GatewayRouter {
@@ -110,7 +111,7 @@ export class GatewayRouter {
     const eligible = this.selectSortedRoutes(input, true, nowMs);
     const expanded: DispatchCandidate[] = [];
     for (const route of eligible) {
-      const keys = this.health.selectHealthyKeys(route.channel, nowMs);
+      const keys = this.health.selectHealthyKeys(route.channel, nowMs, input.conversation);
       for (const channelKey of keys) {
         expanded.push({ model: input.model, route, channelKey });
       }
@@ -158,9 +159,16 @@ export class GatewayRouter {
         if (orderDiff !== 0) return orderDiff;
       }
       if (strategy === "cost") {
-        const costA = rankSupplierCost(a, model, operation, pricingPlan, currencyDecimals, nowMs);
-        const costB = rankSupplierCost(b, model, operation, pricingPlan, currencyDecimals, nowMs);
-        if (costA !== costB) return costA < costB ? -1 : 1;
+        const costDiff = compareSupplierCost(
+          a,
+          b,
+          model,
+          operation,
+          pricingPlan,
+          currencyDecimals,
+          nowMs,
+        );
+        if (costDiff !== 0) return costDiff;
       } else if (useLiveHealth && strategy === "latency") {
         const latA = this.health.getChannelMetrics(a.channelId).ewmaTtftMs;
         const latB = this.health.getChannelMetrics(b.channelId).ewmaTtftMs;

@@ -9,38 +9,35 @@ import { createSubsidyBudgetTracker } from "../subsidy.ts";
 import { TEST_KEY_HASH, TEST_KEY_PEPPER, TEST_KEYRING, TEST_RAW_KEY } from "./test-fixture.ts";
 
 describe("R4 backend security & financial integrity unit regressions", () => {
-  test("symptom: concurrent fallback subsidy attempts double-promise hourly cap and grow buckets unboundedly", () => {
-    let now = 1_700_000_000_000;
-    const tracker = createSubsidyBudgetTracker(() => now);
+  test("symptom: concurrent fallback subsidy attempts double-promise the hourly cap", async () => {
+    const now = 1_700_000_000_000;
+    const tracker = createSubsidyBudgetTracker(createMemoryQuotaGuard());
+    const key = "route-a:org-1";
     const policy = {
       enabled: true,
       maxSubsidyPerRequestAtoms: 80n,
       maxSubsidyPerHourAtoms: 100n,
     };
 
-    const t1 = tracker.tryReserve("route-a:org-1", 60n, policy, now);
-    expect(t1).not.toBeNull();
-    const t2 = tracker.tryReserve("route-a:org-1", 60n, policy, now);
-    expect(t2).toBeNull();
-    expect(tracker.getHourlyUsedAtoms("route-a:org-1", now)).toBe(60n);
+    const [first, second] = await Promise.all([
+      tracker.tryReserve(key, 60n, policy, now),
+      tracker.tryReserve(key, 60n, policy, now),
+    ]);
+    expect(first).not.toBeNull();
+    expect(second).toBeNull();
 
-    const settled = tracker.settle(t1, 40n, now);
-    expect(settled).toBe(40n);
-    expect(tracker.getHourlyUsedAtoms("route-a:org-1", now)).toBe(40n);
+    expect(await tracker.settle(first!, 40n, now)).toBe(40n);
+    expect(await tracker.canAbsorb(policy, key, 61n, now)).toBe(false);
+    expect(await tracker.canAbsorb(policy, key, 60n, now)).toBe(true);
 
-    const t3 = tracker.tryReserve("route-a:org-1", 60n, policy, now);
-    expect(t3).not.toBeNull();
-    tracker.release(t3);
-    expect(tracker.getHourlyUsedAtoms("route-a:org-1", now)).toBe(40n);
+    const third = await tracker.tryReserve(key, 60n, policy, now);
+    expect(third).not.toBeNull();
+    expect(await tracker.canAbsorb(policy, key, 1n, now)).toBe(false);
+    await tracker.release(third!);
+    expect(await tracker.canAbsorb(policy, key, 60n, now)).toBe(true);
 
-    for (let i = 0; i < 4_600; i++) {
-      tracker.tryConsume(policy, `route-${i}:org-${i}`, 10n, now + i);
-    }
-    now += 3_700_000;
-    expect(tracker.getHourlyUsedAtoms("route-0:org-0", now)).toBe(0n);
-    const tFresh = tracker.tryReserve("route-fresh:org-fresh", 50n, policy, now);
-    expect(tFresh).not.toBeNull();
-    tracker.release(tFresh);
+    expect(await tracker.canAbsorb(policy, key, 80n, now + 3_599_999)).toBe(false);
+    expect(await tracker.canAbsorb(policy, key, 80n, now + 3_600_000)).toBe(true);
   });
 
   test("symptom: org_pricing_overrides with both wildcard (*) and exact operation (chat) collide with ambiguous_pricing", () => {
@@ -191,6 +188,9 @@ describe("R4 backend security & financial integrity unit regressions", () => {
             min_balance_atoms: "0",
             org_max_concurrency: 100,
             org_disabled: false,
+            org_overdraft_limit_atoms: null,
+            org_matured_topup_atoms: "0",
+            org_charged_back: false,
           },
         ];
       }
@@ -216,6 +216,8 @@ describe("R4 backend security & financial integrity unit regressions", () => {
               v: 1,
               cc: "01960000-0000-7000-8000-000000000003",
               sc: "01960000-0000-7000-8000-000000000002",
+              sc_error: "invalid_formula",
+              rc_error: "invalid_formula",
               cur: "USD",
               fx: null,
               mods: [],
@@ -232,6 +234,7 @@ describe("R4 backend security & financial integrity unit regressions", () => {
       quotaGuard: createMemoryQuotaGuard(),
       config: loadGatewayConfig({
         DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+        REDIS_URL: "redis://127.0.0.1:1",
         ENCRYPTION_KEYS: TEST_KEYRING,
         KEY_PEPPER: TEST_KEY_PEPPER,
       }),
@@ -248,6 +251,8 @@ describe("R4 backend security & financial integrity unit regressions", () => {
       };
       expect(body.data.pricing_snapshot).not.toBeNull();
       expect("sc" in body.data.pricing_snapshot!).toBe(false);
+      expect("sc_error" in body.data.pricing_snapshot!).toBe(false);
+      expect("rc_error" in body.data.pricing_snapshot!).toBe(false);
       expect(body.data.pricing_snapshot?.cc).toBe("01960000-0000-7000-8000-000000000003");
     } finally {
       await gw.close();

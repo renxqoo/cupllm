@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import {
-  createMemoryEdgeIpGuard,
   createMemoryQuotaGuard,
   evaluateSlidingWindow,
   formatRateLimitResetDuration,
@@ -378,31 +377,5 @@ describe("V13-7, V13-8, V13-9 multi-dimensional sliding-window rate limits & TPM
     if (checkRemaining.status === "OK") {
       expect(checkRemaining.rateLimit?.tokens?.remaining).toBe(0);
     }
-  });
-
-  test("V13-4 memory L0 EdgeIpGuard blocks on N+1 after auth failures without affecting other IPs", async () => {
-    let now = 60_000;
-    const guard = createMemoryEdgeIpGuard({ now: () => now });
-    for (let i = 0; i < 5; i++) {
-      const pre = await guard.checkBeforeAuth("198.51.100.50", { ipRpmLimit: 0, nowMs: now });
-      expect(pre.allowed).toBe(true);
-      const rec = await guard.recordAuthFailure("198.51.100.50", {
-        failLimit: 5,
-        blockSec: 60,
-        nowMs: now,
-      });
-      expect(rec.blocked).toBe(i === 4);
-    }
-    const blocked = await guard.checkBeforeAuth("198.51.100.50", { ipRpmLimit: 0, nowMs: now });
-    expect(blocked.allowed).toBe(false);
-    if (!blocked.allowed) {
-      expect(blocked.reason).toBe("ip_auth_blocked");
-      expect(blocked.retryAfterMs).toBe(60_000);
-    }
-    const other = await guard.checkBeforeAuth("198.51.100.51", { ipRpmLimit: 0, nowMs: now });
-    expect(other.allowed).toBe(true);
-    now += 60_000;
-    const unblocked = await guard.checkBeforeAuth("198.51.100.50", { ipRpmLimit: 0, nowMs: now });
-    expect(unblocked.allowed).toBe(true);
   });
 });

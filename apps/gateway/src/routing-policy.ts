@@ -354,17 +354,17 @@ export function channelRegion({ routingPolicy }: CatalogChannel): string | undef
   return typeof region === "string" && region.length > 0 ? region : undefined;
 }
 
-export function rankSupplierCost(
+function supplierCostUsd(
   route: CatalogModelRoute,
   model: CatalogModel,
   operation: Operation,
   pricingPlan: CompiledRatingPlan | undefined,
   currencyDecimals: CurrencyDecimalsMap | undefined,
   nowMs: number,
-): bigint {
-  if (!pricingPlan) return BigInt(route.channel.costMultiplierBps);
+): bigint | null {
+  if (!pricingPlan) return null;
   const region = channelRegion(route.channel);
-  const ranked = rankRouteSupplierCostUsdAtoms({
+  return rankRouteSupplierCostUsdAtoms({
     plan: pricingPlan,
     modelPublicId: model.publicId,
     operation,
@@ -375,5 +375,23 @@ export function rankSupplierCost(
     executionMode: operation === "batches" ? "BATCH" : "SYNC",
     ...(region ? { region } : {}),
   });
-  return ranked ?? BigInt(route.channel.costMultiplierBps);
+}
+
+export function compareSupplierCost(
+  left: CatalogModelRoute,
+  right: CatalogModelRoute,
+  model: CatalogModel,
+  operation: Operation,
+  pricingPlan: CompiledRatingPlan | undefined,
+  currencyDecimals: CurrencyDecimalsMap | undefined,
+  nowMs: number,
+): number {
+  const [leftCost, rightCost] = [left, right].map((route) =>
+    supplierCostUsd(route, model, operation, pricingPlan, currencyDecimals, nowMs),
+  ) as [bigint | null, bigint | null];
+  if (leftCost !== null && rightCost !== null)
+    return leftCost === rightCost ? 0 : leftCost < rightCost ? -1 : 1;
+  if (leftCost !== null) return -1;
+  if (rightCost !== null) return 1;
+  return left.channel.costMultiplierBps - right.channel.costMultiplierBps;
 }

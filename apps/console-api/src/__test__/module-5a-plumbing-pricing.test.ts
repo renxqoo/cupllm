@@ -44,6 +44,7 @@ const CHANNEL_ID = "01960000-0000-7000-8000-00000000a401";
 function baseEnv(extra: Record<string, string> = {}): Record<string, string> {
   return {
     DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+    REDIS_URL: "redis://127.0.0.1:1",
     KEY_PEPPER: TEST_KEY_PEPPER,
     ENCRYPTION_KEYS: TEST_ENCRYPTION_KEYS,
     CLIENT_ORIGIN: TEST_CLIENT_ORIGIN,
@@ -118,6 +119,13 @@ describe("Module 5A: Redis wrapper, config, deps, and upstream-auth", () => {
     await expect(redis.send("PING", [])).rejects.toThrow("closed");
   });
 
+  test("symptom: a console without REDIS_URL started with login limits kept only in memory", () => {
+    expect(() => loadConsoleConfig(baseEnv({ REDIS_URL: "" }))).toThrow("REDIS_URL is required");
+    expect(loadConsoleConfig(baseEnv({ REDIS_URL: "redis://r:6379" })).redisUrl).toBe(
+      "redis://r:6379",
+    );
+  });
+
   test("loadConsoleConfig supports DB_MAX_CONNECTIONS up to 100 and exposes smtpConfiguredFallback", () => {
     const defCfg = loadConsoleConfig(baseEnv());
     expect(defCfg.dbMaxConnections).toBe(12);
@@ -186,7 +194,13 @@ describe("Module 5A: Redis wrapper, config, deps, and upstream-auth", () => {
 describe("Module 5A: http hardening, query helpers, readyz/metrics, and org-provisioning", () => {
   test("handleConsoleError emits Zod v4 structured metadata and handles DomainError, PG 22003, and safe PG 23505", async () => {
     const app = new Hono<ConsoleEnv>();
-    app.onError((err, c) => handleConsoleError(c, err));
+    app.onError((err, c) =>
+      handleConsoleError(
+        c,
+        err,
+        createMockSql(() => []),
+      ),
+    );
     const schema = z
       .object({
         password: z.string().min(8),

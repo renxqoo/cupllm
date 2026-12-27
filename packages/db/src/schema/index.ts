@@ -10,6 +10,7 @@ import {
   conversations,
   conversationItems,
   providerFiles,
+  pendingSettlements,
   usageCharges,
   usageChargesArchivedMonths,
   usageDailyRollups,
@@ -45,6 +46,7 @@ import { currencies, fxRateVersions } from "./currencies.ts";
 import { enterpriseApplications } from "./enterprise-applications.ts";
 import {
   apiKeys,
+  authFallbackStates,
   enterpriseMemberAllocations,
   oauthAccounts,
   orgBillingProfiles,
@@ -55,7 +57,14 @@ import {
   sessions,
   users,
 } from "./identity.ts";
-import { alertDeliveries, alertRules, mailJobs, usageMonitorFindings } from "./monitoring.ts";
+import {
+  alertDeliveries,
+  alertRules,
+  mailJobs,
+  systemEventReceipts,
+  systemEvents,
+  usageMonitorFindings,
+} from "./monitoring.ts";
 import { orgPricingOverrides, priceVersions, pricingModifiers } from "./pricing.ts";
 import { rateLimitOverrides } from "./risk-control.ts";
 
@@ -63,6 +72,7 @@ export const userTables = {
   users,
   oauthAccounts,
   sessions,
+  authFallbackStates,
   organizations,
   orgMembers,
   orgInvitations,
@@ -92,6 +102,7 @@ export const userTables = {
   walletTransactions,
   apiKeySpendBuckets,
   pricingSnapshots,
+  pendingSettlements,
   usageCharges,
   usageChargesArchivedMonths,
   usageDailyRollups,
@@ -113,6 +124,8 @@ export const userTables = {
   alertRules,
   alertDeliveries,
   usageMonitorFindings,
+  systemEventReceipts,
+  systemEvents,
   mailJobs,
   rateLimitOverrides,
 } as const;
@@ -131,6 +144,7 @@ export {
   users,
   oauthAccounts,
   sessions,
+  authFallbackStates,
   organizations,
   orgMembers,
   orgInvitations,
@@ -157,6 +171,7 @@ export {
   walletTransactions,
   apiKeySpendBuckets,
   pricingSnapshots,
+  pendingSettlements,
   usageCharges,
   usageChargesArchivedMonths,
   usageDailyRollups,
@@ -178,6 +193,8 @@ export {
   alertRules,
   alertDeliveries,
   usageMonitorFindings,
+  systemEventReceipts,
+  systemEvents,
   mailJobs,
   rateLimitOverrides,
 };

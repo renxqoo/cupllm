@@ -1,4 +1,4 @@
-export { extractPgCode, extractPgConstraint } from "./pg-error.ts";
+export { extractPgCode, extractPgConstraint, isPgContention, isPgUnavailable } from "./pg-error.ts";
 export {
   DB_POOL_PROFILES,
   checkDbReadiness,
@@ -110,6 +110,9 @@ export {
   conversationItems,
   providerFiles,
   subscriptions,
+  systemEventReceipts,
+  systemEvents,
+  pendingSettlements,
   usageCharges,
   usageChargesArchivedMonths,
   usageDailyRollups,
@@ -178,4 +181,12 @@ export {
   type WalletTransactionKind,
 } from "./schema/index.ts";
 
+export {
+  flushSystemEvents,
+  reportSystemEvent,
+  restoreSystemEvents,
+  useSystemEventSpool,
+  type SystemEvent,
+} from "./system-events.ts";
+export { createSystemEventSpool, type SystemEventSpool } from "./system-event-spool.ts";
 export { readJsonObject, readJsonScalar } from "./json-column.ts";

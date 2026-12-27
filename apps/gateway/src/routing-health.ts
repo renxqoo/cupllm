@@ -55,6 +55,20 @@ function gcd(a: number, b: number): number {
   return x || 1;
 }
 
+function orderKeysForConversation(
+  keys: readonly CatalogChannelKey[],
+  conversation: string,
+): CatalogChannelKey[] {
+  const cost = ({ id, weight }: CatalogChannelKey) => {
+    const digest = new Bun.CryptoHasher("sha256").update(`${conversation}\n${id}`).digest();
+    return -Math.log((digest.readUInt32BE(0) + 1) / 2 ** 32) / weight;
+  };
+  return keys
+    .map((key) => ({ key, cost: cost(key) }))
+    .sort((a, b) => a.cost - b.cost || a.key.id.localeCompare(b.key.id))
+    .map(({ key }) => key);
+}
+
 export class RoutingHealthTracker {
   private readonly keyHealth = new Map<string, KeyHealthState>();
   private readonly keyClearedAtMs = new Map<string, ClearedCooldownRecord>();
@@ -311,11 +325,16 @@ export class RoutingHealthTracker {
     );
   }
 
-  selectHealthyKeys(channel: CatalogChannel, nowMs = this.now()): CatalogChannelKey[] {
+  selectHealthyKeys(
+    channel: CatalogChannel,
+    nowMs = this.now(),
+    conversation?: string,
+  ): CatalogChannelKey[] {
     const healthy = channel.keys.filter(
       (key) => key.enabled && key.weight > 0 && !this.isKeyInCooldown(key, nowMs),
     );
     if (healthy.length <= 1) return healthy;
+    if (conversation !== undefined) return orderKeysForConversation(healthy, conversation);
     const sorted = [...healthy].sort((a, b) => b.weight - a.weight || a.id.localeCompare(b.id));
     let totalWeight = 0;
     let step = 0;

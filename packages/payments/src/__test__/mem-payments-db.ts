@@ -27,6 +27,9 @@ export type MemOrder = {
 };
 
 export type MemRefund = {
+  request_key?: string | null;
+  dispatchPayload?: string | null;
+  dispatchStarted?: boolean;
   id: string;
   payment_order_id: string;
   provider: string;
@@ -317,11 +320,22 @@ export function createInMemoryPaymentsDb(initial?: Partial<MemDbState>): {
       return [];
     }
 
-    if (q.includes("FROM public.payment_refunds WHERE provider = $1 AND external_refund_id = $2")) {
-      const found = state.refunds.find(
-        (r) => r.provider === String(params[0]) && r.external_refund_id === String(params[1]),
-      );
-      return found ? [{ ...found }] : [];
+    if (
+      q.includes("FROM public.payment_refunds WHERE provider = $1 AND (external_refund_id = $2")
+    ) {
+      return state.refunds
+        .filter(
+          (r) =>
+            r.provider === params[0] &&
+            (r.external_refund_id === params[1] || (params[2] && r.request_key === params[2])),
+        )
+        .map((r) => ({ ...r }));
+    }
+
+    if (q.startsWith("UPDATE public.payment_refunds SET request_key =")) {
+      const found = state.refunds.find((r) => r.id === params[1]);
+      if (found) found.request_key = String(params[0]);
+      return [];
     }
 
     if (
@@ -350,12 +364,29 @@ export function createInMemoryPaymentsDb(initial?: Partial<MemDbState>): {
         credit_atoms: String(params[6]),
         bonus_clawback_atoms: String(params[7]),
         status: String(params[8]) as "PENDING" | "SUCCEEDED" | "FAILED",
+        request_key: params[10] ? String(params[10]) : null,
+        dispatchPayload: params[9] ? String(params[9]) : null,
       });
       return [];
     }
 
+    if (q.startsWith("UPDATE public.payment_refunds SET dispatch_started_at =")) {
+      const row = state.refunds.find((r) => r.id === params[0] && r.provider === params[1]);
+      if (
+        !row?.dispatchPayload ||
+        row.dispatchStarted ||
+        row.status !== "PENDING" ||
+        JSON.parse(row.dispatchPayload).idempotencyKey !== params[2]
+      )
+        return [];
+      row.dispatchStarted = true;
+      return [{ payload: row.dispatchPayload }];
+    }
+
     if (
-      q.startsWith("UPDATE public.payment_refunds SET status = 'SUCCEEDED', external_refund_id =")
+      q.startsWith(
+        "UPDATE public.payment_refunds SET status = 'SUCCEEDED', dispatch_payload = NULL, external_refund_id =",
+      )
     ) {
       const found = state.refunds.find((r) => r.id === String(params[1]));
       if (found) {
@@ -365,13 +396,21 @@ export function createInMemoryPaymentsDb(initial?: Partial<MemDbState>): {
       return [];
     }
 
-    if (q.startsWith("UPDATE public.payment_refunds SET status = 'SUCCEEDED' WHERE id =")) {
+    if (
+      q.startsWith(
+        "UPDATE public.payment_refunds SET status = 'SUCCEEDED', dispatch_payload = NULL WHERE id =",
+      )
+    ) {
       const found = state.refunds.find((r) => r.id === String(params[0]));
       if (found) found.status = "SUCCEEDED";
       return [];
     }
 
-    if (q.startsWith("UPDATE public.payment_refunds SET status = 'FAILED' WHERE id =")) {
+    if (
+      q.startsWith(
+        "UPDATE public.payment_refunds SET status = 'FAILED', dispatch_payload = NULL WHERE id =",
+      )
+    ) {
       const found = state.refunds.find((r) => r.id === String(params[0]));
       if (found) found.status = "FAILED";
       return [];
@@ -381,19 +420,11 @@ export function createInMemoryPaymentsDb(initial?: Partial<MemDbState>): {
       q.startsWith("UPDATE public.payment_refunds SET status =") &&
       q.includes("RETURNING status")
     ) {
-      const found = state.refunds.find((r) => r.id === String(params[2]) && r.status === "PENDING");
+      const found = state.refunds.find((r) => r.id === String(params[3]) && r.status === "PENDING");
       if (!found) return [];
       found.status = String(params[0]) as MemRefund["status"];
       if (params[1]) found.external_refund_id = String(params[1]);
       return [{ status: found.status }];
-    }
-
-    if (q.startsWith("SELECT reference_id FROM public.wallet_transactions")) {
-      const keys = new Set([String(params[0]), String(params[1])]);
-      const found = state.walletTxs.find(
-        (t) => keys.has(t.idempotency_key) && t.reference_type === "payment_refund",
-      );
-      return found ? [{ reference_id: found.reference_id }] : [];
     }
 
     if (q.startsWith("SELECT id FROM public.wallet_transactions WHERE idempotency_key =")) {

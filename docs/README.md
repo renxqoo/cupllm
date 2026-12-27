@@ -24,6 +24,7 @@ Welcome to the **CupLLM** documentation hub. CupLLM is a high-throughput, commer
 ### Architecture & Development
 
 - [Architecture Overview](./architecture.md) — Topology, request/settlement flow, workspace package DAG, and automated boundary guards
+- [Review invariants and counterexamples](./review-invariants.md) — Billing proofs, recovery limits and the regression inventory
 - [Billing & Database Design](./billing-and-database.md) — Single PostgreSQL 17 schema, multi-currency atom math, Redis Lua `QuotaGuard`, micro-batch settlement, and I1–I6 conservation invariants
 - [Development & Testing Guide](./development.md) — Native local setup, build targets, unit/compatibility/integration/frontend test suites, and full-durability benchmarks
 - [Contributing Guide](../CONTRIBUTING.md) — Coding standards (`stg/no-comments`, acyclic DAG, OpenAPI sync) and pull request workflow

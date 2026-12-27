@@ -1,4 +1,4 @@
-import type { CurrencyCode } from "@gateway/kernel";
+import type { CurrencyCode, PricingSnapshot, Rational } from "@gateway/kernel";
 import { sql } from "drizzle-orm";
 import { customType, integer, pgTable, text } from "drizzle-orm/pg-core";
 
@@ -49,6 +49,13 @@ export type UsageChargeStatus = "SETTLED" | "ERROR";
 export type AsyncTaskOperation = "videos" | "batches";
 
 export type AsyncTaskRequestPricingContext = {
+  readonly pricing?: {
+    readonly customer: PricingSnapshot | null;
+    readonly supplier: PricingSnapshot | null;
+    readonly supplierUsdAtomRate: Rational | null;
+    readonly costMultiplierBps: number;
+  };
+  readonly serviceTier?: string | undefined;
   readonly attrs?: Readonly<Record<string, string | number | boolean>> | undefined;
   readonly requestMetrics?: Readonly<Record<string, string>> | undefined;
   readonly requestCustomMetrics?: Readonly<Record<string, string>> | undefined;
@@ -151,6 +158,10 @@ export type PricingSnapshotSummary = {
   mods?: string[];
   fx?: string;
   tier?: number;
+  rc_error?: string;
+  sc_error?: string;
+  usage_conflict?: string;
+  reported_usage?: Record<string, string | undefined>;
   [key: string]: unknown;
 };
 

@@ -284,7 +284,7 @@ describe("Gateway CompiledRatingPlan pricing, FX, and budget clamping", () => {
     expect(clamped.affordable).toBe(true);
     expect(clamped.clamped).toBe(true);
     expect(clamped.outputBound).toBe(200);
-    expect(clamped.maxEstAtoms).toBeLessThanOrEqual(13_000_000n);
+    expect(clamped.maxEstAtoms).toBe(13_000_000n);
   });
 
   test("clampOutputForSnapshots fits tight budget and rejects unaffordable or below-required requests", () => {
@@ -321,7 +321,7 @@ describe("Gateway CompiledRatingPlan pricing, FX, and budget clamping", () => {
     expect(tight.affordable).toBe(true);
     expect(tight.clamped).toBe(true);
     expect(tight.outputBound).toBe(250);
-    expect(tight.maxEstAtoms).toBeLessThanOrEqual(3_000_000n);
+    expect(tight.maxEstAtoms).toBe(3_000_000n);
 
     expect(
       clampOutputForSnapshots({

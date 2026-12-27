@@ -1,3 +1,4 @@
+import { reportSystemEvent } from "@gateway/db";
 import {
   endsResponseStream,
   failedResponseEvent,
@@ -10,10 +11,11 @@ import {
   type RecordedEvent,
   type ResponseFailure,
 } from "@gateway/ai";
-import { GatewayError } from "@gateway/contracts";
+import { type SystemEventCode, GatewayError } from "@gateway/contracts";
 import { decryptWithKeyring, encryptWithKeyring } from "@gateway/runtime";
 import { visibleToKey, type AuthenticatedApiKey } from "./auth.ts";
 import type { GatewayDeps, StoredTurnPlan } from "./inference/types.ts";
+import { createOutageRetry } from "./outage-retry.ts";
 import {
   decryptTurn,
   encryptTurn,
@@ -199,6 +201,7 @@ export async function streamBackgroundResponse(
 class BackgroundRun {
   private pending: RecordedEvent[] = [];
   private writing = Promise.resolve();
+  private readonly retryDuringOutage = createOutageRetry();
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
@@ -238,16 +241,19 @@ class BackgroundRun {
       eventScope(this.organizationId, this.id),
     );
     this.writing = this.writing
-      .then(async () => {
-        await this.deps.db`
+      .then(() =>
+        this.retryDuringOutage(async () => {
+          await this.deps.db`
           INSERT INTO public.stored_response_events
             (response_id, first_sequence, last_sequence, payload)
           SELECT
             ${this.id}::uuid, ${events[0]!.sequence}, ${events.at(-1)!.sequence}, ${payload}
           WHERE EXISTS (SELECT 1 FROM public.stored_responses WHERE id = ${this.id}::uuid)
+          ON CONFLICT (response_id, first_sequence) DO NOTHING
         `;
-      })
-      .catch((error) => reportFailure("response_events_failed", this.id, error));
+        }),
+      )
+      .catch((error) => reportFailure(this.deps, "response_events_failed", this.id, error));
     return this.writing;
   }
 
@@ -255,7 +261,8 @@ class BackgroundRun {
     await this.flush();
     const response = responseWithStatus(queued, "failed", failure);
     const payload = encryptTurn(this.deps, this.organizationId, this.id, { input: [], response });
-    await this.deps.db`
+    await this.retryDuringOutage(async () => {
+      await this.deps.db`
       UPDATE public.stored_responses
       SET
         heartbeat_at = NULL,
@@ -267,18 +274,22 @@ class BackgroundRun {
         END
       WHERE id = ${this.id}::uuid
     `;
+    });
   }
 }
 
-function reportFailure(event: string, id: string, error: unknown): void {
-  console.error(
-    JSON.stringify({
-      service: "gateway",
-      event,
-      responseId: publicResponseId(id),
-      error: error instanceof Error ? error.message : String(error),
-    }),
-  );
+function reportFailure(
+  { db }: Pick<GatewayDeps, "db">,
+  code: SystemEventCode,
+  id: string,
+  error: unknown,
+): void {
+  reportSystemEvent(db, {
+    service: "gateway",
+    code,
+    error,
+    detail: { response_id: publicResponseId(id) },
+  });
 }
 
 async function consume(response: Response, run: BackgroundRun): Promise<ResponseFailure> {
@@ -340,7 +351,7 @@ export async function startBackgroundResponse(input: {
       .then((active) => {
         if (!active) controller.abort(new Error("response_cancelled"));
       })
-      .catch((error) => reportFailure("response_heartbeat_failed", plan.id, error))
+      .catch((error) => reportFailure(deps, "response_heartbeat_failed", plan.id, error))
       .finally(() => (beating = false));
   }, HEARTBEAT_MS);
   const work = async () => {
@@ -362,12 +373,12 @@ export async function startBackgroundResponse(input: {
       beating = false;
       failure = await consume(await dispatch(), run);
     } catch (error) {
-      reportFailure("background_response_failed", plan.id, error);
+      reportFailure(deps, "background_response_failed", plan.id, error);
     } finally {
       clearInterval(heartbeat);
       await run
         .finish(queued, failure)
-        .catch((error) => reportFailure("response_store_failed", plan.id, error));
+        .catch((error) => reportFailure(deps, "response_store_failed", plan.id, error));
     }
   };
   input.track(work());

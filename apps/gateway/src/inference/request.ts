@@ -17,7 +17,8 @@ import {
   object,
   type Operation,
 } from "@gateway/ai/values";
-import { GatewayError, readBounded } from "@gateway/contracts";
+import { GatewayError } from "@gateway/contracts";
+import { readGatewayBody, type BodyInput } from "./request-body.ts";
 import { fastUuidV7 } from "@gateway/db";
 import type { ReservationOutputBound } from "@gateway/kernel";
 import { assertModelAllowed, type AuthenticatedApiKey } from "../auth.ts";
@@ -38,7 +39,7 @@ const outputlessOperations = new Set<Operation>(["embeddings", "rerank", "modera
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
-export type DecodeRequestInput = {
+export type DecodeRequestInput = BodyInput & {
   readonly deps: GatewayDeps;
   readonly request: Request;
   readonly operation: Operation;
@@ -49,23 +50,19 @@ export type DecodeRequestInput = {
   readonly streamFromPath?: boolean | undefined;
 };
 
-async function parseRequestPayload(
-  request: Request,
-  operation: Operation,
-  maxBodyBytes: number,
-): Promise<{
+async function parseRequestPayload(input: OpenRequestInput): Promise<{
   clientBody: Record<string, unknown>;
   multipartEntries?: [string, string | File][];
 }> {
+  const { request, operation } = input;
+  const bytes = await readGatewayBody(input);
+  if (bytes.byteLength === 0)
+    throw new GatewayError(400, "invalid_request", "Request body must not be empty");
   const contentType = request.headers.get("content-type") ?? "";
   if (
     isMultipartOperation(operation) &&
     contentType.toLowerCase().includes("multipart/form-data")
   ) {
-    const bytes = await readBounded(request.body, maxBodyBytes, request.signal);
-    if (bytes.byteLength === 0) {
-      throw new GatewayError(400, "invalid_request", "Request body must not be empty");
-    }
     let form: FormData;
     try {
       form = await new Request(request.url, {
@@ -90,10 +87,6 @@ async function parseRequestPayload(
       }
     }
     return { clientBody, multipartEntries: entries };
-  }
-  const bytes = await readBounded(request.body, maxBodyBytes, request.signal);
-  if (bytes.byteLength === 0) {
-    throw new GatewayError(400, "invalid_request", "Request body must not be empty");
   }
   let text: string;
   try {
@@ -183,7 +176,7 @@ async function applyRequestContentPolicies(input: {
   return body;
 }
 
-type OpenRequestInput = {
+type OpenRequestInput = BodyInput & {
   readonly deps: GatewayDeps;
   readonly request: Request;
   readonly operation: Operation;
@@ -196,11 +189,7 @@ type OpenRequestInput = {
 
 async function openRequest(input: OpenRequestInput) {
   const { deps, request, operation, apiKey, snapshot, requestId, modelFromPath } = input;
-  const { clientBody: sentBody, multipartEntries } = await parseRequestPayload(
-    request,
-    operation,
-    deps.config.maxBodyBytes,
-  );
+  const { clientBody: sentBody, multipartEntries } = await parseRequestPayload(input);
   const orgPrefs = snapshot.routingPrefsByOrgId.get(apiKey.organizationId);
   const { body: rawBody, plan: storedTurn } =
     operation === "responses"

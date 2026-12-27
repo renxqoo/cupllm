@@ -1,3 +1,4 @@
+import { createTestAuthStore } from "./auth-store.ts";
 import { createHmac } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { createMemoryQuotaGuard } from "@gateway/billing";
@@ -13,6 +14,7 @@ import { z } from "zod";
 import { loadConsoleConfig } from "../config.ts";
 import type { ConsoleEnv } from "../deps.ts";
 import { handleConsoleError, RateLimitExceededError } from "../http.ts";
+import { createMockSql } from "./mock-sql.ts";
 import { createOAuthStateStore } from "../oauth.ts";
 import { assertSafeAlertWebhookUrl } from "../routes/client-alerts.ts";
 import { normalizeAllowedPlaygroundPath } from "../routes/client-playground.ts";
@@ -319,7 +321,10 @@ describe("console-api security primitives", () => {
       ).toBe(false);
     }
 
-    const memStore = createOAuthStateStore({ redisUrl: undefined, redisKeyPrefix: "test" });
+    const memStore = createOAuthStateStore({
+      fallback: createTestAuthStore(),
+      redisKeyPrefix: "test",
+    });
     await memStore.set(
       "expired-state",
       {
@@ -385,6 +390,7 @@ describe("console-api security primitives", () => {
     const keyPepper = "console-super-secret-pepper";
     const cfg = loadConsoleConfig({
       DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+      REDIS_URL: "redis://127.0.0.1:1",
       KEY_PEPPER: keyPepper,
       ENCRYPTION_KEYS: "v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       GATEWAY_BASE_URL: "http://127.0.0.1:8080",
@@ -398,6 +404,7 @@ describe("console-api security primitives", () => {
 
     const cfgWithToken = loadConsoleConfig({
       DATABASE_URL: "postgres://u:p@127.0.0.1:5432/db",
+      REDIS_URL: "redis://127.0.0.1:1",
       KEY_PEPPER: keyPepper,
       ENCRYPTION_KEYS: "v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       ADMIN_BOOTSTRAP_TOKEN: "  boot-secret-token  ",
@@ -412,7 +419,7 @@ describe("console-api security primitives", () => {
       ipWindowSec: 900,
       maxConsecutiveFailures: 5,
       lockoutWindowSec: 900,
-      now: () => nowMs,
+      fallback: createTestAuthStore(() => nowMs),
     });
 
     const target = { scope: "admin" as const, ip: "203.0.113.10", email: "Admin@Example.com" };
@@ -466,7 +473,7 @@ describe("console-api security primitives", () => {
       ipWindowSec: 120,
       maxConsecutiveFailures: 5,
       lockoutWindowSec: 900,
-      now: () => ipNowMs,
+      fallback: createTestAuthStore(() => ipNowMs),
     });
     for (let i = 0; i < 3; i++) {
       expect(
@@ -493,7 +500,13 @@ describe("console-api security primitives", () => {
 
   test("handleConsoleError maps RateLimitExceededError to HTTP 429 with Retry-After header", async () => {
     const app = new Hono<ConsoleEnv>();
-    app.onError((error, c) => handleConsoleError(c, error));
+    app.onError((error, c) =>
+      handleConsoleError(
+        c,
+        error,
+        createMockSql(() => []),
+      ),
+    );
     app.post("/admin/v1/auth/login", () => {
       throw new RateLimitExceededError("Too many login attempts", 45);
     });
@@ -511,7 +524,13 @@ describe("console-api security primitives", () => {
 
   test("symptom P3-1: handleConsoleError sanitizes Zod regex patterns and attaches structured details.issues", async () => {
     const app = new Hono<ConsoleEnv>();
-    app.onError((error, c) => handleConsoleError(c, error));
+    app.onError((error, c) =>
+      handleConsoleError(
+        c,
+        error,
+        createMockSql(() => []),
+      ),
+    );
     const schema = z.object({ slug: z.string().regex(/^[a-z0-9-]+$/) });
     app.post("/admin/v1/test-zod", () => {
       schema.parse({ slug: "INVALID SLUG!" });

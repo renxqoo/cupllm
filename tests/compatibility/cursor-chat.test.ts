@@ -700,7 +700,7 @@ describe("D3. Cursor / Cline / OpenAI Chat compatibility matrix", () => {
     const spendLimitedOrg = await h.seedOrg({
       currency: "USD",
       topupAtoms: 50_000_000_000n,
-      spendLimitAtoms: 1_500_000n,
+      spendLimitAtoms: 7_500_000n,
       spendLimitWindow: "DAILY",
     });
     h.mock.scenarios.set("cursor-gpt-4o", {
@@ -723,12 +723,15 @@ describe("D3. Cursor / Cline / OpenAI Chat compatibility matrix", () => {
     expect(keyClampRes.status).toBe(200);
     const keyClampReqId = keyClampRes.headers.get("x-request-id")!;
     const upstreamKeyMax = Number(h.mock.stats.lastRequestBody?.max_tokens ?? 0);
-    expect(upstreamKeyMax).toBeGreaterThanOrEqual(16);
+    expect(upstreamKeyMax).toBeGreaterThanOrEqual(512);
     expect(upstreamKeyMax).toBeLessThan(4000);
     const keyCharge = await h.waitForChargeByRequestId(keyClampReqId);
-    expect(BigInt(keyCharge.customer_cost_atoms)).toBeLessThanOrEqual(1_500_000n);
+    expect(BigInt(keyCharge.output_tokens)).toBe(BigInt(Math.min(50, upstreamKeyMax)));
+    expect(BigInt(keyCharge.customer_cost_atoms)).toBe(
+      80n * 3_000n + BigInt(keyCharge.output_tokens) * 12_000n,
+    );
 
-    const lowBalanceOrg = await h.seedOrg({ currency: "USD", topupAtoms: 1_500_000n });
+    const lowBalanceOrg = await h.seedOrg({ currency: "USD", topupAtoms: 7_500_000n });
     const balClampRes = await h.postJson(
       "/v1/chat/completions",
       {
@@ -741,10 +744,13 @@ describe("D3. Cursor / Cline / OpenAI Chat compatibility matrix", () => {
     expect(balClampRes.status).toBe(200);
     const balClampReqId = balClampRes.headers.get("x-request-id")!;
     const upstreamBalMax = Number(h.mock.stats.lastRequestBody?.max_tokens ?? 0);
-    expect(upstreamBalMax).toBeGreaterThanOrEqual(16);
+    expect(upstreamBalMax).toBeGreaterThanOrEqual(512);
     expect(upstreamBalMax).toBeLessThan(4000);
     const balCharge = await h.waitForChargeByRequestId(balClampReqId);
-    expect(BigInt(balCharge.customer_cost_atoms)).toBeLessThanOrEqual(1_500_000n);
+    expect(BigInt(balCharge.output_tokens)).toBe(BigInt(Math.min(50, upstreamBalMax)));
+    expect(BigInt(balCharge.customer_cost_atoms)).toBe(
+      80n * 3_000n + BigInt(balCharge.output_tokens) * 12_000n,
+    );
 
     await h.assertNoLeakedHolds(spendLimitedOrg.orgId);
     await h.assertNoLeakedHolds(lowBalanceOrg.orgId);

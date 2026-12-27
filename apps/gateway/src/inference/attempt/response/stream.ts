@@ -1,5 +1,7 @@
 import {
   createProviderStream,
+  extractStreamResponseId,
+  readIncludeChatUsage,
   createTerminalBuffer,
   encodeGeminiJsonArrayStream,
   type PreparedUpstreamRequest,
@@ -8,6 +10,8 @@ import {
 } from "@gateway/ai";
 import { isConversationalOperation, ModelError, type Protocol } from "@gateway/ai/values";
 import type { AttemptResult } from "../../types.ts";
+import { CLIENT_ABORTED } from "../../failures.ts";
+import { DISCONNECT_GRACE_MS } from "../lifecycle.ts";
 import { settleAnswer } from "../outcome.ts";
 import { createStreamReadGuard } from "./stream-idle-wheel.ts";
 import { createStreamResponsePolicy, PolicyBlockError } from "./stream-policy.ts";
@@ -17,10 +21,12 @@ import {
   blockedAnswer,
   concatChunks,
   EMPTY_BYTES,
-  extractStreamResponseId,
+  endBrokenAnswer,
   handlePreFirstByteError,
   handleRelayStream,
-  resolveStreamUsage,
+  hasBillableEvidence,
+  readStreamAnswer,
+  settleAbandonedAnswer,
   type HandleStreamInput,
 } from "./stream-relay.ts";
 
@@ -40,6 +46,7 @@ function openConversationProviderStream(input: {
   includeChatUsage: boolean;
   estimatedInputTokens: number;
   candidates: number;
+  maxAggregateBytes: number;
 }): {
   providerStream: ProviderStream;
   responseId: { value: string | null };
@@ -59,6 +66,7 @@ function openConversationProviderStream(input: {
     includeChatUsage: input.includeChatUsage,
     estimatedInputTokens: input.estimatedInputTokens,
     candidates: input.candidates,
+    maxAggregateBytes: input.maxAggregateBytes,
     observeResponse: (body) => {
       if (responseId.value === null) {
         const extracted = extractStreamResponseId(body);
@@ -73,18 +81,6 @@ function openConversationProviderStream(input: {
     providerStream: createProviderStream(streamOptions),
     responseId,
   };
-}
-
-function readIncludeChatUsage(
-  targetProtocol: Protocol,
-  clientBody: Record<string, unknown>,
-): boolean {
-  return (
-    targetProtocol === "chat" &&
-    typeof clientBody.stream_options === "object" &&
-    clientBody.stream_options !== null &&
-    (clientBody.stream_options as Record<string, unknown>).include_usage === true
-  );
 }
 
 async function handleConversationStream(input: HandleStreamInput): Promise<AttemptResult> {
@@ -120,6 +116,7 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
     includeChatUsage,
     estimatedInputTokens,
     candidates: decoded.candidates,
+    maxAggregateBytes: deps.config.maxBodyBytes,
   });
   const policy = createStreamResponsePolicy({
     protocol: targetProtocol,
@@ -137,12 +134,11 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
   const headers = baseStreamHeaders(ctx, candidate, prepared.droppedFields);
 
   if (fastResult.fast) {
+    const outChunks: Uint8Array[] = [];
+    let policyError: PolicyBlockError | null = null;
     try {
       const { events, error } = decoder.read(fastResult.body, true);
-      if (error) throw error;
-      const outChunks: Uint8Array[] = [];
       const terminalChunks = createTerminalBuffer();
-      let policyError: PolicyBlockError | null = null;
       for (let i = 0; i < events.length; i++) {
         const frame = providerStream.consume(events[i]!, true);
         const hold = frame.terminal || providerStream.holdTerminal;
@@ -164,23 +160,12 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
           }
         }
       }
-      if (decoder.incomplete) {
-        throw new ModelError(
-          502,
-          "stream_interrupted",
-          "Upstream ended with incomplete stream frame",
-        );
-      }
+      if (error) throw error;
       providerStream.assertComplete();
-      const usage = resolveStreamUsage({
-        providerStream,
-        estimatedInputTokens,
-        completedCleanly: true,
-        deliveredAnyContent: providerStream.hasTargetOutput,
-      });
+      const answer = readStreamAnswer(ctx, providerStream, true);
       if (!policyError) {
         try {
-          const finalized = providerStream.finalize(usage);
+          const finalized = providerStream.finalize(answer.usage);
           terminalChunks.push(...finalized);
           if (!policyActive) {
             for (const chunk of terminalChunks) outChunks.push(chunk);
@@ -203,11 +188,10 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
       const latencyMs = performance.now() - attemptStartedAtMs;
       await settleAnswer({
         ...input,
-        usage,
-        usageConflict: providerStream.usageConflict,
+        ...answer,
         latencyMs,
         responseId: responseId.value,
-        failure: policyError ?? undefined,
+        failure: policyError ?? (ctx.clientSignal.aborted ? CLIENT_ABORTED : undefined),
       });
 
       if (policyError) {
@@ -221,6 +205,22 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
         response: new Response(fastBody as BodyInit, { status: 200, headers }),
       };
     } catch (error) {
+      const abandoned = await settleAbandonedAnswer({
+        ...input,
+        error,
+        providerStream,
+        responseId: responseId.value,
+      });
+      if (abandoned) return abandoned;
+      const broken = await endBrokenAnswer({
+        ...input,
+        error: policyError ?? error,
+        providerStream,
+        policy,
+        chunks: outChunks,
+        responseId: responseId.value,
+      });
+      if (broken) return broken;
       return handlePreFirstByteError({
         ...input,
         error,
@@ -245,6 +245,7 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
     reader,
     clientSignal: ctx.clientSignal,
     drainSignal: ctx.drainSignal,
+    disconnectGraceMs: () => (hasBillableEvidence(providerStream) ? 0 : DISCONNECT_GRACE_MS),
     abortUpstream,
   });
   const initialOutChunks: Uint8Array[] = [];
@@ -253,100 +254,60 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
   let sawFirstByte = false;
   let ttftMs = 0;
 
-  const consumeInitialEventsSync = (events: readonly SSEEvent[]): void => {
-    for (let i = 0; i < events.length; i++) {
-      const frame = providerStream.consume(events[i]!, !sawFirstByte);
+  let initialBytes = 0;
+  const consumeInitialEvents = async (events: readonly SSEEvent[]) => {
+    for (const event of events) {
+      const frame = providerStream.consume(event, !sawFirstByte);
       const hold = frame.terminal || providerStream.holdTerminal;
-      let produced = false;
-      const chunks = frame.chunks;
-      for (let j = 0; j < chunks.length; j++) {
-        const chunk = chunks[j]!;
+      for (const chunk of frame.chunks) {
         if (hold) {
           terminalChunks.push(chunk);
-        } else {
-          initialOutChunks.push(chunk);
-          produced = true;
+          continue;
         }
-      }
-      if (
-        !sawFirstByte &&
-        (produced || frame.hasTargetContent || frame.hasTargetText || chunks.length > 0)
-      ) {
-        sawFirstByte = true;
-        ttftMs = performance.now() - attemptStartedAtMs;
+        const output = policyActive ? await policy.consumeChunk(chunk, false) : [chunk];
+        for (const processed of output) {
+          initialBytes += processed.byteLength;
+          if (initialBytes > deps.config.maxBodyBytes)
+            throw new ModelError(502, "stream_interrupted", "Upstream initial frames exceed limit");
+          initialOutChunks.push(processed);
+        }
       }
     }
-  };
-
-  const consumeInitialEventsAsync = async (events: readonly SSEEvent[]): Promise<void> => {
-    for (let i = 0; i < events.length; i++) {
-      const frame = providerStream.consume(events[i]!, !sawFirstByte);
-      const hold = frame.terminal || providerStream.holdTerminal;
-      let produced = false;
-      const chunks = frame.chunks;
-      for (let j = 0; j < chunks.length; j++) {
-        const chunk = chunks[j]!;
-        if (hold) {
-          terminalChunks.push(chunk);
-        } else {
-          const processed = await policy.consumeChunk(chunk, false);
-          for (let k = 0; k < processed.length; k++) {
-            initialOutChunks.push(processed[k]!);
-            produced = true;
-          }
-        }
-      }
-      if (!sawFirstByte && produced) {
-        sawFirstByte = true;
-        ttftMs = performance.now() - attemptStartedAtMs;
-      }
+    if (
+      !sawFirstByte &&
+      (initialOutChunks.length > 0 || (!policyActive && terminalChunks.length > 0)) &&
+      hasBillableEvidence(providerStream)
+    ) {
+      sawFirstByte = true;
+      ttftMs = performance.now() - attemptStartedAtMs;
     }
   };
 
   try {
-    const firstByteDeadlineMs = performance.now() + deps.config.firstContentTimeoutMs;
+    const firstByteDeadlineMs = attemptStartedAtMs + deps.config.firstContentTimeoutMs;
     while (!sawFirstByte) {
-      const remainingMs = firstByteDeadlineMs - performance.now();
-      if (remainingMs <= 0) {
-        const timeoutErr = new ModelError(
-          504,
-          "first_content_timeout",
-          "Upstream first content timeout",
-        );
-        abortUpstream?.(timeoutErr);
-        throw timeoutErr;
-      }
-      const readRes = await readGuard.read(Math.max(1, Math.ceil(remainingMs)));
+      const readRes = await readGuard.readFirst(firstByteDeadlineMs);
       if (readRes.done) {
         upstreamDone = true;
         const { events, error } = decoder.read(EMPTY_BYTES, true);
+        await consumeInitialEvents(events);
         if (error) throw error;
-        if (policyActive) await consumeInitialEventsAsync(events);
-        else consumeInitialEventsSync(events);
         break;
       }
       const { events, error } = decoder.read(readRes.value, false);
+      await consumeInitialEvents(events);
       if (error) throw error;
-      if (policyActive) await consumeInitialEventsAsync(events);
-      else consumeInitialEventsSync(events);
+      if (ctx.clientSignal.aborted && hasBillableEvidence(providerStream))
+        throw new ModelError(CLIENT_ABORTED.status, CLIENT_ABORTED.code, CLIENT_ABORTED.message);
     }
 
     if (upstreamDone) {
       readGuard.dispose();
-      if (decoder.incomplete) {
-        throw new ModelError(502, "stream_interrupted", "Upstream ended with incomplete frame");
-      }
       providerStream.assertComplete();
-      const usage = resolveStreamUsage({
-        providerStream,
-        estimatedInputTokens,
-        completedCleanly: true,
-        deliveredAnyContent:
-          providerStream.hasTargetOutput || initialOutChunks.length > 0 || policy.hasPending,
-      });
+      const answer = readStreamAnswer(ctx, providerStream, true);
       let policyError: PolicyBlockError | null = null;
       try {
-        const finalized = providerStream.finalize(usage);
+        const finalized = providerStream.finalize(answer.usage);
         terminalChunks.push(...finalized);
         if (!policyActive) {
           for (const chunk of terminalChunks) {
@@ -371,12 +332,11 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
       const latencyMs = performance.now() - attemptStartedAtMs;
       await settleAnswer({
         ...input,
-        usage,
-        usageConflict: providerStream.usageConflict,
+        ...answer,
         latencyMs,
         ttftMs: ttftMs > 0 ? ttftMs : latencyMs,
         responseId: responseId.value,
-        failure: policyError ?? undefined,
+        failure: policyError ?? (ctx.clientSignal.aborted ? CLIENT_ABORTED : undefined),
       });
 
       if (policyError) {
@@ -395,25 +355,18 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
     }
   } catch (error) {
     readGuard.dispose();
+    abortUpstream?.(error);
     await reader.cancel().catch(() => undefined);
     try {
       reader.releaseLock();
     } catch {}
-    if (policyActive) {
-      await policy.cancelPending().catch(() => undefined);
-    }
+    if (error instanceof PolicyBlockError) await policy.cancelPending().catch(() => undefined);
     if (error instanceof PolicyBlockError && !accounting.isFinalized) {
       const latencyMs = performance.now() - attemptStartedAtMs;
-      const usage = resolveStreamUsage({
-        providerStream,
-        estimatedInputTokens,
-        completedCleanly: false,
-        deliveredAnyContent: true,
-      });
+      const answer = readStreamAnswer(ctx, providerStream, false);
       await settleAnswer({
         ...input,
-        usage,
-        usageConflict: providerStream.usageConflict,
+        ...answer,
         latencyMs,
         ttftMs: ttftMs > 0 ? ttftMs : latencyMs,
         responseId: responseId.value,
@@ -421,14 +374,30 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
       });
       return blockedAnswer(ctx, candidate, error);
     }
+    const abandoned = await settleAbandonedAnswer({
+      ...input,
+      error,
+      providerStream,
+      responseId: responseId.value,
+    });
+    if (abandoned) return abandoned;
+    const broken = await endBrokenAnswer({
+      ...input,
+      error,
+      providerStream,
+      policy,
+      chunks: initialOutChunks,
+      responseId: responseId.value,
+      ...(ttftMs > 0 && { ttftMs }),
+    });
+    if (broken) return broken;
+    await policy.cancelPending().catch(() => undefined);
     return handlePreFirstByteError({
       ...input,
       error,
       fallbackMessage: "Upstream stream failed before first byte",
     });
   }
-
-  readGuard.pause();
 
   return {
     kind: "response",

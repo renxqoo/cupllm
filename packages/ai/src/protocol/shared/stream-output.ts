@@ -1,16 +1,48 @@
 import { ModelError } from "../../values/errors.ts";
+import {
+  assertReadableAnswer,
+  type Adaptations,
+  type OutputAdaptation,
+} from "../ir/adaptations.ts";
 import type { StreamTool } from "../ir/stream.ts";
-import { observePlaintext, type PlaintextStats } from "../usage/plaintext.ts";
+import { emptyPlaintextStats, observePlaintext, type PlaintextStats } from "../usage/plaintext.ts";
 
 const maxDetailBytes = 32 * 1024 * 1024;
 
 export class StreamOutput {
-  readonly stats: PlaintextStats = { asciiChars: 0, nonAsciiChars: 0, chunks: 0 };
+  readonly stats: PlaintextStats = emptyPlaintextStats();
   private retained = 0;
   private wroteText = false;
   private details = 0;
 
-  constructor(readonly limit: number) {}
+  private omitted: string | undefined;
+  private sent = false;
+
+  constructor(
+    readonly limit: number,
+    readonly adaptations: Adaptations,
+  ) {}
+
+  omit(detail: OutputAdaptation): [] {
+    this.omitted ??= detail;
+    this.adaptations.add(detail);
+    return [];
+  }
+
+  markSent(): void {
+    this.sent = true;
+  }
+
+  assertAnswered(): void {
+    if (this.sent || this.stats.chunks) return;
+    if (this.omitted)
+      throw new ModelError(
+        502,
+        "conversion_loss",
+        `The client protocol cannot carry the ${this.omitted}`,
+      );
+    assertReadableAnswer(this.adaptations);
+  }
 
   retain(bytes: number): void {
     this.assertWithinLimit((this.retained += bytes));

@@ -5,14 +5,28 @@ import type { DispatchCandidate } from "../../routing.ts";
 import type { AttemptRetrySignal, GatewayDeps, RequestContext } from "../types.ts";
 import type { UpstreamHeaders } from "../upstream-result.ts";
 
+export const DISCONNECT_GRACE_MS = 60_000;
+
+export function firstContentTimeout() {
+  return new ModelError(504, "first_content_timeout", "Upstream first content timeout");
+}
+
 export function openAttempt({ clientSignal, drainSignal }: RequestContext, timeoutMs: number) {
   const controller = new AbortController();
-  const timer = setTimeout(
-    () => controller.abort(new Error("upstream_attempt_timeout")),
-    timeoutMs,
-  );
+  const timer = setTimeout(() => controller.abort(firstContentTimeout()), timeoutMs);
   timer.unref();
-  const onClientAbort = () => controller.abort(clientSignal.reason);
+  let graceMs = 0;
+  let graceTimer: ReturnType<typeof setTimeout> | undefined;
+  const abandon = () => controller.abort(clientSignal.reason);
+  const onClientAbort = () => {
+    if (graceMs === 0) return abandon();
+    graceTimer = setTimeout(abandon, graceMs);
+    graceTimer.unref();
+  };
+  const detachClient = () => {
+    clearTimeout(graceTimer);
+    clientSignal.removeEventListener("abort", onClientAbort);
+  };
   const onDrainAbort = () => controller.abort(drainSignal.reason);
   clientSignal.addEventListener("abort", onClientAbort, { once: true });
   drainSignal.addEventListener("abort", onDrainAbort, { once: true });
@@ -21,10 +35,14 @@ export function openAttempt({ clientSignal, drainSignal }: RequestContext, timeo
   return {
     signal: controller.signal,
     abort: (reason: unknown) => controller.abort(reason),
-    detachClient: () => clientSignal.removeEventListener("abort", onClientAbort),
+    detachClient,
+    outliveClient(isStream: boolean) {
+      if (isStream) graceMs = DISCONNECT_GRACE_MS;
+      else detachClient();
+    },
     release() {
       clearTimeout(timer);
-      clientSignal.removeEventListener("abort", onClientAbort);
+      detachClient();
       drainSignal.removeEventListener("abort", onDrainAbort);
     },
   };
@@ -72,6 +90,21 @@ export function applyRetryHealthEffects(
   retry: AttemptRetrySignal,
 ): void {
   deps.metrics.recordFailover(retry.reason);
+  recordUpstreamFailure(deps, candidate, retry);
+}
+
+const DEFAULT_MAX_ATTEMPTS = 3;
+
+export function reachedAttemptLimit({ route }: DispatchCandidate, attempts: number): boolean {
+  return attempts >= (route.retryPolicy?.max_attempts ?? DEFAULT_MAX_ATTEMPTS);
+}
+
+export function recordUpstreamFailure(
+  deps: GatewayDeps,
+  candidate: DispatchCandidate,
+  retry: Pick<AttemptRetrySignal, "reason" | "code" | "retryAfterMs">,
+): void {
+  if (retry.reason === "invalid_answer") return;
   if (retry.reason === "rate_limit") {
     deps.router.recordKeyRateLimit(candidate.channelKey.id, retry.retryAfterMs);
     return;

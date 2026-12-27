@@ -1,3 +1,4 @@
+import { SYSTEM_EVENT_SEVERITY, type SystemEventView } from "@gateway/contracts";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { ConsoleDeps, ConsoleEnv } from "../deps.ts";
@@ -42,21 +43,27 @@ export function registerAdminAnalyticsRoutes(app: Hono<ConsoleEnv>, deps: Consol
   const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
 
   app.get("/admin/v1/overview/action-items", requireAdmin, async (c) => {
-    const [unhealthyChannels, manualReviewTasks, openFindings, frozenDebtOrgs, pendingApps] =
-      await Promise.all([
-        deps.db<
-          (CountedRow & {
-            channel_id: string;
-            channel_name: string;
-            provider_preset: string;
-            enabled: boolean;
-            auto_disabled_reason: string | null;
-            forced_status: string | null;
-            enabled_keys: string;
-            healthy_keys: string;
-            cooled_keys: string;
-          })[]
-        >`
+    const [
+      unhealthyChannels,
+      manualReviewTasks,
+      openFindings,
+      frozenDebtOrgs,
+      pendingApps,
+      systemEvents,
+    ] = await Promise.all([
+      deps.db<
+        (CountedRow & {
+          channel_id: string;
+          channel_name: string;
+          provider_preset: string;
+          enabled: boolean;
+          auto_disabled_reason: string | null;
+          forced_status: string | null;
+          enabled_keys: string;
+          healthy_keys: string;
+          cooled_keys: string;
+        })[]
+      >`
           SELECT
             count(*) OVER()::int AS total_count,
             c.id AS channel_id, c.name AS channel_name, c.provider_preset,
@@ -79,19 +86,19 @@ export function registerAdminAnalyticsRoutes(app: Hono<ConsoleEnv>, deps: Consol
              OR (o.channel_id IS NOT NULL AND (o.expires_at IS NULL OR o.expires_at > now()) AND o.forced_status IN ('DRAINING', 'DISABLED'))
           ORDER BY c.created_at DESC LIMIT 50
         `,
-        deps.db<
-          (CountedRow & {
-            id: string;
-            organization_id: string;
-            organization_name: string | null;
-            model_public_id: string;
-            operation: string;
-            status: string;
-            failure_category: string | null;
-            charge_id: string | null;
-            created_at: string;
-          })[]
-        >`
+      deps.db<
+        (CountedRow & {
+          id: string;
+          organization_id: string;
+          organization_name: string | null;
+          model_public_id: string;
+          operation: string;
+          status: string;
+          failure_category: string | null;
+          charge_id: string | null;
+          created_at: string;
+        })[]
+      >`
           SELECT
             count(*) OVER()::int AS total_count,
             t.id, t.organization_id, o.name AS organization_name,
@@ -102,19 +109,19 @@ export function registerAdminAnalyticsRoutes(app: Hono<ConsoleEnv>, deps: Consol
           WHERE t.refund_eligibility = 'MANUAL_REVIEW' AND coalesce(o.is_internal, false) = false
           ORDER BY t.created_at DESC LIMIT 50
         `,
-        deps.db<
-          (CountedRow & {
-            id: string;
-            organization_id: string;
-            organization_name: string | null;
-            api_key_id: string | null;
-            rule_code: string;
-            severity: string;
-            status: string;
-            metrics: Record<string, unknown> | string;
-            created_at: string;
-          })[]
-        >`
+      deps.db<
+        (CountedRow & {
+          id: string;
+          organization_id: string;
+          organization_name: string | null;
+          api_key_id: string | null;
+          rule_code: string;
+          severity: string;
+          status: string;
+          metrics: Record<string, unknown> | string;
+          created_at: string;
+        })[]
+      >`
           SELECT
             count(*) OVER()::int AS total_count,
             f.id, f.organization_id, o.name AS organization_name,
@@ -125,16 +132,16 @@ export function registerAdminAnalyticsRoutes(app: Hono<ConsoleEnv>, deps: Consol
           WHERE f.status = 'OPEN' AND coalesce(o.is_internal, false) = false
           ORDER BY f.created_at DESC LIMIT 50
         `,
-        deps.db<
-          (CountedRow & {
-            organization_id: string;
-            organization_name: string;
-            slug: string;
-            currency: string;
-            cash_atoms: string;
-            updated_at: string;
-          })[]
-        >`
+      deps.db<
+        (CountedRow & {
+          organization_id: string;
+          organization_name: string;
+          slug: string;
+          currency: string;
+          cash_atoms: string;
+          updated_at: string;
+        })[]
+      >`
           SELECT
             count(*) OVER()::int AS total_count,
             o.id AS organization_id, o.name AS organization_name, o.slug,
@@ -145,17 +152,17 @@ export function registerAdminAnalyticsRoutes(app: Hono<ConsoleEnv>, deps: Consol
           WHERE w.frozen_debt = true AND o.is_internal = false
           ORDER BY w.cash_atoms ASC LIMIT 50
         `,
-        deps.db<
-          (CountedRow & {
-            id: string;
-            company_name: string;
-            settlement_currency: string;
-            applicant_user_id: string;
-            applicant_email: string;
-            applicant_name: string;
-            created_at: string;
-          })[]
-        >`
+      deps.db<
+        (CountedRow & {
+          id: string;
+          company_name: string;
+          settlement_currency: string;
+          applicant_user_id: string;
+          applicant_email: string;
+          applicant_name: string;
+          created_at: string;
+        })[]
+      >`
           SELECT
             count(*) OVER()::int AS total_count,
             a.id, a.company_name, a.settlement_currency, a.applicant_user_id,
@@ -166,7 +173,21 @@ export function registerAdminAnalyticsRoutes(app: Hono<ConsoleEnv>, deps: Consol
           WHERE a.status = 'PENDING'
           ORDER BY a.created_at ASC LIMIT 50
         `,
-      ]);
+      deps.db<
+        (CountedRow &
+          Pick<SystemEventView, "id" | "service" | "code" | "subject" | "last_seen_at"> & {
+            occurrences: string;
+          })[]
+      >`
+          SELECT
+            count(*) OVER()::int AS total_count,
+            id, service, code, subject, occurrences::text,
+            to_char(last_seen_at AT TIME ZONE 'UTC', ${TS_ISO_FMT}) AS last_seen_at
+          FROM public.system_events
+          WHERE resolved_at IS NULL
+          ORDER BY last_seen_at DESC LIMIT 50
+        `,
+    ]);
 
     const counts = {
       unhealthy_channels: readTotalCount(unhealthyChannels),
@@ -174,6 +195,7 @@ export function registerAdminAnalyticsRoutes(app: Hono<ConsoleEnv>, deps: Consol
       open_usage_monitor_findings: readTotalCount(openFindings),
       frozen_debt_organizations: readTotalCount(frozenDebtOrgs),
       pending_enterprise_applications: readTotalCount(pendingApps),
+      open_system_events: readTotalCount(systemEvents),
     };
 
     return c.json({
@@ -203,6 +225,11 @@ export function registerAdminAnalyticsRoutes(app: Hono<ConsoleEnv>, deps: Consol
         debt_atoms: (BigInt(org.cash_atoms) < 0n ? -BigInt(org.cash_atoms) : 0n).toString(),
       })),
       pending_enterprise_applications: pendingApps.map(({ total_count: _tc, ...item }) => item),
+      open_system_events: systemEvents.map(({ total_count: _tc, ...event }) => ({
+        ...event,
+        severity: SYSTEM_EVENT_SEVERITY[event.code],
+        occurrences: Number(event.occurrences),
+      })),
     });
   });
 

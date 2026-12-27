@@ -11,9 +11,10 @@ import { type Completion } from "../ir/response.ts";
 import { messagesTextCitations } from "./search.ts";
 import { characterCount, readSearchQuery, type UrlCitation } from "../shared/citations.ts";
 import { observePlaintext } from "../usage/plaintext.ts";
-import { readMessagesText } from "../wire/conversation-text.ts";
-import { parseProviderJson, stringifyExact } from "../wire/json.ts";
-import { ModelError, optionalObject, providerObject as object, text } from "../../values/errors.ts";
+import { parseCallArguments } from "../shared/output-parts.ts";
+import { readMessagesText, readUnknownText } from "../wire/conversation-text.ts";
+import { stringifyExact } from "../wire/json.ts";
+import { ModelError, optionalObject, text } from "../../values/errors.ts";
 
 const maxBlockIndex = 1_000_000;
 
@@ -21,6 +22,7 @@ export function createMessagesStreamDecoder({
   sink,
   observed,
   maxAggregate,
+  adaptations,
 }: StreamDecoderContext): StreamDecoder {
   const convert = sink !== undefined;
   const citations: UrlCitation[] = [];
@@ -47,9 +49,17 @@ export function createMessagesStreamDecoder({
       let addsThought = false;
       let finish: Completion["finish"] | undefined;
       const index = Number(body.index ?? 0);
+      const pushUnknown = (part: Record<string, unknown>) => {
+        const value = readUnknownText(part, adaptations);
+        if (!value) return;
+        hasSourceText = true;
+        observePlaintext(observed, value);
+        advance(value);
+        pushDelta({ type: "text", index, text: value });
+      };
       if (type === "content_block_start") {
-        const block = object(body.content_block);
-        const content = readMessagesText(block, false, convert);
+        const block = optionalObject(body.content_block);
+        const content = readMessagesText(block);
         if (convert && block.type === "text")
           textBlocks.set(index, {
             start: textCursor,
@@ -60,8 +70,8 @@ export function createMessagesStreamDecoder({
           if (!toolName.trim() && !convert) return { terminal: false, hasSourceText, addsThought };
           hasNamedTool = Boolean(toolName.trim());
           observePlaintext(observed, toolName);
-          const input = block.input === undefined ? undefined : object(block.input);
-          const args = input && Object.keys(input).length ? stringifyExact(input) : "";
+          const input = optionalObject(block.input);
+          const args = Object.keys(input).length ? stringifyExact(input) : "";
           if (args) observePlaintext(observed, args);
           (toolInputs ??= new Map()).set(index, args ? "complete" : "empty");
           pushDelta({
@@ -95,13 +105,15 @@ export function createMessagesStreamDecoder({
         } else if (convert && isServerToolBlock(block)) {
           hiddenBlocks.add(index);
         } else if (block.type !== "text" && block.type !== "thinking") {
-          if (convert)
-            throw new ModelError(502, "conversion_loss", "Unsupported Anthropic stream block");
+          if (convert) {
+            hiddenBlocks.add(index);
+            pushUnknown(block);
+          }
         }
       }
       if (type === "content_block_delta") {
-        const delta = object(body.delta);
-        const content = readMessagesText(delta, true, convert);
+        const delta = optionalObject(body.delta);
+        const content = readMessagesText(delta, true);
         if (content) {
           if (content.type === "text") {
             hasSourceText = content.value.length > 0;
@@ -132,17 +144,13 @@ export function createMessagesStreamDecoder({
         } else if (!hiddenBlocks.has(index) && delta.type === "input_json_delta") {
           const dt = text(delta.partial_json);
           if (convert && dt && toolInputs?.get(index) === "complete")
-            throw new ModelError(
-              502,
-              "conversion_loss",
-              "Tool input contains both a complete object and JSON deltas",
-            );
-          if (dt) toolInputs?.delete(index);
-          observePlaintext(observed, dt);
-          pushDelta({ type: "tool", index, text: dt });
-        } else if (convert && !hiddenBlocks.has(index)) {
-          throw new ModelError(502, "conversion_loss", "Unsupported Anthropic delta");
-        }
+            adaptations.add("tool_arguments");
+          else {
+            if (dt) toolInputs?.delete(index);
+            observePlaintext(observed, dt);
+            pushDelta({ type: "tool", index, text: dt });
+          }
+        } else if (convert && delta.type !== "input_json_delta") pushUnknown(delta);
       }
       if (type === "content_block_stop") {
         const block = textBlocks.get(index);
@@ -165,7 +173,7 @@ export function createMessagesStreamDecoder({
             index,
             text: "",
             id: search.id,
-            query: readSearchQuery(parseProviderJson(search.input || "{}")),
+            query: readSearchQuery(parseCallArguments(search.input)),
           });
         }
         const input = toolInputs?.get(index);
@@ -178,7 +186,11 @@ export function createMessagesStreamDecoder({
       if (type === "message_delta" && convert) {
         for (const [position, code] of runs.unanswered().entries())
           pushDelta({ type: "code", index: maxBlockIndex + position, text: "", code });
-        finish = readFinish(optionalObject(body.delta).stop_reason, messagesFinishes);
+        finish = readFinish(
+          optionalObject(body.delta).stop_reason,
+          messagesFinishes,
+          observed.chunks > 0,
+        );
       }
       return {
         terminal: type === "message_stop",

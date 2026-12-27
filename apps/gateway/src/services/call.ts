@@ -1,5 +1,6 @@
 import { parseClientJson } from "@gateway/ai";
-import { GatewayError, publicServicesPath, readBounded } from "@gateway/contracts";
+import { readGatewayBody, type BodyInput } from "../inference/request-body.ts";
+import { GatewayError, publicServicesPath } from "@gateway/contracts";
 import { assertModelAllowed, extractRawApiKey, type AuthenticatedApiKey } from "../auth.ts";
 import type { DecodedInferenceRequest, GatewayDeps } from "../inference/types.ts";
 import type { JsonBody } from "../pricing.ts";
@@ -80,20 +81,22 @@ export function parseJsonBody(contentType: string, bytes: Uint8Array): JsonBody 
   }
 }
 
-export async function decodeServiceRequest(input: {
-  readonly deps: GatewayDeps;
-  readonly request: Request;
-  readonly apiKey: AuthenticatedApiKey;
-  readonly snapshot: GatewaySnapshot;
-  readonly requestId: string;
-  readonly target: ServiceTarget;
-}): Promise<DecodedInferenceRequest> {
+export async function decodeServiceRequest(
+  input: BodyInput & {
+    readonly deps: GatewayDeps;
+    readonly request: Request;
+    readonly apiKey: AuthenticatedApiKey;
+    readonly snapshot: GatewaySnapshot;
+    readonly requestId: string;
+    readonly target: ServiceTarget;
+  },
+): Promise<DecodedInferenceRequest> {
   const startedAtMs = performance.now();
   const { deps, request, apiKey, snapshot, requestId, target } = input;
   const endpoint = findEndpoint(snapshot, target, request.method);
   const { publicId } = endpoint.model;
   assertModelAllowed(apiKey, publicId);
-  const body = await readBounded(request.body, deps.config.maxBodyBytes, request.signal);
+  const body = await readGatewayBody(input);
   const parsed = parseJsonBody(request.headers.get("content-type") ?? "", body);
   const clientBody = parsed && !Array.isArray(parsed) ? { ...parsed } : {};
   const routing = parseRoutingExtensions(

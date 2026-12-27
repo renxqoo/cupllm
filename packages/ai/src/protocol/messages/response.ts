@@ -1,17 +1,19 @@
-import { ModelError, providerObject as object, text } from "../../values/errors.ts";
+import { optionalObject, text } from "../../values/errors.ts";
 import { readFinish } from "../ir/finish.ts";
+import type { Adaptations } from "../ir/adaptations.ts";
 import type { ResponseCodec } from "../ir/response.ts";
 import { characterCount, readSearchQuery } from "../shared/citations.ts";
 import {
   collectCitations,
+  omitMedia,
   OutputParts,
   parseCallArguments,
+  withoutBrokenCalls,
   withoutRefusals,
-  withoutTruncatedCall,
 } from "../shared/output-parts.ts";
 import { encodeThinkingBlock } from "../shared/thinking.ts";
 import { publicUsage } from "../usage/public.ts";
-import { requireResponseText } from "../wire/conversation-text.ts";
+import { readResponseText, readUnknownText } from "../wire/conversation-text.ts";
 import { trackExactChild } from "../wire/json.ts";
 import {
   isCodeExecutionCall,
@@ -28,6 +30,7 @@ function readBlock(
   block: Record<string, unknown>,
   output: OutputParts,
   runs: MessagesCodeRuns,
+  adaptations: Adaptations,
 ): void {
   if (isCodeExecutionCall(block)) return runs.call(block, undefined);
   if (isCodeExecutionResult(block)) {
@@ -39,7 +42,7 @@ function readBlock(
   switch (block.type) {
     case "text": {
       const { citations } = block;
-      const content = requireResponseText(block.text);
+      const content = readResponseText(block.text, adaptations);
       output.text(
         content,
         Array.isArray(citations) && citations.length
@@ -67,27 +70,24 @@ function readBlock(
       }
   }
   if (isServerToolBlock(block)) return;
-  throw new ModelError(502, "conversion_loss", "Unsupported Anthropic response block");
-}
-
-export function unsupportedMedia(): ModelError {
-  return new ModelError(
-    502,
-    "conversion_loss",
-    "The Messages protocol cannot carry generated images or audio",
-  );
+  output.text(readUnknownText(block, adaptations));
 }
 
 export const messagesResponseCodec: ResponseCodec = {
-  decode(body, blocks, { thinkingDisplay }) {
-    const output = new OutputParts(thinkingDisplay);
+  decode(body, blocks, { thinkingDisplay, adaptations }) {
+    const output = new OutputParts(adaptations, thinkingDisplay);
     const runs = new MessagesCodeRuns();
-    for (const block of blocks) readBlock(object(block), output, runs);
+    for (const block of blocks) readBlock(optionalObject(block), output, runs, adaptations);
     for (const run of runs.unanswered()) output.parts.push({ type: "code", ...run });
-    return { parts: output.parts, finish: readFinish(body.stop_reason, messagesFinishes) };
+    const { parts } = output;
+    return { parts, finish: readFinish(body.stop_reason, messagesFinishes, parts.length > 0) };
   },
-  encode(completion, { model }) {
-    const { id, parts, finish, usage } = withoutTruncatedCall(withoutRefusals(completion));
+  encode(completion, { model, adaptations }) {
+    const { id, parts, finish, usage } = withoutBrokenCalls(
+      withoutRefusals(completion),
+      adaptations,
+    );
+    const media = parts.filter(({ type }) => type === "image" || type === "audio").length;
     const citations = collectCitations(parts);
     const lastSearch = parts.findLast((part) => part.type === "search");
     const content: Record<string, unknown>[] = [];
@@ -105,7 +105,7 @@ export const messagesResponseCodec: ResponseCodec = {
           break;
         }
         case "call": {
-          const input = parseCallArguments(part.arguments);
+          const input = parseCallArguments(part.arguments) ?? {};
           exactInputs.push(input);
           content.push({ type: "tool_use", id: part.id, name: part.name, input });
           break;
@@ -121,7 +121,8 @@ export const messagesResponseCodec: ResponseCodec = {
           break;
         case "image":
         case "audio":
-          throw unsupportedMedia();
+          omitMedia(part.type, parts.length > media, adaptations);
+          break;
         default:
           content.push({ type: "text", text: part.text });
       }

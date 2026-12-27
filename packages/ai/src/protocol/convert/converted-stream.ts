@@ -1,5 +1,5 @@
 import type { Protocol, Usage } from "../../values/vocabulary.ts";
-import { settleFinish, type Finish } from "../ir/finish.ts";
+import { isIncomplete, settleFinish, type Finish } from "../ir/finish.ts";
 import type {
   DecodedStreamEvent,
   StreamDelta,
@@ -55,12 +55,14 @@ export class ConvertedStream implements StreamSink {
     { finish, truncatedTools, closedBlock }: DecodedStreamEvent,
     usage: Usage | undefined,
   ): { chunks: Uint8Array[]; hasText: boolean } {
-    if (finish !== undefined) this.finish = finish;
+    if (finish !== undefined && !isIncomplete(this.finish)) this.finish = finish;
     const chunks = this.start(usage);
     if (deltas)
       for (const delta of deltas) {
         this.called ||= delta.type === "tool";
-        for (const chunk of this.writer.write(delta)) chunks.push(chunk);
+        const written = this.writer.write(delta);
+        if (written.length) this.output.markSent();
+        for (const chunk of written) chunks.push(chunk);
       }
     if (truncatedTools) for (const index of truncatedTools) this.writer.truncateTool?.(index);
     if (closedBlock !== undefined) chunks.push(...(this.writer.closeTool?.(closedBlock) ?? []));

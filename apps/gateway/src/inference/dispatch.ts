@@ -3,7 +3,7 @@ import {
   prepareUpstreamRequest,
   type PreparedUpstreamRequest,
 } from "@gateway/ai";
-import { ModelError } from "@gateway/ai/values";
+import { isConversationalOperation, ModelError } from "@gateway/ai/values";
 import { GatewayError } from "@gateway/contracts";
 import { pricedRequestOptions, type CompiledSnapshot } from "@gateway/kernel";
 import { createAttemptBudget } from "./attempt/budget.ts";
@@ -13,16 +13,19 @@ import { getCachedKeySigner } from "./ai.ts";
 import { endInterruptedRequest, endRequest, recordAttempt } from "./attempt/outcome.ts";
 import {
   applyRetryHealthEffects,
+  reachedAttemptLimit,
   classifyUpstreamRefusal,
   exhaustedError,
   networkFailure,
   openAttempt,
 } from "./attempt/lifecycle.ts";
 import { handleStreamResponse } from "./attempt/response/stream.ts";
-import { handleUnaryResponse } from "./attempt/response/unary.ts";
+import { handleUnaryResponse, isJsonContentType } from "./attempt/response/unary.ts";
 import {
+  noteDroppedFields,
   type AttemptResult,
   type AttemptRetrySignal,
+  type DecodedInferenceRequest,
   type GatewayDeps,
   type RequestContext,
 } from "./types.ts";
@@ -48,6 +51,12 @@ function isRouteCompatibilityError(error: unknown): error is ModelError {
 function isSseContentType(contentType: string): boolean {
   const mime = contentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
   return mime === "text/event-stream" || mime === "application/vnd.amazon.eventstream";
+}
+
+function answersWithStream({ isStream, operation }: DecodedInferenceRequest, contentType: string) {
+  if (!isStream) return false;
+  if (isSseContentType(contentType)) return true;
+  return isConversationalOperation(operation) && !isJsonContentType(contentType);
 }
 
 function authorizeHostedTools(
@@ -112,6 +121,7 @@ export async function dispatchInference(input: {
   const refusals: AttemptRetrySignal[] = [];
   let compatibilityError: ModelError | null = null;
   const incompatibleRouteIds = new Set<string>();
+  let upstreamAttempts = 0;
   const retryLater = (
     candidate: DispatchCandidate,
     retry: AttemptRetrySignal,
@@ -132,6 +142,7 @@ export async function dispatchInference(input: {
     if (accounting.isFinalized) break;
     const candidate = candidates[i]!;
     if (incompatibleRouteIds.has(candidate.route.id)) continue;
+    if (reachedAttemptLimit(candidate, upstreamAttempts)) continue;
     const interrupted = await endInterruptedRequest({ ctx, accounting, candidate });
     if (interrupted) return interrupted;
 
@@ -189,7 +200,9 @@ export async function dispatchInference(input: {
         continue;
       }
 
+      noteDroppedFields(ctx, prepared.droppedFields);
       onAttempt?.(candidate);
+      upstreamAttempts++;
       const fetchInit = {
         method: "POST",
         headers: prepared.headers,
@@ -198,6 +211,8 @@ export async function dispatchInference(input: {
         dispatchDeadline: performance.now() + deps.config.connectTimeoutMs,
         ...(prepared.headersValidated ? { headersValidated: true } : {}),
       };
+      if (ctx.clientSignal.aborted) throw ctx.clientSignal.reason;
+      attempt.outliveClient(decoded.isStream);
       const syncDispatch = deps.transport.tryPrepareDispatchSync(
         prepared.url,
         deps.config.allowPrivateUpstream,
@@ -252,7 +267,7 @@ export async function dispatchInference(input: {
       }
 
       let result: AttemptResult;
-      if (decoded.isStream && isSseContentType(upstreamContentType)) {
+      if (answersWithStream(decoded, upstreamContentType)) {
         attempt.release();
         result = await handleStreamResponse({
           deps,
@@ -267,6 +282,7 @@ export async function dispatchInference(input: {
           abortUpstream: attempt.abort,
         });
       } else {
+        attempt.detachClient();
         result = await handleUnaryResponse({
           deps,
           ctx,
@@ -320,7 +336,11 @@ export async function dispatchInference(input: {
         });
         throw error;
       }
-      retryLater(candidate, networkFailure(error), attemptStartedAtMs);
+      retryLater(
+        candidate,
+        networkFailure(attempt.signal.aborted ? attempt.signal.reason : error),
+        attemptStartedAtMs,
+      );
     } finally {
       attempt.release();
       if (!handedOffResponse) {

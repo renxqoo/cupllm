@@ -115,11 +115,15 @@ describe("a tool call cut off by the output limit", () => {
     ]);
   });
 
-  test("the same arguments in an answer that claims to be complete are still an error", () => {
+  test("symptom: the same arguments in an answer that claims to be complete discarded its text", () => {
     const complete = messages.map((event) =>
       event.type === "message_delta" ? { ...event, delta: { stop_reason: "tool_use" } } : event,
     );
-    expect(() => convert("messages", "gemini", complete)).toThrow();
+    const parts = convert("messages", "gemini", complete).flatMap(
+      (event) => event.candidates?.[0]?.content?.parts ?? [],
+    );
+    expect(parts.map((part) => part.text ?? "").join("")).toBe("hello");
+    expect(parts.some((part) => part.functionCall)).toBe(false);
   });
 
   for (const target of ["messages", "gemini"] as const)
