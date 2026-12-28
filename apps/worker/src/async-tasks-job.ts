@@ -2,6 +2,7 @@ import {
   calibrateSucceededAsyncTask,
   reconcileAsyncTaskRefund,
   recordAsyncTaskPoll,
+  type AsyncTaskPricing,
   type QuotaGuard,
   type SucceededAsyncTask,
 } from "@gateway/billing";
@@ -9,6 +10,7 @@ import {
   reportSystemEvent,
   loadCompiledPricingPlan,
   type AsyncTaskOperation,
+  type AsyncTaskRequestPricingContext,
   type AsyncTaskStatus,
   type ChannelRoutingPolicy,
 } from "@gateway/db";
@@ -16,6 +18,21 @@ import { parseJsonField } from "@gateway/kernel";
 import { openChannelUpstream, pollAsyncTask, type StoredChannelKey } from "@gateway/providers";
 import { VertexTokens, createTransport, type EncryptionKeyring } from "@gateway/runtime";
 import type { SQL } from "bun";
+import { runBoundedConcurrent } from "./concurrency.ts";
+
+const ASYNC_POLL_CONCURRENCY = 8;
+
+const EMPTY_ASYNC_PRICING_PLAN: AsyncTaskPricing["plan"] = {
+  pricingPlan: {
+    cardsBySideModel: { CUSTOMER: new Map(), SUPPLIER: new Map() },
+    wildcardCardsBySide: { CUSTOMER: [], SUPPLIER: [] },
+    modifiersBySideModel: { CUSTOMER: new Map(), SUPPLIER: new Map() },
+    wildcardModifiersBySide: { CUSTOMER: [], SUPPLIER: [] },
+    fxByQuote: new Map(),
+  },
+  currencyDecimals: {},
+  modelsByPublicId: { has: () => false },
+};
 
 export type AsyncTasksTransport = ReturnType<typeof createTransport>;
 
@@ -98,19 +115,34 @@ async function pollActiveTasks(
     privateUpstreamCidrs: options.privateUpstreamCidrs ?? [],
   };
   try {
-    for (const row of rows) {
-      const upstream = openChannelUpstream(row, keyring);
-      if (upstream) tasksPolled += 1;
-      const task = { id: row.upstream_task_id, operation: row.operation };
-      const polled = upstream && (await pollAsyncTask(access, upstream, task, timeoutMs));
-      if (!polled || polled.outcome.status === row.status) {
-        await touchAsyncTaskUpdatedAt(db, row.id);
-        continue;
+    await runBoundedConcurrent(rows, ASYNC_POLL_CONCURRENCY, async (row) => {
+      try {
+        const upstream = openChannelUpstream(row, keyring);
+        if (upstream) tasksPolled += 1;
+        const task = { id: row.upstream_task_id, operation: row.operation };
+        const polled = upstream && (await pollAsyncTask(access, upstream, task, timeoutMs));
+        if (!polled || polled.outcome.status === row.status) {
+          await touchAsyncTaskUpdatedAt(db, row.id);
+          return;
+        }
+        const polledAt = new Date(nowMs()).toISOString();
+        if (await recordAsyncTaskPoll(db, row.id, polled.outcome, polled.body, polledAt))
+          tasksUpdated += 1;
+      } catch (error) {
+        reportSystemEvent(db, {
+          service: "worker",
+          code: "worker_job_failed",
+          subject: row.id,
+          error,
+          detail: {
+            stage: "async_task_poll",
+            channel_id: row.channel_id,
+            channel_key_id: row.channel_key_id,
+            operation: row.operation,
+          },
+        });
       }
-      const polledAt = new Date(nowMs()).toISOString();
-      if (await recordAsyncTaskPoll(db, row.id, polled.outcome, polled.body, polledAt))
-        tasksUpdated += 1;
-    }
+    });
   } finally {
     if (!options.transport) transport.close();
   }
@@ -189,7 +221,14 @@ export async function runAsyncTasksJob(
     LIMIT ${calibrateBatchLimit}
   `;
   if (uncalibrated.length > 0) {
-    const plan = await loadCompiledPricingPlan(db);
+    const needsCompiledPlan = uncalibrated.some((task) => {
+      const context = parseJsonField<AsyncTaskRequestPricingContext | null>(
+        task.request_pricing_context,
+        null,
+      );
+      return !context?.pricing;
+    });
+    const plan = needsCompiledPlan ? await loadCompiledPricingPlan(db) : EMPTY_ASYNC_PRICING_PLAN;
     for (const task of uncalibrated) {
       try {
         const calibrated = await calibrateSucceededAsyncTask(db, options.quotaGuard, task, {

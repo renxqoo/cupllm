@@ -44,7 +44,7 @@ export function formatChartValue(
   if (metric === 'spend') {
     return formatCurrencyAtoms(point.customer_atoms, currency, {
       minDecimals: 0,
-      catalog,
+      registry: catalog,
     })
   }
   if (metric === 'tokens') {

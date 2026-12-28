@@ -2,6 +2,7 @@ import { PassThrough } from "node:stream";
 import {
   GatewayError,
   UpstreamPreDispatchError,
+  type CancelRegistrar,
   type FastUpstreamResult,
   type UpstreamTimingObserver,
 } from "@gateway/contracts";
@@ -54,22 +55,6 @@ function isValidHttpPath(path: string): boolean {
   return true;
 }
 
-export function trimOws(value: string): string {
-  let start = 0;
-  let end = value.length;
-  while (start < end) {
-    const c = value.charCodeAt(start);
-    if (c !== 32 && c !== 9) break;
-    start++;
-  }
-  while (end > start) {
-    const c = value.charCodeAt(end - 1);
-    if (c !== 32 && c !== 9) break;
-    end--;
-  }
-  return start === 0 && end === value.length ? value : value.slice(start, end);
-}
-
 function parseAsciiDigits(value: string): number {
   const len = value.length;
   if (len === 0) return -1;
@@ -83,22 +68,53 @@ function parseAsciiDigits(value: string): number {
   return n;
 }
 
-type ChunkState =
+export type ChunkState =
   | { phase: "size" }
   | { phase: "data"; remaining: number }
   | { phase: "data_crlf" }
   | { phase: "trailers" }
   | { phase: "done" };
 
-export type ActiveExchange = {
+export type Http1ExchangeOptions = {
+  hostname: string;
+  port: number;
+  path: string;
+  method: string;
+  headers: Record<string, string>;
+  body?: string | Uint8Array | undefined;
+  signal?: AbortSignal | undefined;
+  dispatchDeadline?: number | undefined;
+  releaseSlot: () => void;
+  tls?: { serverName?: string; rejectUnauthorized: true } | undefined;
+  headersValidated?: boolean | undefined;
+  onCancelRegister?: CancelRegistrar | undefined;
+  outbound?: OutboundReservation | undefined;
+  timing?: UpstreamTimingObserver | undefined;
+};
+
+type ExchangeRequestFields = {
   method: string;
   timing: UpstreamTimingObserver | undefined;
-  dialWaiting?: boolean;
   signal: AbortSignal | undefined;
   dispatchDeadline: number | undefined;
+  pendingWrite: string | Buffer | null;
+  pendingWriteBytes: number;
+};
+
+type ExchangeLifecycleFields = {
+  dialWaiting: boolean;
   canHaveDispatched: boolean;
   settledHeader: boolean;
   finished: boolean;
+  dispatchTimer: ReturnType<typeof setTimeout> | undefined;
+  abortHandler: (() => void) | undefined;
+  cancelDetach: (() => void) | undefined;
+  dialAbort: AbortController | undefined;
+  releaseSlot: () => void;
+  slotReleased: boolean;
+};
+
+type ExchangeResponseHeaderFields = {
   informationalCount: number;
   headerBuf: Buffer | null;
   status: number;
@@ -108,25 +124,29 @@ export type ActiveExchange = {
   isChunked: boolean;
   contentLength: number;
   bodyRemaining: number;
+};
+
+type ExchangeResponseBodyFields = {
   bufferedChunks: Uint8Array[] | null;
   bufferedTotal: number;
   streamController: ReadableStreamDefaultController<Uint8Array> | null;
   zlibInput: PassThrough | null;
   chunkBuf: Buffer;
   chunkState: ChunkState;
-  dispatchTimer: ReturnType<typeof setTimeout> | undefined;
-  abortHandler: (() => void) | undefined;
-  cancelDetach: (() => void) | undefined;
-  dialAbort?: AbortController;
-  pendingWrite: string | Buffer | null;
-  pendingWriteBytes: number;
+};
+
+type ExchangeSettlementFields = {
   fastMode: boolean;
   resolve: (res: Response) => void;
   resolveFast: ((res: FastUpstreamResult) => void) | undefined;
   reject: (err: unknown) => void;
-  releaseSlot: () => void;
-  slotReleased: boolean;
 };
+
+export type ActiveExchange = ExchangeRequestFields &
+  ExchangeLifecycleFields &
+  ExchangeResponseHeaderFields &
+  ExchangeResponseBodyFields &
+  ExchangeSettlementFields;
 
 export type PooledConn = {
   origin: string;
@@ -141,13 +161,80 @@ export type PooledConn = {
   writeBuf: string | Buffer | null;
   writeBytes: number;
   writeOffset: number;
-  finishDial?: (() => void) | undefined;
+  finishDial: (() => void) | undefined;
 };
 
 export type OutboundReservation = {
   take(): { idle: PooledConn | null; dial: DialPermit | null } | undefined;
   release(): void;
 };
+
+export function createActiveExchange(
+  options: Pick<
+    Http1ExchangeOptions,
+    "method" | "timing" | "signal" | "dispatchDeadline" | "releaseSlot"
+  >,
+  fastMode: boolean,
+  resolve: (res: Response) => void,
+  resolveFast: ((res: FastUpstreamResult) => void) | undefined,
+  reject: (err: unknown) => void,
+): ActiveExchange {
+  return {
+    method: options.method,
+    timing: options.timing,
+    signal: options.signal,
+    dispatchDeadline: options.dispatchDeadline,
+    pendingWrite: null,
+    pendingWriteBytes: 0,
+    dialWaiting: false,
+    canHaveDispatched: false,
+    settledHeader: false,
+    finished: false,
+    dispatchTimer: undefined,
+    abortHandler: undefined,
+    cancelDetach: undefined,
+    dialAbort: undefined,
+    releaseSlot: options.releaseSlot,
+    slotReleased: false,
+    informationalCount: 0,
+    headerBuf: null,
+    status: 502,
+    contentType: "",
+    headers: {},
+    connectionClose: false,
+    isChunked: false,
+    contentLength: -1,
+    bodyRemaining: -1,
+    bufferedChunks: null,
+    bufferedTotal: 0,
+    streamController: null,
+    zlibInput: null,
+    chunkBuf: EMPTY_BUF,
+    chunkState: { phase: "size" },
+    fastMode,
+    resolve,
+    resolveFast,
+    reject,
+  };
+}
+
+export function createPooledConn(origin: string, isTls: boolean, verifyHost: string): PooledConn {
+  return {
+    origin,
+    isTls,
+    verifyHost,
+    socket: null,
+    connected: false,
+    closed: false,
+    inUse: true,
+    readPaused: false,
+    exchange: null,
+    writeBuf: null,
+    writeBytes: 0,
+    writeOffset: 0,
+    finishDial: undefined,
+  };
+}
 
 const URL_PARTS_CACHE = new WeakMap<
   URL,
@@ -406,9 +493,8 @@ export function parseHeadersBlock(headStr: string): {
       ? http10
       : !http10 && connectionHeader === "keep-alive"
         ? false
-        : http10
-          ? !/\bkeep-alive\b/i.test(connectionHeader)
-          : /\bclose\b/i.test(connectionHeader);
+        : /\bclose\b/i.test(connectionHeader) ||
+          (http10 && !/\bkeep-alive\b/i.test(connectionHeader));
 
   return {
     status,

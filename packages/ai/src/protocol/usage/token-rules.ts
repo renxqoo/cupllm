@@ -17,6 +17,7 @@ export type TokenRules = {
 export type ReservedTokenOptions = {
   readonly maxTokensPerImage?: number | undefined;
   readonly unknownSizeTokens?: number | undefined;
+  readonly estimatedInputTokens?: number | undefined;
 };
 
 export const DEFAULT_MAX_TOKENS_PER_IMAGE = 12_000;
@@ -55,16 +56,23 @@ export function videoTokenEstimate(data: unknown): number {
 function estimateTextTokens(text: string): number {
   let cjk = 0;
   let other = 0;
-  for (const ch of text) {
-    const cp = ch.codePointAt(0) ?? 0;
-    if (
-      (cp >= 0x4e00 && cp <= 0x9fff) ||
-      (cp >= 0x3400 && cp <= 0x4dbf) ||
-      (cp >= 0x3040 && cp <= 0x30ff) ||
-      (cp >= 0xac00 && cp <= 0xd7af)
+  const len = text.length;
+  for (let i = 0; i < len; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x3040) {
+      other++;
+    } else if (
+      c <= 0x30ff ||
+      (c >= 0x3400 && c <= 0x4dbf) ||
+      (c >= 0x4e00 && c <= 0x9fff) ||
+      (c >= 0xac00 && c <= 0xd7af)
     ) {
       cjk++;
     } else {
+      if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) i++;
+      }
       other++;
     }
   }
@@ -80,34 +88,81 @@ function unitQuarters(code: number): number {
   return QUARTERS_PER_TOKEN * (code < 0x800 ? 2 : 3);
 }
 
-function isAsciiLetter(code: number): boolean {
-  const lower = code | 0x20;
-  return lower >= 0x61 && lower <= 0x7a;
-}
-
-function letterRunQuarters(length: number): number {
-  if (length === 0) return 0;
-  return length <= LETTER_RUN_LIMIT ? Math.max(6, length * 2) : length * 3;
-}
-
-export function reservedTextTokens(text: string): number {
+function reservedTextTokens(text: string): number {
   quartersByUnit ??= Uint8Array.from({ length: 0x10000 }, (_, code) => unitQuarters(code));
+  const table = quartersByUnit;
   let quarters = 0;
   let letters = 0;
-  for (let index = 0; index < text.length; index++) {
+  const len = text.length;
+  for (let index = 0; index < len; index++) {
     const code = text.charCodeAt(index);
-    if (isAsciiLetter(code)) {
+    const lower = code | 0x20;
+    if (lower >= 0x61 && lower <= 0x7a) {
       letters++;
       continue;
     }
-    quarters += letterRunQuarters(letters);
-    letters = 0;
-    if ((text.codePointAt(index) ?? 0) > 0xffff) {
-      quarters += QUARTERS_PER_TOKEN * 4;
-      index++;
-    } else quarters += quartersByUnit[code]!;
+    if (letters > 0) {
+      quarters += letters <= LETTER_RUN_LIMIT ? (letters < 3 ? 6 : letters * 2) : letters * 3;
+      letters = 0;
+    }
+    if (code >= 0xd800 && code <= 0xdbff && index + 1 < len) {
+      const low = text.charCodeAt(index + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        quarters += QUARTERS_PER_TOKEN * 4;
+        index++;
+        continue;
+      }
+    }
+    quarters += table[code]!;
   }
-  return (quarters + letterRunQuarters(letters)) / QUARTERS_PER_TOKEN;
+  if (letters > 0) {
+    quarters += letters <= LETTER_RUN_LIMIT ? (letters < 3 ? 6 : letters * 2) : letters * 3;
+  }
+  return quarters / QUARTERS_PER_TOKEN;
+}
+
+export function observeReservedPlaintext(
+  stats: { asciiChars: number; nonAsciiChars: number; chunks: number; reservedTokens: number },
+  text: string,
+): void {
+  quartersByUnit ??= Uint8Array.from({ length: 0x10000 }, (_, code) => unitQuarters(code));
+  const table = quartersByUnit;
+  let quarters = 0;
+  let letters = 0;
+  let ascii = 0;
+  let nonAscii = 0;
+  const len = text.length;
+  for (let index = 0; index < len; index++) {
+    const code = text.charCodeAt(index);
+    if (code <= 0x7f) ascii++;
+    else nonAscii++;
+    const lower = code | 0x20;
+    if (lower >= 0x61 && lower <= 0x7a) {
+      letters++;
+      continue;
+    }
+    if (letters > 0) {
+      quarters += letters <= LETTER_RUN_LIMIT ? (letters < 3 ? 6 : letters * 2) : letters * 3;
+      letters = 0;
+    }
+    if (code >= 0xd800 && code <= 0xdbff && index + 1 < len) {
+      const low = text.charCodeAt(index + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        nonAscii++;
+        quarters += QUARTERS_PER_TOKEN * 4;
+        index++;
+        continue;
+      }
+    }
+    quarters += table[code]!;
+  }
+  if (letters > 0) {
+    quarters += letters <= LETTER_RUN_LIMIT ? (letters < 3 ? 6 : letters * 2) : letters * 3;
+  }
+  stats.chunks++;
+  stats.asciiChars += ascii;
+  stats.nonAsciiChars += nonAscii;
+  stats.reservedTokens += quarters / QUARTERS_PER_TOKEN;
 }
 
 function reserveTextTokens(text: string): number {

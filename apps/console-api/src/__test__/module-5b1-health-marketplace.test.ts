@@ -314,6 +314,7 @@ describe("Module 5B-1: channel probe auth/redaction, unified SLA CTE, timeseries
 
   test("GET /api/v1/models uses is_dedicated=false, wildcard fallback card, default_settlement_currency, 400 currency_not_found, and model+currency+operation modifier filtering", async () => {
     let priceSql = "";
+    let currencyQueries = 0;
     const db = createMockSql((q, vals) => {
       if (q.includes("FROM public.models m")) {
         return [
@@ -393,21 +394,13 @@ describe("Module 5B-1: channel probe auth/redaction, unified SLA CTE, timeseries
           }),
         ];
       }
-      if (q.includes("WHERE settlement_enabled = true OR fiat_payment_enabled = true")) {
+      if (q.includes("FROM public.currencies ORDER BY code ASC")) {
+        currencyQueries += 1;
         return [makeCurrencyRow("CNY", "Yuan", "¥"), makeCurrencyRow("USD", "Dollar", "$")];
-      }
-      if (q.includes("SELECT code, decimals FROM public.currencies")) {
-        return [
-          { code: "CNY", decimals: 9 },
-          { code: "USD", decimals: 9 },
-        ];
       }
       if (q.includes("key = 'default_settlement_currency'")) return [{ value: "CNY" }];
       if (q.includes("WHERE code = ? AND settlement_enabled = true")) {
         return vals[0] === "CNY" ? [{ code: "CNY" }] : [];
-      }
-      if (q.includes("SELECT code FROM public.currencies WHERE code =")) {
-        return vals[0] === "CNY" || vals[0] === "USD" ? [{ code: vals[0] }] : [];
       }
       return [];
     });
@@ -418,11 +411,15 @@ describe("Module 5B-1: channel probe auth/redaction, unified SLA CTE, timeseries
     expect(((await invalidCurRes.json()) as { error: { code: string } }).error.code).toBe(
       "currency_not_found",
     );
+    expect(currencyQueries).toBe(1);
 
+    currencyQueries = 0;
     const defaultRes = await apps.clientApp.request("/api/v1/models");
     expect(defaultRes.status).toBe(200);
+    expect(currencyQueries).toBe(1);
     const body = (await defaultRes.json()) as {
       display_currency: string;
+      currencies: { code: string }[];
       items: {
         public_id: string;
         pricing: {
@@ -431,6 +428,7 @@ describe("Module 5B-1: channel probe auth/redaction, unified SLA CTE, timeseries
         } | null;
       }[];
     };
+    expect(body.currencies.map((c) => c.code)).toEqual(["CNY", "USD"]);
     expect(priceSql).toContain("AND is_dedicated = false");
     expect(priceSql).not.toContain("NOT IN");
     expect(body.display_currency).toBe("CNY");
@@ -488,41 +486,45 @@ describe("Module 5B-1: channel probe auth/redaction, unified SLA CTE, timeseries
       }
       if (q.startsWith("INSERT INTO public.models")) {
         expect(q).toContain("default_rpm_limit");
-        expect(vals[4]).toEqual(["chat"]);
-        return [
-          {
-            id: MODEL_ID,
-            public_id: vals[1],
-            display_name: vals[2],
-            provider_family: vals[3],
-            capabilities: vals[4],
-            allowed_operations: [],
-            context_window: 128000,
-            max_output_tokens: 8192,
-            default_rpm_limit: 60,
-            default_tpm_limit: "100000",
-            default_max_concurrency: 10,
-            enabled: true,
-            created_at: TS_ISO,
-          },
-        ];
+        const modelIds = vals[0] as string[];
+        const publicIds = vals[1] as string[];
+        const displayNames = vals[2] as string[];
+        const providerFamilies = vals[3] as string[];
+        const capabilitiesJson = vals[4] as string[];
+        expect(JSON.parse(capabilitiesJson[0]!)).toEqual(["chat"]);
+        return modelIds.map((_id, idx) => ({
+          id: MODEL_ID,
+          public_id: publicIds[idx],
+          display_name: displayNames[idx],
+          provider_family: providerFamilies[idx],
+          capabilities: JSON.parse(capabilitiesJson[idx]!),
+          allowed_operations: [],
+          context_window: 128000,
+          max_output_tokens: 8192,
+          default_rpm_limit: 60,
+          default_tpm_limit: "100000",
+          default_max_concurrency: 10,
+          enabled: true,
+          kind: "model",
+          created_at: TS_ISO,
+        }));
       }
       if (q.startsWith("INSERT INTO public.model_routes")) {
-        return [
-          {
-            id: ROUTE_ID,
-            model_id: MODEL_ID,
-            channel_id: CHANNEL_ID,
-            upstream_model_id: vals[3],
-            operations: [],
-            request_policy: {},
-            retry_policy: {},
-            fallback_subsidy_policy: {},
-            priority: 100,
-            weight: 100,
-            enabled: true,
-          },
-        ];
+        const routeModelIds = vals[2] as string[];
+        const upstreamIds = vals[3] as string[];
+        return routeModelIds.map((modelId, idx) => ({
+          id: ROUTE_ID,
+          model_id: modelId,
+          channel_id: CHANNEL_ID,
+          upstream_model_id: upstreamIds[idx],
+          operations: [],
+          request_policy: {},
+          retry_policy: {},
+          fallback_subsidy_policy: {},
+          priority: 100,
+          weight: 100,
+          enabled: true,
+        }));
       }
       return [];
     });

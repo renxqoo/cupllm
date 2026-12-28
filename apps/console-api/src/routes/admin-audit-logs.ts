@@ -3,7 +3,7 @@ import type { Hono } from "hono";
 import { z } from "zod";
 import type { ConsoleDeps, ConsoleEnv } from "../deps.ts";
 import { parseJsonField, parseQuery, sliceCursorPage, TS_ISO_FMT, TS_ISO_US_FMT } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 
 const auditLogsQuerySchema = z
   .object({
@@ -38,9 +38,7 @@ type AuditLogRow = {
 };
 
 export function registerAdminAuditLogRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/audit-logs", requireAdmin, async (c) => {
+  app.get("/admin/v1/audit-logs", requireAdminAuth, async (c) => {
     const query = parseQuery(c, auditLogsQuerySchema);
     const rows = await deps.db<(AuditLogRow & { cursor_created_at: string })[]>`
       SELECT

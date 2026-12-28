@@ -15,12 +15,8 @@ import {
   RateLimitExceededError,
   writeAuditLog,
 } from "../http.ts";
-import {
-  createSessionMiddleware,
-  generateOpaqueToken,
-  hashPassword,
-  hashSessionToken,
-} from "../security.ts";
+import { generateOpaqueToken, hashPassword, hashSessionToken } from "../security.ts";
+import { requireClientAuth } from "../middleware/org-guard.ts";
 import { awardSignupBonusInTx, syncSignupBonusBalanceBestEffort } from "../signup-bonus.ts";
 
 const PASSWORD_RESET_TTL_MS = 30 * 60_000;
@@ -142,8 +138,6 @@ export async function enqueuePasswordResetInTx(
 }
 
 export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireClient = createSessionMiddleware(deps.db, deps.config, "client");
-
   app.post("/api/v1/auth/password-reset/request", async (c) => {
     const input = await parseJsonBody(c, passwordResetRequestInputSchema);
     const ip = getClientIp(c);
@@ -291,7 +285,7 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
     return c.json({ reset: true });
   });
 
-  app.post("/api/v1/auth/verify-email/request", requireClient, async (c) => {
+  app.post("/api/v1/auth/verify-email/request", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const ip = getClientIp(c);
     const decision = await deps.authRateLimiter.checkAndConsumeIpAttempt({

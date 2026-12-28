@@ -16,7 +16,7 @@ import {
   TS_ISO_FMT,
   TS_ISO_US_FMT,
 } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 import { mapAdminCharge, type RawAdminChargeRow } from "./admin-charges.ts";
 
 const adminRequestLogsQuerySchema = z
@@ -88,9 +88,7 @@ function mapRequestLog(row: RawRequestLogRow) {
 }
 
 export function registerAdminRequestLogRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/request-logs", requireAdmin, async (c) => {
+  app.get("/admin/v1/request-logs", requireAdminAuth, async (c) => {
     const query = parseQuery(c, adminRequestLogsQuerySchema);
     if (query.from && query.to) {
       assertDateBounds(query.from, query.to, 93);
@@ -164,7 +162,7 @@ export function registerAdminRequestLogRoutes(app: Hono<ConsoleEnv>, deps: Conso
     return c.json({ items: page.items, next_cursor: page.nextCursor });
   });
 
-  app.get("/admin/v1/request-logs/:requestId", requireAdmin, async (c) => {
+  app.get("/admin/v1/request-logs/:requestId", requireAdminAuth, async (c) => {
     const requestId = requireUuid(c.req.param("requestId"), "requestId");
     const [logRow] = await deps.db<RawRequestLogRow[]>`
       SELECT

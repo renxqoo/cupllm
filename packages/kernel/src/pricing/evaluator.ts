@@ -7,8 +7,12 @@ import {
   evaluateStructuredSnapshot,
   hasRequiredSnapshotTokenUsage,
 } from "./eval-structured.ts";
-import { evaluateCompiledFormula, scaleMajorRationalToAtoms } from "./formula-eval.ts";
-import { scaleAtomsToMajorRational } from "./formula-guardrails.ts";
+import { tryEvaluateFastLinearBreakdown } from "./fast-linear.ts";
+import {
+  evaluateCompiledFormula,
+  scaleAtomsToMajorRational,
+  scaleMajorRationalToAtoms,
+} from "./formula-eval.ts";
 import { ceilRational, multiplyRational, ZERO_RATIONAL } from "./rational.ts";
 import type {
   CostBreakdown,
@@ -221,6 +225,10 @@ export function evaluateCompiledSnapshotInternal(
 ): CostBreakdown {
   if (compiled.card.formula !== null) {
     return evaluateFormulaSnapshot(compiled, rawUsage, options);
+  }
+  if (options?.collectBreakdown !== true) {
+    const fast = tryEvaluateFastLinearBreakdown(compiled, rawUsage, options);
+    if (fast !== null) return fast;
   }
   return evaluateStructuredSnapshot(compiled, rawUsage, options);
 }

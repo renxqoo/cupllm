@@ -20,7 +20,8 @@ import {
   TS_ISO_US_FMT,
   writeAuditLog,
 } from "../http.ts";
-import { createSessionMiddleware, hashPassword } from "../security.ts";
+import { hashPassword } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 
 const updateAdminUserSchema = z
   .object({
@@ -44,9 +45,7 @@ const adminUsersQuerySchema = z
   });
 
 export function registerAdminUserManagementRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/users", requireAdmin, async (c) => {
+  app.get("/admin/v1/users", requireAdminAuth, async (c) => {
     const query = parseQuery(c, adminUsersQuerySchema);
     const emailPattern = query.email ? `%${query.email.toLowerCase()}%` : null;
     const roleFilter = query.role ?? null;
@@ -123,7 +122,7 @@ export function registerAdminUserManagementRoutes(app: Hono<ConsoleEnv>, deps: C
     });
   });
 
-  app.post("/admin/v1/platform-admins", requireAdmin, async (c) => {
+  app.post("/admin/v1/platform-admins", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const input = await parseJsonBody(c, createPlatformAdminInputSchema);
     const ip = getClientIp(c);
@@ -165,7 +164,7 @@ export function registerAdminUserManagementRoutes(app: Hono<ConsoleEnv>, deps: C
     return c.json({ user }, 201);
   });
 
-  app.patch("/admin/v1/users/:userId", requireAdmin, async (c) => {
+  app.patch("/admin/v1/users/:userId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const userId = requireUuid(c.req.param("userId"), "userId");
     const input = await parseJsonBody(c, updateAdminUserSchema);

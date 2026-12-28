@@ -136,72 +136,88 @@ export async function queryPricingMetadata(db: SQL): Promise<LoadedPricingMetada
   return { currencyRows, fxRows };
 }
 
-export async function queryPricingRules(db: SQL, cutoffIso?: string): Promise<LoadedPricingRules> {
-  const activePriceQuery =
-    cutoffIso === undefined
-      ? db<PriceVersionRow[]>`
-          SELECT id, model_id, operation, side, currency, basis, rates, ceilings, pricing_spec, version, source_digest
-          FROM (
-            SELECT DISTINCT ON (model_id, operation, side, currency)
-              id, model_id, operation, side, currency, basis, rates, ceilings, pricing_spec, version, source_digest, effective_to
-            FROM public.price_versions
-            WHERE cancelled_at IS NULL
-              AND is_dedicated = false
-              AND effective_from <= now()
-            ORDER BY model_id NULLS FIRST, operation, side, currency, effective_from DESC, version DESC, id DESC
-          ) latest
-          WHERE latest.effective_to IS NULL OR latest.effective_to > now()
-        `
-      : db<PriceVersionRow[]>`
-          SELECT id, model_id, operation, side, currency, basis, rates, ceilings, pricing_spec, version, source_digest
-          FROM (
-            SELECT DISTINCT ON (model_id, operation, side, currency)
-              id, model_id, operation, side, currency, basis, rates, ceilings, pricing_spec, version, source_digest, effective_to
-            FROM public.price_versions
-            WHERE cancelled_at IS NULL
-              AND is_dedicated = false
-              AND effective_from <= ${cutoffIso}::timestamptz
-            ORDER BY model_id NULLS FIRST, operation, side, currency, effective_from DESC, version DESC, id DESC
-          ) latest
-          WHERE latest.effective_to IS NULL OR latest.effective_to > ${cutoffIso}::timestamptz
-        `;
+function makeTemplateStrings(parts: readonly string[]): TemplateStringsArray {
+  const arr = [...parts];
+  Object.defineProperty(arr, "raw", { value: Object.freeze([...parts]) });
+  return Object.freeze(arr) as unknown as TemplateStringsArray;
+}
 
-  const referencedPriceQuery =
-    cutoffIso === undefined
-      ? db<PriceVersionRow[]>`
-          SELECT id, model_id, operation, side, currency, basis, rates, ceilings, pricing_spec, version, source_digest
-          FROM public.price_versions
-          WHERE cancelled_at IS NULL
-            AND effective_from <= now()
-            AND (effective_to IS NULL OR effective_to > now())
-            AND id IN (
-              SELECT rate_card_price_version_id
-              FROM public.pricing_modifiers
-              WHERE enabled = true AND rate_card_price_version_id IS NOT NULL
-              UNION
-              SELECT price_version_id
-              FROM public.org_pricing_overrides
-              WHERE enabled = true AND price_version_id IS NOT NULL
-            )
-          ORDER BY id ASC
-        `
-      : db<PriceVersionRow[]>`
-          SELECT id, model_id, operation, side, currency, basis, rates, ceilings, pricing_spec, version, source_digest
-          FROM public.price_versions
-          WHERE cancelled_at IS NULL
-            AND effective_from <= ${cutoffIso}::timestamptz
-            AND (effective_to IS NULL OR effective_to > ${cutoffIso}::timestamptz)
-            AND id IN (
-              SELECT rate_card_price_version_id
-              FROM public.pricing_modifiers
-              WHERE enabled = true AND rate_card_price_version_id IS NOT NULL
-              UNION
-              SELECT price_version_id
-              FROM public.org_pricing_overrides
-              WHERE enabled = true AND price_version_id IS NOT NULL
-            )
-          ORDER BY id ASC
-        `;
+type CutoffQueryTemplates = {
+  readonly nowTemplate: TemplateStringsArray;
+  readonly cutoffTemplate: TemplateStringsArray;
+};
+
+function buildCutoffQueryTemplates(
+  parts: readonly [prefix: string, middle: string, suffix: string],
+): CutoffQueryTemplates {
+  const [prefix, middle, suffix] = parts;
+  return {
+    nowTemplate: makeTemplateStrings([`${prefix}now()${middle}now()${suffix}`]),
+    cutoffTemplate: makeTemplateStrings([
+      prefix,
+      `::timestamptz${middle}`,
+      `::timestamptz${suffix}`,
+    ]),
+  };
+}
+
+function runCutoffQuery<T>(
+  db: SQL,
+  templates: CutoffQueryTemplates,
+  cutoffIso?: string,
+): Promise<T[]> {
+  return cutoffIso === undefined
+    ? db<T[]>(templates.nowTemplate)
+    : db<T[]>(templates.cutoffTemplate, cutoffIso, cutoffIso);
+}
+
+const ACTIVE_PRICE_TEMPLATES = buildCutoffQueryTemplates([
+  `
+    SELECT id, model_id, operation, side, currency, basis, rates, ceilings, pricing_spec, version, source_digest
+    FROM (
+      SELECT DISTINCT ON (model_id, operation, side, currency)
+        id, model_id, operation, side, currency, basis, rates, ceilings, pricing_spec, version, source_digest, effective_to
+      FROM public.price_versions
+      WHERE cancelled_at IS NULL
+        AND is_dedicated = false
+        AND effective_from <= `,
+  `
+      ORDER BY model_id NULLS FIRST, operation, side, currency, effective_from DESC, version DESC, id DESC
+    ) latest
+    WHERE latest.effective_to IS NULL OR latest.effective_to > `,
+  `
+  `,
+]);
+
+const REFERENCED_PRICE_TEMPLATES = buildCutoffQueryTemplates([
+  `
+    SELECT id, model_id, operation, side, currency, basis, rates, ceilings, pricing_spec, version, source_digest
+    FROM public.price_versions
+    WHERE cancelled_at IS NULL
+      AND effective_from <= `,
+  `
+      AND (effective_to IS NULL OR effective_to > `,
+  `)
+      AND id IN (
+        SELECT rate_card_price_version_id
+        FROM public.pricing_modifiers
+        WHERE enabled = true AND rate_card_price_version_id IS NOT NULL
+        UNION
+        SELECT price_version_id
+        FROM public.org_pricing_overrides
+        WHERE enabled = true AND price_version_id IS NOT NULL
+      )
+    ORDER BY id ASC
+  `,
+]);
+
+export async function queryPricingRules(db: SQL, cutoffIso?: string): Promise<LoadedPricingRules> {
+  const activePriceQuery = runCutoffQuery<PriceVersionRow>(db, ACTIVE_PRICE_TEMPLATES, cutoffIso);
+  const referencedPriceQuery = runCutoffQuery<PriceVersionRow>(
+    db,
+    REFERENCED_PRICE_TEMPLATES,
+    cutoffIso,
+  );
 
   const [activePriceRows, referencedPriceRows, modifierRows, overrideRows] = await Promise.all([
     activePriceQuery,

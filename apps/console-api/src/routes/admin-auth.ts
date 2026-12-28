@@ -11,18 +11,16 @@ import {
 import {
   appendSetCookie,
   clearHostOnlyCookie,
-  createSessionMiddleware,
   createSessionRecord,
   getDummyPasswordHash,
   getSessionCookieName,
   revokePriorSessionCookie,
   verifyPassword,
 } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 import { registerAccountSecurityRoutes, toUserView, type UserAuthRow } from "./auth-account.ts";
 
 export function registerAdminAuthRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
   app.post("/admin/v1/auth/login", async (c) => {
     const input = await parseJsonBody(c, emailLoginInputSchema);
     const ip = getClientIp(c);
@@ -173,7 +171,7 @@ export function registerAdminAuthRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps
     return c.json({ user: toUserView(row), session: sessionResult.session });
   });
 
-  app.post("/admin/v1/auth/logout", requireAdmin, async (c) => {
+  app.post("/admin/v1/auth/logout", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const ip = getClientIp(c);
     const userAgent = c.req.header("user-agent")?.slice(0, 512) ?? null;
@@ -195,7 +193,7 @@ export function registerAdminAuthRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps
     return c.json({ ok: true });
   });
 
-  app.get("/admin/v1/auth/me", requireAdmin, (c) => {
+  app.get("/admin/v1/auth/me", requireAdminAuth, (c) => {
     const auth = c.get("auth")!;
     return c.json({ user: auth.user, session: auth.session });
   });
@@ -203,6 +201,6 @@ export function registerAdminAuthRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps
   registerAccountSecurityRoutes(app, deps, {
     prefix: "/admin/v1",
     audience: "admin",
-    requireAuth: requireAdmin,
+    requireAuth: requireAdminAuth,
   });
 }

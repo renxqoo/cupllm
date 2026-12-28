@@ -26,7 +26,7 @@ import {
   TS_ISO_FMT,
   writeAuditLog,
 } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 import { queryOrgBudgetSummary } from "./org-member-usage.ts";
 
 const adminAllocationsQuerySchema = z
@@ -36,9 +36,7 @@ const adminAllocationsQuerySchema = z
   .strict();
 
 export function registerAdminOrgAllocationRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/orgs/:orgId/allocations", requireAdmin, async (c) => {
+  app.get("/admin/v1/orgs/:orgId/allocations", requireAdminAuth, async (c) => {
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const query = parseQuery(c, adminAllocationsQuerySchema);
     const includeRevoked = query.include_revoked === "true";
@@ -75,7 +73,7 @@ export function registerAdminOrgAllocationRoutes(app: Hono<ConsoleEnv>, deps: Co
     return c.json({ items: rows.map(mapAllocationRow), budget_summary: budgetSummary });
   });
 
-  app.post("/admin/v1/orgs/:orgId/allocations", requireAdmin, async (c) => {
+  app.post("/admin/v1/orgs/:orgId/allocations", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const input = await parseJsonBody(c, createMemberAllocationInputSchema);
@@ -104,7 +102,7 @@ export function registerAdminOrgAllocationRoutes(app: Hono<ConsoleEnv>, deps: Co
     return c.json({ allocation: withAllocationOverspent(allocation) }, 201);
   });
 
-  app.post("/admin/v1/orgs/:orgId/allocations/batch", requireAdmin, async (c) => {
+  app.post("/admin/v1/orgs/:orgId/allocations/batch", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const input = await parseJsonBody(c, batchMemberAllocationsInputSchema);
@@ -133,7 +131,7 @@ export function registerAdminOrgAllocationRoutes(app: Hono<ConsoleEnv>, deps: Co
     return c.json({ items: allocations.map(withAllocationOverspent) }, 201);
   });
 
-  app.patch("/admin/v1/orgs/:orgId/allocations/:allocationId", requireAdmin, async (c) => {
+  app.patch("/admin/v1/orgs/:orgId/allocations/:allocationId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const allocationId = requireUuid(c.req.param("allocationId"), "allocationId");
@@ -164,7 +162,7 @@ export function registerAdminOrgAllocationRoutes(app: Hono<ConsoleEnv>, deps: Co
     return c.json({ allocation: withAllocationOverspent(allocation) });
   });
 
-  app.delete("/admin/v1/orgs/:orgId/allocations/:allocationId", requireAdmin, async (c) => {
+  app.delete("/admin/v1/orgs/:orgId/allocations/:allocationId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const allocationId = requireUuid(c.req.param("allocationId"), "allocationId");

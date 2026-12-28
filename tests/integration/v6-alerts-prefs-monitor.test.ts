@@ -170,6 +170,7 @@ describe("T8.1 Routing Preferences, Alerts, Usage Monitor & Account Security (V7
   });
 
   test("V8-1: LOW_BALANCE alert fires exact 1 signed webhook + 1 mail at CNY 4.99 and suppresses 10 deductions within cooldown", async () => {
+    await f.gateway.deps.settlementBatcher.drain();
     const [walletNow] = await f.db<{ cash_atoms: string }[]>`
       SELECT cash_atoms::text FROM public.wallets WHERE organization_id = ${f.orgId}::uuid
     `;

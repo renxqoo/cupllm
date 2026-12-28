@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { availableParallelism } from "node:os";
 import { createMemoryQuotaGuard, type QuotaGuard, type RenewHoldItem } from "@gateway/billing";
-import { parseEncryptionKeyring, verifier, VertexTokens } from "@gateway/runtime";
+import {
+  encryptWithKeyring,
+  parseEncryptionKeyring,
+  verifier,
+  VertexTokens,
+} from "@gateway/runtime";
 import type { SQL } from "bun";
 import { createGatewayApp } from "../app.ts";
 import { authenticateRequest, createApiKeyCache, extractRawApiKey } from "../auth.ts";
@@ -150,6 +155,22 @@ describe("Stage 2A: GW-2 SharedIdleTimeoutWheel and StreamReadGuard", () => {
     expect(wheel.size).toBe(0);
     expect(wheel.timerActive).toBe(false);
     wheel.unregister(e3);
+
+    const late = wheel.register(now + 500, () => fired.push("late"));
+    const early = wheel.register(now + 100, () => fired.push("early"));
+    wheel.touch(late, Number.POSITIVE_INFINITY);
+    expect(wheel.size).toBe(2);
+    now = 2_120;
+    wheel.sweep();
+    expect(fired).toEqual(["e2", "e3", "early"]);
+    expect(wheel.size).toBe(1);
+    wheel.touch(late, now + 50);
+    now = 2_170;
+    wheel.sweep();
+    expect(fired).toEqual(["e2", "e3", "early", "late"]);
+    expect(wheel.size).toBe(0);
+    expect(wheel.timerActive).toBe(false);
+    wheel.unregister(early);
   });
 
   test("StreamReadGuard enforces idle timeout via shared wheel and cleans up on dispose", async () => {
@@ -198,7 +219,8 @@ describe("Stage 2A: GW-3 Auth cache singleflight, warm rawKey cache, and invalid
       releaseQuery = resolve;
     });
 
-    const mockDb = (async (_strings: TemplateStringsArray, _holdDays: number, hash: string) => {
+    const mockDb = (async (_strings: TemplateStringsArray, ...params: unknown[]) => {
+      const hash = String(params.at(-1));
       dbQueries += 1;
       await queryGate;
       return hash === keyHash ? [makeApiKeyDbRow(keyHash)] : [];
@@ -262,7 +284,8 @@ describe("Stage 2A: GW-3 Auth cache singleflight, warm rawKey cache, and invalid
 
   test("MRU promotion prevents hot keys from FIFO eviction and extractRawApiKey parses Bearer lazily without URL allocation", async () => {
     let dbQueries = 0;
-    const mockDb = (async (_strings: TemplateStringsArray, _holdDays: number, hash: string) => {
+    const mockDb = (async (_strings: TemplateStringsArray, ...params: unknown[]) => {
+      const hash = String(params.at(-1));
       dbQueries += 1;
       return [makeApiKeyDbRow(hash, `id-${hash}`)];
     }) as unknown as SQL;
@@ -291,6 +314,94 @@ describe("Stage 2A: GW-3 Auth cache singleflight, warm rawKey cache, and invalid
     expect(
       extractRawApiKey(new Headers(), undefined, "http://gw.local/v1/chat?key=sk-lazy-query"),
     ).toBe("sk-lazy-query");
+  });
+
+  test("org payment summary query is singleflighted and cached across keys of the same org and cleared on clear()", async () => {
+    let keyQueries = 0;
+    let paymentQueries = 0;
+    let releasePayment!: () => void;
+    const paymentGate = new Promise<void>((resolve) => {
+      releasePayment = resolve;
+    });
+    const mockDb = (async (strings: TemplateStringsArray, ...params: unknown[]) => {
+      const sql = strings.join("?");
+      if (sql.includes("FROM public.api_keys")) {
+        keyQueries += 1;
+        const hash = String(params[0]);
+        const row = makeApiKeyDbRow(hash, `id-${hash}`);
+        const { org_matured_topup_atoms: _m, org_charged_back: _c, ...baseRow } = row;
+        return [baseRow];
+      }
+      if (sql.includes("FROM public.wallet_transactions")) {
+        paymentQueries += 1;
+        await paymentGate;
+        return [{ org_has_paid: true, org_matured_topup_atoms: "5000", org_charged_back: false }];
+      }
+      return [];
+    }) as unknown as SQL;
+
+    const cache = createApiKeyCache(mockDb, { ttlMs: 30_000, maxEntries: 100 });
+    const pending = Array.from({ length: 10 }, (_, i) => cache.get(`org-shared-hash-${i}`));
+    releasePayment();
+    const records = await Promise.all(pending);
+    expect(keyQueries).toBe(10);
+    expect(paymentQueries).toBe(1);
+    for (const rec of records) {
+      expect(rec?.orgHasPaid).toBe(true);
+      expect(rec?.orgOverdraft.maturedTopupAtoms).toBe(5000n);
+    }
+
+    const another = await cache.get("org-shared-hash-11");
+    expect(another?.orgHasPaid).toBe(true);
+    expect(keyQueries).toBe(11);
+    expect(paymentQueries).toBe(1);
+
+    cache.clear();
+    await cache.get("org-shared-hash-0");
+    expect(paymentQueries).toBe(2);
+  });
+
+  test("symptom: orgPaymentCache extends positive key TTL past org payment expiry and survives key invalidate", async () => {
+    let paymentQueries = 0;
+    let chargedBack = false;
+    const mockDb = (async (strings: TemplateStringsArray, ...params: unknown[]) => {
+      const sql = strings.join("?");
+      if (sql.includes("FROM public.api_keys")) {
+        const hash = String(params[0]);
+        const row = makeApiKeyDbRow(hash, `id-${hash}`);
+        const { org_matured_topup_atoms: _m, org_charged_back: _c, ...baseRow } = row;
+        return [baseRow];
+      }
+      if (sql.includes("FROM public.wallet_transactions")) {
+        paymentQueries += 1;
+        return [
+          { org_has_paid: true, org_matured_topup_atoms: "5000", org_charged_back: chargedBack },
+        ];
+      }
+      return [];
+    }) as unknown as SQL;
+
+    const cache = createApiKeyCache(mockDb, { ttlMs: 80, maxEntries: 100 });
+    const k1 = await cache.get("ttl-cap-hash-1");
+    expect(k1?.orgOverdraft.chargedBack).toBe(false);
+    expect(paymentQueries).toBe(1);
+
+    await Bun.sleep(50);
+    const k2 = await cache.get("ttl-cap-hash-2");
+    expect(k2?.orgOverdraft.chargedBack).toBe(false);
+    expect(paymentQueries).toBe(1);
+
+    chargedBack = true;
+    await Bun.sleep(45);
+    const k2Refreshed = await cache.get("ttl-cap-hash-2");
+    expect(paymentQueries).toBe(2);
+    expect(k2Refreshed?.orgOverdraft.chargedBack).toBe(true);
+
+    chargedBack = false;
+    cache.invalidate("ttl-cap-hash-2");
+    const k2AfterInvalidate = await cache.get("ttl-cap-hash-2");
+    expect(paymentQueries).toBe(3);
+    expect(k2AfterInvalidate?.orgOverdraft.chargedBack).toBe(false);
   });
 });
 
@@ -389,6 +500,117 @@ describe("Stage 2A: GW-3 snapshot waves, warm CompiledRatingPlan reuse, signer c
     rateNumerator = "1500";
     const third = await loadGatewaySnapshot(mockDb, keyring, 3, second);
     expect(third.pricingPlan).not.toBe(second.pricingPlan);
+  });
+
+  test("loadGatewaySnapshot reuses unchanged CatalogChannelKey and ProviderBinding references across reloads", async () => {
+    const keyring = parseEncryptionKeyring(TEST_KEYRING);
+    const channelId = "ch-reuse-1";
+    const keyId = "ck-reuse-1";
+    const routeId = "rt-reuse-1";
+    let encryptedSecret = encryptWithKeyring(
+      "sk-upstream-v1",
+      keyring,
+      `channel_key:${channelId}:${keyId}`,
+    );
+    let upstreamModelId = "gpt-4o";
+
+    const mockDb = (async (strings: TemplateStringsArray) => {
+      const sql = strings.join("?");
+      if (sql.includes("FROM public.model_routes")) {
+        return [
+          {
+            id: routeId,
+            model_id: "m-1",
+            channel_id: channelId,
+            upstream_model_id: upstreamModelId,
+            operations: ["chat"],
+            request_policy: null,
+            retry_policy: null,
+            fallback_subsidy_policy: null,
+            priority: 100,
+            weight: 100,
+            enabled: true,
+          },
+        ];
+      }
+      if (sql.includes("FROM public.models")) {
+        return [
+          {
+            id: "m-1",
+            public_id: "gpt-4o",
+            display_name: "GPT-4o",
+            provider_family: "openai",
+            capabilities: ["chat"],
+            allowed_operations: ["chat"],
+            context_window: 128_000,
+            max_output_tokens: 4_096,
+            enabled: true,
+            kind: "model",
+          },
+        ];
+      }
+      if (sql.includes("FROM public.channels")) {
+        return [
+          {
+            id: channelId,
+            name: "openai-main",
+            provider_preset: "openai",
+            base_url: "https://api.openai.com/v1",
+            routing_policy: {},
+            cost_multiplier_bps: 10_000,
+            soft_budget_usd_atoms: null,
+            soft_budget_window: null,
+            priority: 100,
+            weight: 100,
+            enabled: true,
+            auto_disabled_reason: null,
+          },
+        ];
+      }
+      if (sql.includes("FROM public.channel_keys")) {
+        return [
+          {
+            id: keyId,
+            channel_id: channelId,
+            label: "primary",
+            encrypted_secret: encryptedSecret,
+            secret_hint: "...v1",
+            weight: 100,
+            enabled: true,
+            cooldown_until: null,
+            consecutive_failures: 0,
+            last_error_code: null,
+          },
+        ];
+      }
+      if (sql.includes("FROM public.currencies")) {
+        return [{ code: "USD", decimals: 9 }];
+      }
+      return [];
+    }) as unknown as SQL;
+
+    const first = await loadGatewaySnapshot(mockDb, keyring, 1);
+    const second = await loadGatewaySnapshot(mockDb, keyring, 2, first);
+    const k1 = first.channelsById.get(channelId)!.keys[0]!;
+    const k2 = second.channelsById.get(channelId)!.keys[0]!;
+    const b1 = first.routesByModelId.get("m-1")![0]!.binding;
+    const b2 = second.routesByModelId.get("m-1")![0]!.binding;
+    expect(k2).toBe(k1);
+    expect(b2).toBe(b1);
+
+    encryptedSecret = encryptWithKeyring(
+      "sk-upstream-v2",
+      keyring,
+      `channel_key:${channelId}:${keyId}`,
+    );
+    upstreamModelId = "gpt-4o-mini";
+    const third = await loadGatewaySnapshot(mockDb, keyring, 3, second);
+    const k3 = third.channelsById.get(channelId)!.keys[0]!;
+    const b3 = third.routesByModelId.get("m-1")![0]!.binding;
+    expect(k3).not.toBe(k2);
+    expect(k3.secret).toBe("sk-upstream-v2");
+    expect(b3).not.toBe(b2);
+    expect(b3.upstreamModel).toBe("gpt-4o-mini");
   });
 
   test("getCachedKeySigner reuses RequestSigner per CatalogChannelKey, requestCharacters is skipped for token-priced models, and /v1/generation joins pricing_snapshots", async () => {

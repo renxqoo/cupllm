@@ -109,7 +109,9 @@ describe("Worker async-tasks starvation, timeout sweep, and batch-once calibrati
       });
       expect(summary.tasksPolled).toBe(3);
       expect(summary.tasksUpdated).toBe(0);
-      expect(touchedIds).toEqual([tDecrypt, tUpstreamErr, tUnparseable, tStillProcessing]);
+      expect(touchedIds.toSorted()).toEqual(
+        [tDecrypt, tUpstreamErr, tUnparseable, tStillProcessing].toSorted(),
+      );
       expect(requestedPaths).toContain("/v1/batches/batch-job-9");
     } finally {
       upstream.stop(true);

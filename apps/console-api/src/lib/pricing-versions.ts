@@ -1,54 +1,43 @@
-import { computePriceVersionDigest, type CatalogItemKind } from "@gateway/db";
 import type { Dimension, Operation } from "@gateway/ai/values";
 import {
   GatewayError,
-  type PriceVersionLifecycleStatus,
+  type ModelPricingRates,
   type PriceVersionView,
   type PricingSpecContract,
 } from "@gateway/contracts";
 import {
-  compileFormulaSpec,
+  computePriceVersionDigest,
+  fastUuidV7,
+  loadCompiledPricingPlan,
+  type CatalogItemKind,
+  type LoadedCompiledPricingPlan,
+} from "@gateway/db";
+import {
+  backfillCardCeilings,
+  convertDisplayRatesToPriceVersionPayload,
   pricesServiceCall,
-  DEFAULT_CURRENCY_DECIMALS,
   validateRateCard,
   type CurrencyDecimalsMap,
   type FormulaSpec,
   type PricingSpec,
   type RateCard,
   type Rational,
-  backfillCardCeilings,
 } from "@gateway/kernel";
 import type { SQL } from "bun";
 import { DetailedGatewayError, parseJsonField, TS_ISO_FMT } from "../http.ts";
 import { previewFormulaPricing } from "../pricing-formula-preview.ts";
-import { evaluateCandidateCustomerMargin } from "../pricing-simulator.ts";
+import {
+  evaluateCandidateCustomerMargin,
+  overlayRateCardInCompiledPlan,
+} from "../pricing-margin-probe.ts";
+import {
+  PRICE_VERSION_COLUMNS,
+  resolvePriceVersionLifecycleStatuses,
+  type RawPriceVersionDbRow,
+  type RawPriceVersionRow,
+} from "./pricing-lifecycle.ts";
 
-export const PRICE_VERSION_COLUMNS = `
-  id, model_id, operation, side, currency, basis, rates, ceilings, pricing_spec, version,
-  to_char(effective_from AT TIME ZONE 'UTC', '${TS_ISO_FMT}') AS effective_from,
-  to_char(effective_to AT TIME ZONE 'UTC', '${TS_ISO_FMT}') AS effective_to,
-  to_char(cancelled_at AT TIME ZONE 'UTC', '${TS_ISO_FMT}') AS cancelled_at,
-  is_dedicated, source, source_digest,
-  to_char(created_at AT TIME ZONE 'UTC', '${TS_ISO_FMT}') AS created_at
-`;
-
-export type RawPriceVersionRow = Omit<
-  PriceVersionView,
-  "rates" | "ceilings" | "pricing_spec" | "is_dedicated"
-> & {
-  rates: PriceVersionView["rates"] | string;
-  ceilings: PriceVersionView["ceilings"] | string;
-  pricing_spec: PriceVersionView["pricing_spec"] | string;
-  is_dedicated?: boolean | undefined;
-};
-
-export type RawPriceVersionDbRow = Omit<RawPriceVersionRow, "lifecycle_status">;
-
-export type LockedPriceVersionRow = RawPriceVersionDbRow & {
-  is_effective: boolean;
-  is_scheduled: boolean;
-  is_already_retired: boolean;
-};
+export { PRICE_VERSION_COLUMNS, type RawPriceVersionDbRow, type RawPriceVersionRow };
 
 export type ModelLockRow = {
   readonly id: string;
@@ -56,6 +45,14 @@ export type ModelLockRow = {
   readonly context_window: number;
   readonly max_output_tokens: number;
   readonly kind: CatalogItemKind;
+};
+
+export type DisplayRateCardPublishSpec = {
+  readonly model: ModelLockRow;
+  readonly side: "SUPPLIER" | "CUSTOMER";
+  readonly currency: string;
+  readonly displayRates: ModelPricingRates;
+  readonly checkNegativeMargin?: boolean | undefined;
 };
 
 export function mapPriceVersionRow(row: RawPriceVersionRow): PriceVersionView {
@@ -174,21 +171,20 @@ export function validateAndPrepareRateCard(input: {
   return candidateCard;
 }
 
-export async function loadDbCurrenciesMap(sql: SQL): Promise<{
-  readonly existingCodes: ReadonlySet<string>;
-  readonly decimalsMap: CurrencyDecimalsMap;
-}> {
-  const rows = await sql<{ code: string; decimals: number | string }[]>`
-    SELECT code, decimals FROM public.currencies ORDER BY code ASC
+export async function assertCurrenciesExistInTx(tx: SQL, codes: readonly string[]): Promise<void> {
+  const uniqueCodes = [...new Set(codes)];
+  if (uniqueCodes.length === 0) return;
+  const rows = await tx<{ code: string }[]>`
+    SELECT code
+    FROM public.currencies
+    WHERE code = ANY(${tx.array(uniqueCodes, "TEXT")})
   `;
-  const existingCodes = new Set<string>();
-  const map: Record<string, number> = { ...DEFAULT_CURRENCY_DECIMALS };
-  for (const row of rows) {
-    existingCodes.add(row.code);
-    const decimals = Number(row.decimals);
-    if (Number.isInteger(decimals) && decimals >= 0 && decimals <= 18) map[row.code] = decimals;
+  const existing = new Set(rows.map((row) => row.code));
+  for (const code of uniqueCodes) {
+    if (!existing.has(code)) {
+      throw new GatewayError(404, "currency_not_found", `Currency not found: ${code}`);
+    }
   }
-  return { existingCodes, decimalsMap: map };
 }
 
 export async function resolveEffectiveFromInTx(
@@ -294,23 +290,6 @@ export async function insertPriceVersionInTx(
   return row!;
 }
 
-export async function lockPriceVersionInTx(
-  tx: SQL,
-  versionId: string,
-): Promise<LockedPriceVersionRow | null> {
-  const [row] = await tx.unsafe<LockedPriceVersionRow[]>(
-    `SELECT ${PRICE_VERSION_COLUMNS},
-       (effective_from <= clock_timestamp()) AS is_effective,
-       (effective_from > clock_timestamp()) AS is_scheduled,
-       (effective_to IS NOT NULL AND effective_to <= clock_timestamp()) AS is_already_retired
-     FROM public.price_versions
-     WHERE id = $1::uuid
-     FOR UPDATE`,
-    [versionId],
-  );
-  return row ?? null;
-}
-
 export async function assertCustomerMarginInTx(
   tx: SQL,
   input: {
@@ -318,6 +297,7 @@ export async function assertCustomerMarginInTx(
     readonly modelPublicId: string;
     readonly effectiveFromIso: string;
     readonly allowNegativeMargin: boolean;
+    readonly preloadedPlan?: LoadedCompiledPricingPlan | undefined;
   },
 ): Promise<void> {
   if (input.candidateCard.side !== "CUSTOMER" || input.allowNegativeMargin) return;
@@ -325,6 +305,7 @@ export async function assertCustomerMarginInTx(
     candidateCard: input.candidateCard,
     modelPublicId: input.modelPublicId,
     effectiveFromIso: input.effectiveFromIso,
+    preloadedPlan: input.preloadedPlan,
   });
   if (marginCheck?.evaluation.comparable && marginCheck.evaluation.is_negative_margin) {
     throw new DetailedGatewayError(
@@ -346,121 +327,6 @@ export async function assertCustomerMarginInTx(
       },
     );
   }
-}
-
-export async function resolvePriceVersionLifecycleStatus(
-  sql: SQL,
-  row: {
-    readonly id: string;
-    readonly model_id: string | null;
-    readonly operation: string;
-    readonly side: string;
-    readonly currency: string;
-    readonly effective_from: string;
-    readonly effective_to: string | null;
-    readonly cancelled_at: string | null;
-  },
-): Promise<PriceVersionLifecycleStatus> {
-  if (row.cancelled_at !== null) return "CANCELLED";
-  const [statusRow] = await sql<{ lifecycle_status: PriceVersionLifecycleStatus }[]>`
-    WITH clock AS (SELECT now() AS ref_time),
-    winner AS (
-      SELECT pv.id FROM public.price_versions pv CROSS JOIN clock
-      WHERE pv.cancelled_at IS NULL AND pv.is_dedicated = false AND pv.effective_from <= clock.ref_time
-        AND ((pv.model_id IS NULL AND ${row.model_id}::uuid IS NULL) OR pv.model_id = ${row.model_id}::uuid)
-        AND pv.operation = ${row.operation} AND pv.side = ${row.side} AND pv.currency = ${row.currency}
-      ORDER BY pv.effective_from DESC, pv.version DESC, pv.id DESC LIMIT 1
-    )
-    SELECT CASE
-      WHEN pv.cancelled_at IS NOT NULL THEN 'CANCELLED'
-      WHEN pv.effective_from > clock.ref_time THEN 'SCHEDULED'
-      WHEN pv.is_dedicated THEN CASE WHEN pv.effective_to IS NOT NULL AND pv.effective_to <= clock.ref_time THEN 'RETIRED' ELSE 'ACTIVE' END
-      WHEN NOT EXISTS (SELECT 1 FROM winner w WHERE w.id = pv.id) THEN 'SUPERSEDED'
-      WHEN pv.effective_to IS NOT NULL AND pv.effective_to <= clock.ref_time THEN 'RETIRED'
-      ELSE 'ACTIVE'
-    END AS lifecycle_status
-    FROM public.price_versions pv CROSS JOIN clock WHERE pv.id = ${row.id}::uuid
-  `;
-  if (statusRow?.lifecycle_status) return statusRow.lifecycle_status;
-  const nowMs = Date.now();
-  if (Date.parse(row.effective_from) > nowMs) return "SCHEDULED";
-  if (row.effective_to !== null && Date.parse(row.effective_to) <= nowMs) return "RETIRED";
-  return "ACTIVE";
-}
-
-export async function findDependentCostPlusCustomerVersions(
-  tx: SQL,
-  target: { readonly id: string; readonly model_id: string | null; readonly operation: string },
-  cutoffIso: string,
-): Promise<string[]> {
-  const [otherSupplier] = await tx<{ id: string }[]>`
-    WITH active_suppliers AS (
-      SELECT * FROM (
-        SELECT DISTINCT ON (model_id, operation, side, currency) id, model_id, operation,
-          CASE WHEN id = ${target.id}::uuid THEN ${cutoffIso}::timestamptz ELSE effective_to END AS simulated_effective_to
-        FROM public.price_versions
-        WHERE side = 'SUPPLIER' AND cancelled_at IS NULL AND is_dedicated = false AND effective_from <= ${cutoffIso}::timestamptz
-        ORDER BY model_id NULLS FIRST, operation, side, currency, effective_from DESC, version DESC, id DESC
-      ) latest
-      WHERE latest.simulated_effective_to IS NULL OR latest.simulated_effective_to > ${cutoffIso}::timestamptz
-    )
-    SELECT id FROM active_suppliers
-    WHERE ((${target.model_id}::uuid IS NULL AND model_id IS NULL) OR (${target.model_id}::uuid IS NOT NULL AND (model_id = ${target.model_id}::uuid OR model_id IS NULL)))
-      AND ((${target.operation}::text = '*' AND operation = '*') OR (${target.operation}::text <> '*' AND operation IN (${target.operation}::text, '*')))
-    LIMIT 1
-  `;
-  if (otherSupplier) return [];
-
-  const candidateRows = await tx<{ id: string; pricing_spec: PricingSpecContract | string }[]>`
-    WITH enabled_dedicated_ids AS (
-      SELECT rate_card_price_version_id AS id FROM public.pricing_modifiers WHERE enabled = true AND rate_card_price_version_id IS NOT NULL
-      UNION
-      SELECT price_version_id AS id FROM public.org_pricing_overrides WHERE enabled = true AND price_version_id IS NOT NULL
-    ),
-    active_standard_customer AS (
-      SELECT * FROM (
-        SELECT DISTINCT ON (model_id, operation, side, currency) id, model_id, operation, pricing_spec, effective_to
-        FROM public.price_versions
-        WHERE side = 'CUSTOMER' AND cancelled_at IS NULL AND is_dedicated = false AND effective_from <= ${cutoffIso}::timestamptz
-        ORDER BY model_id NULLS FIRST, operation, side, currency, effective_from DESC, version DESC, id DESC
-      ) latest
-      WHERE latest.effective_to IS NULL OR latest.effective_to > ${cutoffIso}::timestamptz
-    ),
-    candidate_customer AS (
-      SELECT id, model_id, operation, pricing_spec FROM active_standard_customer
-      UNION
-      SELECT id, model_id, operation, pricing_spec FROM public.price_versions
-      WHERE side = 'CUSTOMER' AND cancelled_at IS NULL AND is_dedicated = false
-        AND effective_from > ${cutoffIso}::timestamptz AND (effective_to IS NULL OR effective_to > ${cutoffIso}::timestamptz)
-      UNION
-      SELECT id, model_id, operation, pricing_spec FROM public.price_versions
-      WHERE side = 'CUSTOMER' AND cancelled_at IS NULL
-        AND (effective_to IS NULL OR effective_to > ${cutoffIso}::timestamptz) AND id IN (SELECT id FROM enabled_dedicated_ids)
-    )
-    SELECT id, pricing_spec FROM candidate_customer
-    WHERE pricing_spec ? 'formula'
-      AND (${target.model_id}::uuid IS NULL OR model_id = ${target.model_id}::uuid OR model_id IS NULL)
-      AND (${target.operation}::text = '*' OR operation = '*' OR operation = ${target.operation}::text)
-    ORDER BY id ASC
-  `;
-
-  const dependentIds: string[] = [];
-  for (const row of candidateRows) {
-    const formula = parseJsonField<PricingSpecContract>(row.pricing_spec, {}).formula;
-    if (!formula) continue;
-    if (formula.mode === "cost_plus") {
-      dependentIds.push(row.id);
-      continue;
-    }
-    try {
-      if (compileFormulaSpec(formula as FormulaSpec, "CUSTOMER").usesSupplierCost) {
-        dependentIds.push(row.id);
-      }
-    } catch {
-      continue;
-    }
-  }
-  return dependentIds;
 }
 
 export async function assertFormulaGuardrailInTx(
@@ -497,38 +363,223 @@ export async function assertFormulaGuardrailInTx(
   }
 }
 
-export async function findActiveRuleReferencesInTx(
+export async function publishDisplayRateCardsInTx(
   tx: SQL,
-  versionId: string,
-): Promise<{ readonly modifierIds: string[]; readonly overrideIds: string[] }> {
-  const [mods, ovs] = await Promise.all([
-    tx<{ id: string }[]>`
-      SELECT id FROM public.pricing_modifiers
-      WHERE enabled = true AND rate_card_price_version_id = ${versionId}::uuid ORDER BY id ASC
-    `,
-    tx<{ id: string }[]>`
-      SELECT id FROM public.org_pricing_overrides
-      WHERE enabled = true AND price_version_id = ${versionId}::uuid ORDER BY id ASC
-    `,
-  ]);
-  return { modifierIds: mods.map((row) => row.id), overrideIds: ovs.map((row) => row.id) };
-}
-
-export async function findActiveStandardWinnerIdInTx(
-  tx: SQL,
-  scope: {
-    readonly model_id: string | null;
-    readonly operation: string;
-    readonly side: string;
-    readonly currency: string;
+  input: {
+    readonly cards: readonly DisplayRateCardPublishSpec[];
+    readonly decimalsMap: CurrencyDecimalsMap;
+    readonly effectiveFrom: string;
+    readonly source: "MANUAL" | "SYNC";
+    readonly allowNegativeMargin: boolean;
+    readonly errorLabel: string;
+    readonly fallbackErrorMessage?: string | undefined;
+    readonly resolveLifecycle?: boolean | undefined;
   },
-): Promise<string | null> {
-  const [winner] = await tx<{ id: string }[]>`
-    SELECT id FROM public.price_versions
-    WHERE cancelled_at IS NULL AND is_dedicated = false AND effective_from <= clock_timestamp()
-      AND ((model_id IS NULL AND ${scope.model_id}::uuid IS NULL) OR model_id = ${scope.model_id}::uuid)
-      AND operation = ${scope.operation} AND side = ${scope.side} AND currency = ${scope.currency}
-    ORDER BY effective_from DESC, version DESC, id DESC LIMIT 1
+): Promise<PriceVersionView[]> {
+  if (input.cards.length === 0) return [];
+
+  type PreparedCard = {
+    readonly id: string;
+    readonly modelId: string;
+    readonly side: "SUPPLIER" | "CUSTOMER";
+    readonly currency: string;
+    readonly rates: Partial<Record<Dimension, Rational>>;
+    readonly ceilings: Partial<Record<Dimension, string>>;
+    readonly pricingSpec: PricingSpec;
+  };
+
+  const prepared: PreparedCard[] = [];
+  let preloadedPlan: LoadedCompiledPricingPlan | null = null;
+  const pendingSupplierOverlays: RateCard[] = [];
+
+  for (const card of input.cards) {
+    const payload = convertDisplayRatesToPriceVersionPayload(
+      card.displayRates,
+      card.currency,
+      input.decimalsMap,
+    );
+    if (
+      Object.keys(payload.rates).length === 0 &&
+      payload.pricingSpec.reasoning_rate === undefined
+    ) {
+      throw new GatewayError(
+        400,
+        "validation_error",
+        `${input.errorLabel} ${card.side} ${card.currency} rate card for ${card.model.public_id} must specify at least one rate`,
+      );
+    }
+    const id = fastUuidV7();
+    const candidateCard = validateAndPrepareRateCard({
+      id,
+      side: card.side,
+      currency: card.currency,
+      basis: "PROVIDER_USAGE",
+      modelRow: card.model,
+      operation: "*",
+      rates: payload.rates,
+      ceilings: payload.ceilings,
+      pricingSpec: payload.pricingSpec,
+      fallbackErrorMessage: input.fallbackErrorMessage,
+    });
+    if (card.side === "SUPPLIER") {
+      if (preloadedPlan) {
+        overlayRateCardInCompiledPlan(preloadedPlan.pricingPlan, candidateCard);
+      } else {
+        pendingSupplierOverlays.push(candidateCard);
+      }
+    }
+    if (
+      card.checkNegativeMargin !== false &&
+      card.side === "CUSTOMER" &&
+      !input.allowNegativeMargin
+    ) {
+      if (!preloadedPlan) {
+        preloadedPlan = await loadCompiledPricingPlan(tx, { ratedAtIso: input.effectiveFrom });
+        for (const supCard of pendingSupplierOverlays) {
+          overlayRateCardInCompiledPlan(preloadedPlan.pricingPlan, supCard);
+        }
+        pendingSupplierOverlays.length = 0;
+      }
+      await assertCustomerMarginInTx(tx, {
+        candidateCard,
+        modelPublicId: card.model.public_id,
+        effectiveFromIso: input.effectiveFrom,
+        allowNegativeMargin: input.allowNegativeMargin,
+        preloadedPlan,
+      });
+    }
+    prepared.push({
+      id,
+      modelId: card.model.id,
+      side: card.side,
+      currency: card.currency,
+      rates: payload.rates,
+      ceilings: payload.ceilings,
+      pricingSpec: payload.pricingSpec,
+    });
+  }
+
+  const uniqueModelIds = [...new Set(prepared.map((card) => card.modelId))].sort();
+  await tx<{ id: string }[]>`
+    SELECT id
+    FROM public.models
+    WHERE id = ANY(${tx.array(uniqueModelIds, "UUID")})
+    ORDER BY id ASC
+    FOR UPDATE
   `;
-  return winner?.id ?? null;
+  const maxVersionRows = await tx<
+    {
+      model_id: string;
+      operation: string;
+      side: string;
+      currency: string;
+      max_version: number | string;
+    }[]
+  >`
+    SELECT model_id, operation, side, currency, coalesce(max(version), 0)::int AS max_version
+    FROM public.price_versions
+    WHERE model_id = ANY(${tx.array(uniqueModelIds, "UUID")})
+      AND operation = '*'
+    GROUP BY model_id, operation, side, currency
+  `;
+  const versionCounter = new Map<string, number>();
+  for (const row of maxVersionRows) {
+    versionCounter.set(
+      `${row.model_id}\0${row.operation}\0${row.side}\0${row.currency}`,
+      Number(row.max_version) || 0,
+    );
+  }
+
+  const ids: string[] = [];
+  const modelIds: string[] = [];
+  const sides: string[] = [];
+  const currencies: string[] = [];
+  const ratesJson: string[] = [];
+  const ceilingsJson: string[] = [];
+  const pricingSpecsJson: string[] = [];
+  const versions: number[] = [];
+  const digests: string[] = [];
+
+  for (const card of prepared) {
+    const scopeKey = `${card.modelId}\0*\0${card.side}\0${card.currency}`;
+    const nextVersion = (versionCounter.get(scopeKey) ?? 0) + 1;
+    versionCounter.set(scopeKey, nextVersion);
+    const digest = computePriceVersionDigest({
+      modelId: card.modelId,
+      operation: "*",
+      side: card.side,
+      currency: card.currency,
+      basis: "PROVIDER_USAGE",
+      rates: card.rates,
+      ceilings: card.ceilings,
+      pricingSpec: card.pricingSpec,
+      version: nextVersion,
+      effectiveFrom: input.effectiveFrom,
+    });
+    ids.push(card.id);
+    modelIds.push(card.modelId);
+    sides.push(card.side);
+    currencies.push(card.currency);
+    ratesJson.push(JSON.stringify(card.rates));
+    ceilingsJson.push(JSON.stringify(card.ceilings));
+    pricingSpecsJson.push(JSON.stringify(card.pricingSpec));
+    versions.push(nextVersion);
+    digests.push(digest);
+  }
+
+  const insertedRows = await tx<RawPriceVersionDbRow[]>`
+    INSERT INTO public.price_versions (
+      id, model_id, operation, side, currency, basis,
+      rates, ceilings, pricing_spec, version, effective_from, is_dedicated, source, source_digest
+    )
+    SELECT
+      v.id,
+      v.model_id,
+      '*',
+      v.side,
+      v.currency,
+      'PROVIDER_USAGE',
+      v.rates::jsonb,
+      v.ceilings::jsonb,
+      v.pricing_spec::jsonb,
+      v.version,
+      ${input.effectiveFrom}::timestamptz,
+      false,
+      ${input.source},
+      v.source_digest
+    FROM UNNEST(
+      ${tx.array(ids, "UUID")},
+      ${tx.array(modelIds, "UUID")},
+      ${tx.array(sides, "TEXT")},
+      ${tx.array(currencies, "TEXT")},
+      ${tx.array(ratesJson, "TEXT")},
+      ${tx.array(ceilingsJson, "TEXT")},
+      ${tx.array(pricingSpecsJson, "TEXT")},
+      ${tx.array(versions, "INTEGER")},
+      ${tx.array(digests, "TEXT")}
+    ) AS v(id, model_id, side, currency, rates, ceilings, pricing_spec, version, source_digest)
+    RETURNING
+      id, model_id, operation, side, currency, basis, rates, ceilings, pricing_spec, version,
+      to_char(effective_from AT TIME ZONE 'UTC', ${TS_ISO_FMT}) AS effective_from,
+      to_char(effective_to AT TIME ZONE 'UTC', ${TS_ISO_FMT}) AS effective_to,
+      to_char(cancelled_at AT TIME ZONE 'UTC', ${TS_ISO_FMT}) AS cancelled_at,
+      is_dedicated, source, source_digest,
+      to_char(created_at AT TIME ZONE 'UTC', ${TS_ISO_FMT}) AS created_at
+  `;
+
+  if (!input.resolveLifecycle) return [];
+
+  const rowById = new Map(insertedRows.map((row) => [row.id, row]));
+  const orderedRows: RawPriceVersionDbRow[] = [];
+  for (const card of prepared) {
+    const row = rowById.get(card.id);
+    if (row) orderedRows.push(row);
+  }
+  const lifecycleById = await resolvePriceVersionLifecycleStatuses(tx, orderedRows);
+  return orderedRows.map((row) =>
+    mapPriceVersionRow({
+      ...row,
+      lifecycle_status: lifecycleById.get(row.id) ?? "ACTIVE",
+    }),
+  );
 }

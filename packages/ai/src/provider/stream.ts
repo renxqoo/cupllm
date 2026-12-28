@@ -19,9 +19,11 @@ import { type SSEEvent } from "../protocol/wire/sse.ts";
 import {
   UpstreamStreamError,
   classifyProviderResponseError,
-  evaluateErrorRules,
+  compileErrorRules,
+  compileUsageAliasRules,
+  evaluateCompiledErrorRules,
   mergeUsageSources,
-  mergeUsageWithAliases,
+  mergeUsageWithCompiledAliases,
   type MatchedProviderError,
 } from "./declarative.ts";
 import { type MergedProviderOverrides } from "./request-config.ts";
@@ -341,8 +343,10 @@ export function createProviderStream(options: ProviderStreamOptions) {
       ...(options.maxAggregateBytes !== undefined && { maxAggregate: options.maxAggregateBytes }),
     },
   );
-  const errorRules = overrides.error_rules;
-  const usageAliases = overrides.usage_aliases;
+  const compiledErrorRules = compileErrorRules(overrides.error_rules);
+  const compiledUsageAliases = compileUsageAliasRules(overrides.usage_aliases);
+  const hasErrorRules = compiledErrorRules.length > 0;
+  const hasUsageAliases = compiledUsageAliases.length > 0;
   let hasTargetOutput = false;
   let aliases: StreamAliasedUsage | undefined;
   let latestAliases: Usage | undefined;
@@ -369,8 +373,8 @@ export function createProviderStream(options: ProviderStreamOptions) {
       );
     }
     if (
-      !errorRules.length &&
-      !usageAliases.length &&
+      !hasErrorRules &&
+      !hasUsageAliases &&
       !isNamedStreamFailure(event.event) &&
       !event.data.includes('"error"') &&
       !event.data.includes('"response.failed"')
@@ -394,35 +398,38 @@ export function createProviderStream(options: ProviderStreamOptions) {
     }
     const error = translator.answered
       ? undefined
-      : (evaluateErrorRules(upstreamStatus, providerBody, errorRules) ??
-        classifyProviderResponseError(upstreamStatus, providerBody, event.event));
+      : ((hasErrorRules
+          ? evaluateCompiledErrorRules(upstreamStatus, providerBody, compiledErrorRules)
+          : null) ?? classifyProviderResponseError(upstreamStatus, providerBody, event.event));
     if (observe) observe(providerBody, event.event, error ?? undefined);
     if (error) {
       failedFrame = providerBody;
       throw new UpstreamStreamError(error, "Upstream stream error");
     }
-    const reportChatOutputSample = translator.source === "chat" && usageAliases.length > 0;
+    const reportChatOutputSample = translator.source === "chat" && hasUsageAliases;
     let reported: Usage | undefined;
     let aliasConflict: ModelError | undefined;
-    try {
-      reported = mergeUsageWithAliases(undefined, providerBody, usageAliases);
-    } catch (error) {
-      if (!isUsageConflict(error)) throw error;
-      aliasConflict = error;
+    if (hasUsageAliases) {
+      try {
+        reported = mergeUsageWithCompiledAliases(undefined, providerBody, compiledUsageAliases);
+      } catch (error) {
+        if (!isUsageConflict(error)) throw error;
+        aliasConflict = error;
+      }
     }
-    const aliasedCacheWrites = cacheWriteUsage(reported);
+    const aliasedCacheWrites = reported ? cacheWriteUsage(reported) : undefined;
     if (aliasedCacheWrites && reported) clearCacheWriteUsage(reported);
     const frame = translator.consume(
       event,
       trackSourceContent,
-      usageAliases.length > 0 ? copyExact(providerBody, { ...providerBody }) : providerBody,
+      reported !== undefined ? copyExact(providerBody, { ...providerBody }) : providerBody,
       false,
       reportChatOutputSample,
       aliasedCacheWrites,
       reported,
     );
     if (aliasConflict) translator.reportUsageConflict(aliasConflict);
-    if (usageAliases.length > 0) {
+    if (hasUsageAliases) {
       if (reported) latestAliases = { ...latestAliases, ...reported };
       translator.guardUsage(() => {
         aliases = mergeStreamUsageAliases(

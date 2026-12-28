@@ -530,6 +530,7 @@ describe("T8.1 Enterprise Member Sub-Quotas, Billing Profile & Org Audit Logs (V
     const overBody = (await overCap.json()) as { error: { code: string } };
     expect(overBody.error.code).toBe("member_allocation_exceeded");
 
+    await f.gateway.deps.settlementBatcher.drain();
     const audit = await auditBillingConservation(f.db, f.quotaGuard);
     expect(audit.violations).toEqual([]);
     expect(audit.ok).toBe(true);
@@ -788,6 +789,7 @@ describe("T8.1 Enterprise Member Sub-Quotas, Billing Profile & Org Audit Logs (V
       expect(row.organization_id).toBe(f.orgId);
     }
 
+    await f.gateway.deps.settlementBatcher.drain();
     const finalAudit = await auditBillingConservation(f.db, f.quotaGuard);
     expect(finalAudit.violations).toEqual([]);
     expect(finalAudit.ok).toBe(true);

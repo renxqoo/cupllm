@@ -269,6 +269,123 @@ export async function expireDueGrants(db: SQL, quotaGuard: QuotaGuard | null, no
   return { expiredGrantCount, expiredAtomsTotal, orgsAffected };
 }
 
+export type ActivateOrResetSubscriptionInTxInput = {
+  readonly planId: string;
+  readonly allowanceAtoms: bigint;
+  readonly periodStart: string;
+  readonly periodEnd: string;
+  readonly nextAllowanceResetAt: string;
+  readonly idempotencyKey: string;
+  readonly expireIdempotencyKey?: string | undefined;
+  readonly externalSubscriptionId?: string | null | undefined;
+  readonly mode?: "ACTIVATE" | "RESET" | undefined;
+  readonly expectedSubscriptionId?: string | null | undefined;
+  readonly expectedResetAt?: string | null | undefined;
+  readonly reference?: readonly [string, string | null] | undefined;
+  readonly skipPlanCheck?: boolean | undefined;
+};
+
+export type ActivateOrResetSubscriptionInTxResult = {
+  readonly applied: boolean;
+  readonly subscriptionId: string;
+  readonly transactionId: string;
+  readonly expiredAtoms: bigint;
+};
+
+export async function activateOrResetSubscriptionInTx(
+  tx: SQL,
+  wallet: LockedWallet,
+  input: ActivateOrResetSubscriptionInTxInput,
+): Promise<ActivateOrResetSubscriptionInTxResult> {
+  const isGuardedReset =
+    input.mode === "RESET" && Boolean(input.expectedSubscriptionId || input.expectedResetAt);
+  if (!isGuardedReset) assertPositiveAtoms(input.allowanceAtoms, "allowanceAtoms");
+
+  const expectedSubId = input.expectedSubscriptionId ?? null;
+  const expectedResetAt = input.expectedResetAt ?? null;
+  const [activeSub]: ActiveSubscriptionRow[] =
+    input.mode === "RESET"
+      ? await tx`SELECT id, plan_id, allowance_atoms::text, remaining_atoms::text FROM public.subscriptions WHERE organization_id = ${wallet.organizationId}::uuid AND status = 'ACTIVE' AND period_end > now() AND (${expectedSubId}::uuid IS NULL OR id = ${expectedSubId}::uuid) AND (${expectedResetAt}::timestamptz IS NULL OR next_allowance_reset_at = ${expectedResetAt}::timestamptz) FOR UPDATE`
+      : await tx`SELECT id, plan_id, allowance_atoms::text, remaining_atoms::text FROM public.subscriptions WHERE organization_id = ${wallet.organizationId}::uuid AND status = 'ACTIVE' FOR UPDATE`;
+  if (input.mode === "RESET" && !activeSub) {
+    return {
+      applied: false,
+      subscriptionId: expectedSubId ?? "",
+      transactionId: "",
+      expiredAtoms: 0n,
+    };
+  }
+  if (!isGuardedReset && !input.skipPlanCheck) {
+    const [plan]: { currency: SettlementCurrency }[] =
+      await tx`SELECT currency FROM public.plans WHERE id = ${input.planId}::uuid`;
+    if (!plan) failBilling("PLAN_NOT_FOUND", "Plan not found", 404);
+    if (plan.currency !== wallet.currency) {
+      failBilling("CURRENCY_MISMATCH", "Plan currency mismatch");
+    }
+  }
+  const allowanceAtoms = isGuardedReset
+    ? toBigInt(activeSub!.allowance_atoms, "allowance_atoms")
+    : input.allowanceAtoms;
+  const allowanceText = `${allowanceAtoms}`;
+  const insertSubscription = async () => {
+    const rows: { id: string }[] =
+      await tx`INSERT INTO public.subscriptions (organization_id, plan_id, currency, status, allowance_atoms, remaining_atoms, period_start, period_end, next_allowance_reset_at, external_subscription_id) VALUES (${wallet.organizationId}::uuid, ${input.planId}::uuid, ${wallet.currency}, 'ACTIVE', ${allowanceText}::bigint, ${allowanceText}::bigint, ${input.periodStart}::timestamptz, ${input.periodEnd}::timestamptz, ${input.nextAllowanceResetAt}::timestamptz, ${input.externalSubscriptionId ?? null}) RETURNING id`;
+    return rows[0]!.id;
+  };
+  let expiredAtoms = 0n;
+  let subscriptionId = "";
+  let kind: "SUBSCRIPTION_GRANT" | "SUBSCRIPTION_RESET" = "SUBSCRIPTION_GRANT";
+  if (activeSub) {
+    const priorRemainingAtoms = toBigInt(activeSub.remaining_atoms, "remaining_atoms");
+    if (priorRemainingAtoms > 0n) {
+      expiredAtoms = priorRemainingAtoms;
+      await applyWalletDeltaInTx(
+        tx,
+        wallet,
+        input.expireIdempotencyKey ?? `${input.idempotencyKey}:expire`,
+        "SUBSCRIPTION_EXPIRE",
+        [-priorRemainingAtoms, 0n, 0n],
+        {
+          subscriptionId: activeSub.id,
+          reference: ["subscription", activeSub.id],
+          skipWalletUpdate: true,
+        },
+      );
+    }
+    if (
+      input.mode === "RESET" ||
+      (input.mode === undefined && activeSub.plan_id === input.planId)
+    ) {
+      subscriptionId = activeSub.id;
+      kind = "SUBSCRIPTION_RESET";
+      if (isGuardedReset) {
+        await tx`UPDATE public.subscriptions SET remaining_atoms = allowance_atoms, next_allowance_reset_at = LEAST(${input.nextAllowanceResetAt}::timestamptz, period_end), updated_at = now() WHERE id = ${activeSub.id}::uuid`;
+      } else if (
+        input.externalSubscriptionId !== undefined &&
+        input.externalSubscriptionId !== null
+      ) {
+        await tx`UPDATE public.subscriptions SET plan_id = ${input.planId}::uuid, allowance_atoms = ${allowanceText}::bigint, remaining_atoms = ${allowanceText}::bigint, period_start = ${input.periodStart}::timestamptz, period_end = ${input.periodEnd}::timestamptz, next_allowance_reset_at = ${input.nextAllowanceResetAt}::timestamptz, external_subscription_id = COALESCE(${input.externalSubscriptionId}, external_subscription_id), updated_at = now() WHERE id = ${activeSub.id}::uuid`;
+      } else {
+        await tx`UPDATE public.subscriptions SET plan_id = ${input.planId}::uuid, allowance_atoms = ${allowanceText}::bigint, remaining_atoms = ${allowanceText}::bigint, period_start = ${input.periodStart}::timestamptz, period_end = ${input.periodEnd}::timestamptz, next_allowance_reset_at = ${input.nextAllowanceResetAt}::timestamptz, updated_at = now() WHERE id = ${activeSub.id}::uuid`;
+      }
+    } else {
+      await tx`UPDATE public.subscriptions SET status = 'EXPIRED', remaining_atoms = 0, updated_at = now() WHERE id = ${activeSub.id}::uuid`;
+      subscriptionId = await insertSubscription();
+    }
+  } else {
+    subscriptionId = await insertSubscription();
+  }
+  const transactionId = await applyWalletDeltaInTx(
+    tx,
+    wallet,
+    input.idempotencyKey,
+    kind,
+    [allowanceAtoms, 0n, 0n],
+    { subscriptionId, reference: input.reference ?? ["subscription", subscriptionId] },
+  );
+  return { applied: true, subscriptionId, transactionId, expiredAtoms };
+}
+
 export function activateOrResetSubscription(
   db: SQL,
   quotaGuard: QuotaGuard | null,
@@ -285,85 +402,7 @@ export function activateOrResetSubscription(
         expiredAtoms: 0n,
       };
     }
-    const validatePlan = async () => {
-      const [plan]: { currency: SettlementCurrency }[] =
-        await tx`SELECT currency FROM public.plans WHERE id = ${input.planId}::uuid`;
-      if (!plan) failBilling("PLAN_NOT_FOUND", "Plan not found", 404);
-      if (plan.currency !== wallet.currency) {
-        failBilling("CURRENCY_MISMATCH", "Plan currency mismatch");
-      }
-    };
-    const expectedSubId = input.expectedSubscriptionId ?? null;
-    const expectedResetAt = input.expectedResetAt ?? null;
-    const [activeSub]: ActiveSubscriptionRow[] =
-      input.mode === "RESET"
-        ? await tx`SELECT id, plan_id, allowance_atoms::text, remaining_atoms::text FROM public.subscriptions WHERE organization_id = ${wallet.organizationId}::uuid AND status = 'ACTIVE' AND period_end > now() AND (${expectedSubId}::uuid IS NULL OR id = ${expectedSubId}::uuid) AND (${expectedResetAt}::timestamptz IS NULL OR next_allowance_reset_at = ${expectedResetAt}::timestamptz) FOR UPDATE`
-        : await tx`SELECT id, plan_id, allowance_atoms::text, remaining_atoms::text FROM public.subscriptions WHERE organization_id = ${wallet.organizationId}::uuid AND status = 'ACTIVE' FOR UPDATE`;
-    if (input.mode === "RESET" && !activeSub) {
-      return {
-        applied: false,
-        subscriptionId: expectedSubId ?? "",
-        transactionId: "",
-        expiredAtoms: 0n,
-      };
-    }
-    if (!isGuardedReset) await validatePlan();
-    const allowanceAtoms = isGuardedReset
-      ? toBigInt(activeSub!.allowance_atoms, "allowance_atoms")
-      : input.allowanceAtoms;
-    const allowanceText = `${allowanceAtoms}`;
-    const insertSubscription = async () => {
-      const rows: { id: string }[] =
-        await tx`INSERT INTO public.subscriptions (organization_id, plan_id, currency, status, allowance_atoms, remaining_atoms, period_start, period_end, next_allowance_reset_at, external_subscription_id) VALUES (${wallet.organizationId}::uuid, ${input.planId}::uuid, ${wallet.currency}, 'ACTIVE', ${allowanceText}::bigint, ${allowanceText}::bigint, ${input.periodStart}::timestamptz, ${input.periodEnd}::timestamptz, ${input.nextAllowanceResetAt}::timestamptz, ${input.externalSubscriptionId ?? null}) RETURNING id`;
-      return rows[0]!.id;
-    };
-    let expiredAtoms = 0n;
-    let subscriptionId = "";
-    let kind: "SUBSCRIPTION_GRANT" | "SUBSCRIPTION_RESET" = "SUBSCRIPTION_GRANT";
-    if (activeSub) {
-      const priorRemainingAtoms = toBigInt(activeSub.remaining_atoms, "remaining_atoms");
-      if (priorRemainingAtoms > 0n) {
-        expiredAtoms = priorRemainingAtoms;
-        await applyWalletDeltaInTx(
-          tx,
-          wallet,
-          `${input.idempotencyKey}:expire`,
-          "SUBSCRIPTION_EXPIRE",
-          [-priorRemainingAtoms, 0n, 0n],
-          {
-            subscriptionId: activeSub.id,
-            reference: ["subscription", activeSub.id],
-            skipWalletUpdate: true,
-          },
-        );
-      }
-      if (
-        input.mode === "RESET" ||
-        (input.mode === undefined && activeSub.plan_id === input.planId)
-      ) {
-        subscriptionId = activeSub.id;
-        kind = "SUBSCRIPTION_RESET";
-        if (isGuardedReset) {
-          await tx`UPDATE public.subscriptions SET remaining_atoms = allowance_atoms, next_allowance_reset_at = LEAST(${input.nextAllowanceResetAt}::timestamptz, period_end), updated_at = now() WHERE id = ${activeSub.id}::uuid`;
-        } else {
-          await tx`UPDATE public.subscriptions SET plan_id = ${input.planId}::uuid, allowance_atoms = ${allowanceText}::bigint, remaining_atoms = ${allowanceText}::bigint, period_start = ${input.periodStart}::timestamptz, period_end = ${input.periodEnd}::timestamptz, next_allowance_reset_at = ${input.nextAllowanceResetAt}::timestamptz, updated_at = now() WHERE id = ${activeSub.id}::uuid`;
-        }
-      } else {
-        await tx`UPDATE public.subscriptions SET status = 'EXPIRED', remaining_atoms = 0, updated_at = now() WHERE id = ${activeSub.id}::uuid`;
-        subscriptionId = await insertSubscription();
-      }
-    } else {
-      subscriptionId = await insertSubscription();
-    }
-    const transactionId = await applyWalletDeltaInTx(
-      tx,
-      wallet,
-      input.idempotencyKey,
-      kind,
-      [allowanceAtoms, 0n, 0n],
-      { subscriptionId, reference: ["subscription", subscriptionId] },
-    );
-    return { subscriptionId, transactionId, expiredAtoms };
+    return activateOrResetSubscriptionInTx(tx, wallet, input);
   });
 }
 

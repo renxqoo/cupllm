@@ -9,6 +9,7 @@ import {
   parseGeminiCountTokensModel,
   type DeclarativeProvider,
 } from "../index.ts";
+import { capKnownOutput } from "../provider/request.ts";
 import { isImageOperation } from "../values/vocabulary.ts";
 
 function makeDeclarativeProvider(
@@ -101,4 +102,52 @@ test("isImageOperation recognizes generation and edits only", () => {
   expect(isImageOperation("images")).toBe(true);
   expect(isImageOperation("image_edits")).toBe(true);
   expect(isImageOperation("chat")).toBe(false);
+});
+
+test("symptom: capKnownOutput treats explicit null max_completion_tokens or maxOutputTokens as present and inflates smaller output limits to bound", () => {
+  const chatWithNullCompletion: Record<string, unknown> = {
+    max_tokens: 200,
+    max_completion_tokens: null,
+  };
+  capKnownOutput(chatWithNullCompletion, "chat", 1000);
+  expect(chatWithNullCompletion).toEqual({ max_tokens: 200 });
+  expect("max_completion_tokens" in chatWithNullCompletion).toBe(false);
+
+  const chatCappedWithNullCompletion: Record<string, unknown> = {
+    max_tokens: 2500,
+    max_completion_tokens: null,
+  };
+  capKnownOutput(chatCappedWithNullCompletion, "chat", 1000);
+  expect(chatCappedWithNullCompletion).toEqual({ max_tokens: 1000 });
+  expect("max_completion_tokens" in chatCappedWithNullCompletion).toBe(false);
+
+  const chatWithNullMaxTokens: Record<string, unknown> = {
+    max_tokens: null,
+    max_completion_tokens: 200,
+  };
+  capKnownOutput(chatWithNullMaxTokens, "chat", 1000);
+  expect(chatWithNullMaxTokens).toEqual({ max_completion_tokens: 200 });
+  expect("max_tokens" in chatWithNullMaxTokens).toBe(false);
+
+  const chatBothNull: Record<string, unknown> = {
+    max_tokens: null,
+    max_completion_tokens: null,
+  };
+  capKnownOutput(chatBothNull, "chat", 1000);
+  expect(chatBothNull).toEqual({ max_completion_tokens: 1000 });
+  expect("max_tokens" in chatBothNull).toBe(false);
+
+  const geminiSnakeWithNullCamel: Record<string, unknown> = {
+    generationConfig: {
+      max_output_tokens: 200,
+      maxOutputTokens: null,
+    },
+  };
+  capKnownOutput(geminiSnakeWithNullCamel, "gemini", 1000);
+  expect(geminiSnakeWithNullCamel).toEqual({
+    generationConfig: { max_output_tokens: 200 },
+  });
+  expect(
+    "maxOutputTokens" in (geminiSnakeWithNullCamel.generationConfig as Record<string, unknown>),
+  ).toBe(false);
 });

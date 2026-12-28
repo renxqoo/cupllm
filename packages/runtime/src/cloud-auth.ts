@@ -11,6 +11,33 @@ interface AwsCredentials {
   region: string;
   sessionToken?: string;
 }
+
+const MAX_CRED_CACHE = 256;
+const awsCredCache = new Map<string, AwsCredentials>();
+const azureCredCache = new Map<string, { key: string; version: string | undefined }>();
+const hmacCredCache = new Map<string, { keyId?: string; secretKey: string }>();
+const awsSigningKeyCache = new Map<
+  string,
+  { readonly secretAccessKey: string; readonly key: Buffer }
+>();
+
+function lruGet<V>(cache: Map<string, V>, key: string): V | undefined {
+  const hit = cache.get(key);
+  if (hit !== undefined && cache.size >= MAX_CRED_CACHE / 2) {
+    cache.delete(key);
+    cache.set(key, hit);
+  }
+  return hit;
+}
+
+function lruSet<V>(cache: Map<string, V>, key: string, value: V): void {
+  if (cache.size >= MAX_CRED_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
+
 const invalid = () =>
   new GatewayError(422, "invalid_cloud_credentials", "Cloud credential configuration is invalid");
 function cloudCredentials(secret: string): Record<string, unknown> {
@@ -21,25 +48,36 @@ function cloudCredentials(secret: string): Record<string, unknown> {
   }
 }
 function awsCredentials(secret: string): AwsCredentials {
+  const cached = lruGet(awsCredCache, secret);
+  if (cached) return cached;
   const value = cloudCredentials(secret);
+  const accessKeyId = text(value.accessKeyId);
+  const secretAccessKey = text(value.secretAccessKey);
+  const region = text(value.region);
+  const sessionToken = value.sessionToken !== undefined ? text(value.sessionToken) : undefined;
   if (
-    !/^[A-Za-z0-9]{1,128}$/.test(text(value.accessKeyId)) ||
-    !/^[A-Za-z0-9/+=]{1,256}$/.test(text(value.secretAccessKey)) ||
-    !/^[a-z]{2}(?:-[a-z]+)+-\d+$/.test(text(value.region)) ||
-    (value.sessionToken !== undefined && !/^[\x21-\x7e]{1,16384}$/.test(text(value.sessionToken)))
+    !/^[A-Za-z0-9]{1,128}$/.test(accessKeyId) ||
+    !/^[A-Za-z0-9/+=]{1,256}$/.test(secretAccessKey) ||
+    !/^[a-z]{2}(?:-[a-z]+)+-\d+$/.test(region) ||
+    (sessionToken !== undefined && !/^[\x21-\x7e]{1,16384}$/.test(sessionToken))
   )
     throw invalid();
-  return {
-    accessKeyId: text(value.accessKeyId),
-    secretAccessKey: text(value.secretAccessKey),
-    region: text(value.region),
-    ...(value.sessionToken ? { sessionToken: text(value.sessionToken) } : {}),
+  const parsed: AwsCredentials = {
+    accessKeyId,
+    secretAccessKey,
+    region,
+    ...(sessionToken ? { sessionToken } : {}),
   };
+  lruSet(awsCredCache, secret, parsed);
+  return parsed;
 }
 function azureCredentials(
   secret: string,
   defaultApiVersion?: string,
 ): { key: string; version: string | undefined } {
+  const cacheKey = defaultApiVersion !== undefined ? `${defaultApiVersion}\0${secret}` : secret;
+  const cached = lruGet(azureCredCache, cacheKey);
+  if (cached) return cached;
   const value = secret.startsWith("{") ? cloudCredentials(secret) : { apiKey: secret };
   const key = text(value.apiKey);
   const version = typeof value.apiVersion === "string" ? value.apiVersion : defaultApiVersion;
@@ -48,20 +86,45 @@ function azureCredentials(
     (version !== undefined && !/^\d{4}-\d{2}-\d{2}(?:-preview)?$/.test(version))
   )
     throw invalid();
-  return { key, version };
+  const parsed = { key, version };
+  lruSet(azureCredCache, cacheKey, parsed);
+  return parsed;
 }
 
 function hmacCredentials(secret: string): { keyId?: string; secretKey: string } {
+  const cached = lruGet(hmacCredCache, secret);
+  if (cached) return cached;
+  let parsed: { keyId?: string; secretKey: string };
   if (secret.startsWith("{")) {
     const value = cloudCredentials(secret);
     const secretKey = text(value.secretKey);
     const keyId = value.keyId !== undefined ? text(value.keyId) : undefined;
     if (!secretKey) throw invalid();
     if (keyId !== undefined && !isValidHttpHeaderValue(keyId)) throw invalid();
-    return { ...(keyId ? { keyId } : {}), secretKey };
+    parsed = { ...(keyId ? { keyId } : {}), secretKey };
+  } else {
+    if (!secret) throw invalid();
+    parsed = { secretKey: secret };
   }
-  if (!secret) throw invalid();
-  return { secretKey: secret };
+  lruSet(hmacCredCache, secret, parsed);
+  return parsed;
+}
+
+function cachedAwsSigningKey(
+  accessKeyId: string,
+  secretAccessKey: string,
+  day: string,
+  region: string,
+  service: string,
+): Buffer {
+  const cacheKey = `${accessKeyId}\0${region}\0${service}\0${day}`;
+  const cached = lruGet(awsSigningKeyCache, cacheKey);
+  if (cached && cached.secretAccessKey === secretAccessKey) {
+    return cached.key;
+  }
+  const key = awsSigningKey(secretAccessKey, day, region, service);
+  lruSet(awsSigningKeyCache, cacheKey, { secretAccessKey, key });
+  return key;
 }
 
 export async function applyAuthToRequest(options: {
@@ -98,7 +161,8 @@ export async function applyAuthToRequest(options: {
     case "aws_sigv4": {
       const creds = awsCredentials(secret);
       const amzDate = awsAmzDate();
-      const signingKey = awsSigningKey(
+      const signingKey = cachedAwsSigningKey(
+        creds.accessKeyId,
         creds.secretAccessKey,
         amzDate.slice(0, 8),
         creds.region,
@@ -209,12 +273,52 @@ export function awsSigningKey(
   service: string,
 ): Buffer {
   const hmac = (key: string | Uint8Array, value: string) =>
-    nodeCrypto.createHmac("sha256", key).update(value).digest();
-  return hmac(hmac(hmac(hmac(`AWS4${secretAccessKey}`, day), region), service), "aws4_request");
+    new Bun.CryptoHasher("sha256", key).update(value).digest();
+  return Buffer.from(
+    hmac(hmac(hmac(hmac(`AWS4${secretAccessKey}`, day), region), service), "aws4_request"),
+  );
 }
 export function awsAmzDate(now = new Date()): string {
-  return now.toISOString().replace(/[:-]|\.\d{3}/g, "");
+  const iso = now.toISOString();
+  return `${iso.slice(0, 4)}${iso.slice(5, 7)}${iso.slice(8, 13)}${iso.slice(14, 16)}${iso.slice(17, 19)}Z`;
 }
+function encodeAwsPath(pathname: string): string {
+  let clean = true;
+  for (let i = 0; i < pathname.length; i++) {
+    const c = pathname.charCodeAt(i);
+    if (!(
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 48 && c <= 57) ||
+      c === 47 ||
+      c === 45 ||
+      c === 46 ||
+      c === 95 ||
+      c === 126
+    )) {
+      clean = false;
+      break;
+    }
+  }
+  if (clean) return pathname;
+  return pathname
+    .split("/")
+    .map((part) => uriEncode(part))
+    .join("/");
+}
+
+function normalizeAwsHeaderValue(raw: string): string {
+  const trimmed = raw.trim();
+  const len = trimmed.length;
+  for (let i = 0; i < len; i++) {
+    const c = trimmed.charCodeAt(i);
+    if (c < 32 || c > 126 || (c === 32 && i + 1 < len && trimmed.charCodeAt(i + 1) <= 32)) {
+      return trimmed.replace(/\s+/g, " ");
+    }
+  }
+  return trimmed;
+}
+
 export function signAwsRequest(
   url: URL,
   body: string | Uint8Array,
@@ -223,40 +327,41 @@ export function signAwsRequest(
   method = "POST",
 ): void {
   const day = scope.amzDate.slice(0, 8);
+  const bodyHash = sha256(body);
   headers.set("host", url.host);
   headers.set("x-amz-date", scope.amzDate);
-  headers.set("x-amz-content-sha256", sha256(body));
+  headers.set("x-amz-content-sha256", bodyHash);
   if (scope.sessionToken) headers.set("x-amz-security-token", scope.sessionToken);
-  const names = [...headers.keys()]
-    .filter((key) => key !== "authorization" && key !== "accept")
-    .sort();
-  const canonicalHeaders = names
-    .map((key) => `${key}:${headers.get(key)!.trim().replace(/\s+/g, " ")}\n`)
-    .join("");
-  const query = [...url.searchParams]
-    .map(([key, value]) => [uriEncode(key), uriEncode(value)])
-    .sort((a, b) =>
-      a[0]! < b[0]! ? -1 : a[0]! > b[0]! ? 1 : a[1]! < b[1]! ? -1 : a[1]! > b[1]! ? 1 : 0,
-    )
-    .map((pair) => pair.join("="))
-    .join("&");
-  const path = url.pathname
-    .split("/")
-    .map((part) => uriEncode(part))
-    .join("/");
-  const canonical = [
-    method.toUpperCase(),
-    path,
-    query,
-    canonicalHeaders,
-    names.join(";"),
-    sha256(body),
-  ].join("\n");
+  const names: string[] = [];
+  headers.forEach((_, key) => {
+    if (key !== "authorization" && key !== "accept") names.push(key);
+  });
+  names.sort();
+  let canonicalHeaders = "";
+  for (let i = 0; i < names.length; i++) {
+    const key = names[i]!;
+    canonicalHeaders += `${key}:${normalizeAwsHeaderValue(headers.get(key)!)}\n`;
+  }
+  let query = "";
+  if (url.search.length > 1) {
+    const pairs: [string, string][] = [];
+    url.searchParams.forEach((value, key) => {
+      pairs.push([uriEncode(key), uriEncode(value)]);
+    });
+    pairs.sort((a, b) =>
+      a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0,
+    );
+    query = pairs.map((pair) => `${pair[0]}=${pair[1]}`).join("&");
+  }
+  const path = encodeAwsPath(url.pathname);
+  const signedHeaders = names.join(";");
+  const canonical = `${method.toUpperCase()}\n${path}\n${query}\n${canonicalHeaders}\n${signedHeaders}\n${bodyHash}`;
   const credentialScope = `${day}/${scope.region}/${scope.service}/aws4_request`;
   const toSign = `AWS4-HMAC-SHA256\n${scope.amzDate}\n${credentialScope}\n${sha256(canonical)}`;
+  const signature = new Bun.CryptoHasher("sha256", scope.signingKey).update(toSign).digest("hex");
   headers.set(
     "authorization",
-    `AWS4-HMAC-SHA256 Credential=${scope.accessKeyId}/${credentialScope}, SignedHeaders=${names.join(";")}, Signature=${nodeCrypto.createHmac("sha256", scope.signingKey).update(toSign).digest("hex")}`,
+    `AWS4-HMAC-SHA256 Credential=${scope.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
   );
 }
 type TokenFetch = (url: URL, init: RequestInit) => Promise<Response>;
@@ -273,7 +378,7 @@ export class VertexTokens {
     private readonly clock = Date.now,
   ) {}
   async get(secret: string, signal: AbortSignal): Promise<string> {
-    const key = sha256(secret);
+    const key = secret;
     const nowMs = this.clock();
     let entry = this.entries.get(key);
     if (entry?.parsed) {

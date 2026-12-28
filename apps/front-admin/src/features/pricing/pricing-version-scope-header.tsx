@@ -1,7 +1,7 @@
 import {
   formatCurrencyOptionLabel,
   formatCurrencyShortLabel,
-  type CurrencyMeta,
+  type CurrencyRegistryEntry,
   type CurrencyRegistry,
 } from '@gateway/console-ui/lib/money'
 import { Alert, AlertDescription } from '@gateway/console-ui/ui/alert'
@@ -31,8 +31,8 @@ type Props = {
   operation: PricingOperation
   side: PricingSide
   currency: string
-  availableCurrencies: readonly CurrencyMeta[]
-  activeCurrencyMeta: CurrencyMeta | undefined
+  availableCurrencies: readonly CurrencyRegistryEntry[]
+  activeCurrencyMeta: CurrencyRegistryEntry | undefined
   modelActiveVersions: readonly PriceVersionView[]
   registry: CurrencyRegistry
   onModelChange: (modelId: string) => void

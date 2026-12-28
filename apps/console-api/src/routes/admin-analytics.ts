@@ -16,7 +16,7 @@ import {
   loadReportingFxContext,
   type ReportingRollupRow,
 } from "../lib/reporting-fx.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 
 const analyticsTimeseriesQuerySchema = z
   .object({
@@ -40,9 +40,7 @@ function readTotalCount(rows: readonly CountedRow[]): number {
 }
 
 export function registerAdminAnalyticsRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/overview/action-items", requireAdmin, async (c) => {
+  app.get("/admin/v1/overview/action-items", requireAdminAuth, async (c) => {
     const [
       unhealthyChannels,
       manualReviewTasks,
@@ -233,7 +231,7 @@ export function registerAdminAnalyticsRoutes(app: Hono<ConsoleEnv>, deps: Consol
     });
   });
 
-  app.get("/admin/v1/analytics/timeseries", requireAdmin, async (c) => {
+  app.get("/admin/v1/analytics/timeseries", requireAdminAuth, async (c) => {
     const query = parseQuery(c, analyticsTimeseriesQuerySchema);
     const defaults = defaultUtcDateRange(30);
     const from = query.from ?? defaults.from;

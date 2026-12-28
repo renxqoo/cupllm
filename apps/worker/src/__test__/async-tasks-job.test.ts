@@ -135,11 +135,16 @@ describe("Worker async-tasks polling, cloud signing, and background calibration"
       expect(closeCalls).toBe(0);
 
       expect(captured).toHaveLength(3);
-      expect(captured[0]?.headers.authorization).toStartWith("AWS4-HMAC-SHA256 ");
-      expect(captured[0]?.headers["x-amz-date"]).toMatch(/^\d{8}T\d{6}Z$/);
-      expect(captured[1]?.headers.authorization).toBe("Bearer ya29-worker-test-token");
-      expect(captured[2]?.headers["api-key"]).toBe("az-json-secret");
-      expect(captured[2]?.search).toContain("api-version=2024-06-01");
+      const bedrockReq = captured.find((req) =>
+        req.headers.authorization?.startsWith("AWS4-HMAC-SHA256 "),
+      );
+      const vertexReq = captured.find(
+        (req) => req.headers.authorization === "Bearer ya29-worker-test-token",
+      );
+      const azureReq = captured.find((req) => req.headers["api-key"] === "az-json-secret");
+      expect(bedrockReq?.headers["x-amz-date"]).toMatch(/^\d{8}T\d{6}Z$/);
+      expect(vertexReq).toBeDefined();
+      expect(azureReq?.search).toContain("api-version=2024-06-01");
 
       const hmacHeaders = new Headers();
       await applyAuthToRequest({

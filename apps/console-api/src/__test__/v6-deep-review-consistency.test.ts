@@ -538,6 +538,7 @@ describe("v6 deep-review consistency, pricing, security, and pagination regressi
     let resyncedPointsPerUsd: unknown = null;
     const adminDb = createMockSql((q, vals) => {
       if (q.includes("FROM public.sessions s")) return sessionFor(vals);
+      if (q.includes("SELECT code FROM public.currencies")) return [{ code: "USD" }];
       if (q.includes("SELECT code, decimals FROM public.currencies"))
         return [{ code: "USD", decimals: 9 }];
       if (q.includes("FROM public.models WHERE id = ANY"))

@@ -1,14 +1,11 @@
-import type {
-  CancelRegistrar,
-  FastUpstreamResult,
-  UpstreamTimingObserver,
-} from "@gateway/contracts";
+import type { FastUpstreamResult } from "@gateway/contracts";
 import {
   buildRequestBuffer,
-  EMPTY_BUF,
+  createActiveExchange,
+  createPooledConn,
   notDispatched,
   poolOrigin,
-  type ActiveExchange,
+  type Http1ExchangeOptions,
   type OutboundReservation,
   type PooledConn,
 } from "./bun-http1-codec.ts";
@@ -19,12 +16,10 @@ import { createBunHttp1SocketHandlers } from "./bun-http1-sockets.ts";
 import type { DialPermit, createDialScheduler } from "./dial-scheduler.ts";
 import { markUpstream } from "./transport-timing.ts";
 
-export { connectionFailure };
+export { connectionFailure, type Http1ExchangeOptions };
 
 export function createBunHttp1Pool(
   maxIdle: number,
-  sseFraming: WeakMap<Response, "chunked" | number>,
-  bufferedBodies: WeakMap<Response, Uint8Array>,
   dialScheduler: ReturnType<typeof createDialScheduler>,
 ) {
   const poolState = createBunHttp1PoolState(maxIdle, dialScheduler);
@@ -54,8 +49,6 @@ export function createBunHttp1Pool(
     failExchange,
     finishSuccess,
     createResponse,
-    bufferedBodies,
-    sseFraming,
   });
 
   const { dispatchAfterReady, socketHandlers } = createBunHttp1SocketHandlers({
@@ -70,64 +63,36 @@ export function createBunHttp1Pool(
     closeBodySink,
   });
 
-  function sendExchange<T>(
-    hostname: string,
-    port: number,
-    path: string,
-    method: string,
-    headers: Record<string, string>,
-    body: string | Uint8Array | undefined,
-    signal: AbortSignal | undefined,
-    dispatchDeadline: number | undefined,
-    releaseSlot: () => void,
-    fastMode: boolean,
-    tls?: { serverName?: string; rejectUnauthorized: true },
-    headersValidated = false,
-    onCancelRegister?: CancelRegistrar,
-    outbound?: OutboundReservation,
-    timing?: UpstreamTimingObserver,
-  ): Promise<T> {
+  function sendExchange<T>(options: Http1ExchangeOptions, fastMode: boolean): Promise<T> {
+    const {
+      hostname,
+      port,
+      path,
+      method,
+      headers,
+      body,
+      signal,
+      dispatchDeadline,
+      releaseSlot,
+      tls,
+      headersValidated = false,
+      onCancelRegister,
+      outbound,
+      timing,
+    } = options;
     const built = buildRequestBuffer(method, path, headers, body, headersValidated);
     const reqBuf = built.payload;
     const reqBytes = built.byteLength;
     const isTls = tls !== undefined;
     const origin = poolOrigin(hostname, port, tls);
     return new Promise<T>((resolve, reject) => {
-      const ex: ActiveExchange = {
-        method,
-        timing,
-        signal,
-        dispatchDeadline,
-        canHaveDispatched: false,
-        settledHeader: false,
-        finished: false,
-        informationalCount: 0,
-        headerBuf: null,
-        status: 502,
-        contentType: "",
-        headers: {},
-        connectionClose: false,
-        isChunked: false,
-        contentLength: -1,
-        bodyRemaining: -1,
-        bufferedChunks: null,
-        bufferedTotal: 0,
-        streamController: null,
-        zlibInput: null,
-        chunkBuf: EMPTY_BUF,
-        chunkState: { phase: "size" },
-        dispatchTimer: undefined,
-        abortHandler: undefined,
-        cancelDetach: undefined,
-        pendingWrite: null,
-        pendingWriteBytes: 0,
+      const ex = createActiveExchange(
+        options,
         fastMode,
-        resolve: resolve as (res: Response) => void,
-        resolveFast: fastMode ? (resolve as (res: FastUpstreamResult) => void) : undefined,
+        resolve as (res: Response) => void,
+        fastMode ? (resolve as (res: FastUpstreamResult) => void) : undefined,
         reject,
-        releaseSlot,
-        slotReleased: false,
-      };
+      );
 
       const taken = outbound?.take();
       if (outbound && !taken) {
@@ -136,20 +101,8 @@ export function createBunHttp1Pool(
         return;
       }
       const reused = taken?.idle && !taken.idle.closed ? taken.idle : popIdle(origin);
-      let conn: PooledConn = reused ?? {
-        origin,
-        isTls,
-        verifyHost: isTls ? tls.serverName || hostname : "",
-        socket: null,
-        connected: false,
-        closed: false,
-        inUse: true,
-        readPaused: false,
-        exchange: null,
-        writeBuf: null,
-        writeBytes: 0,
-        writeOffset: 0,
-      };
+      let conn: PooledConn =
+        reused ?? createPooledConn(origin, isTls, isTls ? tls.serverName || hostname : "");
       conn.exchange = ex;
       if (!reused) trackConn(conn);
       if (reused) taken?.dial?.release();
@@ -218,7 +171,7 @@ export function createBunHttp1Pool(
       }
 
       const startDial = (permit: DialPermit) => {
-        delete ex.dialAbort;
+        ex.dialAbort = undefined;
         if (ex.finished) {
           permit.release();
           return;
@@ -231,7 +184,7 @@ export function createBunHttp1Pool(
         }
         markUpstream(timing, "dial_start");
         conn.finishDial = () => {
-          delete conn.finishDial;
+          conn.finishDial = undefined;
           finished();
         };
         const onError = (error: unknown) => {
@@ -305,73 +258,11 @@ export function createBunHttp1Pool(
   return {
     reserve,
     tryReserveIdle,
-    send(
-      hostname: string,
-      port: number,
-      path: string,
-      method: string,
-      headers: Record<string, string>,
-      body: string | Uint8Array | undefined,
-      signal: AbortSignal | undefined,
-      dispatchDeadline: number | undefined,
-      releaseSlot: () => void,
-      tls?: { serverName?: string; rejectUnauthorized: true },
-      headersValidated = false,
-      onCancelRegister?: CancelRegistrar,
-      outbound?: OutboundReservation,
-      timing?: UpstreamTimingObserver,
-    ): Promise<Response> {
-      return sendExchange<Response>(
-        hostname,
-        port,
-        path,
-        method,
-        headers,
-        body,
-        signal,
-        dispatchDeadline,
-        releaseSlot,
-        false,
-        tls,
-        headersValidated,
-        onCancelRegister,
-        outbound,
-        timing,
-      );
+    send(options: Http1ExchangeOptions): Promise<Response> {
+      return sendExchange<Response>(options, false);
     },
-    sendFast(
-      hostname: string,
-      port: number,
-      path: string,
-      method: string,
-      headers: Record<string, string>,
-      body: string | Uint8Array | undefined,
-      signal: AbortSignal | undefined,
-      dispatchDeadline: number | undefined,
-      releaseSlot: () => void,
-      tls?: { serverName?: string; rejectUnauthorized: true },
-      headersValidated = false,
-      onCancelRegister?: CancelRegistrar,
-      outbound?: OutboundReservation,
-      timing?: UpstreamTimingObserver,
-    ): Promise<FastUpstreamResult> {
-      return sendExchange<FastUpstreamResult>(
-        hostname,
-        port,
-        path,
-        method,
-        headers,
-        body,
-        signal,
-        dispatchDeadline,
-        releaseSlot,
-        true,
-        tls,
-        headersValidated,
-        onCancelRegister,
-        outbound,
-        timing,
-      );
+    sendFast(options: Http1ExchangeOptions): Promise<FastUpstreamResult> {
+      return sendExchange<FastUpstreamResult>(options, true);
     },
     close() {
       closeAll(failExchange);

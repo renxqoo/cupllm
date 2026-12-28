@@ -23,9 +23,8 @@ import {
   TS_ISO_US_FMT,
   utcDateRangeToBounds,
 } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireClientAuth, requireOrgRole } from "../middleware/org-guard.ts";
 import { registerClientMarketplaceRoutes } from "./client-marketplace.ts";
-import { requireOrgMember } from "./client-orgs.ts";
 
 const usageSummaryQuerySchema = z
   .object({
@@ -100,13 +99,43 @@ const TX_CHARGE_SELECT_COLUMNS = `
   uc.error_code
 `;
 
+const CHARGE_PRUNE_WINDOW_MS = 24 * 3_600_000;
+
+function computeTransactionChargeWindow(
+  createdAtIso: string,
+): { readonly fromIso: string; readonly toIso: string } | null {
+  const tsMs = Date.parse(createdAtIso);
+  if (!Number.isFinite(tsMs)) return null;
+  return {
+    fromIso: new Date(tsMs - CHARGE_PRUNE_WINDOW_MS).toISOString(),
+    toIso: new Date(tsMs + CHARGE_PRUNE_WINDOW_MS).toISOString(),
+  };
+}
+
 async function queryChargesForTransaction(
   db: SQL,
   orgId: string,
   txRow: RawWalletTxRow,
   storedReqIds: readonly string[],
 ): Promise<TxChargeItem[]> {
+  const window = computeTransactionChargeWindow(txRow.created_at);
   if (storedReqIds.length > 0) {
+    const expectedCount = Math.min(storedReqIds.length, 100);
+    if (window) {
+      const pruned = await db.unsafe<TxChargeItem[]>(
+        `SELECT ${TX_CHARGE_SELECT_COLUMNS}
+         FROM public.usage_charges uc
+         LEFT JOIN public.models m ON m.id = uc.model_id
+         WHERE uc.organization_id = $1::uuid
+           AND uc.created_at >= $3::timestamptz
+           AND uc.created_at <= $4::timestamptz
+           AND uc.request_id = ANY($2::uuid[])
+         ORDER BY uc.created_at DESC, uc.id DESC
+         LIMIT 100`,
+        [orgId, [...storedReqIds], window.fromIso, window.toIso],
+      );
+      if (pruned.length >= expectedCount) return pruned;
+    }
     return db.unsafe<TxChargeItem[]>(
       `SELECT ${TX_CHARGE_SELECT_COLUMNS}
        FROM public.usage_charges uc
@@ -119,6 +148,23 @@ async function queryChargesForTransaction(
     );
   }
   if (txRow.reference_id && UUID_PATTERN.test(txRow.reference_id)) {
+    if (window) {
+      const pruned = await db.unsafe<TxChargeItem[]>(
+        `SELECT ${TX_CHARGE_SELECT_COLUMNS}
+         FROM public.usage_charges uc
+         LEFT JOIN public.models m ON m.id = uc.model_id
+         WHERE uc.organization_id = $1::uuid
+           AND uc.created_at >= $3::timestamptz
+           AND uc.created_at <= $4::timestamptz
+           AND (uc.id = $2::uuid OR uc.request_id = $2::uuid)
+         ORDER BY uc.created_at DESC, uc.id DESC
+         LIMIT 100`,
+        [orgId, txRow.reference_id, window.fromIso, window.toIso],
+      );
+      if (pruned.length > 0 || (txRow.kind !== "CHARGE_REFUND" && txRow.kind !== "USAGE_BATCH")) {
+        return pruned;
+      }
+    }
     return db.unsafe<TxChargeItem[]>(
       `SELECT ${TX_CHARGE_SELECT_COLUMNS}
        FROM public.usage_charges uc
@@ -134,13 +180,12 @@ async function queryChargesForTransaction(
 }
 
 export function registerClientBillingRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireClient = createSessionMiddleware(deps.db, deps.config, "client");
   registerClientMarketplaceRoutes(app, deps);
 
-  app.get("/api/v1/orgs/:orgId/wallet", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/wallet", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
 
     const [hydrated, redisState, walletMetaRows, grants] = await Promise.all([
       hydrateOrgBalance(deps.db, orgId),
@@ -191,10 +236,10 @@ export function registerClientBillingRoutes(app: Hono<ConsoleEnv>, deps: Console
     });
   });
 
-  app.get("/api/v1/orgs/:orgId/transactions", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/transactions", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const query = parseQuery(c, walletTransactionsQuerySchema);
 
     const rows = await deps.db<RawWalletTxRow[]>`
@@ -253,11 +298,11 @@ export function registerClientBillingRoutes(app: Hono<ConsoleEnv>, deps: Console
     });
   });
 
-  app.get("/api/v1/orgs/:orgId/transactions/:txId/charges", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/transactions/:txId/charges", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const txId = requireUuid(c.req.param("txId"), "txId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
 
     const [txRow] = await deps.db<RawWalletTxRow[]>`
       SELECT
@@ -307,10 +352,10 @@ export function registerClientBillingRoutes(app: Hono<ConsoleEnv>, deps: Console
     return c.json({ transaction, items: chargeRows });
   });
 
-  app.get("/api/v1/orgs/:orgId/usage", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/usage", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    const actor = await requireOrgMember(deps.db, orgId, auth.user.id);
+    const actor = await requireOrgRole(c, deps.db, orgId, auth.user.id);
     const query = parseQuery(c, usageChargesQuerySchema);
     const memberFilter = actor.role === "MEMBER" ? auth.user.id : null;
 
@@ -379,10 +424,10 @@ export function registerClientBillingRoutes(app: Hono<ConsoleEnv>, deps: Console
     return c.json({ items: page.items, next_cursor: page.nextCursor });
   });
 
-  app.get("/api/v1/orgs/:orgId/usage/summary", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/usage/summary", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    const actor = await requireOrgMember(deps.db, orgId, auth.user.id);
+    const actor = await requireOrgRole(c, deps.db, orgId, auth.user.id);
     const query = parseQuery(c, usageSummaryQuerySchema);
     const memberFilter = actor.role === "MEMBER" ? auth.user.id : null;
     const defaults = defaultUtcDateRange(30);
@@ -502,10 +547,10 @@ export function registerClientBillingRoutes(app: Hono<ConsoleEnv>, deps: Console
     });
   });
 
-  app.get("/api/v1/orgs/:orgId/usage/export.csv", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/usage/export.csv", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const query = parseQuery(c, usageExportQuerySchema);
     const csv = await deps.payments.exportUsageChargesCsv({
       organizationId: orgId,

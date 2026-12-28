@@ -130,6 +130,9 @@ describe("Module 5B-1: is_dedicated pricing lifecycle, rules, and sync", () => {
 
     const db = createMockSql((q, vals) => {
       if (q.includes("FROM public.sessions s")) return adminSession();
+      if (q.includes("SELECT code FROM public.currencies")) {
+        return [{ code: "USD" }];
+      }
       if (q.includes("SELECT code, decimals FROM public.currencies")) {
         return [{ code: "USD", decimals: 9 }];
       }
@@ -223,6 +226,9 @@ describe("Module 5B-1: is_dedicated pricing lifecycle, rules, and sync", () => {
             is_already_retired: false,
           },
         ];
+      }
+      if (q.includes("SELECT code FROM public.currencies")) {
+        return [{ code: "USD" }];
       }
       if (q.includes("SELECT code, decimals FROM public.currencies")) {
         return [{ code: "USD", decimals: 9 }];
@@ -426,6 +432,9 @@ describe("Module 5B-1: is_dedicated pricing lifecycle, rules, and sync", () => {
 
     const db = createMockSql((q, vals) => {
       if (q.includes("FROM public.sessions s")) return adminSession();
+      if (q.includes("SELECT code FROM public.currencies")) {
+        return hasPointsCurrency ? [{ code: "USD" }, { code: "POINTS" }] : [{ code: "USD" }];
+      }
       if (q.includes("SELECT code, decimals FROM public.currencies")) {
         return hasPointsCurrency
           ? [
@@ -549,8 +558,13 @@ describe("Module 5B-1: quickstart, currencies, channels, and onboarding hardenin
           },
         ];
       }
-      if (q.includes("FROM public.models WHERE public_id = $1 FOR UPDATE")) {
+      if (
+        q.includes(
+          "FROM public.models WHERE public_id = ANY($1::text[]) ORDER BY id ASC FOR UPDATE",
+        )
+      ) {
         lockedExistingModelSqls.push(q);
+        expect(vals[0]).toEqual(["gpt-4o"]);
         return [];
       }
       if (q.startsWith("INSERT INTO public.models")) {

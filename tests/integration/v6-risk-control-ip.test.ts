@@ -144,6 +144,7 @@ describe("V13 Enterprise Risk Control: IP extraction, allowlists, L0 guard, and 
       await r.arrayBuffer();
     }
 
+    await h.gateway1.deps.settlementBatcher.drain();
     const [chargesBeforeRow] = await h.db<{ c: string }[]>`
       SELECT count(*)::text AS c FROM public.usage_charges WHERE organization_id = ${base.orgId}::uuid
     `;

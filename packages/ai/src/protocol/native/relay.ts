@@ -1,4 +1,4 @@
-import { optionalObject, text } from "../../values/errors.ts";
+import { text } from "../../values/errors.ts";
 import type {
   Protocol,
   Usage,
@@ -24,20 +24,38 @@ function hasNativePayload(
   type: string,
   body: Record<string, unknown>,
 ): boolean {
-  if (protocol === "chat")
-    return (
-      Array.isArray(body.choices) &&
-      body.choices.some((choice) => {
-        const delta = optionalObject(optionalObject(choice).delta);
-        return Boolean(text(optionalObject(delta.audio).transcript));
-      })
-    );
+  if (protocol === "chat") {
+    const choices = body.choices;
+    if (!Array.isArray(choices)) return false;
+    for (let i = 0; i < choices.length; i++) {
+      const choice = choices[i];
+      if (choice === null || typeof choice !== "object" || Array.isArray(choice)) continue;
+      const delta = (choice as Record<string, unknown>).delta;
+      if (delta === null || typeof delta !== "object" || Array.isArray(delta)) continue;
+      const audio = (delta as Record<string, unknown>).audio;
+      if (
+        audio !== null &&
+        typeof audio === "object" &&
+        !Array.isArray(audio) &&
+        text((audio as Record<string, unknown>).transcript)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
   if (protocol !== "responses") return false;
   if (type === "response.code_interpreter_call_code.delta") return Boolean(text(body.delta));
   if (type === "response.code_interpreter_call_code.done") return Boolean(text(body.code));
   if (type !== "response.output_item.done") return false;
-  const item = optionalObject(body.item);
-  return item.type === "code_interpreter_call" && Boolean(text(item.code));
+  const item = body.item;
+  return (
+    item !== null &&
+    typeof item === "object" &&
+    !Array.isArray(item) &&
+    (item as Record<string, unknown>).type === "code_interpreter_call" &&
+    Boolean(text((item as Record<string, unknown>).code))
+  );
 }
 
 export class NativeRelay {
@@ -47,6 +65,10 @@ export class NativeRelay {
   private identity: string | undefined;
   private readonly openBlocks = new Set<unknown>();
   private readonly usageTail: ReturnType<typeof createNativeChatUsageTail> | undefined;
+  private readonly encodeOpts: {
+    chatCreated?: number | undefined;
+    assignSequenceNumber?: ((current: unknown) => number | undefined) | undefined;
+  };
 
   constructor(private readonly options: NativeRelayOptions) {
     const { protocol, dialect, model, includeChatUsage, cachePartition } = options;
@@ -54,6 +76,10 @@ export class NativeRelay {
       this.usageTail = createNativeChatUsageTail(model, dialect === "openai", cachePartition, () =>
         this.createdAt(),
       );
+    this.encodeOpts =
+      protocol === "responses"
+        ? { assignSequenceNumber: (current) => this.assignSequence(current) }
+        : {};
   }
 
   relay(
@@ -61,16 +87,17 @@ export class NativeRelay {
     body: Record<string, unknown>,
     type: string,
     usage: Usage | undefined,
-    frame: { finalOutputUsage: boolean; carriesUsage: boolean },
+    finalOutputUsage: boolean,
+    carriesUsage: boolean,
   ): { chunks: Uint8Array[]; hasPayload: boolean; withheld: boolean } {
     const { protocol, dialect, model, includeChatUsage } = this.options;
     this.observeEnd(type, body);
     if (protocol === "chat") {
       if (typeof body.created === "number" && Number.isFinite(body.created))
         this.created ??= body.created;
-      this.createdAt();
+      this.encodeOpts.chatCreated = this.createdAt();
     }
-    if (this.usageTail?.observe(event, body, frame.finalOutputUsage))
+    if (this.usageTail?.observe(event, body, finalOutputUsage))
       return { chunks: [], hasPayload: false, withheld: true };
     const encoded = encodeSameProtocolEvent(
       protocol,
@@ -78,12 +105,8 @@ export class NativeRelay {
       includeChatUsage,
       event,
       body,
-      dialect === "openai" && frame.carriesUsage ? usage : undefined,
-      {
-        chatCreated: this.created,
-        assignSequenceNumber:
-          protocol === "responses" ? (current) => this.assignSequence(current) : undefined,
-      },
+      dialect === "openai" && carriesUsage ? usage : undefined,
+      this.encodeOpts,
     );
     return {
       chunks: encoded ? [encoded] : [],

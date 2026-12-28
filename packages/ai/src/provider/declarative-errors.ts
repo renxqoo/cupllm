@@ -1,4 +1,3 @@
-import { classifyUpstreamErrorSubcode } from "../protocol/wire/sse.ts";
 import { ModelError, isPlainObject, optionalObject } from "../values/errors.ts";
 import { isNamedStreamFailure, reportsError } from "../protocol/wire/finish.ts";
 import type { Usage } from "../values/vocabulary.ts";
@@ -7,7 +6,39 @@ import { retainInputEvidence } from "../protocol/usage/input.ts";
 import type { ErrorMatchRule, ProviderErrorDiagnostics, UsageAliasRule } from "./config.ts";
 import type { ProviderHealthScope, ProviderRetryKind } from "../values/vocabulary.ts";
 import { assertSafeFieldPath } from "./guards.ts";
-import { getAtPath, literalAtPath, matchesField } from "./declarative-paths.ts";
+import { getAtPath, literalAtPath, matchesResolvedField } from "./declarative-paths.ts";
+
+const QUOTA_DEPLETED_PATTERN =
+  /\b(?:insufficient_quota|quota_exceeded|billing_hard_limit|credit_balance|credit balance is too low|exceeded your current quota|spending limit|insufficient balance|account balance)\b/i;
+
+const AUTH_FAILURE_PATTERN =
+  /\b(?:invalid_api_key|authentication_error|invalid_x_api_key|api_key_invalid|expired_api_key|unauthorized|permission_error)\b/i;
+
+export function classifyUpstreamErrorSubcode(
+  status: number,
+  body: unknown,
+): "upstream_quota_depleted" | "auth_error" | "rate_limited_429" | null {
+  if (status === 402) return "upstream_quota_depleted";
+  const root = optionalObject(body);
+  const errObj = optionalObject(root.error ?? root);
+  const combined = [
+    typeof errObj.code === "string" ? errObj.code : "",
+    typeof errObj.type === "string" ? errObj.type : "",
+    typeof errObj.status === "string" ? errObj.status : "",
+    typeof errObj.message === "string" ? errObj.message : "",
+    typeof root.message === "string" ? root.message : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  if (combined && QUOTA_DEPLETED_PATTERN.test(combined)) {
+    return "upstream_quota_depleted";
+  }
+  if (status === 401 || (status === 403 && (!combined || AUTH_FAILURE_PATTERN.test(combined)))) {
+    return "auth_error";
+  }
+  if (status === 429) return "rate_limited_429";
+  return null;
+}
 
 export type MatchedProviderError = {
   retry_kind: ProviderRetryKind;
@@ -89,36 +120,144 @@ export class UpstreamStreamError extends ModelError {
   }
 }
 
-export function evaluateErrorRules(
+export type CompiledErrorMatchRule = {
+  readonly rule: ErrorMatchRule;
+  readonly singleStatus: number | null;
+  readonly statusSet: ReadonlySet<number> | null;
+  readonly pathParts: readonly string[];
+  readonly messagePathParts: readonly string[] | undefined;
+  readonly retryAfterPathParts: readonly string[] | undefined;
+  readonly inSet: ReadonlySet<string | number> | undefined;
+  readonly compiledRegex: RegExp | null | undefined;
+  readonly regexError: unknown;
+};
+
+export type CompiledUsageAliasRule = {
+  readonly rule: UsageAliasRule;
+  readonly parentParts: readonly string[];
+  readonly leafKey: string;
+};
+
+const EMPTY_COMPILED_ERROR_RULES: readonly CompiledErrorMatchRule[] = Object.freeze([]);
+const EMPTY_COMPILED_USAGE_ALIASES: readonly CompiledUsageAliasRule[] = Object.freeze([]);
+const compiledErrorRulesCache = new WeakMap<
+  readonly ErrorMatchRule[],
+  readonly CompiledErrorMatchRule[]
+>();
+const compiledUsageAliasesCache = new WeakMap<
+  readonly UsageAliasRule[],
+  readonly CompiledUsageAliasRule[]
+>();
+
+export function compileErrorRules(
+  rules: readonly ErrorMatchRule[],
+): readonly CompiledErrorMatchRule[] {
+  if (rules.length === 0) return EMPTY_COMPILED_ERROR_RULES;
+  const cached = compiledErrorRulesCache.get(rules);
+  if (cached && cached.length === rules.length) return cached;
+  const compiled: CompiledErrorMatchRule[] = [];
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i]!;
+    const statuses = rule.when_http_status;
+    let singleStatus: number | null = 200;
+    let statusSet: ReadonlySet<number> | null = null;
+    if (statuses !== undefined) {
+      if (statuses.length === 1) {
+        singleStatus = statuses[0]!;
+      } else {
+        singleStatus = null;
+        statusSet = new Set(statuses);
+      }
+    }
+    const pathParts = assertSafeFieldPath(rule.path);
+    const messagePathParts = rule.message_path ? assertSafeFieldPath(rule.message_path) : undefined;
+    const retryAfterPathParts = rule.retry_after_path
+      ? assertSafeFieldPath(rule.retry_after_path)
+      : undefined;
+    const inSet = rule.in !== undefined ? new Set(rule.in) : undefined;
+    let compiledRegex: RegExp | null | undefined;
+    let regexError: unknown;
+    if (rule.regex !== undefined) {
+      if (rule.regex.length <= 128) {
+        try {
+          compiledRegex = new RegExp(rule.regex);
+        } catch (err) {
+          compiledRegex = null;
+          regexError = err;
+        }
+      } else {
+        compiledRegex = null;
+      }
+    }
+    compiled.push({
+      rule,
+      singleStatus,
+      statusSet,
+      pathParts,
+      messagePathParts,
+      retryAfterPathParts,
+      inSet,
+      compiledRegex,
+      regexError,
+    });
+  }
+  compiledErrorRulesCache.set(rules, compiled);
+  return compiled;
+}
+
+export function compileUsageAliasRules(
+  rules: readonly UsageAliasRule[],
+): readonly CompiledUsageAliasRule[] {
+  if (rules.length === 0) return EMPTY_COMPILED_USAGE_ALIASES;
+  const cached = compiledUsageAliasesCache.get(rules);
+  if (cached && cached.length === rules.length) return cached;
+  const compiled: CompiledUsageAliasRule[] = [];
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i]!;
+    const parts = assertSafeFieldPath(rule.source_path);
+    const leafKey = parts.pop()!;
+    compiled.push({ rule, parentParts: parts, leafKey });
+  }
+  compiledUsageAliasesCache.set(rules, compiled);
+  return compiled;
+}
+
+export function evaluateCompiledErrorRules(
   httpStatus: number,
   body: unknown,
-  rules: readonly ErrorMatchRule[],
+  compiledRules: readonly CompiledErrorMatchRule[],
   ignoredPath?: string,
 ): MatchedProviderError | null {
-  if (rules.length === 0 || body === null || typeof body !== "object") return null;
-  for (const [index, rule] of rules.entries()) {
-    if (rule.path === ignoredPath) continue;
-    const statuses = rule.when_http_status ?? [200];
-    if (!statuses.includes(httpStatus)) continue;
-    const path = assertSafeFieldPath(rule.path);
-    const val = getAtPath(body, path);
+  if (compiledRules.length === 0 || body === null || typeof body !== "object") return null;
+  for (let index = 0; index < compiledRules.length; index++) {
+    const entry = compiledRules[index]!;
+    const { rule, singleStatus, statusSet, pathParts } = entry;
+    if (ignoredPath !== undefined && rule.path === ignoredPath) continue;
+    if (singleStatus !== null ? httpStatus !== singleStatus : !statusSet!.has(httpStatus)) {
+      continue;
+    }
+    const val = getAtPath(body, pathParts);
     if (val === undefined) continue;
     const exactMatch =
-      (rule.equals !== undefined && matchesField(body, path, rule.equals)) ||
-      (rule.in?.includes(val as string | number) && matchesField(body, path, val));
+      (rule.equals !== undefined && matchesResolvedField(body, pathParts, val, rule.equals)) ||
+      (entry.inSet !== undefined &&
+        entry.inSet.has(val as string | number) &&
+        matchesResolvedField(body, pathParts, val, val));
     let matched =
       exactMatch ||
-      (rule.not_equals !== undefined && val !== null && !matchesField(body, path, rule.not_equals));
-    if (!matched && rule.regex !== undefined && typeof val === "string") {
-      if (rule.regex.length <= 128 && val.length <= 4096 && new RegExp(rule.regex).test(val))
+      (rule.not_equals !== undefined &&
+        val !== null &&
+        !matchesResolvedField(body, pathParts, val, rule.not_equals));
+    if (!matched && rule.regex !== undefined && typeof val === "string" && val.length <= 4096) {
+      if (entry.regexError !== undefined) throw entry.regexError;
+      if (entry.compiledRegex !== null && entry.compiledRegex!.test(val)) {
         matched = true;
+      }
     }
     if (!matched) continue;
-    const msgVal = rule.message_path
-      ? getAtPath(body, assertSafeFieldPath(rule.message_path))
-      : undefined;
-    const raVal = rule.retry_after_path
-      ? getAtPath(body, assertSafeFieldPath(rule.retry_after_path))
+    const msgVal = entry.messagePathParts ? getAtPath(body, entry.messagePathParts) : undefined;
+    const raVal = entry.retryAfterPathParts
+      ? getAtPath(body, entry.retryAfterPathParts)
       : undefined;
     const rawMs =
       typeof raVal === "number" && Number.isFinite(raVal) && raVal >= 0
@@ -129,7 +268,7 @@ export function evaluateErrorRules(
     const retryAfterMs = rawMs !== undefined && Number.isFinite(rawMs) ? rawMs : undefined;
     const exactEvidence =
       typeof val !== "number" ||
-      (Number.isSafeInteger(val) && literalAtPath(body, path) === undefined);
+      (Number.isSafeInteger(val) && literalAtPath(body, pathParts) === undefined);
     const configuredCode = exactMatch || (rule.not_equals !== undefined && typeof val === "number");
     return {
       retry_kind: rule.retry_kind,
@@ -152,26 +291,35 @@ export function evaluateErrorRules(
   return null;
 }
 
-export function extractUsageAliases(
+export function evaluateErrorRules(
+  httpStatus: number,
   body: unknown,
-  rules: readonly UsageAliasRule[],
-): Record<string, string> | null {
+  rules: readonly ErrorMatchRule[],
+  ignoredPath?: string,
+): MatchedProviderError | null {
   if (rules.length === 0 || body === null || typeof body !== "object") return null;
-  const out: Record<string, string> = {};
-  let found = false;
-  for (const rule of rules) {
-    const parts = assertSafeFieldPath(rule.source_path);
-    const key = parts.pop()!;
-    const parent = getAtPath(body, parts);
+  return evaluateCompiledErrorRules(httpStatus, body, compileErrorRules(rules), ignoredPath);
+}
+
+function extractCompiledUsageAliases(
+  body: unknown,
+  compiledRules: readonly CompiledUsageAliasRule[],
+): Record<string, string> | null {
+  if (compiledRules.length === 0 || body === null || typeof body !== "object") return null;
+  let out: Record<string, string> | null = null;
+  for (let i = 0; i < compiledRules.length; i++) {
+    const { rule, parentParts, leafKey } = compiledRules[i]!;
+    const parent = parentParts.length === 0 ? body : getAtPath(body, parentParts);
     if (
       parent === null ||
       typeof parent !== "object" ||
       Array.isArray(parent) ||
-      !Object.hasOwn(parent, key)
+      !Object.hasOwn(parent, leafKey)
     )
       continue;
-    const value = readUsageQuantity(parent as Record<string, unknown>, key, rule.target);
+    const value = readUsageQuantity(parent as Record<string, unknown>, leafKey, rule.target);
     if (value === undefined) continue;
+    if (out === null) out = {};
     if (out[rule.target] !== undefined && out[rule.target] !== value) {
       throw new ModelError(
         502,
@@ -180,9 +328,27 @@ export function extractUsageAliases(
       );
     }
     out[rule.target] = value;
-    found = true;
   }
-  return found ? out : null;
+  return out;
+}
+
+export function extractUsageAliases(
+  body: unknown,
+  rules: readonly UsageAliasRule[],
+): Record<string, string> | null {
+  if (rules.length === 0 || body === null || typeof body !== "object") return null;
+  return extractCompiledUsageAliases(body, compileUsageAliasRules(rules));
+}
+
+export function mergeUsageWithCompiledAliases(
+  baseUsage: Usage | undefined,
+  rawBody: Record<string, unknown>,
+  compiledRules: readonly CompiledUsageAliasRule[],
+): Usage | undefined {
+  if (compiledRules.length === 0) return baseUsage;
+  const aliasRaw = extractCompiledUsageAliases(rawBody, compiledRules);
+  if (!aliasRaw) return baseUsage;
+  return mergeUsageSources(baseUsage, validateUsageObject(aliasRaw));
 }
 
 export function mergeUsageWithAliases(

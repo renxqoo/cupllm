@@ -1,4 +1,4 @@
-import type { AuditEntry, TextReviewDecision, TextReviewSession } from "./stream.ts";
+import type { AuditEntry, TextReviewDecision, TextReviewSession } from "./lane-buffer.ts";
 
 type Render = (text: string) => Uint8Array;
 type Thought<D extends TextReviewDecision> = {

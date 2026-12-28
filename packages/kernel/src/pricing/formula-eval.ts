@@ -34,6 +34,22 @@ export type FormulaEvalEnv = {
 
 type ScalarValue = ExactRational | boolean | string;
 
+const EMPTY_LOCALS: readonly ScalarValue[] = Object.freeze([]);
+const EMPTY_TERMS: readonly FormulaTermValue[] = Object.freeze([]);
+const POW10_TABLE: readonly bigint[] = Array.from({ length: 19 }, (_, i) => 10n ** BigInt(i));
+const POW10_TO_ATOMS: readonly ExactRational[] = POW10_TABLE.map((scale) => ({
+  numerator: scale,
+  denominator: 1n,
+}));
+const POW10_TO_MAJOR: readonly ExactRational[] = POW10_TABLE.map((scale) => ({
+  numerator: 1n,
+  denominator: scale,
+}));
+
+function pow10BigInt(exp: number): bigint {
+  return exp >= 0 && exp < POW10_TABLE.length ? POW10_TABLE[exp]! : 10n ** BigInt(exp);
+}
+
 export function negRational(r: ExactRational): ExactRational {
   return r.numerator === 0n
     ? ZERO_RATIONAL
@@ -106,9 +122,9 @@ function finiteNonNegNumberToRational(value: number): ExactRational {
   const digits = BigInt(combined);
   const exp10 = exp - fracDigits.length;
   if (exp10 >= 0) {
-    return { numerator: digits * 10n ** BigInt(exp10), denominator: 1n };
+    return { numerator: digits * pow10BigInt(exp10), denominator: 1n };
   }
-  return reduceRational(digits, 10n ** BigInt(-exp10));
+  return reduceRational(digits, pow10BigInt(-exp10));
 }
 
 export function parseQtyString(raw: string | undefined): ExactRational {
@@ -187,7 +203,7 @@ function readDimensionValue(env: FormulaEvalEnv, key: string): ExactRational {
 
 function evalScalarExpr(
   expr: FormulaExpr,
-  locals: Map<string, ScalarValue>,
+  locals: readonly ScalarValue[],
   env: FormulaEvalEnv,
 ): ScalarValue {
   switch (expr.kind) {
@@ -198,7 +214,7 @@ function evalScalarExpr(
     case "string":
       return expr.value;
     case "var": {
-      if (expr.namespace === "local") return locals.get(expr.key)!;
+      if (expr.namespace === "local") return locals[expr.slot!]!;
       if (expr.namespace === "dim") return readDimensionValue(env, expr.key);
       if (expr.namespace === "req") return readReqMetric(env, expr.key);
       if (expr.namespace === "attrs") {
@@ -300,12 +316,14 @@ export function evaluateCompiledFormula(
   env: FormulaEvalEnv,
   collectTerms = false,
 ): { readonly totalMajor: ExactRational; readonly terms: readonly FormulaTermValue[] } {
-  const locals = new Map<string, ScalarValue>();
-  const terms: FormulaTermValue[] = [];
-  for (const stmt of compiled.statements) {
+  const stmts = compiled.statements;
+  const locals: ScalarValue[] = compiled.localCount > 0 ? [] : (EMPTY_LOCALS as ScalarValue[]);
+  const terms: FormulaTermValue[] | null = collectTerms ? [] : null;
+  for (let i = 0; i < stmts.length; i++) {
+    const stmt = stmts[i]!;
     const val = evalScalarExpr(stmt.expr, locals, env);
-    locals.set(stmt.name, val);
-    if (collectTerms && stmt.type === "number" && stmt.name !== "total") {
+    locals[i] = val;
+    if (terms !== null && stmt.type === "number" && stmt.name !== "total") {
       terms.push({ name: stmt.name, value: val as ExactRational });
     }
   }
@@ -313,7 +331,7 @@ export function evaluateCompiledFormula(
   if (totalMajor.numerator < 0n) {
     throw new DomainError("invalid_formula", "Formula evaluated to a negative cost");
   }
-  return { totalMajor, terms };
+  return { totalMajor, terms: terms ?? EMPTY_TERMS };
 }
 
 export function scaleMajorRationalToAtoms(
@@ -323,6 +341,23 @@ export function scaleMajorRationalToAtoms(
   decimalsMap?: CurrencyDecimalsMap,
 ): ExactRational {
   const decimals = decimalsOverride ?? currencyDecimals(currency, decimalsMap);
-  const scale = 10n ** BigInt(decimals);
-  return multiplyRational(major, { numerator: scale, denominator: 1n });
+  const factor =
+    decimals >= 0 && decimals < POW10_TO_ATOMS.length
+      ? POW10_TO_ATOMS[decimals]!
+      : { numerator: 10n ** BigInt(decimals), denominator: 1n };
+  return multiplyRational(major, factor);
+}
+
+export function scaleAtomsToMajorRational(
+  atoms: ExactRational,
+  currency: string,
+  decimalsOverride?: number,
+  decimalsMap?: CurrencyDecimalsMap,
+): ExactRational {
+  const decimals = decimalsOverride ?? currencyDecimals(currency, decimalsMap);
+  const factor =
+    decimals >= 0 && decimals < POW10_TO_MAJOR.length
+      ? POW10_TO_MAJOR[decimals]!
+      : { numerator: 1n, denominator: 10n ** BigInt(decimals) };
+  return multiplyRational(atoms, factor);
 }

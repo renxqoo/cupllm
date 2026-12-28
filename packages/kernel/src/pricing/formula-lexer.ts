@@ -20,6 +20,7 @@ export type FormulaExpr =
       readonly name: string;
       readonly namespace: "local" | "dim" | "req" | "attrs" | "ctx" | "custom" | "supplier";
       readonly key: string;
+      readonly slot?: number | undefined;
       readonly type: FormulaValueType;
     }
   | {
@@ -60,6 +61,8 @@ export type FormulaStatement = {
 export type CompiledFormulaExpr = {
   readonly statements: readonly FormulaStatement[];
   readonly result: FormulaExpr;
+  readonly localCount: number;
+  readonly isAffineNonDecreasingInTextDims: boolean;
   readonly usesSupplierCost: boolean;
   readonly referencedDimensions: readonly string[];
   readonly referencedRequestMetrics: readonly string[];

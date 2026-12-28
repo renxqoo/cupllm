@@ -16,6 +16,7 @@ import { NativeRelay } from "../native/relay.ts";
 import { type ToolBindings } from "../ir/request.ts";
 import { hasMediaUsage } from "../usage/modalities.ts";
 import { emptyPlaintextStats, type PlaintextStats } from "../usage/plaintext.ts";
+import { isUsageConflict } from "../usage/recover.ts";
 import { StreamUsage } from "../usage/stream.ts";
 import {
   blockedPrompt,
@@ -193,10 +194,22 @@ export class StreamTranslator {
     this.metering.guardUsage(read);
   }
 
-  private meter(...args: Parameters<StreamUsage["consume"]>) {
-    const frame = this.metering.guardUsage(() => this.metering.consume(...args));
-    if (this.usageConflict) this.metering.recover(args[0]);
-    return frame;
+  private meter(
+    body: Record<string, unknown>,
+    event: Parameters<StreamUsage["consume"]>[1],
+  ): ReturnType<StreamUsage["consume"]> {
+    if (this.usageConflict) {
+      this.metering.recover(body);
+      return undefined;
+    }
+    try {
+      return this.metering.consume(body, event);
+    } catch (error) {
+      if (!isUsageConflict(error)) throw error;
+      this.metering.reportUsageConflict(error);
+      this.metering.recover(body);
+      return undefined;
+    }
   }
 
   hasUnmeteredNonTextOutput(usage: Usage | undefined): boolean {
@@ -230,8 +243,21 @@ export class StreamTranslator {
     if (changed) this.adaptations.add("candidate_index");
     if (changed || errorless !== received)
       event = { event: event.event, data: event.data, id: event.id, wire: "" };
-    const markers = frames.map((frame) => streamFinishMarker(this.source, frame.body, rawType));
-    const marksFinish = markers.some((marker) => marker !== undefined);
+    const isSingleFrame = frames.length === 1;
+    let marksFinish = false;
+    let singleMarker: string | undefined;
+    let multiMarkers: (string | undefined)[] | undefined;
+    if (isSingleFrame) {
+      singleMarker = streamFinishMarker(this.source, frames[0]!.body, rawType);
+      marksFinish = singleMarker !== undefined;
+    } else {
+      multiMarkers = [];
+      for (let i = 0; i < frames.length; i++) {
+        const m = streamFinishMarker(this.source, frames[i]!.body, rawType);
+        multiMarkers.push(m);
+        if (m !== undefined) marksFinish = true;
+      }
+    }
     if (this.terminal && isConversationTrailer(this.source, body, this.kind)) {
       const metering = this.meter(body, {
         terminal: true,
@@ -248,7 +274,13 @@ export class StreamTranslator {
         ...metering,
       };
     }
-    for (const [index, { lane }] of frames.entries()) lane.finishMarker ??= markers[index];
+    if (isSingleFrame) {
+      frames[0]!.lane.finishMarker ??= singleMarker;
+    } else {
+      for (let i = 0; i < frames.length; i++) {
+        frames[i]!.lane.finishMarker ??= multiMarkers![i];
+      }
+    }
     const finishes =
       this.codec.holdsTerminal &&
       (this.lanes.count === 1
@@ -265,32 +297,56 @@ export class StreamTranslator {
     const omitReasoning = this.options.thinkingDisplay === "omitted";
     const collectDeltas = Boolean(this.output || trackSourceContent);
     let pushesTool = false;
-    const decodedFrames = frames.map(({ lane, body: part }) => {
-      const deltas: StreamDelta[] = [];
-      const push = collectDeltas
-        ? (delta: StreamDelta) => {
-            const sealed = Boolean(delta.signature || delta.redacted);
-            if (delta.type === "reasoning" && omitReasoning && !sealed) return;
-            if (
-              delta.type !== "tool" &&
-              !isDetailDelta(delta) &&
-              !sealed &&
-              delta.text.length === 0
-            )
-              return;
-            pushesTool ||= delta.type === "tool" && Boolean(delta.text || delta.id || delta.name);
-            const name = delta.name && this.options.toolNames?.get(delta.name);
-            deltas.push(name ? { ...delta, name } : delta);
-          }
-        : noopPushDelta;
-      const result = lane.decoder.decode(event, part, rawType, trackSourceContent, push);
-      lane.called ||= result.hasChatTool === true || result.hasNamedTool === true;
-      return { lane, deltas, decoded: result };
-    });
-    const decoded = this.mergeDecoded(
-      decodedFrames.map((frame) => frame.decoded),
-      body,
-    );
+    let decoded: DecodedStreamEvent;
+    let decodedFrames:
+      | {
+          lane: (typeof frames)[number]["lane"];
+          deltas: StreamDelta[];
+          decoded: DecodedStreamEvent;
+        }[]
+      | undefined;
+    if (isSingleFrame && !collectDeltas) {
+      const single = frames[0]!;
+      const result = single.lane.decoder.decode(
+        event,
+        single.body,
+        rawType,
+        trackSourceContent,
+        noopPushDelta,
+      );
+      single.lane.called ||= result.hasChatTool === true || result.hasNamedTool === true;
+      decoded = this.lanes.count === 1 ? result : this.mergeDecoded([result], body);
+    } else {
+      decodedFrames = frames.map(({ lane, body: part }) => {
+        const deltas: StreamDelta[] = [];
+        const push = collectDeltas
+          ? (delta: StreamDelta) => {
+              const sealed = Boolean(delta.signature || delta.redacted);
+              if (delta.type === "reasoning" && omitReasoning && !sealed) return;
+              if (
+                delta.type !== "tool" &&
+                !isDetailDelta(delta) &&
+                !sealed &&
+                delta.text.length === 0
+              )
+                return;
+              pushesTool ||= delta.type === "tool" && Boolean(delta.text || delta.id || delta.name);
+              const name = delta.name && this.options.toolNames?.get(delta.name);
+              deltas.push(name ? { ...delta, name } : delta);
+            }
+          : noopPushDelta;
+        const result = lane.decoder.decode(event, part, rawType, trackSourceContent, push);
+        lane.called ||= result.hasChatTool === true || result.hasNamedTool === true;
+        return { lane, deltas, decoded: result };
+      });
+      decoded =
+        decodedFrames.length === 1 && this.lanes.count === 1
+          ? decodedFrames[0]!.decoded
+          : this.mergeDecoded(
+              decodedFrames.map((frame) => frame.decoded),
+              body,
+            );
+    }
     if (this.codec.endsWithSentinel && (this.lanes.complete || this.endsPartialChat(body)))
       this.metering.completeChat();
     this.hasNamedTool ||= decoded.hasNamedTool === true;
@@ -312,19 +368,25 @@ export class StreamTranslator {
       aliasedUsage,
     });
     const previousTargetChunks = this.targetOutput.chunks;
-    const native = this.native?.relay(event, body, rawType, this.metering.usage, {
-      finalOutputUsage: metering?.finalOutputUsageFrame === true,
-      carriesUsage: metering?.inlineChatUsageFrame === true || decoded.terminal,
-    });
+    const native = this.native?.relay(
+      event,
+      body,
+      rawType,
+      this.metering.usage,
+      metering?.finalOutputUsageFrame === true,
+      metering?.inlineChatUsageFrame === true || decoded.terminal,
+    );
     if (native?.withheld) return { chunks: [], terminal: decoded.terminal, ...metering };
     let convertedChunks: Uint8Array[] | undefined;
     let convertedText = false;
-    for (const { lane, deltas, decoded: part } of decodedFrames) {
-      if (!lane.converted || (!lane.seen && part.finish === undefined)) continue;
-      const rendered = lane.converted.render(deltas, part, this.metering.usage);
-      convertedText ||= rendered.hasText;
-      if (convertedChunks) convertedChunks.push(...rendered.chunks);
-      else convertedChunks = rendered.chunks;
+    if (decodedFrames) {
+      for (const { lane, deltas, decoded: part } of decodedFrames) {
+        if (!lane.converted || (!lane.seen && part.finish === undefined)) continue;
+        const rendered = lane.converted.render(deltas, part, this.metering.usage);
+        convertedText ||= rendered.hasText;
+        if (convertedChunks) convertedChunks.push(...rendered.chunks);
+        else convertedChunks = rendered.chunks;
+      }
     }
     this.terminal ||= decoded.terminal;
     const nativePayload = native?.hasPayload === true;

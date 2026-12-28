@@ -6,7 +6,7 @@ import { modelCapabilities, type ModelCapability } from '@gateway/ai/values'
 import {
   currencyBadgeLabel,
   toCurrencyMap,
-  type CurrencyMetadata,
+  type CurrencyRegistryEntry,
 } from '@gateway/console-ui/lib/money'
 import { QueryContent } from '@gateway/console-ui/page/query-content'
 import { Badge } from '@gateway/console-ui/ui/badge'
@@ -61,7 +61,7 @@ export function ModelsPage() {
   })
 
   const currencies = useMemo(() => {
-    const merged: Record<string, CurrencyMetadata> = { ...byCode }
+    const merged: Record<string, CurrencyRegistryEntry> = { ...byCode }
     for (const item of query.data?.currencies ?? []) {
       merged[item.code.toUpperCase()] = item
     }

@@ -1,12 +1,28 @@
 import {
-  LUA_COMMON,
+  composeLua,
+  LUA_CHUNKS,
+  LUA_DECR,
+  LUA_HYDRATE_TOTALS,
+  LUA_META,
+  LUA_RELEASE_MANY,
+  LUA_RELEASE_SINGLE,
+  LUA_SWEEP,
+  LUA_TIME_FMT,
+  LUA_UPD_KEY,
+  LUA_UPD_MEMBER,
+  LUA_UPD_ORG,
   RENEW_HOLD_BATCH_SCRIPT,
   RESERVE_BATCH_SCRIPT,
+  RESERVE_MULTI_SCRIPT,
   SYNC_SETTLE_BATCH_SCRIPT,
+  SYNC_SETTLE_MULTI_SCRIPT,
 } from "./lua-scripts-batch.ts";
+import { LUA_RL_HELPERS } from "./rate-limit-math.ts";
 
-const TOP_UP_HOLD_SCRIPT = `${LUA_COMMON}
-local ok, hmk = KEYS[1], KEYS[2]
+const TOP_UP_HOLD_SCRIPT = composeLua(
+  LUA_TIME_FMT,
+  LUA_META,
+  `local ok, hmk = KEYS[1], KEYS[2]
 local p, oid, rid, delta, mbal, ksl = ARGV[1], ARGV[2], ARGV[3], tonumber(ARGV[4]), tonumber(ARGV[5]), tonumber(ARGV[6])
 local f = redis.call('HMGET', ok, 'avail_atoms', 'reserved_atoms', 'frozen_debt', 'next_expiry_ms')
 if f[1] == false then return {'REJECT', 'ORG_UNHYDRATED'} end
@@ -43,10 +59,14 @@ redis.call('HSET', hmk, rid, join_meta(fmt(nh), k, w, gw, ts, mu, kc, mid, omc, 
 redis.call('HINCRBY', ok, 'reserved_atoms', fmt(delta))
 if kqk ~= '' then redis.call('HINCRBY', kqk, 'reserved_atoms', fmt(delta)) end
 if mqk ~= '' then redis.call('HINCRBY', mqk, 'reserved_atoms', fmt(delta)) end
-return {'OK', fmt(nh)}`;
+return {'OK', fmt(nh)}`,
+);
 
-const SHRINK_HOLD_SCRIPT = `${LUA_COMMON}
-local ok, hmk = KEYS[1], KEYS[2]
+const SHRINK_HOLD_SCRIPT = composeLua(
+  LUA_TIME_FMT,
+  LUA_DECR,
+  LUA_META,
+  `local ok, hmk = KEYS[1], KEYS[2]
 local p, oid, rid, target = ARGV[1], ARGV[2], ARGV[3], tonumber(ARGV[4])
 local m = redis.call('HGET', hmk, rid)
 local a, k, w, gw, ts, mu, kc, mid, omc, kmc, tb, test, tmask, weight, gap = parse_meta(m)
@@ -61,21 +81,38 @@ decr_h(ok, 'reserved_atoms', cur - held)
 decr_h(ok, 'overdraft_atoms', over - left)
 if k ~= '' and w ~= '' then decr_h(p .. ':quota:key:' .. k .. ':' .. w, 'reserved_atoms', covered - target) end
 if mu ~= '' then decr_h(p .. ':quota:member:' .. oid .. ':' .. mu, 'reserved_atoms', covered - target) end
-return {fmt(held), fmt(left)}`;
+return {fmt(held), fmt(left)}`,
+);
 
-const RENEW_HOLD_SCRIPT = `${LUA_COMMON}
-if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then redis.call('ZADD', KEYS[2], 'GT', now_ms() + tonumber(ARGV[2]), ARGV[1]); return 1 end
-return 0`;
+const RENEW_HOLD_SCRIPT = composeLua(
+  LUA_TIME_FMT,
+  `if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then redis.call('ZADD', KEYS[2], 'GT', now_ms() + tonumber(ARGV[2]), ARGV[1]); return 1 end
+return 0`,
+);
 
-const CHECKPOINT_BATCH_SCRIPT = `${LUA_COMMON}
-local prefix, expiry, results = ARGV[1], now_ms() + tonumber(ARGV[2]), {}
+const CHECKPOINT_BATCH_SCRIPT = composeLua(
+  LUA_TIME_FMT,
+  LUA_META,
+  `local prefix, expiry, results = ARGV[1], now_ms() + tonumber(ARGV[2]), {}
 for i = 3, #ARGV, 4 do
   local org, rid, owner, raw = ARGV[i], ARGV[i+1], ARGV[i+2], ARGV[i+3]
   local previous = redis.call('HGET', KEYS[1], rid)
   local writable = not previous
   if previous then
-    local ok, entry = pcall(cjson.decode, previous)
-    writable = ok and type(entry) == 'table' and entry.stream == owner
+    if string.sub(previous, 1, 11) == '{"stream":"' then
+      local s = string.match(previous, '^{"stream":"([^"\\\\]+)",')
+      if s ~= nil then
+        writable = s == owner
+      else
+        local ok, entry = pcall(cjson.decode, previous)
+        writable = ok and type(entry) == 'table' and entry.stream == owner
+      end
+    elseif string.find(previous, '"stream"', 1, true) then
+      local ok, entry = pcall(cjson.decode, previous)
+      writable = ok and type(entry) == 'table' and entry.stream == owner
+    else
+      writable = false
+    end
   end
   local hmk = prefix .. ':holds:meta:' .. org
   local a, k, w, gw, ts, mu, kc, mid, omc, kmc, tb, est, mask, weight, gap = parse_meta(redis.call('HGET', hmk, rid))
@@ -90,7 +127,49 @@ for i = 3, #ARGV, 4 do
     results[#results+1] = 0
   end
 end
-return results`;
+return results`,
+);
+
+const RECORD_FINAL_BATCH_SCRIPT = composeLua(
+  LUA_TIME_FMT,
+  LUA_RL_HELPERS,
+  LUA_DECR,
+  LUA_META,
+  LUA_RELEASE_SINGLE,
+  `local pk = KEYS[1]
+local p, aok, ttl, skip_pending = ARGV[1], ARGV[2], tonumber(ARGV[3]), ARGV[4] == '1'
+local now = now_ms()
+for i = 5, #ARGV, 5 do
+  local oid, rid, raw, amt, atok = ARGV[i], ARGV[i + 1], ARGV[i + 2], tonumber(ARGV[i + 3]) or 0, tonumber(ARGV[i + 4]) or 0
+  if not skip_pending then redis.call('HSET', pk, rid, raw) end
+  local ok, hmk, hek = p .. ':quota:org:' .. oid, p .. ':holds:meta:' .. oid, p .. ':holds:exp:' .. oid
+  local m = redis.call('HGET', hmk, rid)
+  if m then
+    local a, mk, mw, _, _, mmu, _, _, _, _, _, _, _, weight = parse_meta(m)
+    if a and weight ~= '0' and redis.call('HDEL', hmk, rid) == 1 then
+      rel_meta(p, ok, oid, m, atok)
+      if amt > 0 and redis.call('HEXISTS', ok, 'balance_version') == 1 then
+        local kqk = (mk ~= '' and mw ~= '') and (p .. ':quota:key:' .. mk .. ':' .. mw) or ''
+        local rw = (kqk ~= '' and redis.call('EXISTS', kqk) == 1) and mw or ''
+        local mqk = mmu ~= '' and (p .. ':quota:member:' .. oid .. ':' .. mmu) or ''
+        local rmu = (mqk ~= '' and redis.call('EXISTS', mqk) == 1) and mmu or ''
+        redis.call('HSET', hmk, rid, join_meta(fmt(amt), mk, rw, '', fmt(now), rmu, '0', '', '0', '0', '', '0', '0', '0', '0'))
+        redis.call('ZADD', hek, 'GT', now + ttl, rid)
+        redis.call('SADD', aok, oid)
+        redis.call('HINCRBY', ok, 'reserved_atoms', fmt(amt))
+        if rw ~= '' then redis.call('HINCRBY', kqk, 'reserved_atoms', fmt(amt)) end
+        if rmu ~= '' then redis.call('HINCRBY', mqk, 'reserved_atoms', fmt(amt)) end
+      else
+        redis.call('ZREM', hek, rid)
+        if redis.call('HLEN', hmk) == 0 then redis.call('SREM', aok, oid) end
+      end
+    elseif a and weight == '0' then
+      redis.call('ZADD', hek, 'GT', now + ttl, rid)
+    end
+  end
+end
+return 1`,
+);
 
 const CLAIM_SETTLEMENTS_SCRIPT = `
 local results = {}
@@ -105,15 +184,26 @@ for i = 1, #ARGV, 3 do
 end
 return results`;
 
-const RELEASE_HOLD_SCRIPT = `${LUA_COMMON}
-local ok, hmk, hek, aok = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
+const RELEASE_HOLD_SCRIPT = composeLua(
+  LUA_TIME_FMT,
+  LUA_RL_HELPERS,
+  LUA_DECR,
+  LUA_META,
+  LUA_RELEASE_SINGLE,
+  `local ok, hmk, hek, aok = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
 local m, rel = redis.call('HGET', hmk, ARGV[3]), 0; redis.call('ZREM', hek, ARGV[3])
 if m and redis.call('HDEL', hmk, ARGV[3]) == 1 then rel_meta(ARGV[1], ok, ARGV[2], m, 0); rel = 1 end
 if redis.call('HLEN', hmk) == 0 then redis.call('SREM', aok, ARGV[2]) end
-return rel`;
+return rel`,
+);
 
-const KEEP_HOLD_SCRIPT = `${LUA_COMMON}
-local ok, hmk, hek, aok = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
+const KEEP_HOLD_SCRIPT = composeLua(
+  LUA_TIME_FMT,
+  LUA_RL_HELPERS,
+  LUA_DECR,
+  LUA_META,
+  LUA_RELEASE_SINGLE,
+  `local ok, hmk, hek, aok = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
 local p, oid, rid, amt = ARGV[1], ARGV[2], ARGV[3], tonumber(ARGV[4])
 local ttl, atok, k, w, mu = tonumber(ARGV[5]), tonumber(ARGV[6]), ARGV[7], ARGV[8], ARGV[9]
 local m = redis.call('HGET', hmk, rid)
@@ -131,10 +221,20 @@ if amt > 0 then
   if w ~= '' then redis.call('HINCRBY', kqk, 'reserved_atoms', fmt(amt)) end
   if mu ~= '' then redis.call('HINCRBY', mqk, 'reserved_atoms', fmt(amt)) end
 end
-return 1`;
+return 1`,
+);
 
-const SYNC_SETTLE_SCRIPT = `${LUA_COMMON}
-local ok, hmk, hek, aok = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
+const SYNC_SETTLE_SCRIPT = composeLua(
+  LUA_TIME_FMT,
+  LUA_RL_HELPERS,
+  LUA_DECR,
+  LUA_META,
+  LUA_RELEASE_SINGLE,
+  LUA_HYDRATE_TOTALS,
+  LUA_UPD_ORG,
+  LUA_UPD_KEY,
+  LUA_UPD_MEMBER,
+  `local ok, hmk, hek, aok = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
 local p, oid, rid = ARGV[1], ARGV[2], ARGV[3]
 local rel, mkid, mwk, mmu = 0, '', '', ''
 local atok = tonumber(ARGV[20] or '-1')
@@ -148,22 +248,42 @@ local ku, uk, uw, kver = 0, (ARGV[9] ~= '' and ARGV[9] or mkid), (ARGV[10] ~= ''
 if uk ~= '' and uw ~= '' and kver >= 0 then ku = upd_key(p .. ':quota:key:' .. uk .. ':' .. uw, ARGV[11], kver, tonumber(ARGV[13]), hmk, uk, uw) end
 local mu_upd, umu, mver = 0, ((ARGV[14] and ARGV[14] ~= '') and ARGV[14] or mmu), tonumber(ARGV[17] or '-1')
 if umu ~= '' and mver >= 0 then mu_upd = upd_member(p .. ':quota:member:' .. oid .. ':' .. umu, ARGV[15], ARGV[16], mver, ARGV[18], ARGV[19], hmk, umu) end
-return {rel, ou, ku, mu_upd}`;
+return {rel, ou, ku, mu_upd}`,
+);
 
-const HYDRATE_IF_NEWER_SCRIPT = `${LUA_COMMON}
-return upd_org(KEYS[1], ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3]), ARGV[4], ARGV[5], KEYS[2], ARGV[6])`;
+const HYDRATE_IF_NEWER_SCRIPT = composeLua(
+  LUA_TIME_FMT,
+  LUA_META,
+  LUA_HYDRATE_TOTALS,
+  LUA_UPD_ORG,
+  `return (upd_org(KEYS[1], ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3]), ARGV[4], ARGV[5], KEYS[2], ARGV[6]))`,
+);
 
-const HYDRATE_KEY_IF_NEWER_SCRIPT = `${LUA_COMMON}
-return upd_key(KEYS[1], ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3]), KEYS[2], ARGV[4], ARGV[5])`;
+const HYDRATE_KEY_IF_NEWER_SCRIPT = composeLua(
+  LUA_TIME_FMT,
+  LUA_META,
+  LUA_HYDRATE_TOTALS,
+  LUA_UPD_KEY,
+  `return (upd_key(KEYS[1], ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3]), KEYS[2], ARGV[4], ARGV[5]))`,
+);
 
-const HYDRATE_MEMBER_IF_NEWER_SCRIPT = `${LUA_COMMON}
-return upd_member(KEYS[1], ARGV[1], ARGV[2], tonumber(ARGV[3]), ARGV[4], ARGV[5], KEYS[2], ARGV[6])`;
+const HYDRATE_MEMBER_IF_NEWER_SCRIPT = composeLua(
+  LUA_TIME_FMT,
+  LUA_META,
+  LUA_HYDRATE_TOTALS,
+  LUA_UPD_MEMBER,
+  `return (upd_member(KEYS[1], ARGV[1], ARGV[2], tonumber(ARGV[3]), ARGV[4], ARGV[5], KEYS[2], ARGV[6]))`,
+);
 
-const SYNC_MEMBER_ALLOCATION_SCRIPT = `${LUA_COMMON}
-return upd_member(KEYS[1], ARGV[1], ARGV[2], tonumber(ARGV[3]), ARGV[4], ARGV[5], KEYS[2], ARGV[6])`;
-
-const SWEEP_EXPIRED_SCRIPT = `${LUA_COMMON}
-local ok, hmk, hek, aok = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
+const SWEEP_EXPIRED_SCRIPT = composeLua(
+  LUA_TIME_FMT,
+  LUA_RL_HELPERS,
+  LUA_DECR,
+  LUA_CHUNKS,
+  LUA_META,
+  LUA_RELEASE_MANY,
+  LUA_SWEEP,
+  `local ok, hmk, hek, aok = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
 local p, oid, grace = ARGV[1], ARGV[2], tonumber(ARGV[3] or '15000')
 local cur = ARGV[4] or '0'
 local lim = tonumber(ARGV[5] or '256')
@@ -189,10 +309,13 @@ if #dead_ids > 0 then
   swept = swept + #dead_ids
 end
 if redis.call('HLEN', hmk) == 0 then redis.call('SREM', aok, oid); redis.call('DEL', hek); next_cur = '0'; ex_more = 0 end
-return {swept, next_cur, (next_cur ~= '0' or ex_more == 1) and 1 or 0}`;
+return {swept, next_cur, (next_cur ~= '0' or ex_more == 1) and 1 or 0}`,
+);
 
-const COUNT_REQUEST_SCRIPT = `${LUA_COMMON}
-local p, oid, kid = ARGV[1], ARGV[2], ARGV[3]
+const COUNT_REQUEST_SCRIPT = composeLua(
+  LUA_TIME_FMT,
+  LUA_RL_HELPERS,
+  `local p, oid, kid = ARGV[1], ARGV[2], ARGV[3]
 local now = now_ms()
 local b, elapsed = math.floor(now / 60000), now % 60000
 local checks = {
@@ -212,10 +335,12 @@ for c = 1, 2 do
 end
 if rej_s ~= '' then return {rej_s, fmt(rej_l), fmt(rej_rt)} end
 for c = 1, #counted do redis.call('INCR', counted[c]); redis.call('EXPIRE', counted[c], 125) end
-return {}`;
+return {}`,
+);
 
-const APPLY_SUBSIDY_SCRIPT = `${LUA_COMMON}
-local zk, amounts = KEYS[1], KEYS[2]
+const APPLY_SUBSIDY_SCRIPT = composeLua(
+  LUA_TIME_FMT,
+  `local zk, amounts = KEYS[1], KEYS[2]
 local mode, id, amt = ARGV[1], 'id:' .. ARGV[2], tonumber(ARGV[3])
 local preq, phour, now, win = tonumber(ARGV[4]), ARGV[5], tonumber(ARGV[6]), tonumber(ARGV[7])
 local old = redis.call('ZRANGEBYSCORE', zk, '-inf', now - win)
@@ -248,14 +373,17 @@ end
 if redis.call('EXISTS', zk) == 0 then redis.call('DEL', amounts); return fmt(granted) end
 redis.call('PEXPIRE', amounts, win * 2)
 redis.call('PEXPIRE', zk, win * 2)
-return fmt(granted)`;
+return fmt(granted)`,
+);
 
 export type BillingLuaScriptName =
   | "CHECKPOINT_BATCH"
+  | "RECORD_FINAL_BATCH"
   | "CLAIM_SETTLEMENTS"
   | "APPLY_SUBSIDY"
   | "COUNT_REQUEST"
   | "RESERVE_BATCH"
+  | "RESERVE_MULTI"
   | "TOP_UP_HOLD"
   | "SHRINK_HOLD"
   | "RENEW_HOLD"
@@ -264,26 +392,31 @@ export type BillingLuaScriptName =
   | "KEEP_HOLD"
   | "SYNC_SETTLE"
   | "SYNC_SETTLE_BATCH"
+  | "SYNC_SETTLE_MULTI"
   | "HYDRATE_IF_NEWER"
   | "HYDRATE_KEY_IF_NEWER"
   | "HYDRATE_MEMBER_IF_NEWER"
-  | "SYNC_MEMBER_ALLOCATION"
   | "SWEEP_EXPIRED";
+
 export type BillingLuaScriptDef = {
   readonly name: BillingLuaScriptName;
   readonly source: string;
   readonly sha1: string;
 };
+
 const mk = (name: BillingLuaScriptName, src: string): BillingLuaScriptDef => {
   const source = src.trim();
   return { name, source, sha1: new Bun.CryptoHasher("sha1").update(source).digest("hex") };
 };
+
 export const BILLING_LUA_SCRIPTS: Record<BillingLuaScriptName, BillingLuaScriptDef> = {
   CHECKPOINT_BATCH: mk("CHECKPOINT_BATCH", CHECKPOINT_BATCH_SCRIPT),
+  RECORD_FINAL_BATCH: mk("RECORD_FINAL_BATCH", RECORD_FINAL_BATCH_SCRIPT),
   CLAIM_SETTLEMENTS: mk("CLAIM_SETTLEMENTS", CLAIM_SETTLEMENTS_SCRIPT),
   APPLY_SUBSIDY: mk("APPLY_SUBSIDY", APPLY_SUBSIDY_SCRIPT),
   COUNT_REQUEST: mk("COUNT_REQUEST", COUNT_REQUEST_SCRIPT),
   RESERVE_BATCH: mk("RESERVE_BATCH", RESERVE_BATCH_SCRIPT),
+  RESERVE_MULTI: mk("RESERVE_MULTI", RESERVE_MULTI_SCRIPT),
   TOP_UP_HOLD: mk("TOP_UP_HOLD", TOP_UP_HOLD_SCRIPT),
   SHRINK_HOLD: mk("SHRINK_HOLD", SHRINK_HOLD_SCRIPT),
   RENEW_HOLD: mk("RENEW_HOLD", RENEW_HOLD_SCRIPT),
@@ -292,9 +425,9 @@ export const BILLING_LUA_SCRIPTS: Record<BillingLuaScriptName, BillingLuaScriptD
   RELEASE_HOLD: mk("RELEASE_HOLD", RELEASE_HOLD_SCRIPT),
   SYNC_SETTLE: mk("SYNC_SETTLE", SYNC_SETTLE_SCRIPT),
   SYNC_SETTLE_BATCH: mk("SYNC_SETTLE_BATCH", SYNC_SETTLE_BATCH_SCRIPT),
+  SYNC_SETTLE_MULTI: mk("SYNC_SETTLE_MULTI", SYNC_SETTLE_MULTI_SCRIPT),
   HYDRATE_IF_NEWER: mk("HYDRATE_IF_NEWER", HYDRATE_IF_NEWER_SCRIPT),
   HYDRATE_KEY_IF_NEWER: mk("HYDRATE_KEY_IF_NEWER", HYDRATE_KEY_IF_NEWER_SCRIPT),
   HYDRATE_MEMBER_IF_NEWER: mk("HYDRATE_MEMBER_IF_NEWER", HYDRATE_MEMBER_IF_NEWER_SCRIPT),
-  SYNC_MEMBER_ALLOCATION: mk("SYNC_MEMBER_ALLOCATION", SYNC_MEMBER_ALLOCATION_SCRIPT),
   SWEEP_EXPIRED: mk("SWEEP_EXPIRED", SWEEP_EXPIRED_SCRIPT),
 };

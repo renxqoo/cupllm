@@ -15,6 +15,7 @@ import {
   parseJsonBody,
   parseOptionalJsonBody,
   requireUuid,
+  TS_ISO_FMT,
   writeAuditLog,
 } from "../http.ts";
 import {
@@ -22,13 +23,11 @@ import {
   assertRoutableModel,
   mapModel,
   mapRoute,
-  MODEL_COLUMNS,
-  ROUTE_COLUMNS,
   type RawModelRow,
   type RawRouteRow,
 } from "../lib/catalog-queries.ts";
 import { loadChannelAndSecret } from "../lib/channel-probe.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 
 const discoverBodySchema = z
   .object({
@@ -113,9 +112,7 @@ function normalizeItems(
 }
 
 export function registerAdminOnboardingRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.post("/admin/v1/channels/:channelId/discover-models", requireAdmin, async (c) => {
+  app.post("/admin/v1/channels/:channelId/discover-models", requireAdminAuth, async (c) => {
     const channelId = requireUuid(c.req.param("channelId"), "channelId");
     const input = await parseOptionalJsonBody(c, discoverBodySchema, {});
     const { channel, routingPolicy, secret } = await loadChannelAndSecret(
@@ -181,7 +178,7 @@ export function registerAdminOnboardingRoutes(app: Hono<ConsoleEnv>, deps: Conso
     });
   });
 
-  app.post("/admin/v1/models/onboarding/preview", requireAdmin, async (c) => {
+  app.post("/admin/v1/models/onboarding/preview", requireAdminAuth, async (c) => {
     const input = await parseJsonBody(c, onboardingPreviewBodySchema);
     const shouldDiscover = input.discover === true || !input.items || input.items.length === 0;
 
@@ -294,7 +291,7 @@ export function registerAdminOnboardingRoutes(app: Hono<ConsoleEnv>, deps: Conso
     });
   });
 
-  app.post("/admin/v1/models/onboarding/apply", requireAdmin, async (c) => {
+  app.post("/admin/v1/models/onboarding/apply", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const input = await parseJsonBody(c, onboardingApplyBodySchema);
     const ip = getClientIp(c);
@@ -315,66 +312,152 @@ export function registerAdminOnboardingRoutes(app: Hono<ConsoleEnv>, deps: Conso
       const modelsOut: ModelView[] = [];
       const routesOut: ModelRouteView[] = [];
 
-      for (const item of normalized) {
-        const modelId = fastUuidV7();
-        const [insertedModel] = await tx.unsafe<RawModelRow[]>(
-          `INSERT INTO public.models (
-             id, public_id, display_name, provider_family, capabilities, allowed_operations,
-             context_window, max_output_tokens, enabled
-           )
-           VALUES ($1::uuid, $2, $3, $4, $5::text[], $6::text[], $7, $8, true)
-           ON CONFLICT (public_id) DO NOTHING
-           RETURNING ${MODEL_COLUMNS}`,
-          [
-            modelId,
-            item.public_id,
-            item.display_name,
-            item.provider_family,
-            [...item.capabilities],
-            [...item.allowed_operations],
-            item.context_window,
-            item.max_output_tokens,
-          ],
-        );
+      if (normalized.length > 0) {
+        const modelIds = normalized.map(() => fastUuidV7());
+        const publicIds = normalized.map((item) => item.public_id);
+        const displayNames = normalized.map((item) => item.display_name);
+        const providerFamilies = normalized.map((item) => item.provider_family);
+        const capabilitiesJson = normalized.map((item) => JSON.stringify(item.capabilities));
+        const allowedOpsJson = normalized.map((item) => JSON.stringify(item.allowed_operations));
+        const contextWindows = normalized.map((item) => item.context_window);
+        const maxOutputTokens = normalized.map((item) => item.max_output_tokens);
 
-        let targetModelId: string;
-        if (insertedModel) {
-          createdModels += 1;
-          targetModelId = insertedModel.id;
-          modelsOut.push(mapModel(insertedModel));
-        } else {
-          skippedModels += 1;
-          const [existing] = await tx<{ id: string; kind: string }[]>`
-            SELECT id, kind FROM public.models WHERE public_id = ${item.public_id}
+        const insertedModels = await tx<RawModelRow[]>`
+          INSERT INTO public.models (
+            id, public_id, display_name, provider_family, capabilities, allowed_operations,
+            context_window, max_output_tokens, enabled
+          )
+          SELECT
+            v.id,
+            v.public_id,
+            v.display_name,
+            v.provider_family,
+            ARRAY(SELECT jsonb_array_elements_text(v.capabilities::jsonb)),
+            ARRAY(SELECT jsonb_array_elements_text(v.allowed_operations::jsonb)),
+            v.context_window,
+            v.max_output_tokens,
+            true
+          FROM UNNEST(
+            ${tx.array(modelIds, "UUID")},
+            ${tx.array(publicIds, "TEXT")},
+            ${tx.array(displayNames, "TEXT")},
+            ${tx.array(providerFamilies, "TEXT")},
+            ${tx.array(capabilitiesJson, "TEXT")},
+            ${tx.array(allowedOpsJson, "TEXT")},
+            ${tx.array(contextWindows, "INTEGER")},
+            ${tx.array(maxOutputTokens, "INTEGER")}
+          ) AS v(
+            id, public_id, display_name, provider_family, capabilities, allowed_operations,
+            context_window, max_output_tokens
+          )
+          ON CONFLICT (public_id) DO NOTHING
+          RETURNING
+            id,
+            public_id,
+            display_name,
+            provider_family,
+            capabilities,
+            allowed_operations,
+            context_window,
+            max_output_tokens,
+            default_rpm_limit,
+            default_tpm_limit::text AS default_tpm_limit,
+            default_max_concurrency,
+            enabled,
+            kind,
+            to_char(created_at AT TIME ZONE 'UTC', ${TS_ISO_FMT}) AS created_at
+        `;
+        const insertedModelByPublicId = new Map(insertedModels.map((row) => [row.public_id, row]));
+        const missingPublicIds = normalized
+          .filter((item) => !insertedModelByPublicId.has(item.public_id))
+          .map((item) => item.public_id);
+
+        const existingModelByPublicId = new Map<string, { id: string; kind: string }>();
+        if (missingPublicIds.length > 0) {
+          const existingRows = await tx<{ id: string; public_id: string; kind: string }[]>`
+            SELECT id, public_id, kind
+            FROM public.models
+            WHERE public_id = ANY(${tx.array(missingPublicIds, "TEXT")})
           `;
-          if (!existing) continue;
-          assertRoutableModel(existing.kind);
-          targetModelId = existing.id;
+          for (const row of existingRows) {
+            existingModelByPublicId.set(row.public_id, { id: row.id, kind: row.kind });
+          }
         }
 
-        const routeId = fastUuidV7();
-        const [insertedRoute] = await tx.unsafe<RawRouteRow[]>(
-          `INSERT INTO public.model_routes (
-             id, model_id, channel_id, upstream_model_id, operations, priority, weight, enabled
-           )
-           VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5::text[], $6, $7, true)
-           ON CONFLICT (model_id, channel_id) DO NOTHING
-           RETURNING ${ROUTE_COLUMNS}`,
-          [
-            routeId,
-            targetModelId,
-            channel.id,
-            item.upstream_model_id,
-            [...item.operations],
-            item.priority,
-            item.weight,
-          ],
-        );
-        if (insertedRoute) {
-          createdRoutes += 1;
-          routesOut.push(mapRoute(insertedRoute));
-        } else {
-          skippedRoutes += 1;
+        const routeCandidates: {
+          readonly item: NormalizedOnboardingItem;
+          readonly targetModelId: string;
+        }[] = [];
+        for (const item of normalized) {
+          const inserted = insertedModelByPublicId.get(item.public_id);
+          if (inserted) {
+            createdModels += 1;
+            modelsOut.push(mapModel(inserted));
+            routeCandidates.push({ item, targetModelId: inserted.id });
+          } else {
+            skippedModels += 1;
+            const existing = existingModelByPublicId.get(item.public_id);
+            if (!existing) continue;
+            assertRoutableModel(existing.kind);
+            routeCandidates.push({ item, targetModelId: existing.id });
+          }
+        }
+
+        if (routeCandidates.length > 0) {
+          const routeIds = routeCandidates.map(() => fastUuidV7());
+          const routeModelIds = routeCandidates.map((entry) => entry.targetModelId);
+          const upstreamModelIds = routeCandidates.map((entry) => entry.item.upstream_model_id);
+          const routeOpsJson = routeCandidates.map((entry) =>
+            JSON.stringify(entry.item.operations),
+          );
+          const priorities = routeCandidates.map((entry) => entry.item.priority);
+          const weights = routeCandidates.map((entry) => entry.item.weight);
+
+          const insertedRoutes = await tx<RawRouteRow[]>`
+            INSERT INTO public.model_routes (
+              id, model_id, channel_id, upstream_model_id, operations, priority, weight, enabled
+            )
+            SELECT
+              v.id,
+              v.model_id,
+              ${channel.id}::uuid,
+              v.upstream_model_id,
+              ARRAY(SELECT jsonb_array_elements_text(v.operations::jsonb)),
+              v.priority,
+              v.weight,
+              true
+            FROM UNNEST(
+              ${tx.array(routeIds, "UUID")},
+              ${tx.array(routeModelIds, "UUID")},
+              ${tx.array(upstreamModelIds, "TEXT")},
+              ${tx.array(routeOpsJson, "TEXT")},
+              ${tx.array(priorities, "INTEGER")},
+              ${tx.array(weights, "INTEGER")}
+            ) AS v(id, model_id, upstream_model_id, operations, priority, weight)
+            ON CONFLICT (model_id, channel_id) DO NOTHING
+            RETURNING
+              id,
+              model_id,
+              channel_id,
+              upstream_model_id,
+              operations,
+              request_policy,
+              retry_policy,
+              fallback_subsidy_policy,
+              priority,
+              weight,
+              enabled
+          `;
+          const insertedRouteByModelId = new Map(insertedRoutes.map((row) => [row.model_id, row]));
+          for (const entry of routeCandidates) {
+            const insertedRoute = insertedRouteByModelId.get(entry.targetModelId);
+            if (insertedRoute) {
+              createdRoutes += 1;
+              routesOut.push(mapRoute(insertedRoute));
+            } else {
+              skippedRoutes += 1;
+            }
+          }
         }
       }
 

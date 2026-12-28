@@ -6,6 +6,59 @@ export type IdleTimeoutEntry = {
   readonly onTimeout: () => void;
 };
 
+type InternalIdleEntry = IdleTimeoutEntry & {
+  heapIndex: number;
+};
+
+function siftUpIdle(heap: InternalIdleEntry[], idx: number): void {
+  const item = heap[idx]!;
+  while (idx > 0) {
+    const parentIdx = (idx - 1) >> 1;
+    const parent = heap[parentIdx]!;
+    if (parent.deadlineMs <= item.deadlineMs) break;
+    heap[idx] = parent;
+    parent.heapIndex = idx;
+    idx = parentIdx;
+  }
+  heap[idx] = item;
+  item.heapIndex = idx;
+}
+
+function siftDownIdle(heap: InternalIdleEntry[], idx: number): void {
+  const len = heap.length;
+  const item = heap[idx]!;
+  for (;;) {
+    const left = (idx << 1) + 1;
+    if (left >= len) break;
+    const right = left + 1;
+    let smallest = left;
+    if (right < len && heap[right]!.deadlineMs < heap[left]!.deadlineMs) {
+      smallest = right;
+    }
+    const child = heap[smallest]!;
+    if (item.deadlineMs <= child.deadlineMs) break;
+    heap[idx] = child;
+    child.heapIndex = idx;
+    idx = smallest;
+  }
+  heap[idx] = item;
+  item.heapIndex = idx;
+}
+
+function removeIdleNode(heap: InternalIdleEntry[], node: InternalIdleEntry): void {
+  const idx = node.heapIndex;
+  if (idx < 0) return;
+  const prevDeadline = node.deadlineMs;
+  node.heapIndex = -1;
+  const last = heap.pop()!;
+  if (idx < heap.length) {
+    heap[idx] = last;
+    last.heapIndex = idx;
+    if (last.deadlineMs < prevDeadline) siftUpIdle(heap, idx);
+    else siftDownIdle(heap, idx);
+  }
+}
+
 export type SharedIdleTimeoutWheelOptions = {
   readonly tickMs?: number | undefined;
   readonly nowMs?: (() => number) | undefined;
@@ -26,11 +79,12 @@ export function createSharedIdleTimeoutWheel(
 ): SharedIdleTimeoutWheel {
   const tickMs = Math.max(10, Math.trunc(options.tickMs ?? 250));
   const nowMs = options.nowMs ?? (() => Date.now());
-  const entries = new Set<IdleTimeoutEntry>();
+  const heap: InternalIdleEntry[] = [];
+  const paused = new Set<InternalIdleEntry>();
   let timer: ReturnType<typeof setInterval> | null = null;
 
   const stopTimerIfEmpty = (): void => {
-    if (entries.size === 0 && timer !== null) {
+    if (heap.length === 0 && paused.size === 0 && timer !== null) {
       clearInterval(timer);
       timer = null;
     }
@@ -38,27 +92,32 @@ export function createSharedIdleTimeoutWheel(
 
   const sweep = (nowOverride?: number): void => {
     const currentMs = nowOverride ?? nowMs();
-    for (const entry of entries) {
-      if (currentMs >= entry.deadlineMs) {
-        entries.delete(entry);
-        try {
-          entry.onTimeout();
-        } catch {}
-      }
+    while (heap.length > 0 && currentMs >= heap[0]!.deadlineMs) {
+      const entry = heap[0]!;
+      removeIdleNode(heap, entry);
+      try {
+        entry.onTimeout();
+      } catch {}
     }
     stopTimerIfEmpty();
   };
 
   return {
     get size() {
-      return entries.size;
+      return heap.length + paused.size;
     },
     get timerActive() {
       return timer !== null;
     },
     register(deadlineMs: number, onTimeout: () => void): IdleTimeoutEntry {
-      const entry: IdleTimeoutEntry = { deadlineMs, onTimeout };
-      entries.add(entry);
+      const entry: InternalIdleEntry = { deadlineMs, onTimeout, heapIndex: -1 };
+      if (Number.isFinite(deadlineMs)) {
+        entry.heapIndex = heap.length;
+        heap.push(entry);
+        siftUpIdle(heap, entry.heapIndex);
+      } else {
+        paused.add(entry);
+      }
       if (timer === null) {
         timer = setInterval(() => {
           sweep();
@@ -68,15 +127,42 @@ export function createSharedIdleTimeoutWheel(
       return entry;
     },
     touch(entry: IdleTimeoutEntry, deadlineMs: number): void {
-      entry.deadlineMs = deadlineMs;
+      const node = entry as InternalIdleEntry;
+      if (node.heapIndex >= 0) {
+        if (!Number.isFinite(deadlineMs)) {
+          removeIdleNode(heap, node);
+          node.deadlineMs = deadlineMs;
+          paused.add(node);
+        } else {
+          const prevDeadline = node.deadlineMs;
+          node.deadlineMs = deadlineMs;
+          if (deadlineMs < prevDeadline) siftUpIdle(heap, node.heapIndex);
+          else if (deadlineMs > prevDeadline) siftDownIdle(heap, node.heapIndex);
+        }
+        return;
+      }
+      node.deadlineMs = deadlineMs;
+      if (paused.has(node) && Number.isFinite(deadlineMs)) {
+        paused.delete(node);
+        node.heapIndex = heap.length;
+        heap.push(node);
+        siftUpIdle(heap, node.heapIndex);
+      }
     },
     unregister(entry: IdleTimeoutEntry): void {
-      entries.delete(entry);
+      const node = entry as InternalIdleEntry;
+      if (node.heapIndex >= 0) {
+        removeIdleNode(heap, node);
+      } else {
+        paused.delete(node);
+      }
       stopTimerIfEmpty();
     },
     sweep,
     clear(): void {
-      entries.clear();
+      for (let i = 0; i < heap.length; i++) heap[i]!.heapIndex = -1;
+      heap.length = 0;
+      paused.clear();
       if (timer !== null) {
         clearInterval(timer);
         timer = null;

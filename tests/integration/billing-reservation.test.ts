@@ -73,6 +73,7 @@ describe("funds held before the upstream answers", () => {
     openGate();
     await Promise.all(requests);
     expect(statuses.filter((status) => status === 200)).toHaveLength(admitted);
+    await fx.drain();
     expect(await fx.cash(orgId)).toBe(remaining);
     expect(await reservedAtoms(orgId)).toBe(0n);
     await fx.expectBooksBalanced();

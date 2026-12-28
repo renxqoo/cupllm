@@ -22,7 +22,7 @@ import {
   TS_ISO_US_FMT,
   writeAuditLog,
 } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 
 const adminOrdersQuerySchema = z
   .object({
@@ -77,9 +77,7 @@ const adminWalletGrantBodySchema = z
   .strict();
 
 export function registerAdminBillingWalletRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/orders", requireAdmin, async (c) => {
+  app.get("/admin/v1/orders", requireAdminAuth, async (c) => {
     const query = parseQuery(c, adminOrdersQuerySchema);
     const rows = await deps.db<(PaymentOrderView & { cursor_ts?: string | undefined })[]>`
       SELECT
@@ -128,7 +126,7 @@ export function registerAdminBillingWalletRoutes(app: Hono<ConsoleEnv>, deps: Co
     return c.json({ items: page.items, next_cursor: page.nextCursor });
   });
 
-  app.post("/admin/v1/orders/:orderId/refund", requireAdmin, async (c) => {
+  app.post("/admin/v1/orders/:orderId/refund", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const orderId = requireUuid(c.req.param("orderId"), "orderId");
     const input = await parseJsonBody(c, adminOrderRefundBodySchema);
@@ -180,7 +178,7 @@ export function registerAdminBillingWalletRoutes(app: Hono<ConsoleEnv>, deps: Co
     });
   });
 
-  app.post("/admin/v1/charges/:chargeId/refund", requireAdmin, async (c) => {
+  app.post("/admin/v1/charges/:chargeId/refund", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const chargeId = requireUuid(c.req.param("chargeId"), "chargeId");
     const input = await parseJsonBody(c, adminChargeRefundBodySchema);
@@ -205,7 +203,7 @@ export function registerAdminBillingWalletRoutes(app: Hono<ConsoleEnv>, deps: Co
     });
   });
 
-  app.post("/admin/v1/orgs/:orgId/wallet/adjust", requireAdmin, async (c) => {
+  app.post("/admin/v1/orgs/:orgId/wallet/adjust", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const input = await parseJsonBody(c, adminWalletAdjustBodySchema);
@@ -235,7 +233,7 @@ export function registerAdminBillingWalletRoutes(app: Hono<ConsoleEnv>, deps: Co
     });
   });
 
-  app.post("/admin/v1/orgs/:orgId/wallet/grant", requireAdmin, async (c) => {
+  app.post("/admin/v1/orgs/:orgId/wallet/grant", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const input = await parseJsonBody(c, adminWalletGrantBodySchema);

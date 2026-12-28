@@ -18,7 +18,7 @@ import {
   writeAuditLog,
 } from "../http.ts";
 import { loadApiServices } from "../lib/service-queries.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 
 const SERVICE_CHANNEL_PRESET = "http_api";
 
@@ -64,8 +64,6 @@ async function assertUnambiguous(tx: SQL, serviceId: string, method: string, pat
 }
 
 export function registerAdminServiceRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
   const change = async (
     c: Context<ConsoleEnv>,
     serviceId: string,
@@ -87,11 +85,11 @@ export function registerAdminServiceRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return service;
   };
 
-  app.get("/admin/v1/services", requireAdmin, async (c) =>
+  app.get("/admin/v1/services", requireAdminAuth, async (c) =>
     c.json({ items: await loadApiServices(deps.db) }),
   );
 
-  app.post("/admin/v1/services", requireAdmin, async (c) => {
+  app.post("/admin/v1/services", requireAdminAuth, async (c) => {
     const input = await parseJsonBody(c, createApiServiceInputSchema);
     const id = fastUuidV7();
     const service = await change(c, id, async (tx) => {
@@ -106,7 +104,7 @@ export function registerAdminServiceRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return c.json({ service }, 201);
   });
 
-  app.patch("/admin/v1/services/:serviceId", requireAdmin, async (c) => {
+  app.patch("/admin/v1/services/:serviceId", requireAdminAuth, async (c) => {
     const serviceId = requireUuid(c.req.param("serviceId"), "serviceId");
     const { channels, ...fields } = await parseJsonBody(c, updateApiServiceInputSchema);
     const service = await change(c, serviceId, async (tx) => {
@@ -131,7 +129,7 @@ export function registerAdminServiceRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return c.json({ service });
   });
 
-  app.delete("/admin/v1/services/:serviceId", requireAdmin, async (c) => {
+  app.delete("/admin/v1/services/:serviceId", requireAdminAuth, async (c) => {
     const serviceId = requireUuid(c.req.param("serviceId"), "serviceId");
     await change(c, serviceId, async (tx) => {
       const { slug } = await lockService(tx, serviceId);
@@ -147,7 +145,7 @@ export function registerAdminServiceRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return c.json({ deleted: true });
   });
 
-  app.post("/admin/v1/services/:serviceId/endpoints", requireAdmin, async (c) => {
+  app.post("/admin/v1/services/:serviceId/endpoints", requireAdminAuth, async (c) => {
     const serviceId = requireUuid(c.req.param("serviceId"), "serviceId");
     const input = await parseJsonBody(c, createApiServiceEndpointInputSchema);
     const modelId = fastUuidV7();
@@ -180,7 +178,7 @@ export function registerAdminServiceRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return c.json({ endpoint }, 201);
   });
 
-  app.patch("/admin/v1/services/:serviceId/endpoints/:endpointId", requireAdmin, async (c) => {
+  app.patch("/admin/v1/services/:serviceId/endpoints/:endpointId", requireAdminAuth, async (c) => {
     const serviceId = requireUuid(c.req.param("serviceId"), "serviceId");
     const endpointId = requireUuid(c.req.param("endpointId"), "endpointId");
     const input = await parseJsonBody(c, updateApiServiceEndpointInputSchema);
@@ -213,7 +211,7 @@ export function registerAdminServiceRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return c.json({ endpoint: service?.endpoints.find((item) => item.model_id === endpointId) });
   });
 
-  app.delete("/admin/v1/services/:serviceId/endpoints/:endpointId", requireAdmin, async (c) => {
+  app.delete("/admin/v1/services/:serviceId/endpoints/:endpointId", requireAdminAuth, async (c) => {
     const serviceId = requireUuid(c.req.param("serviceId"), "serviceId");
     const endpointId = requireUuid(c.req.param("endpointId"), "endpointId");
     await change(c, serviceId, async (tx) => {

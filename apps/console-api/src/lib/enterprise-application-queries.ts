@@ -2,7 +2,7 @@ import { extractPgCode, extractPgConstraint } from "@gateway/db";
 import type { EnterpriseApplicationView, OrganizationView } from "@gateway/contracts";
 import type { SQL } from "bun";
 import { TS_ISO_FMT } from "../http.ts";
-import { mapOrgRow, orgSelectColumns, type RawOrgRow } from "./org-queries.ts";
+import { mapOrgRow, orgSelectColumns, type RawOrgRow } from "./org-sql.ts";
 
 export type RawEnterpriseAppRow = EnterpriseApplicationView & {
   cursor_created_at?: string | undefined;

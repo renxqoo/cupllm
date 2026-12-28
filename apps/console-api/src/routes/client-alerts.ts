@@ -31,8 +31,7 @@ import {
   TS_ISO_FMT,
   writeAuditLog,
 } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
-import { requireOrgMember } from "./client-orgs.ts";
+import { requireClientAuth, requireOrgRole } from "../middleware/org-guard.ts";
 
 const alertDeliveriesQuerySchema = z
   .object({
@@ -101,12 +100,10 @@ function signTestPayload(rawBody: string, secret: string): string {
 }
 
 export function registerClientAlertRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireClient = createSessionMiddleware(deps.db, deps.config, "client");
-
-  app.get("/api/v1/orgs/:orgId/alerts/deliveries", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/alerts/deliveries", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const query = parseQuery(c, alertDeliveriesQuerySchema);
     const rows = await deps.db<RawAlertDeliveryRow[]>`
       SELECT
@@ -137,10 +134,10 @@ export function registerClientAlertRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDe
     });
   });
 
-  app.get("/api/v1/orgs/:orgId/alerts", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/alerts", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const rows = await deps.db<AlertRuleView[]>`
       SELECT
         id,
@@ -161,10 +158,10 @@ export function registerClientAlertRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDe
     return c.json({ items: rows });
   });
 
-  app.post("/api/v1/orgs/:orgId/alerts", requireClient, async (c) => {
+  app.post("/api/v1/orgs/:orgId/alerts", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const input = await parseJsonBody(c, createAlertRuleInputSchema);
     if (input.webhook_url) {
       assertSafeAlertWebhookUrl(input.webhook_url, deps.config.allowPrivateWebhooks, []);
@@ -234,11 +231,11 @@ export function registerClientAlertRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDe
     return c.json({ alert_rule: alertRule }, 201);
   });
 
-  app.patch("/api/v1/orgs/:orgId/alerts/:ruleId", requireClient, async (c) => {
+  app.patch("/api/v1/orgs/:orgId/alerts/:ruleId", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const ruleId = requireUuid(c.req.param("ruleId"), "ruleId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const input = await parseJsonBody(c, updateAlertRuleInputSchema);
     if (input.webhook_url) {
       assertSafeAlertWebhookUrl(input.webhook_url, deps.config.allowPrivateWebhooks, []);
@@ -329,11 +326,11 @@ export function registerClientAlertRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDe
     return c.json({ alert_rule: alertRule });
   });
 
-  app.delete("/api/v1/orgs/:orgId/alerts/:ruleId", requireClient, async (c) => {
+  app.delete("/api/v1/orgs/:orgId/alerts/:ruleId", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const ruleId = requireUuid(c.req.param("ruleId"), "ruleId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const ip = getClientIp(c);
     await deps.db.begin("isolation level read committed", async (tx) => {
       const deleted = await tx<{ id: string }[]>`
@@ -357,11 +354,11 @@ export function registerClientAlertRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDe
     return c.json({ deleted: true });
   });
 
-  app.post("/api/v1/orgs/:orgId/alerts/:ruleId/test", requireClient, async (c) => {
+  app.post("/api/v1/orgs/:orgId/alerts/:ruleId/test", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const ruleId = requireUuid(c.req.param("ruleId"), "ruleId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
 
     const decision = await deps.authRateLimiter.checkAndConsumeIpAttempt({
       scope: "client",

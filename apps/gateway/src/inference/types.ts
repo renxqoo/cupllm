@@ -66,6 +66,7 @@ export type GatewayDeps = {
   readonly quotaGuard: QuotaGuard;
   readonly edgeIpGuard?: EdgeIpGuard | undefined;
   readonly settlementBatcher: SettlementBatcher;
+  readonly trackPendingSettlement?: ((work: Promise<void>) => void) | undefined;
   readonly snapshotStore: SnapshotStore;
   readonly apiKeyCache: ApiKeyCache;
   readonly apiKeyUsageTracker: ApiKeyUsageTracker;
@@ -107,6 +108,7 @@ export type DecodedInferenceRequest = {
   readonly rawModel: string;
   readonly routing: ParsedRoutingRequest;
   readonly estimatedInputTokens: number;
+  readonly estimatedBodyTokens?: number | undefined;
   readonly requestedOutputBound: ReservationOutputBound;
   readonly candidates: number;
   readonly requiredOutputTokens: number;

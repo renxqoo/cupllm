@@ -120,7 +120,12 @@ describe("Worker hardening regressions", () => {
       }
       if (q.includes("FROM public.usage_charges") && q.includes("supplier_cost_usd_atoms")) {
         return [
-          { supplier_currency: "USD", supplier_cost_atoms: "500", supplier_cost_usd_atoms: "500" },
+          {
+            channel_id: chId,
+            supplier_currency: "USD",
+            supplier_cost_atoms: "500",
+            supplier_cost_usd_atoms: "500",
+          },
         ];
       }
       if (q.startsWith("UPDATE public.channels")) return [{ id: String(values[1]) }];
@@ -223,11 +228,11 @@ describe("Worker hardening regressions", () => {
     expect(res.keysProbed).toBe(1);
     expect(res.keysRecovered).toBe(0);
     expect(backoffCalls).toHaveLength(2);
-    expect(backoffCalls[0]?.values[0]).toBe(240);
-    expect(backoffCalls[0]?.values[2]).toBe(failKeyId);
-    expect(backoffCalls[1]?.values[0]).toBe(1_800);
-    expect(backoffCalls[1]?.values[1]).toBe("key_decrypt_failed");
-    expect(backoffCalls[1]?.values[2]).toBe(badKeyId);
+    const failBackoff = backoffCalls.find((call) => call.values[2] === failKeyId);
+    const badBackoff = backoffCalls.find((call) => call.values[2] === badKeyId);
+    expect(failBackoff?.values[0]).toBe(240);
+    expect(badBackoff?.values[0]).toBe(1_800);
+    expect(badBackoff?.values[1]).toBe("key_decrypt_failed");
   });
 
   test.each([0, 1, 2])(
@@ -345,15 +350,15 @@ describe("Worker hardening regressions", () => {
 
     expect(refreshed).toBe(0);
     expect(persisted).toHaveLength(2);
-    expect(persisted[0]?.channelId).toBe(chDecryptErr);
-    expect(persisted[0]?.snapshot.status).toBe("error");
-    expect(typeof persisted[0]?.snapshot.checked_at).toBe("string");
-    expect(persisted[0]?.snapshot.error_message).toBe("Channel key decryption failed");
+    const decryptPersisted = persisted.find((entry) => entry.channelId === chDecryptErr);
+    const ssrfPersisted = persisted.find((entry) => entry.channelId === chSsrfErr);
+    expect(decryptPersisted?.snapshot.status).toBe("error");
+    expect(typeof decryptPersisted?.snapshot.checked_at).toBe("string");
+    expect(decryptPersisted?.snapshot.error_message).toBe("Channel key decryption failed");
 
-    expect(persisted[1]?.channelId).toBe(chSsrfErr);
-    expect(persisted[1]?.snapshot.status).toBe("error");
-    expect(typeof persisted[1]?.snapshot.checked_at).toBe("string");
-    expect(String(persisted[1]?.snapshot.error_message)).toContain("not permitted");
+    expect(ssrfPersisted?.snapshot.status).toBe("error");
+    expect(typeof ssrfPersisted?.snapshot.checked_at).toBe("string");
+    expect(String(ssrfPersisted?.snapshot.error_message)).toContain("not permitted");
   });
 
   test("checkChannelSoftBudgets queries live settled usage_charges net of refunded_atoms for USD and non-USD budgets", async () => {
@@ -400,22 +405,13 @@ describe("Worker hardening regressions", () => {
         }
         if (q.includes("FROM public.usage_charges") && q.includes("supplier_cost_usd_atoms")) {
           usageQueries.push(q);
-          if (values[0] === chUsd) {
-            return [
-              {
-                supplier_currency: "USD",
-                supplier_cost_atoms: "900",
-                supplier_cost_usd_atoms: "900",
-              },
-            ];
-          }
-          return [
-            {
-              supplier_currency: "USD",
-              supplier_cost_atoms: "200",
-              supplier_cost_usd_atoms: "200",
-            },
-          ];
+          const ids = Array.isArray(values[0]) ? (values[0] as string[]) : [String(values[0])];
+          return ids.map((id) => ({
+            channel_id: id,
+            supplier_currency: "USD",
+            supplier_cost_atoms: id === chUsd ? "900" : "200",
+            supplier_cost_usd_atoms: id === chUsd ? "900" : "200",
+          }));
         }
         if (q.startsWith("UPDATE public.channels")) return [{ id: String(values[1]) }];
         return [];
@@ -431,9 +427,10 @@ describe("Worker hardening regressions", () => {
     expect(summary.channelsBudgetChecked).toBe(2);
     expect(summary.channelsAutoDisabled).toBe(1);
     expect(summary.disabledChannelIds).toEqual([chCny]);
-    expect(usageQueries).toHaveLength(2);
+    expect(usageQueries).toHaveLength(1);
     for (const q of usageQueries) {
       expect(q).toContain("AND status = 'SETTLED'");
+      expect(q).toContain("GROUP BY channel_id, supplier_currency");
       expect(q).toContain("refunded_atoms");
       expect(q).not.toContain("usage_daily_rollups");
     }

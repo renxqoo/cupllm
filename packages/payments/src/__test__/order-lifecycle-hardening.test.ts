@@ -7,7 +7,11 @@ import {
   initiateOrderRefund,
   issueInvoiceInTx,
 } from "../index.ts";
-import { isDefinitivePreExecutionRejection } from "../order-refund.ts";
+import {
+  deserializeRefundCompensation,
+  isDefinitivePreExecutionRejection,
+  serializeRefundCompensation,
+} from "../order-refund.ts";
 import {
   TEST_ORDER_ID,
   TEST_ORG_ID,
@@ -468,5 +472,155 @@ describe("Order refund, webhook, checkout, and invoice hardening regressions", (
     );
     expect(replayA).toBe(invA);
     expect(state.invoices).toHaveLength(2);
+  });
+
+  test("serializeRefundCompensation and deserializeRefundCompensation explicitly round-trip BigInt fields and stay wire-compatible", () => {
+    const sample = {
+      refundId: "77777777-7777-4777-8777-777777777777",
+      reason: "customer requested refund",
+      order: {
+        id: TEST_ORDER_ID,
+        kind: "TOPUP" as const,
+        provider: "stripe" as const,
+        organization_id: TEST_ORG_ID,
+        external_id: "pi_codec_001",
+        fiat_currency: "USD" as const,
+        fiat_amount_cents: 1000,
+      },
+      fiatCents: 400,
+      kind: "REFUND" as const,
+      idempotencyKey: "refund-codec-001",
+      creditAtoms: 4_000_000_000n,
+      bonusCashClawbackAtoms: 123_456n,
+      bonusClawbacks: [{ grantId: "88888888-8888-4888-8888-888888888888", atoms: 50_000n }],
+      referralClawbacks: [
+        {
+          rewardId: "99999999-9999-4999-8999-999999999999",
+          referrerOrgId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          grantId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          grantAtoms: 20_000n,
+          cashAtoms: 10_000n,
+        },
+      ],
+      subscriptionRevertState: {
+        subscriptionId: SUB_ID,
+        previousStatus: "ACTIVE" as const,
+        priorRemainingAtoms: 999_999n,
+      },
+    };
+
+    const raw = serializeRefundCompensation(sample);
+    const parsedJson = JSON.parse(raw) as Record<string, unknown>;
+    expect(parsedJson.creditAtoms).toBe("4000000000");
+    expect(parsedJson.bonusCashClawbackAtoms).toBe("123456");
+    expect(deserializeRefundCompensation(raw)).toEqual(sample);
+  });
+
+  test("symptom: repurchasing the same plan via non-Stripe order reuses the active subscription row and retains old Stripe external_subscription_id", async () => {
+    const repurchaseOrderId = "88888888-8888-4888-8888-888888888888";
+    const { db, state } = createInMemoryPaymentsDb({
+      wallets: makeWallet(0n),
+      plans: new Map([
+        [
+          PLAN_ID,
+          {
+            id: PLAN_ID,
+            code: "pro-monthly",
+            name: "Pro Monthly",
+            currency: "USD",
+            billing_cycle: "MONTHLY",
+            price_fiat_cents: 2000,
+            price_fiat_currency: "USD",
+            allowance_atoms: "5000000000",
+            reset_interval: "MONTHLY",
+            stripe_price_id: "price_pro_monthly",
+            enabled: true,
+          },
+        ],
+      ]),
+      subs: new Map([
+        [
+          SUB_ID,
+          {
+            id: SUB_ID,
+            organization_id: TEST_ORG_ID,
+            plan_id: PLAN_ID,
+            status: "ACTIVE",
+            allowance_atoms: 5_000_000_000n,
+            remaining_atoms: 2_000_000_000n,
+            reset_interval: "MONTHLY",
+            external_subscription_id: "sub_stripe_old_01",
+            price_fiat_cents: 2000,
+            price_fiat_currency: "USD",
+          },
+        ],
+      ]),
+      orders: new Map([
+        [
+          repurchaseOrderId,
+          makeOrder({
+            id: repurchaseOrderId,
+            kind: "SUBSCRIPTION",
+            plan_id: PLAN_ID,
+            provider: "alipay",
+            external_id: null,
+            fiat_currency: "USD",
+            fiat_amount_cents: 2000,
+            credit_currency: "USD",
+            credit_atoms: "0",
+            status: "PENDING",
+            paid_at: null,
+          }),
+        ],
+      ]),
+    });
+
+    const alipayAdapter = makeStubAdapter({
+      provider: "alipay",
+      verifyWebhook: async () => ({
+        type: "order.paid",
+        provider: "alipay",
+        orderId: repurchaseOrderId,
+        externalId: "ali_trade_repurchase_01",
+        fiatCurrency: "USD",
+        fiatAmountCents: 2000,
+      }),
+    });
+
+    const result = await handlePaymentWebhook(
+      db,
+      null,
+      alipayAdapter,
+      new Uint8Array(),
+      new Headers(),
+    );
+
+    expect(result.applied).toBe(true);
+    expect(result.orderStatus).toBe("PAID");
+    expect(result.subscriptionId).toBeTruthy();
+    expect(result.subscriptionId).not.toBe(SUB_ID);
+
+    const priorSub = state.subs.get(SUB_ID);
+    expect(priorSub?.status).toBe("EXPIRED");
+    expect(priorSub?.remaining_atoms).toBe(0n);
+
+    const newSub = state.subs.get(result.subscriptionId!);
+    expect(newSub).toBeDefined();
+    expect(newSub?.status).toBe("ACTIVE");
+    expect(newSub?.plan_id).toBe(PLAN_ID);
+    expect(newSub?.allowance_atoms).toBe(5_000_000_000n);
+    expect(newSub?.remaining_atoms).toBe(5_000_000_000n);
+    expect(newSub?.external_subscription_id).toBeNull();
+
+    const expireTx = state.walletTxs.find((t) => t.kind === "SUBSCRIPTION_EXPIRE");
+    expect(expireTx?.sub_delta_atoms).toBe(-2_000_000_000n);
+    expect(expireTx?.subscription_id).toBe(SUB_ID);
+
+    const grantTx = state.walletTxs.find(
+      (t) => t.idempotency_key === `payment_order:${repurchaseOrderId}`,
+    );
+    expect(grantTx?.kind).toBe("SUBSCRIPTION_GRANT");
+    expect(grantTx?.sub_delta_atoms).toBe(5_000_000_000n);
+    expect(grantTx?.subscription_id).toBe(result.subscriptionId);
   });
 });

@@ -2,21 +2,27 @@ import { ModelError, optionalObject } from "../../values/errors.ts";
 import { splitCandidates } from "../wire/candidates.ts";
 import { hasChoiceFinishReason, hasConversationCompletion, reportsError } from "../wire/finish.ts";
 import { parseProviderJson } from "../wire/json.ts";
-import { SSEParser, createTerminalBuffer, encodeSSE } from "../wire/sse.ts";
-import type { ReviewedFrame, StreamTextReview, TextReviewDecision } from "./stream.ts";
+import { SSEParser, createTerminalBuffer } from "../wire/sse.ts";
+import type {
+  InternalConversationStreamReview,
+  ReviewedFrame,
+  StreamTextReview,
+  TextReviewDecision,
+} from "./lane-buffer.ts";
 
 type CandidateOperation = "chat" | "completions" | "gemini";
 
 export function createCandidateStreamReview<D extends TextReviewDecision>(
   operation: CandidateOperation,
   maxBytes: number,
-  open: (candidate: number) => StreamTextReview<D>,
+  open: (candidate: number) => InternalConversationStreamReview<D>,
 ): StreamTextReview<D> {
-  const reviews = new Map<number, StreamTextReview<D>>();
+  const reviews = new Map<number, InternalConversationStreamReview<D>>();
+  const sseParser = new SSEParser(maxBytes);
   const trailer: Uint8Array[] = [];
   let finishing = false;
 
-  function reviewFor(candidate: number): StreamTextReview<D> {
+  function reviewFor(candidate: number): InternalConversationStreamReview<D> {
     let review = reviews.get(candidate);
     if (!review) {
       review = open(candidate);
@@ -25,7 +31,7 @@ export function createCandidateStreamReview<D extends TextReviewDecision>(
     return review;
   }
 
-  function ordered(): StreamTextReview<D>[] {
+  function ordered(): InternalConversationStreamReview<D>[] {
     if (!reviews.size) reviewFor(0);
     return [...reviews].sort(([a], [b]) => a - b).map(([, review]) => review);
   }
@@ -38,7 +44,8 @@ export function createCandidateStreamReview<D extends TextReviewDecision>(
 
   return {
     async consume(chunk, terminal) {
-      const events = new SSEParser(maxBytes).feed(chunk, true);
+      sseParser.reset();
+      const events = sseParser.feed(chunk, true);
       if (events.length > 1)
         throw new ModelError(502, "invalid_upstream", "Expected one client stream event");
       const event = events[0];
@@ -48,7 +55,8 @@ export function createCandidateStreamReview<D extends TextReviewDecision>(
           : undefined;
       const parts = body && !reportsError(body.error) ? splitCandidates(body, operation) : [];
       if (!parts.length) {
-        if (!terminal && !finishing) return reviewFor(0).consume(chunk, false);
+        if (!terminal && !finishing)
+          return reviewFor(0).consumeParsed(chunk, false, { event, body });
         trailer.push(chunk);
         return { output: [], chars: 0, blocked: false };
       }
@@ -60,8 +68,11 @@ export function createCandidateStreamReview<D extends TextReviewDecision>(
           if (part.body.usage) delete part.body.usage;
         }
         finishing ||= finishes(part.body);
-        const name = event!.event === "message" ? undefined : event!.event;
-        const result = await reviewFor(part.index).consume(encodeSSE(part.body, name), terminal);
+        const partChunk = parts.length === 1 && part.body === body ? chunk : undefined;
+        const result = await reviewFor(part.index).consumeParsed(partChunk, terminal, {
+          event: event!,
+          body: part.body,
+        });
         output.push(...result.output);
         chars += result.chars;
         if (result.blocked) return { output, chars, blocked: true };

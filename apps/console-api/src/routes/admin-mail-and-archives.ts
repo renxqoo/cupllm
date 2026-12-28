@@ -11,7 +11,7 @@ import {
   TS_ISO_FMT,
   writeAuditLog,
 } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 
 const adminInvoicesQuerySchema = z
   .object({
@@ -169,9 +169,7 @@ function assertMailJobRetryable(
 }
 
 export function registerAdminMailAndArchivesRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/invoices", requireAdmin, async (c) => {
+  app.get("/admin/v1/invoices", requireAdminAuth, async (c) => {
     const query = parseQuery(c, adminInvoicesQuerySchema);
     const rows = await deps.db<AdminInvoiceRow[]>`
       SELECT
@@ -202,7 +200,7 @@ export function registerAdminMailAndArchivesRoutes(app: Hono<ConsoleEnv>, deps: 
     });
   });
 
-  app.get("/admin/v1/orders/:orderId/refunds", requireAdmin, async (c) => {
+  app.get("/admin/v1/orders/:orderId/refunds", requireAdminAuth, async (c) => {
     const orderId = requireUuid(c.req.param("orderId"), "orderId");
     const [order] = await deps.db<{ id: string }[]>`
       SELECT id FROM public.payment_orders WHERE id = ${orderId}::uuid
@@ -227,7 +225,7 @@ export function registerAdminMailAndArchivesRoutes(app: Hono<ConsoleEnv>, deps: 
     return c.json({ items: rows });
   });
 
-  app.get("/admin/v1/mail-jobs", requireAdmin, async (c) => {
+  app.get("/admin/v1/mail-jobs", requireAdminAuth, async (c) => {
     const query = parseQuery(c, adminMailJobsQuerySchema);
     const rows = await deps.db<RawMailJobRow[]>`
       SELECT
@@ -256,7 +254,7 @@ export function registerAdminMailAndArchivesRoutes(app: Hono<ConsoleEnv>, deps: 
     });
   });
 
-  app.post("/admin/v1/mail-jobs/:jobId/retry", requireAdmin, async (c) => {
+  app.post("/admin/v1/mail-jobs/:jobId/retry", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const jobId = requireUuid(c.req.param("jobId"), "jobId");
     const ip = getClientIp(c);

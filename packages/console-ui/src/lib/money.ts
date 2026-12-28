@@ -10,6 +10,7 @@ import {
   type CurrencyDecimalsMap,
   type SettlementCurrency,
 } from '@gateway/kernel'
+import { formatWithCurrencySymbol } from './currency-labels'
 import {
   getCurrencyMeta,
   getCurrencyRegistrySnapshot,
@@ -19,8 +20,19 @@ import {
 } from './currency-registry'
 
 export {
-  BUILTIN_CURRENCY_LIST,
-  BUILTIN_CURRENCY_MAP,
+  currencyBadgeLabel,
+  currencyDisplayName,
+  currencyPrecisionBadgeLabel,
+  currencySelectLabel,
+  currencySymbolFor,
+  currencyUnitLabel,
+  formatCurrencyOptionLabel,
+  formatCurrencyShortLabel,
+  formatWithCurrencySymbol,
+  usesSuffixSymbol,
+} from './currency-labels'
+
+export {
   DEFAULT_CURRENCIES,
   DEFAULT_CURRENCY_REGISTRY,
   getCurrencyMeta,
@@ -29,14 +41,10 @@ export {
   resolveCurrencyMetadata,
   setCurrencyRegistry,
   subscribeCurrencyRegistry,
-  syncCurrencyRegistry,
   toCurrencyMap,
   type CurrencyCatalog,
-  type CurrencyMeta,
-  type CurrencyMetadata,
   type CurrencyRegistry,
   type CurrencyRegistryEntry,
-  type CurrencyRegistryMap,
 } from './currency-registry'
 
 export type AmountRule = {
@@ -44,34 +52,26 @@ export type AmountRule = {
   allowNegative?: boolean
   decimals?: number
   registry?: CurrencyCatalog
-  catalog?: CurrencyCatalog
-}
-
-const LOCALIZED_CURRENCY_NAMES: Readonly<Record<string, string>> = {
-  CNY: '人民币',
-  USD: '美元',
-  POINTS: '积分',
 }
 
 const atomsPattern = /^-?(0|[1-9][0-9]*)$/
-const wordSymbolPattern = /^[A-Za-z0-9\s]+$/
 
 export function buildDecimalsMap(
-  catalog?: CurrencyCatalog
+  registry?: CurrencyCatalog
 ): CurrencyDecimalsMap {
   const map: Record<string, number> = { ...DEFAULT_CURRENCY_DECIMALS }
   for (const meta of Object.values(getCurrencyRegistrySnapshot())) {
     map[meta.code] = meta.decimals
   }
-  if (catalog) {
-    if (Array.isArray(catalog)) {
-      for (const meta of catalog) map[meta.code.toUpperCase()] = meta.decimals
-    } else if ('code' in catalog && typeof catalog.code === 'string') {
-      const entry = catalog as CurrencyRegistryEntry
+  if (registry) {
+    if (Array.isArray(registry)) {
+      for (const meta of registry) map[meta.code.toUpperCase()] = meta.decimals
+    } else if ('code' in registry && typeof registry.code === 'string') {
+      const entry = registry as CurrencyRegistryEntry
       map[entry.code.toUpperCase()] = entry.decimals
     } else {
       for (const meta of Object.values(
-        catalog as Readonly<Record<string, CurrencyRegistryEntry>>
+        registry as Readonly<Record<string, CurrencyRegistryEntry>>
       )) {
         map[meta.code.toUpperCase()] = meta.decimals
       }
@@ -87,19 +87,13 @@ export function resolveSettlementCurrency(
   return normalized && isSettlementCurrency(normalized) ? normalized : 'USD'
 }
 
-export function usesSuffixSymbol(
-  meta: Pick<CurrencyRegistryEntry, 'kind' | 'symbol'>
-): boolean {
-  return meta.kind === 'VIRTUAL' || wordSymbolPattern.test(meta.symbol)
-}
-
 export function currencyDecimalsFor(
   currency: CurrencyCode | string,
-  catalog?: CurrencyCatalog
+  registry?: CurrencyCatalog
 ): number {
-  const meta = getCurrencyMeta(currency, catalog)
+  const meta = getCurrencyMeta(currency, registry)
   if (meta) return meta.decimals
-  const decimalsMap = buildDecimalsMap(catalog)
+  const decimalsMap = buildDecimalsMap(registry)
   try {
     return currencyDecimals(currency, decimalsMap)
   } catch {
@@ -107,85 +101,11 @@ export function currencyDecimalsFor(
   }
 }
 
-export function currencySymbolFor(
-  currency: CurrencyCode | string,
-  catalog?: CurrencyCatalog
-): string {
-  return resolveCurrencyMetadata(currency, catalog).symbol
-}
-
-export function currencyDisplayName(meta: CurrencyRegistryEntry): string {
-  return Object.hasOwn(LOCALIZED_CURRENCY_NAMES, meta.code)
-    ? LOCALIZED_CURRENCY_NAMES[meta.code]!
-    : meta.name
-}
-
-export function currencyUnitLabel(
-  currency: CurrencyCode | string,
-  catalog?: CurrencyCatalog
-): string {
-  const meta = resolveCurrencyMetadata(currency, catalog)
-  return meta.kind === 'VIRTUAL' ? meta.symbol : meta.code
-}
-
-export function currencyBadgeLabel(
-  currency: CurrencyCode | string,
-  catalog?: CurrencyCatalog
-): string {
-  const meta = resolveCurrencyMetadata(currency, catalog)
-  return meta.symbol === meta.code ? meta.code : `${meta.code} (${meta.symbol})`
-}
-
-export function currencyPrecisionBadgeLabel(
-  currency: CurrencyCode | string,
-  catalog?: CurrencyCatalog
-): string {
-  const decimals = currencyDecimalsFor(currency, catalog)
-  return `${currency} (${decimals}位)`
-}
-
-export function currencySelectLabel(meta: CurrencyRegistryEntry): string {
-  const displayName = currencyDisplayName(meta)
-  if (meta.code === 'POINTS') return `POINTS (${displayName})`
-  if (meta.symbol === meta.code) return `${meta.code} (${displayName})`
-  return `${meta.code} (${meta.symbol} ${displayName})`
-}
-
-export function formatCurrencyOptionLabel(meta: CurrencyRegistryEntry): string {
-  return `${meta.code} (${meta.symbol}) · ${meta.name}`
-}
-
-export function formatCurrencyShortLabel(meta: CurrencyRegistryEntry): string {
-  return `${meta.code} (${meta.symbol})`
-}
-
 export function groupThousands(decimal: string): string {
   const negative = decimal.startsWith('-')
   const [integer, fraction] = (negative ? decimal.slice(1) : decimal).split('.')
   const grouped = integer!.replace(/\B(?=(\d{3})+(?!\d))/g, ',')
   return `${negative ? '-' : ''}${grouped}${fraction ? `.${fraction}` : ''}`
-}
-
-export function formatWithCurrencySymbol(
-  formattedNumber: string,
-  currency: CurrencyCode | string,
-  options?: {
-    prefix?: string
-    symbol?: string
-    catalog?: CurrencyCatalog
-    registry?: CurrencyCatalog
-    unitSuffix?: string
-  }
-): string {
-  const effectiveCatalog = options?.registry ?? options?.catalog
-  const meta = resolveCurrencyMetadata(currency, effectiveCatalog)
-  const symbol = options?.symbol ?? meta.symbol
-  const prefix = options?.prefix ?? ''
-  const unit = options?.unitSuffix ? ` / ${options.unitSuffix}` : ''
-  if (usesSuffixSymbol({ kind: meta.kind, symbol })) {
-    return `${prefix}${formattedNumber} ${symbol}${unit}`
-  }
-  return `${prefix}${symbol}${formattedNumber}${unit}`
 }
 
 export function splitMicroDecimals(formatted: string): {
@@ -207,7 +127,6 @@ type AtomsToDecimalOptions =
   | {
       decimals?: number
       registry?: CurrencyCatalog
-      catalog?: CurrencyCatalog
     }
 
 function isAtomsDecimalOptionsObject(
@@ -215,11 +134,10 @@ function isAtomsDecimalOptionsObject(
 ): value is {
   decimals?: number
   registry?: CurrencyCatalog
-  catalog?: CurrencyCatalog
 } {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   if ('code' in value && typeof value.code === 'string') return false
-  return 'decimals' in value || 'registry' in value || 'catalog' in value
+  return 'decimals' in value || 'registry' in value
 }
 
 export function atomsToDecimal(
@@ -228,8 +146,7 @@ export function atomsToDecimal(
   options?: AtomsToDecimalOptions
 ): string {
   const decimals = isAtomsDecimalOptionsObject(options)
-    ? (options.decimals ??
-      currencyDecimalsFor(currency, options.registry ?? options.catalog))
+    ? (options.decimals ?? currencyDecimalsFor(currency, options.registry))
     : currencyDecimalsFor(currency, options)
   return formatAtomsToDecimal(atoms, { decimals, trimTrailingZeros: true })
 }
@@ -242,14 +159,12 @@ export function formatAtomsNumeric(
     fixedDecimals?: number
     decimals?: number
     registry?: CurrencyCatalog
-    catalog?: CurrencyCatalog
   }
 ): string {
   if (atoms === null || atoms === undefined) return '—'
   if (typeof atoms === 'string' && !atomsPattern.test(atoms)) return '—'
-  const effectiveCatalog = options?.registry ?? options?.catalog
   const decimals =
-    options?.decimals ?? currencyDecimalsFor(currency, effectiveCatalog)
+    options?.decimals ?? currencyDecimalsFor(currency, options?.registry)
   const raw =
     options?.fixedDecimals !== undefined
       ? formatAtomsToDecimal(atoms, {
@@ -274,7 +189,6 @@ export function formatCurrencyAtoms(
     decimals?: number
     symbol?: string
     registry?: CurrencyCatalog
-    catalog?: CurrencyCatalog
   }
 ): string {
   if (atoms === null || atoms === undefined) return '—'
@@ -289,11 +203,8 @@ export function formatCurrencyAtoms(
     prefix,
     symbol: options?.symbol,
     registry: options?.registry,
-    catalog: options?.catalog,
   })
 }
-
-export const formatAtoms = formatCurrencyAtoms
 
 export function formatUsdAtoms(
   atoms: string | bigint | null | undefined,
@@ -302,7 +213,6 @@ export function formatUsdAtoms(
     fixedDecimals?: number
     showSign?: boolean
     registry?: CurrencyCatalog
-    catalog?: CurrencyCatalog
   }
 ): string {
   return formatCurrencyAtoms(atoms, 'USD', options)
@@ -312,11 +222,11 @@ export function decimalToAtoms(
   value: string,
   currency: CurrencyCode | string,
   rule: AmountRule = {},
-  catalog?: CurrencyCatalog
+  registry?: CurrencyCatalog
 ): string {
-  const effectiveCatalog = rule.registry ?? rule.catalog ?? catalog
+  const effectiveRegistry = rule.registry ?? registry
   const decimals =
-    rule.decimals ?? currencyDecimalsFor(currency, effectiveCatalog)
+    rule.decimals ?? currencyDecimalsFor(currency, effectiveRegistry)
   return parseDecimalToAtoms(value.trim(), {
     decimals,
     ...(rule.allowZero !== undefined ? { allowZero: rule.allowZero } : {}),
@@ -326,16 +236,14 @@ export function decimalToAtoms(
   })
 }
 
-export const parseCurrencyAmountToAtoms = decimalToAtoms
-
 export function isValidCurrencyAmount(
   value: string,
   currency: CurrencyCode | string,
   rule: AmountRule = {},
-  catalog?: CurrencyCatalog
+  registry?: CurrencyCatalog
 ): boolean {
   try {
-    decimalToAtoms(value, currency, rule, catalog)
+    decimalToAtoms(value, currency, rule, registry)
     return true
   } catch {
     return false
@@ -356,9 +264,9 @@ export function atomsShare(atoms: string, maximum: string): number {
 export function formatFiatCents(
   cents: number,
   fiatCurrency: CurrencyCode | string,
-  catalog?: CurrencyCatalog
+  registry?: CurrencyCatalog
 ): string {
-  const meta = resolveCurrencyMetadata(fiatCurrency, catalog)
+  const meta = resolveCurrencyMetadata(fiatCurrency, registry)
   const minorDigits = Math.max(0, Math.min(4, meta.minor_digits))
   const negative = cents < 0
   const abs = Math.abs(Math.trunc(cents))
@@ -371,11 +279,9 @@ export function formatFiatCents(
   const grouped = groupThousands(decimal)
   return formatWithCurrencySymbol(grouped, fiatCurrency, {
     prefix: negative ? '-' : '',
-    catalog,
+    registry,
   })
 }
-
-export const formatMinorUnits = formatFiatCents
 
 export function parseFiatToCents(raw: string, minorDigits = 2): number | null {
   const digits = Math.max(0, Math.min(4, Math.trunc(minorDigits)))
@@ -450,18 +356,16 @@ export function formatRateMagnitude(value: number): string {
   return `${sign}${abs.toFixed(decimals).replace(/0+$/, '').replace(/\.$/, '')}`
 }
 
-export const formatDisplayRateNumber = formatRateMagnitude
-
 export function formatRateWithCurrency(
   raw: string | undefined,
   currency: CurrencyCode | string = 'USD',
   unitSuffix = '1M',
-  catalog?: CurrencyCatalog
+  registry?: CurrencyCatalog
 ): string {
   const value = parseRatePerMillionNumber(raw)
   if (value === null) return '—'
   return formatWithCurrencySymbol(formatRateMagnitude(value), currency, {
-    catalog,
+    registry,
     unitSuffix,
   })
 }
@@ -469,20 +373,18 @@ export function formatRateWithCurrency(
 export function formatPerMillionRate(
   raw: string | undefined,
   currency: CurrencyCode | string = 'USD',
-  catalog?: CurrencyCatalog
+  registry?: CurrencyCatalog
 ): string {
-  return formatRateWithCurrency(raw, currency, '1M', catalog)
+  return formatRateWithCurrency(raw, currency, '1M', registry)
 }
-
-export const formatRatePerMillion = formatPerMillionRate
 
 export function formatPerUnitRate(
   raw: string | undefined,
   currency: CurrencyCode | string,
   unitLabel: string,
-  catalog?: CurrencyCatalog
+  registry?: CurrencyCatalog
 ): string {
-  return formatRateWithCurrency(raw, currency, unitLabel, catalog)
+  return formatRateWithCurrency(raw, currency, unitLabel, registry)
 }
 
 export function formatFxRateSnapshot(

@@ -31,6 +31,8 @@ describe("v6 field-trial billing, wallet breakdown, observability, and allocatio
       balance_version: "5",
       created_at: "2026-12-24T00:00:10.000Z",
     };
+    let txChargeSql = "";
+    let logChargeSql = "";
     const db = createMockSql((q) => {
       if (q.includes("FROM public.sessions s")) {
         return [
@@ -46,7 +48,55 @@ describe("v6 field-trial billing, wallet breakdown, observability, and allocatio
       if (q.includes("FROM public.wallet_transactions")) {
         return [baseTx];
       }
+      if (q.includes("FROM public.inference_request_logs")) {
+        return [
+          {
+            request_id: REQ_1,
+            started_at: "2026-12-24T00:00:05.000Z",
+            charge_id: "01960000-0000-7000-8000-000000001701",
+            organization_id: ORG_ID,
+            api_key_id: KEY_ID,
+            operation: "chat",
+            model_public_id: "deepseek-chat",
+            http_status: 200,
+            duration_ms: 95,
+            ttft_ms: 25,
+            error_code: null,
+            error_message: null,
+            response_id: null,
+            app_referer: null,
+            app_title: null,
+            tags: [],
+            attempts: [],
+          },
+        ];
+      }
+      if (q.includes("FROM public.usage_charges WHERE organization_id")) {
+        logChargeSql = q;
+        return [
+          {
+            id: "01960000-0000-7000-8000-000000001701",
+            request_id: REQ_1,
+            created_at: "2026-12-24T00:00:05.000Z",
+            model_id: MODEL_ID,
+            operation: "chat",
+            status: "SETTLED",
+            input_tokens: "500",
+            output_tokens: "100",
+            cache_read_tokens: "0",
+            reasoning_tokens: "0",
+            media_units: "0",
+            customer_currency: "CNY",
+            customer_cost_atoms: "1000",
+            refunded_atoms: "0",
+            latency_ms: 95,
+            ttft_ms: 25,
+            error_code: null,
+          },
+        ];
+      }
       if (q.includes("FROM public.usage_charges uc LEFT JOIN public.models m")) {
+        txChargeSql = q;
         return [
           {
             id: "01960000-0000-7000-8000-000000001702",
@@ -133,6 +183,16 @@ describe("v6 field-trial billing, wallet breakdown, observability, and allocatio
     expect(drillBody.transaction.batch_count).toBe(2);
     expect(drillBody.transaction.batch_request_ids).toEqual([REQ_2, REQ_1]);
     expect(drillBody.items.map((item) => item.request_id)).toEqual([REQ_2, REQ_1]);
+    expect(txChargeSql).toContain("AND uc.created_at >= $3::timestamptz");
+    expect(txChargeSql).toContain("AND uc.created_at <= $4::timestamptz");
+
+    const logDetailRes = await apps.clientApp.request(
+      `/api/v1/orgs/${ORG_ID}/request-logs/${REQ_1}`,
+      { method: "GET", headers: { cookie: "stg_client_session=tok" } },
+    );
+    expect(logDetailRes.status).toBe(200);
+    expect(logChargeSql).toContain("AND created_at >= ?::timestamptz");
+    expect(logChargeSql).toContain("AND created_at <= ?::timestamptz");
     await apps.close();
   });
 

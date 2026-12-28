@@ -20,17 +20,18 @@ import {
   TS_ISO_US_FMT,
   writeAuditLog,
 } from "../http.ts";
+import { buildOrgAuditDiffEntries } from "../lib/org-audit.ts";
 import {
   adminOrgSelectColumns,
-  buildOrgAuditDiffEntries,
   formatAdminOrgListItem,
   loadOrgBalancesMap,
   mapOrgRow,
   type AdminOrgListRow,
   type RawOrgRow,
-} from "../lib/org-queries.ts";
+} from "../lib/org-sql.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 import { createOrgWithWalletInTx } from "../org-provisioning.ts";
-import { createSessionMiddleware, hashPassword } from "../security.ts";
+import { hashPassword } from "../security.ts";
 import { enqueuePasswordResetInTx } from "./client-password-reset.ts";
 
 const adminOrgsQuerySchema = z
@@ -51,9 +52,7 @@ const ORG_COLUMNS_ALIASED = adminOrgSelectColumns("o");
 const ORG_COLUMNS_BARE = adminOrgSelectColumns("");
 
 export function registerAdminOrgRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/orgs", requireAdmin, async (c) => {
+  app.get("/admin/v1/orgs", requireAdminAuth, async (c) => {
     const query = parseQuery(c, adminOrgsQuerySchema);
     const searchPattern = query.q ? `%${query.q}%` : null;
     const rawSearch = query.q ?? null;
@@ -137,7 +136,7 @@ export function registerAdminOrgRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps)
     });
   });
 
-  app.post("/admin/v1/orgs", requireAdmin, async (c) => {
+  app.post("/admin/v1/orgs", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const input = await parseJsonBody(c, adminCreateOrganizationInputSchema);
     const ip = getClientIp(c);
@@ -288,7 +287,7 @@ export function registerAdminOrgRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps)
     return c.json(outcome, 201);
   });
 
-  app.patch("/admin/v1/orgs/:orgId", requireAdmin, async (c) => {
+  app.patch("/admin/v1/orgs/:orgId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const input = await parseJsonBody(c, updateOrganizationInputSchema);

@@ -1,4 +1,4 @@
-import { type CurrencyMeta } from '@gateway/console-ui/lib/money'
+import { type CurrencyRegistryEntry } from '@gateway/console-ui/lib/money'
 import { cn } from '@gateway/console-ui/lib/utils'
 import { FilterToolbar } from '@gateway/console-ui/page/filter-toolbar'
 import { Label } from '@gateway/console-ui/ui/label'
@@ -60,7 +60,7 @@ export function PricingVersionsToolbar({
   includeOverrideCards: boolean
   onIncludeOverrideCardsChange: (next: boolean) => void
   models: readonly AdminModel[]
-  currencies: readonly CurrencyMeta[]
+  currencies: readonly CurrencyRegistryEntry[]
 }) {
   return (
     <FilterToolbar

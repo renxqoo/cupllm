@@ -6,7 +6,7 @@ import {
   type PriceVersionLifecycleStatus,
   type PricingSpecContract,
 } from "@gateway/contracts";
-import { fastUuidV7 } from "@gateway/db";
+import { fastUuidV7, loadCurrencyDecimalsMap } from "@gateway/db";
 import { currencyDecimals as resolveCurrencyDecimals } from "@gateway/kernel";
 import type { SQL } from "bun";
 import type { Hono } from "hono";
@@ -22,23 +22,25 @@ import {
   writeAuditLog,
 } from "../http.ts";
 import {
-  allocateNextPriceVersionInTx,
-  assertCustomerMarginInTx,
-  assertFormulaGuardrailInTx,
   findActiveRuleReferencesInTx,
   findActiveStandardWinnerIdInTx,
   findDependentCostPlusCustomerVersions,
-  insertPriceVersionInTx,
-  loadDbCurrenciesMap,
   lockPriceVersionInTx,
-  mapPriceVersionRow,
   PRICE_VERSION_COLUMNS,
   resolvePriceVersionLifecycleStatus,
+  type RawPriceVersionDbRow,
+} from "../lib/pricing-lifecycle.ts";
+import {
+  allocateNextPriceVersionInTx,
+  assertCurrenciesExistInTx,
+  assertCustomerMarginInTx,
+  assertFormulaGuardrailInTx,
+  insertPriceVersionInTx,
+  mapPriceVersionRow,
   validateAndPrepareRateCard,
   type ModelLockRow,
-  type RawPriceVersionDbRow,
 } from "../lib/pricing-versions.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 
 async function assertNoActiveRuleReferences(tx: SQL, versionId: string): Promise<void> {
   const { modifierIds, overrideIds } = await findActiveRuleReferencesInTx(tx, versionId);
@@ -89,9 +91,7 @@ export function registerAdminPricingLifecycleRoutes(
   app: Hono<ConsoleEnv>,
   deps: ConsoleDeps,
 ): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.post("/admin/v1/pricing/versions/:versionId/cancel", requireAdmin, async (c) => {
+  app.post("/admin/v1/pricing/versions/:versionId/cancel", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const versionId = requireUuid(c.req.param("versionId"), "versionId");
     const input = await parseOptionalJsonBody(c, cancelPriceVersionInputSchema);
@@ -127,7 +127,7 @@ export function registerAdminPricingLifecycleRoutes(
     return c.json({ price_version: priceVersion });
   });
 
-  app.post("/admin/v1/pricing/versions/:versionId/revise", requireAdmin, async (c) => {
+  app.post("/admin/v1/pricing/versions/:versionId/revise", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const versionId = requireUuid(c.req.param("versionId"), "versionId");
     const input = await parseJsonBody(c, revisePriceVersionInputSchema);
@@ -167,14 +167,8 @@ export function registerAdminPricingLifecycleRoutes(
         }
       }
 
-      const { existingCodes, decimalsMap } = await loadDbCurrenciesMap(tx);
-      if (!existingCodes.has(existing.currency)) {
-        throw new GatewayError(
-          404,
-          "currency_not_found",
-          `Currency not found: ${existing.currency}`,
-        );
-      }
+      await assertCurrenciesExistInTx(tx, [existing.currency]);
+      const decimalsMap = await loadCurrencyDecimalsMap(tx);
       resolveCurrencyDecimals(existing.currency, decimalsMap);
 
       const [existingModel] = existing.model_id
@@ -297,7 +291,7 @@ export function registerAdminPricingLifecycleRoutes(
     );
   });
 
-  app.post("/admin/v1/pricing/versions/:versionId/retire", requireAdmin, async (c) => {
+  app.post("/admin/v1/pricing/versions/:versionId/retire", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const versionId = requireUuid(c.req.param("versionId"), "versionId");
     const input = await parseOptionalJsonBody(c, retirePriceVersionInputSchema);

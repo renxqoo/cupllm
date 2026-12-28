@@ -89,7 +89,7 @@ export function compareIntervals(
 
 export function evalIntervalExpr(
   expr: FormulaExpr,
-  locals: Map<string, IntervalValue>,
+  locals: readonly IntervalValue[],
   env: IntervalEnv,
 ): IntervalValue {
   switch (expr.kind) {
@@ -100,7 +100,7 @@ export function evalIntervalExpr(
     case "string":
       return { kind: "str", value: expr.value };
     case "var": {
-      if (expr.namespace === "local") return locals.get(expr.key)!;
+      if (expr.namespace === "local") return locals[expr.slot!]!;
       if (expr.namespace === "dim") {
         return {
           kind: "num",

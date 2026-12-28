@@ -6,6 +6,8 @@ import * as H from "./http.ts";
 const { asRecord: rec, nonEmptyStr: str, requireNonEmptyStr: reqStr } = H;
 const { requirePosInt: posInt, normalizeFiatCurrency: fiat } = H;
 
+type JsonFetcher = (path: string, label: string) => Promise<Record<string, unknown>>;
+
 function parseStripeSig(header: string) {
   let tsRaw: string | undefined;
   const v1: string[] = [];
@@ -37,6 +39,193 @@ const subIdOf = (o: Record<string, unknown>) =>
   str(o.subscription) ?? str(rec(rec(o.parent)?.subscription_details)?.subscription);
 const unixIso = (raw: unknown, f: string) => new Date(posInt(raw, f) * 1000).toISOString();
 
+function buildStripeRefundEvent(
+  eventType: "order.refunded" | "order.chargeback",
+  orderId: string | undefined,
+  externalOrderId: string | undefined,
+  externalRefundId: string,
+  fiatCents: number,
+  fiatCurrency: ReturnType<typeof fiat>,
+  refundRequestId?: string,
+  refundItems?: readonly {
+    externalRefundId: string;
+    fiatCents: number;
+    refundRequestId?: string | undefined;
+  }[],
+): P.VerifiedWebhookEvent {
+  return {
+    type: eventType,
+    provider: "stripe",
+    orderId,
+    externalOrderId,
+    externalRefundId,
+    fiatCents,
+    fiatCurrency,
+    ...(refundRequestId ? { refundRequestId } : {}),
+    ...(refundItems ? { refundItems } : {}),
+  };
+}
+
+function handleCheckoutCompletedEvent(
+  type: "checkout.session.completed" | "checkout.session.async_payment_succeeded",
+  obj: Record<string, unknown>,
+  orderId: string | undefined,
+): P.VerifiedWebhookEvent | null {
+  if (type === "checkout.session.completed" && obj.payment_status !== "paid") return null;
+  if (
+    type === "checkout.session.async_payment_succeeded" &&
+    obj.payment_status !== undefined &&
+    obj.payment_status !== "paid"
+  ) {
+    return null;
+  }
+  return {
+    type: "order.paid",
+    provider: "stripe",
+    orderId: reqStr(orderId ?? str(obj.client_reference_id), "order_id"),
+    externalId: idOf(obj.payment_intent) ?? reqStr(obj.id, "session.id"),
+    fiatCurrency: fiat(obj.currency),
+    fiatAmountCents: posInt(obj.amount_total, "amount_total"),
+    externalSubscriptionId: str(obj.subscription),
+    externalInvoicePdfUrl: invUrl(obj),
+  };
+}
+
+function handleCheckoutFailedEvent(
+  type: "checkout.session.expired" | "checkout.session.async_payment_failed",
+  obj: Record<string, unknown>,
+  orderId: string | undefined,
+): P.VerifiedWebhookEvent | null {
+  const resolvedOrderId = orderId ?? str(obj.client_reference_id);
+  return resolvedOrderId
+    ? {
+        type: "order.failed",
+        provider: "stripe",
+        orderId: resolvedOrderId,
+        externalId: str(obj.id),
+        reason: type,
+      }
+    : null;
+}
+
+function handleInvoicePaidEvent(obj: Record<string, unknown>): P.VerifiedWebhookEvent | null {
+  if (obj.billing_reason === "subscription_create") return null;
+  const externalSubscriptionId = subIdOf(obj);
+  if (!externalSubscriptionId) return null;
+  const lines = rec(obj.lines);
+  const period = rec(Array.isArray(lines?.data) ? rec(lines.data[0])?.period : undefined);
+  const [periodStart, periodEnd] = [
+    unixIso(period?.start ?? obj.period_start, "period.start"),
+    unixIso(period?.end ?? obj.period_end, "period.end"),
+  ];
+  if (periodEnd <= periodStart) fail("INVALID_WEBHOOK_PAYLOAD", "Invalid invoice period");
+  return {
+    type: "subscription.renewed",
+    provider: "stripe",
+    externalSubscriptionId,
+    externalInvoiceId: reqStr(obj.id, "invoice.id"),
+    periodStart,
+    periodEnd,
+    externalInvoicePdfUrl: invUrl(obj),
+  };
+}
+
+function handleSubscriptionLifecycleEvent(
+  type: "customer.subscription.deleted" | "invoice.payment_failed",
+  obj: Record<string, unknown>,
+  eventId: string,
+): P.VerifiedWebhookEvent | null {
+  const isPaymentFailed = type === "invoice.payment_failed";
+  const externalSubscriptionId = isPaymentFailed ? subIdOf(obj) : reqStr(obj.id, "subscription.id");
+  if (!externalSubscriptionId) return null;
+  return {
+    type: isPaymentFailed ? "subscription.payment_failed" : "subscription.cancelled",
+    provider: "stripe",
+    externalSubscriptionId,
+    eventId,
+  };
+}
+
+function handleRefundOrDisputeEvent(
+  type: "refund.created" | "refund.updated" | "charge.dispute.created",
+  obj: Record<string, unknown>,
+  orderId: string | undefined,
+): P.VerifiedWebhookEvent | null {
+  const isDispute = type === "charge.dispute.created";
+  if (!isDispute && obj.status !== "succeeded") return null;
+  const label = isDispute ? "dispute" : "refund";
+  const refundRequestId = isDispute ? undefined : str(rec(obj.metadata)?.refund_request_id);
+  return buildStripeRefundEvent(
+    isDispute ? "order.chargeback" : "order.refunded",
+    orderId,
+    idOf(obj.payment_intent) ?? idOf(obj.charge),
+    reqStr(obj.id, `${label}.id`),
+    posInt(obj.amount, `${label}.amount`),
+    fiat(obj.currency),
+    refundRequestId,
+  );
+}
+
+async function handleChargeRefundedEvent(
+  obj: Record<string, unknown>,
+  orderId: string | undefined,
+  getJson: JsonFetcher,
+): Promise<P.VerifiedWebhookEvent | null> {
+  const currency = fiat(obj.currency);
+  const externalOrderId = idOf(obj.payment_intent) ?? str(obj.id);
+  const refundsRecord = rec(obj.refunds);
+  let list =
+    Array.isArray(refundsRecord?.data) &&
+    refundsRecord.data.length &&
+    refundsRecord.has_more !== true
+      ? refundsRecord.data
+      : undefined;
+  if (!list) {
+    const chargeId = str(obj.id) ?? fail("INVALID_WEBHOOK_PAYLOAD", "Missing charge.id");
+    const response = await getJson(`/v1/refunds?charge=${enc(chargeId)}&limit=100`, "refunds");
+    if (!Array.isArray(response.data)) {
+      fail("STRIPE_API_ERROR", "Malformed Stripe refunds list", 502);
+    }
+    list = response.data;
+  }
+  const succeeded = list
+    .map((item, idx) => ({ r: rec(item), idx }))
+    .filter(
+      (entry): entry is { r: Record<string, unknown>; idx: number } =>
+        entry.r?.status === "succeeded",
+    )
+    .sort((a, b) =>
+      typeof a.r.created === "number" &&
+      typeof b.r.created === "number" &&
+      a.r.created !== b.r.created
+        ? a.r.created - b.r.created
+        : b.idx - a.idx,
+    );
+  if (!succeeded.length) return null;
+  const items = succeeded.map(({ r }) => {
+    if (r.currency !== undefined && fiat(r.currency) !== currency) {
+      fail("CURRENCY_MISMATCH", "Refund currency mismatch", 409);
+    }
+    const refundRequestId = str(rec(r.metadata)?.refund_request_id);
+    return {
+      externalRefundId: reqStr(r.id, "refund.id"),
+      fiatCents: posInt(r.amount, "refund.amount"),
+      ...(refundRequestId ? { refundRequestId } : {}),
+    };
+  });
+  const latest = items.at(-1)!;
+  return buildStripeRefundEvent(
+    "order.refunded",
+    orderId,
+    externalOrderId,
+    latest.externalRefundId,
+    latest.fiatCents,
+    currency,
+    latest.refundRequestId,
+    items,
+  );
+}
+
 export function createStripeAdapter(cfg: P.StripeAdapterConfig): P.PaymentAdapter {
   const apiBase = (cfg.apiBaseUrl ?? "https://api.stripe.com").replace(/\/+$/, "");
   const [tol, auth] = [cfg.toleranceSec ?? 300, { authorization: `Bearer ${cfg.secretKey}` }];
@@ -51,7 +240,7 @@ export function createStripeAdapter(cfg: P.StripeAdapterConfig): P.PaymentAdapte
       );
     return H.parseJsonRecord(body, `stripe ${label}`);
   };
-  const getJson = (path: string, label: string) =>
+  const getJson: JsonFetcher = (path, label) =>
     reqJson(path, { method: "GET", headers: auth }, label);
   const postForm = (path: string, p: URLSearchParams, idem: string) => {
     const headers = {
@@ -129,166 +318,27 @@ export function createStripeAdapter(cfg: P.StripeAdapterConfig): P.PaymentAdapte
       if (!obj) fail("INVALID_WEBHOOK_PAYLOAD", "Missing Stripe event.data.object");
       const orderId = str(rec(obj.metadata)?.order_id);
 
-      if (
-        type === "checkout.session.completed" ||
-        type === "checkout.session.async_payment_succeeded"
-      ) {
-        if (type === "checkout.session.completed" && obj.payment_status !== "paid") return null;
-        if (
-          type === "checkout.session.async_payment_succeeded" &&
-          obj.payment_status !== undefined &&
-          obj.payment_status !== "paid"
-        ) {
+      switch (type) {
+        case "checkout.session.completed":
+        case "checkout.session.async_payment_succeeded":
+          return handleCheckoutCompletedEvent(type, obj, orderId);
+        case "checkout.session.expired":
+        case "checkout.session.async_payment_failed":
+          return handleCheckoutFailedEvent(type, obj, orderId);
+        case "invoice.paid":
+          return handleInvoicePaidEvent(obj);
+        case "customer.subscription.deleted":
+        case "invoice.payment_failed":
+          return handleSubscriptionLifecycleEvent(type, obj, eventId);
+        case "refund.created":
+        case "refund.updated":
+        case "charge.dispute.created":
+          return handleRefundOrDisputeEvent(type, obj, orderId);
+        case "charge.refunded":
+          return handleChargeRefundedEvent(obj, orderId, getJson);
+        default:
           return null;
-        }
-        return {
-          type: "order.paid",
-          provider: "stripe",
-          orderId: reqStr(orderId ?? str(obj.client_reference_id), "order_id"),
-          externalId: idOf(obj.payment_intent) ?? reqStr(obj.id, "session.id"),
-          fiatCurrency: fiat(obj.currency),
-          fiatAmountCents: posInt(obj.amount_total, "amount_total"),
-          externalSubscriptionId: str(obj.subscription),
-          externalInvoicePdfUrl: invUrl(obj),
-        };
       }
-      if (type === "checkout.session.expired" || type === "checkout.session.async_payment_failed") {
-        const oid = orderId ?? str(obj.client_reference_id);
-        return oid
-          ? {
-              type: "order.failed",
-              provider: "stripe",
-              orderId: oid,
-              externalId: str(obj.id),
-              reason: type,
-            }
-          : null;
-      }
-      if (type === "invoice.paid") {
-        if (obj.billing_reason === "subscription_create") return null;
-        const externalSubscriptionId = subIdOf(obj);
-        if (!externalSubscriptionId) return null;
-        const lines = rec(obj.lines);
-        const per = rec(Array.isArray(lines?.data) ? rec(lines.data[0])?.period : undefined);
-        const [periodStart, periodEnd] = [
-          unixIso(per?.start ?? obj.period_start, "period.start"),
-          unixIso(per?.end ?? obj.period_end, "period.end"),
-        ];
-        if (periodEnd <= periodStart) fail("INVALID_WEBHOOK_PAYLOAD", "Invalid invoice period");
-        return {
-          type: "subscription.renewed",
-          provider: "stripe",
-          externalSubscriptionId,
-          externalInvoiceId: reqStr(obj.id, "invoice.id"),
-          periodStart,
-          periodEnd,
-          externalInvoicePdfUrl: invUrl(obj),
-        };
-      }
-      if (type === "customer.subscription.deleted" || type === "invoice.payment_failed") {
-        const failEv = type === "invoice.payment_failed";
-        const externalSubscriptionId = failEv ? subIdOf(obj) : reqStr(obj.id, "subscription.id");
-        if (!externalSubscriptionId) return null;
-        return {
-          type: failEv ? "subscription.payment_failed" : "subscription.cancelled",
-          provider: "stripe",
-          externalSubscriptionId,
-          eventId,
-        };
-      }
-      const mkRef = (
-        t: "order.refunded" | "order.chargeback",
-        eo: string | undefined,
-        er: string,
-        fiatCents: number,
-        fiatCurrency: ReturnType<typeof fiat>,
-        refundRequestId?: string,
-        refundItems?: readonly {
-          externalRefundId: string;
-          fiatCents: number;
-          refundRequestId?: string | undefined;
-        }[],
-      ): P.VerifiedWebhookEvent => ({
-        type: t,
-        provider: "stripe",
-        orderId,
-        externalOrderId: eo,
-        externalRefundId: er,
-        fiatCents,
-        fiatCurrency,
-        ...(refundRequestId ? { refundRequestId } : {}),
-        ...(refundItems ? { refundItems } : {}),
-      });
-      if (
-        type === "refund.created" ||
-        type === "refund.updated" ||
-        type === "charge.dispute.created"
-      ) {
-        const isDisp = type === "charge.dispute.created";
-        if (!isDisp && obj.status !== "succeeded") return null;
-        const lbl = isDisp ? "dispute" : "refund";
-        const refundRequestId = isDisp ? undefined : str(rec(obj.metadata)?.refund_request_id);
-        return mkRef(
-          isDisp ? "order.chargeback" : "order.refunded",
-          idOf(obj.payment_intent) ?? idOf(obj.charge),
-          reqStr(obj.id, `${lbl}.id`),
-          posInt(obj.amount, `${lbl}.amount`),
-          fiat(obj.currency),
-          refundRequestId,
-        );
-      }
-      if (type === "charge.refunded") {
-        const [cur, ext, refs] = [
-          fiat(obj.currency),
-          idOf(obj.payment_intent) ?? str(obj.id),
-          rec(obj.refunds),
-        ];
-        let list =
-          Array.isArray(refs?.data) && refs.data.length && refs.has_more !== true
-            ? refs.data
-            : undefined;
-        if (!list) {
-          const ch = str(obj.id) ?? fail("INVALID_WEBHOOK_PAYLOAD", "Missing charge.id");
-          const ls = await getJson(`/v1/refunds?charge=${enc(ch)}&limit=100`, "refunds");
-          if (!Array.isArray(ls.data))
-            fail("STRIPE_API_ERROR", "Malformed Stripe refunds list", 502);
-          list = ls.data;
-        }
-        const ok = list
-          .map((item, idx) => ({ r: rec(item), idx }))
-          .filter(
-            (x): x is { r: Record<string, unknown>; idx: number } => x.r?.status === "succeeded",
-          )
-          .sort((a, b) =>
-            typeof a.r.created === "number" &&
-            typeof b.r.created === "number" &&
-            a.r.created !== b.r.created
-              ? a.r.created - b.r.created
-              : b.idx - a.idx,
-          );
-        if (!ok.length) return null;
-        const items = ok.map(({ r }) => {
-          if (r.currency !== undefined && fiat(r.currency) !== cur)
-            fail("CURRENCY_MISMATCH", "Refund currency mismatch", 409);
-          const refundRequestId = str(rec(r.metadata)?.refund_request_id);
-          return {
-            externalRefundId: reqStr(r.id, "refund.id"),
-            fiatCents: posInt(r.amount, "refund.amount"),
-            ...(refundRequestId ? { refundRequestId } : {}),
-          };
-        });
-        const lt = items.at(-1)!;
-        return mkRef(
-          "order.refunded",
-          ext,
-          lt.externalRefundId,
-          lt.fiatCents,
-          cur,
-          lt.refundRequestId,
-          items,
-        );
-      }
-      return null;
     },
 
     async refund(i: P.RefundCheckoutInput) {

@@ -13,30 +13,38 @@ import {
 } from "../shared/citations.ts";
 import { readResponseText, readUnknownText } from "../wire/conversation-text.ts";
 import { ModelError, optionalObject, text } from "../../values/errors.ts";
-import { createHash, type Hash } from "node:crypto";
 
 const maxResponsesContentLanes = 4096;
+const HASH_INIT_1 = 0x811c9dc5 | 0;
+const HASH_INIT_2 = 0x9e3779b1 | 0;
+const HASH_PRIME_1 = 0x01000193;
+const HASH_PRIME_2 = 0x85ebca6b;
 
 export function readIndex(value: unknown): number {
   const index = Number(value ?? 0);
   return Number.isSafeInteger(index) && index >= 0 ? index : 0;
 }
 
+type TextHashState = {
+  length: number;
+  hashed: boolean;
+  h1: number;
+  h2: number;
+};
+
 type TextSpan = { offset: number; length: number };
-type ResponseLane = {
+type ResponseLane = TextHashState & {
   output: number;
   content: number;
-  length: number;
   codePoints: number;
   endsWithHighSurrogate: boolean;
-  hash?: Hash;
   spans: TextSpan[];
   refusal: string;
   citations: Map<number, UrlCitation>;
 };
 
 type ReasoningKind = "reasoning_summary" | "reasoning";
-type ReasoningPart = { length: number; hash: Hash };
+type ReasoningPart = TextHashState;
 type ReasoningLane = { kind: ReasoningKind; parts: Map<number, ReasoningPart> };
 type OnResponsesContent = (
   delta: StreamDelta,
@@ -45,17 +53,41 @@ type OnResponsesContent = (
   render?: boolean,
 ) => void;
 
-function continues(value: string, seen: { length: number; hash?: Hash }): boolean {
-  return (
-    seen.hash !== undefined &&
-    value.length >= seen.length &&
-    seen.hash.copy().digest("hex") ===
-      createHash("sha256").update(value.slice(0, seen.length), "utf16le").digest("hex")
-  );
+function updateTextHash(state: TextHashState, value: string): void {
+  let h1 = state.h1;
+  let h2 = state.h2;
+  const len = value.length;
+  for (let i = 0; i < len; i++) {
+    const c = value.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, HASH_PRIME_1);
+    h1 ^= h1 >>> 16;
+    h2 = Math.imul((h2 + c + 1) ^ (h2 >>> 13), HASH_PRIME_2);
+  }
+  state.h1 = h1 | 0;
+  state.h2 = h2 | 0;
+  state.hashed = true;
+  state.length += len;
+}
+
+function continues(value: string, seen: TextHashState): boolean {
+  if (!seen.hashed || value.length < seen.length) return false;
+  let h1 = HASH_INIT_1;
+  let h2 = HASH_INIT_2;
+  const end = seen.length;
+  for (let i = 0; i < end; i++) {
+    const c = value.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, HASH_PRIME_1);
+    h1 ^= h1 >>> 16;
+    h2 = Math.imul((h2 + c + 1) ^ (h2 >>> 13), HASH_PRIME_2);
+  }
+  return (h1 | 0) === seen.h1 && (h2 | 0) === seen.h2;
 }
 
 export class ResponsesStreamContent {
   private readonly lanes = new Map<string, ResponseLane>();
+  private lastLaneOutput = -1;
+  private lastLaneContent = -1;
+  private lastLane: ResponseLane | undefined;
   private readonly reasoningLanes = new Map<number, ReasoningLane>();
   private reasoningPartCount = 0;
   private cursor = 0;
@@ -76,15 +108,30 @@ export class ResponsesStreamContent {
   }
 
   private lane(output: number, content: number): ResponseLane {
+    if (
+      this.lastLane !== undefined &&
+      this.lastLaneOutput === output &&
+      this.lastLaneContent === content
+    ) {
+      return this.lastLane;
+    }
     const key = `${output}:${content}`;
     const existing = this.lanes.get(key);
-    if (existing) return existing;
+    if (existing) {
+      this.lastLaneOutput = output;
+      this.lastLaneContent = content;
+      this.lastLane = existing;
+      return existing;
+    }
     if (this.lanes.size >= maxResponsesContentLanes)
       throw new ModelError(502, "conversion_limit", "Responses content metadata exceeds limit");
     const lane: ResponseLane = {
       output,
       content,
       length: 0,
+      hashed: false,
+      h1: HASH_INIT_1,
+      h2: HASH_INIT_2,
       codePoints: 0,
       endsWithHighSurrogate: false,
       spans: [],
@@ -92,15 +139,16 @@ export class ResponsesStreamContent {
       citations: new Map(),
     };
     this.lanes.set(key, lane);
+    this.lastLaneOutput = output;
+    this.lastLaneContent = content;
+    this.lastLane = lane;
     return lane;
   }
 
   private observeText(output: number, content: number, text: string): void {
     if (!text) return;
     const lane = this.lane(output, content);
-    lane.hash ??= createHash("sha256");
-    lane.hash.update(text, "utf16le");
-    lane.length += text.length;
+    updateTextHash(lane, text);
     if (this.converting) {
       const previous = lane.spans.at(-1);
       const continuation =
@@ -194,11 +242,10 @@ export class ResponsesStreamContent {
     if (!current) {
       if (++this.reasoningPartCount > maxResponsesContentLanes)
         throw new ModelError(502, "conversion_limit", "Responses reasoning metadata exceeds limit");
-      current = { length: 0, hash: createHash("sha256") };
+      current = { length: 0, hashed: false, h1: HASH_INIT_1, h2: HASH_INIT_2 };
       lane.parts.set(part, current);
     }
-    current.hash.update(value, "utf16le");
-    current.length += value.length;
+    updateTextHash(current, value);
     return true;
   }
 
@@ -320,7 +367,7 @@ export class ResponsesStreamContent {
     const lane = value ? this.lane(output, content) : this.lanes.get(`${output}:${content}`);
     if (!lane) return;
     const start = lane.length;
-    if (lane.hash && !continues(value, lane)) {
+    if (lane.hashed && !continues(value, lane)) {
       this.adaptations.add("final_snapshot");
       return;
     }

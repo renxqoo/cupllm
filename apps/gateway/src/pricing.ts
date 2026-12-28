@@ -13,6 +13,8 @@ import {
   quoteCompiledSnapshotReservation,
   resolveNativeSupplierCurrency,
   resolvePricingSnapshot,
+  tryEvaluateFastLinearAtoms,
+  tryQuoteFastLinearReservationAtoms,
   type CompiledRatingPlan,
   type CompiledSnapshot,
   type CostBreakdown,
@@ -34,9 +36,56 @@ import {
   putBounded,
   serializeAttrsCacheKey,
   serializeDecimalsCacheKey,
-  tryEvaluateFastLinearAtoms,
-  tryQuoteFastLinearReservationAtoms,
+  type PlanResolutionCache,
 } from "./pricing-cache.ts";
+
+function buildPricingScopeKey(
+  cache: PlanResolutionCache,
+  input: {
+    readonly modelPublicId: string;
+    readonly operation: Operation;
+    readonly ratedAtIso: string;
+    readonly ratedAtMs?: number | undefined;
+    readonly currency?: SettlementCurrency | undefined;
+    readonly organizationId?: string | undefined;
+    readonly customerGroupId?: string | null | undefined;
+    readonly channelId?: string | undefined;
+    readonly executionMode?: ExecutionMode | undefined;
+    readonly serviceTier?: string | undefined;
+    readonly region?: string | undefined;
+    readonly upstreamAccountId?: string | undefined;
+    readonly attrs?: Record<string, AttrValue> | undefined;
+    readonly costMultiplierBps?: number | undefined;
+    readonly currencyDecimals?: CurrencyDecimalsMap | undefined;
+    readonly includeTier?: boolean | undefined;
+  },
+): string | null {
+  const timeKey = computeTimeCacheKey(cache, input.ratedAtIso, input.ratedAtMs);
+  if (timeKey === null) return null;
+  const orgLower =
+    input.organizationId && cache.targetedOrgIds.size > 0 ? input.organizationId.toLowerCase() : "";
+  const orgKey = orgLower && cache.targetedOrgIds.has(orgLower) ? orgLower : "";
+  const groupKey =
+    input.customerGroupId && cache.targetedGroupIds.has(input.customerGroupId)
+      ? input.customerGroupId
+      : "";
+  const chLower =
+    input.channelId && cache.targetedChannelIds.size > 0 ? input.channelId.toLowerCase() : "";
+  const channelKey = chLower && cache.targetedChannelIds.has(chLower) ? chLower : "";
+  const execModeKey = cache.hasExecutionModeModifiers ? (input.executionMode ?? "SYNC") : "";
+  const tierKey =
+    input.includeTier !== false && cache.hasServiceTierModifiers
+      ? (input.serviceTier ?? "standard")
+      : "";
+  const regionKey = cache.hasRegionModifiers ? (input.region ?? "") : "";
+  const upstreamAcctKey = accountPricingKey(cache, input.upstreamAccountId);
+  const attrsKey = cache.hasAttrsOrMatrix ? serializeAttrsCacheKey(input.attrs) : "";
+  const decKey =
+    input.costMultiplierBps !== undefined && cache.hasNonUsdSupplierCards
+      ? serializeDecimalsCacheKey(input.currencyDecimals)
+      : "";
+  return `${input.modelPublicId}\x1f${input.operation}\x1f${input.currency ?? ""}\x1f${orgKey}\x1f${groupKey}\x1f${channelKey}\x1f${execModeKey}\x1f${tierKey}\x1f${regionKey}\x1f${upstreamAcctKey}\x1f${attrsKey}\x1f${input.costMultiplierBps ?? ""}\x1f${decKey}\x1f${timeKey}`;
+}
 
 export type ModelPricingMeta = {
   readonly modelId: string;
@@ -87,31 +136,9 @@ export function resolveCustomerPricingSnapshot(input: {
   readonly attrs?: Record<string, AttrValue> | undefined;
 }): CompiledSnapshot | null {
   const cache = getPlanResolutionCache(input.plan);
-  const timeKey = computeTimeCacheKey(cache, input.ratedAtIso, input.ratedAtMs);
-  let cacheKey: string | null = null;
-  if (timeKey !== null) {
-    const orgKey =
-      cache.targetedOrgIds.size > 0
-        ? cache.targetedOrgIds.has(input.organizationId.toLowerCase())
-          ? input.organizationId.toLowerCase()
-          : ""
-        : "";
-    const groupKey =
-      input.customerGroupId && cache.targetedGroupIds.has(input.customerGroupId)
-        ? input.customerGroupId
-        : "";
-    const chLower =
-      input.channelId && cache.targetedChannelIds.size > 0 ? input.channelId.toLowerCase() : "";
-    const channelKey = chLower && cache.targetedChannelIds.has(chLower) ? chLower : "";
-    const execModeKey = cache.hasExecutionModeModifiers ? (input.executionMode ?? "SYNC") : "";
-    const tierKey = cache.hasServiceTierModifiers ? (input.serviceTier ?? "standard") : "";
-    const regionKey = cache.hasRegionModifiers ? (input.region ?? "") : "";
-    const upstreamAcctKey = accountPricingKey(cache, input.upstreamAccountId);
-    const attrsKey = cache.hasAttrsOrMatrix ? serializeAttrsCacheKey(input.attrs) : "";
-    cacheKey = `${input.modelPublicId}\x1f${input.operation}\x1f${input.currency}\x1f${orgKey}\x1f${groupKey}\x1f${channelKey}\x1f${execModeKey}\x1f${tierKey}\x1f${regionKey}\x1f${upstreamAcctKey}\x1f${attrsKey}\x1f${timeKey}`;
-    if (cache.customer.has(cacheKey)) {
-      return cache.customer.get(cacheKey) ?? null;
-    }
+  const cacheKey = buildPricingScopeKey(cache, input);
+  if (cacheKey !== null && cache.customer.has(cacheKey)) {
+    return cache.customer.get(cacheKey) ?? null;
   }
   try {
     const ratedAtIso = input.ratedAtIso || new Date(input.ratedAtMs ?? Date.now()).toISOString();
@@ -156,21 +183,9 @@ export function resolveSupplierPricingSnapshot(input: {
   readonly attrs?: Record<string, AttrValue> | undefined;
 }): CompiledSnapshot | null {
   const cache = getPlanResolutionCache(input.plan);
-  const timeKey = computeTimeCacheKey(cache, input.ratedAtIso, input.ratedAtMs);
-  let cacheKey: string | null = null;
-  if (timeKey !== null) {
-    const chLower =
-      input.channelId && cache.targetedChannelIds.size > 0 ? input.channelId.toLowerCase() : "";
-    const channelKey = chLower && cache.targetedChannelIds.has(chLower) ? chLower : "";
-    const execModeKey = cache.hasExecutionModeModifiers ? (input.executionMode ?? "SYNC") : "";
-    const tierKey = cache.hasServiceTierModifiers ? (input.serviceTier ?? "standard") : "";
-    const regionKey = cache.hasRegionModifiers ? (input.region ?? "") : "";
-    const upstreamAcctKey = accountPricingKey(cache, input.upstreamAccountId);
-    const attrsKey = cache.hasAttrsOrMatrix ? serializeAttrsCacheKey(input.attrs) : "";
-    cacheKey = `${input.modelPublicId}\x1f${input.operation}\x1f${channelKey}\x1f${execModeKey}\x1f${tierKey}\x1f${regionKey}\x1f${upstreamAcctKey}\x1f${attrsKey}\x1f${timeKey}`;
-    if (cache.supplier.has(cacheKey)) {
-      return cache.supplier.get(cacheKey) ?? null;
-    }
+  const cacheKey = buildPricingScopeKey(cache, input);
+  if (cacheKey !== null && cache.supplier.has(cacheKey)) {
+    return cache.supplier.get(cacheKey) ?? null;
   }
   const parsedRatedAtMs =
     input.ratedAtMs ?? (input.ratedAtIso ? Date.parse(input.ratedAtIso) : undefined);
@@ -387,20 +402,13 @@ export function rankRouteSupplierCostUsdAtoms(input: {
   readonly region?: string | undefined;
 }): bigint | null {
   const cache = getPlanResolutionCache(input.plan);
-  const timeKey = computeTimeCacheKey(cache, "", input.ratedAtMs);
-  let cacheKey: string | null = null;
-  if (timeKey !== null) {
-    const chLower = cache.targetedChannelIds.size > 0 ? input.channelId.toLowerCase() : "";
-    const channelKey = chLower && cache.targetedChannelIds.has(chLower) ? chLower : "";
-    const execModeKey = cache.hasExecutionModeModifiers ? (input.executionMode ?? "SYNC") : "";
-    const regionKey = cache.hasRegionModifiers ? (input.region ?? "") : "";
-    const decKey = cache.hasNonUsdSupplierCards
-      ? serializeDecimalsCacheKey(input.currencyDecimals)
-      : "";
-    cacheKey = `${input.modelPublicId}\x1f${input.operation}\x1f${channelKey}\x1f${execModeKey}\x1f${regionKey}\x1f${input.costMultiplierBps}\x1f${decKey}\x1f${timeKey}`;
-    if (cache.routeRank.has(cacheKey)) {
-      return cache.routeRank.get(cacheKey) ?? null;
-    }
+  const cacheKey = buildPricingScopeKey(cache, {
+    ...input,
+    ratedAtIso: "",
+    includeTier: false,
+  });
+  if (cacheKey !== null && cache.routeRank.has(cacheKey)) {
+    return cache.routeRank.get(cacheKey) ?? null;
   }
   const supplierSnapshot = resolveSupplierPricingSnapshot({
     plan: input.plan,

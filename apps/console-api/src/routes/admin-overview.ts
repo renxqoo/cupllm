@@ -9,7 +9,7 @@ import {
   utcDateRangeToBounds,
 } from "../http.ts";
 import { capRawLogStartIso, loadReportingFxContext } from "../lib/reporting-fx.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 
 const dashboardQuerySchema = z
   .object({
@@ -45,9 +45,7 @@ type CurrencySummaryEntry = {
 };
 
 export function registerAdminOverviewRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/dashboard/overview", requireAdmin, async (c) => {
+  app.get("/admin/v1/dashboard/overview", requireAdminAuth, async (c) => {
     const query = parseQuery(c, dashboardQuerySchema);
     const defaults = defaultUtcDateRange(30);
     const from = query.from ?? defaults.from;

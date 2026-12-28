@@ -27,8 +27,8 @@ import {
   adminOrgSelectColumns,
   mapOrgRow,
   type RawOrgRow,
-} from "../lib/org-queries.ts";
-import { createSessionMiddleware } from "../security.ts";
+} from "../lib/org-sql.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 import { queryOrgBudgetSummary, queryOrgMemberUsage } from "./org-member-usage.ts";
 
 const memberUsageQuerySchema = z
@@ -53,9 +53,7 @@ type RawOrgPrefRow = Omit<OrgRoutingPreferencesView, "playground_presets"> & {
 const ORG_COLUMNS = adminOrgSelectColumns("o");
 
 export function registerAdminOrgDetailRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/orgs/:orgId/detail", requireAdmin, async (c) => {
+  app.get("/admin/v1/orgs/:orgId/detail", requireAdminAuth, async (c) => {
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const [[orgRow], defaults] = await Promise.all([
       deps.db.unsafe<RawOrgRow[]>(
@@ -212,7 +210,7 @@ export function registerAdminOrgDetailRoutes(app: Hono<ConsoleEnv>, deps: Consol
     });
   });
 
-  app.get("/admin/v1/orgs/:orgId/members", requireAdmin, async (c) => {
+  app.get("/admin/v1/orgs/:orgId/members", requireAdminAuth, async (c) => {
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const [org] = await deps.db<{ id: string }[]>`
       SELECT id FROM public.organizations WHERE id = ${orgId}::uuid
@@ -293,7 +291,7 @@ export function registerAdminOrgDetailRoutes(app: Hono<ConsoleEnv>, deps: Consol
     });
   });
 
-  app.patch("/admin/v1/orgs/:orgId/members/:userId", requireAdmin, async (c) => {
+  app.patch("/admin/v1/orgs/:orgId/members/:userId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const targetUserId = requireUuid(c.req.param("userId"), "userId");
@@ -352,7 +350,7 @@ export function registerAdminOrgDetailRoutes(app: Hono<ConsoleEnv>, deps: Consol
     return c.json({ member: outcome.member });
   });
 
-  app.delete("/admin/v1/orgs/:orgId/members/:userId", requireAdmin, async (c) => {
+  app.delete("/admin/v1/orgs/:orgId/members/:userId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const targetUserId = requireUuid(c.req.param("userId"), "userId");
@@ -398,7 +396,7 @@ export function registerAdminOrgDetailRoutes(app: Hono<ConsoleEnv>, deps: Consol
     return c.json({ removed: true });
   });
 
-  app.get("/admin/v1/orgs/:orgId/usage/by-member", requireAdmin, async (c) => {
+  app.get("/admin/v1/orgs/:orgId/usage/by-member", requireAdminAuth, async (c) => {
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const [org] = await deps.db<{ id: string }[]>`
       SELECT id FROM public.organizations WHERE id = ${orgId}::uuid

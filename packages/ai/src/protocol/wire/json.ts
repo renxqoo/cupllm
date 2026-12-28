@@ -63,73 +63,149 @@ function parseExactJson(
   preserveMeteringIntegers: boolean,
   budget: JsonBudget,
 ): unknown {
-  let depth = 0;
-  let fields = 0;
   let needsReviver = false;
   const len = source.length;
+  const checkDepth = len >= budget.depth;
   const checkFields = len >= budget.fields;
-  for (let i = 0; i < len; i++) {
-    const code = source.charCodeAt(i);
-    if (code === 34) {
-      let j = i + 1;
-      for (;;) {
-        const quote = source.indexOf('"', j);
-        if (quote === -1) {
-          i = len;
-          break;
+  if (!checkDepth && !checkFields) {
+    for (let i = 0; i < len; i++) {
+      const code = source.charCodeAt(i);
+      if (code === 34) {
+        let j = i + 1;
+        for (;;) {
+          const quote = source.indexOf('"', j);
+          if (quote === -1) {
+            i = len;
+            break;
+          }
+          if (source.charCodeAt(quote - 1) !== 92) {
+            i = quote;
+            break;
+          }
+          let slashes = 1;
+          let k = quote - 2;
+          while (k > i && source.charCodeAt(k) === 92) {
+            slashes++;
+            k--;
+          }
+          if ((slashes & 1) === 0) {
+            i = quote;
+            break;
+          }
+          j = quote + 1;
         }
-        let slashes = 0;
-        let k = quote - 1;
-        while (k > i && source.charCodeAt(k) === 92) {
-          slashes++;
-          k--;
+      } else if ((code >= 48 && code <= 57) || code === 45) {
+        const numStart = i;
+        let hasFloatOrExp = false;
+        while (i + 1 < len) {
+          const next = source.charCodeAt(i + 1);
+          if (next >= 48 && next <= 57) {
+            i++;
+          } else if (next === 46 || next === 101 || next === 69 || next === 43 || next === 45) {
+            hasFloatOrExp = true;
+            i++;
+          } else {
+            break;
+          }
         }
-        if ((slashes & 1) === 0) {
-          i = quote;
-          break;
-        }
-        j = quote + 1;
-      }
-    } else if (code === 123 || code === 91) {
-      if (++depth > budget.depth) {
-        throw new ModelError(502, "json_limit", "JSON nesting exceeds protocol budget");
-      }
-    } else if (code === 125 || code === 93) {
-      depth--;
-    } else if (code === 58 || code === 44) {
-      if (checkFields && ++fields > budget.fields) {
-        throw new ModelError(502, "json_limit", "JSON field count exceeds protocol budget");
-      }
-    } else if (!needsReviver && ((code >= 48 && code <= 57) || code === 45)) {
-      const numStart = i;
-      let hasFloatOrExp = false;
-      while (i + 1 < len) {
-        const next = source.charCodeAt(i + 1);
-        if (next >= 48 && next <= 57) {
-          i++;
-        } else if (next === 46 || next === 101 || next === 69 || next === 43 || next === 45) {
-          hasFloatOrExp = true;
-          i++;
+        if (hasFloatOrExp) {
+          const raw = source.slice(numStart, i + 1);
+          const parsed = Number(raw);
+          if (
+            String(parsed) !== raw ||
+            (preserveMeteringIntegers && Number.isInteger(parsed) && !Number.isSafeInteger(parsed))
+          ) {
+            needsReviver = true;
+            break;
+          }
         } else {
-          break;
+          const digitCount = code === 45 ? i - numStart : i + 1 - numStart;
+          if (
+            digitCount >= 16 ||
+            (code === 45 && i > numStart && source.charCodeAt(numStart + 1) === 48)
+          ) {
+            needsReviver = true;
+            break;
+          }
         }
       }
-      if (hasFloatOrExp) {
-        const raw = source.slice(numStart, i + 1);
-        const parsed = Number(raw);
-        if (
-          String(parsed) !== raw ||
-          (preserveMeteringIntegers && Number.isInteger(parsed) && !Number.isSafeInteger(parsed))
-        ) {
-          needsReviver = true;
+    }
+  } else {
+    let depth = 0;
+    let fields = 0;
+    const containers = checkFields ? new Uint8Array(budget.depth + 1) : null;
+    for (let i = 0; i < len; i++) {
+      const code = source.charCodeAt(i);
+      if (code === 34) {
+        let j = i + 1;
+        for (;;) {
+          const quote = source.indexOf('"', j);
+          if (quote === -1) {
+            i = len;
+            break;
+          }
+          if (source.charCodeAt(quote - 1) !== 92) {
+            i = quote;
+            break;
+          }
+          let slashes = 1;
+          let k = quote - 2;
+          while (k > i && source.charCodeAt(k) === 92) {
+            slashes++;
+            k--;
+          }
+          if ((slashes & 1) === 0) {
+            i = quote;
+            break;
+          }
+          j = quote + 1;
         }
-      } else {
-        const digitCount = code === 45 ? i - numStart : i + 1 - numStart;
-        if (
-          digitCount >= 16 ||
-          (code === 45 && i > numStart && source.charCodeAt(numStart + 1) === 48)
-        ) {
-          needsReviver = true;
+      } else if (code === 123 || code === 91) {
+        if (++depth > budget.depth) {
+          throw new ModelError(502, "json_limit", "JSON nesting exceeds protocol budget");
+        }
+        if (containers) containers[depth] = code === 123 ? 1 : 0;
+      } else if (code === 125 || code === 93) {
+        if (depth > 0) depth--;
+      } else if (code === 58) {
+        if (containers && depth > 0 && containers[depth] === 1 && ++fields > budget.fields) {
+          throw new ModelError(502, "json_limit", "JSON field count exceeds protocol budget");
+        }
+      } else if (code === 44) {
+        if (containers && depth > 0 && containers[depth] === 0 && ++fields > budget.fields) {
+          throw new ModelError(502, "json_limit", "JSON field count exceeds protocol budget");
+        }
+      } else if (!needsReviver && ((code >= 48 && code <= 57) || code === 45)) {
+        const numStart = i;
+        let hasFloatOrExp = false;
+        while (i + 1 < len) {
+          const next = source.charCodeAt(i + 1);
+          if (next >= 48 && next <= 57) {
+            i++;
+          } else if (next === 46 || next === 101 || next === 69 || next === 43 || next === 45) {
+            hasFloatOrExp = true;
+            i++;
+          } else {
+            break;
+          }
+        }
+        if (hasFloatOrExp) {
+          const raw = source.slice(numStart, i + 1);
+          const parsed = Number(raw);
+          if (
+            String(parsed) !== raw ||
+            (preserveMeteringIntegers && Number.isInteger(parsed) && !Number.isSafeInteger(parsed))
+          ) {
+            needsReviver = true;
+          }
+        } else {
+          const digitCount = code === 45 ? i - numStart : i + 1 - numStart;
+          if (
+            digitCount >= 16 ||
+            (code === 45 && i > numStart && source.charCodeAt(numStart + 1) === 48)
+          ) {
+            needsReviver = true;
+          }
         }
       }
     }
@@ -229,8 +305,8 @@ export function exactInteger(parent: Record<string, unknown>, key: string): stri
 }
 
 export function copyExact<T extends object>(source: object, target: T): T {
-  if (!anyExactLiteralsTracked) return target;
-  if (hasTrackedExact.has(source)) hasTrackedExact.add(target);
+  if (!anyExactLiteralsTracked || !hasTrackedExact.has(source)) return target;
+  hasTrackedExact.add(target);
   const fields = numericLiterals.get(source);
   if (fields) {
     const copied = new Map<string, { literal: string; value: number }>();

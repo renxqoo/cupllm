@@ -155,6 +155,7 @@ test("a service call is forwarded with the channel key, charged once and logged"
   expect(received).toEqual([
     { path: "/v2/company/42?full=1", authorization: "Bearer upstream-secret" },
   ]);
+  await gateway!.deps.settlementBatcher.drain();
   expect(await cash(orgId)).toBe(TOPUP - PRICE);
   const logs = await waitFor(async () => {
     const rows = await infra!.db<{ operation: string; http_status: number }[]>`

@@ -68,3 +68,27 @@ export const clientNavGroups: NavGroup[] = [
     ],
   },
 ]
+
+export function getVisibleClientNavGroups({
+  isTeamMember,
+  isPersonal,
+}: {
+  isTeamMember: boolean
+  isPersonal: boolean
+}): NavGroup[] {
+  return clientNavGroups
+    .map((group) => ({
+      ...group,
+      items: group.items
+        .filter((item) => !(item.adminOnly && isTeamMember))
+        .map((item) =>
+          item.url === '/organization'
+            ? {
+                ...item,
+                title: isPersonal ? '个人空间' : '组织与团队',
+              }
+            : item
+        ),
+    }))
+    .filter((group) => group.items.length > 0)
+}

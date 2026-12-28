@@ -407,6 +407,7 @@ export async function createCompatibilityHarness(suiteName: string) {
   }
 
   async function assertConserved(): Promise<void> {
+    await gateway.deps.settlementBatcher.drain();
     const report = await auditBillingConservation(db, quotaGuard);
     expect(report.violations).toEqual([]);
     expect(report.ok).toBe(true);

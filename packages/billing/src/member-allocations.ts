@@ -2,7 +2,7 @@ import { fastUuidV7 } from "@gateway/db";
 import type { SettlementCurrency } from "@gateway/kernel";
 import type { SQL } from "bun";
 import * as B from "./types.ts";
-import { lockWalletsAsc } from "./wallet-mutations.ts";
+import { lockWalletsAsc, syncChargeSnapshots } from "./wallet-tx-primitives.ts";
 
 const TS_ISO_FMT = 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"';
 
@@ -272,9 +272,7 @@ export async function upsertMemberAllocation(
     const wallet = (await lockWalletsAsc(tx, [input.organizationId])).get(input.organizationId)!;
     return upsertOneInTx(tx, input.organizationId, wallet.currency, input);
   });
-  if (quotaGuard) {
-    await quotaGuard.syncMemberAllocation(result.snapshot);
-  }
+  await syncChargeSnapshots(db, quotaGuard, { memberSnap: result.snapshot });
   return result;
 }
 
@@ -353,9 +351,7 @@ export async function updateMemberAllocation(
     );
     return mapAllocRow(updated!);
   });
-  if (quotaGuard) {
-    await quotaGuard.syncMemberAllocation(result.snapshot);
-  }
+  await syncChargeSnapshots(db, quotaGuard, { memberSnap: result.snapshot });
   return result;
 }
 
@@ -394,7 +390,9 @@ export async function batchUpsertMemberAllocations(
   });
   const snapshots = results.map((r) => r.snapshot);
   if (quotaGuard && snapshots.length > 0) {
-    await Promise.all(snapshots.map((s) => quotaGuard.syncMemberAllocation(s)));
+    await Promise.all(
+      snapshots.map((memberSnap) => syncChargeSnapshots(db, quotaGuard, { memberSnap })),
+    );
   }
   return {
     allocations: results.map((r) => r.allocation),
@@ -440,9 +438,7 @@ export async function revokeMemberAllocation(
     );
     return { revoked: true, ...mapAllocRow(updated!) };
   });
-  if (quotaGuard) {
-    await quotaGuard.syncMemberAllocation(result.snapshot);
-  }
+  await syncChargeSnapshots(db, quotaGuard, { memberSnap: result.snapshot });
   return result;
 }
 

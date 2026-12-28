@@ -167,7 +167,7 @@ export function RateCardMatrixTable({
                               {formatCurrencyAtoms(
                                 entry.min_charge_atoms,
                                 currency,
-                                { catalog: currencies }
+                                { registry: currencies }
                               )}
                             </div>
                           )}
@@ -177,7 +177,7 @@ export function RateCardMatrixTable({
                               {formatCurrencyAtoms(
                                 entry.max_charge_atoms,
                                 currency,
-                                { catalog: currencies }
+                                { registry: currencies }
                               )}
                             </div>
                           )}

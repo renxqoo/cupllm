@@ -106,6 +106,7 @@ describe("V11 Formula & Multi-Resource Pricing End-to-End Acceptance (V11-6..V11
     };
     expect(bodyFallback.choices[0]?.message.content).toBe("ok:fallback");
 
+    await f.gateway.deps.settlementBatcher.drain();
     const charges = await f.db<
       {
         channel_id: string;
@@ -208,6 +209,7 @@ describe("V11 Formula & Multi-Resource Pricing End-to-End Acceptance (V11-6..V11
     });
     expect(okRes.status).toBe(200);
 
+    await f.gateway.deps.settlementBatcher.drain();
     const [charge] = await f.db<{ customer_cost_atoms: string }[]>`
       SELECT customer_cost_atoms::text
       FROM public.usage_charges
@@ -267,6 +269,7 @@ describe("V11 Formula & Multi-Resource Pricing End-to-End Acceptance (V11-6..V11
       200,
     );
 
+    await f.gateway.deps.settlementBatcher.drain();
     const [refundTaskRow] = await f.db<
       { id: string; upstream_task_id: string; charge_id: string }[]
     >`
@@ -337,6 +340,7 @@ describe("V11 Formula & Multi-Resource Pricing End-to-End Acceptance (V11-6..V11
       200,
     );
 
+    await f.gateway.deps.settlementBatcher.drain();
     const [surTaskRow] = await f.db<{ id: string; upstream_task_id: string }[]>`
       SELECT id::text, upstream_task_id
       FROM public.async_tasks
@@ -634,6 +638,7 @@ describe("V11 Formula & Multi-Resource Pricing End-to-End Acceptance (V11-6..V11
     });
     expect(liveRes.status).toBe(200);
 
+    await f.gateway.deps.settlementBatcher.drain();
     const [liveCharge] = await f.db<{ customer_cost_atoms: string }[]>`
       SELECT customer_cost_atoms::text
       FROM public.usage_charges

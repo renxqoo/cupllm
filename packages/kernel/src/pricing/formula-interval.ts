@@ -1,11 +1,8 @@
 import { dimensions, hostedToolDimensions, type Dimension } from "@gateway/ai/values";
 import type { ReservationOutputBound } from "../reservation.ts";
 import { compareRational, multiplyRational, UNIT_RATIONAL, ZERO_RATIONAL } from "./rational.ts";
-import {
-  isAffineNonDecreasingInTextDims,
-  TEXT_INPUT_DIM_SET,
-  TEXT_INPUT_DIMS,
-} from "./formula-affine.ts";
+import { isAffineNonDecreasingInTextDims } from "./formula-affine.ts";
+import { TEXT_INPUT_DIMENSION_SET, TEXT_INPUT_DIMENSIONS } from "./text-dimensions.ts";
 import type { CompiledFormulaExpr, CompiledFormulaSpec } from "./formula-ast.ts";
 import { parseQtyString } from "./formula-eval.ts";
 import {
@@ -76,7 +73,7 @@ function buildTextDimDomains(
   ceilings: Partial<Record<Dimension, string>>,
   estimatedInputTokens: number | undefined,
 ): Map<string, NumInterval>[] {
-  const referencedTextDims = TEXT_INPUT_DIMS.filter((d) =>
+  const referencedTextDims = TEXT_INPUT_DIMENSIONS.filter((d) =>
     activeExpr.referencedDimensions.includes(d),
   );
   if (referencedTextDims.length === 0) return [baseDims];
@@ -206,7 +203,7 @@ export function evaluateFormulaReservationMajor(input: {
       }
       continue;
     }
-    if (!baseDims.has(dim) && !TEXT_INPUT_DIM_SET.has(dim)) {
+    if (!baseDims.has(dim) && !TEXT_INPUT_DIMENSION_SET.has(dim)) {
       baseDims.set(dim, { lo: ZERO_RATIONAL, hi: defaultReserveCeiling(dim, ceilings) });
     }
   }
@@ -256,8 +253,9 @@ export function evaluateFormulaReservationMajor(input: {
   const attrs = measurement.attrs ?? runtimeContext?.attrs;
 
   let bestHi = ZERO_RATIONAL;
+  const stmts = activeExpr.statements;
+  const locals: IntervalValue[] = [];
   for (const dimIntervals of domains) {
-    const locals = new Map<string, IntervalValue>();
     const iEnv: IntervalEnv = {
       dimIntervals,
       reqValues,
@@ -266,8 +264,8 @@ export function evaluateFormulaReservationMajor(input: {
       runtimeContext,
       supplierInterval,
     };
-    for (const stmt of activeExpr.statements) {
-      locals.set(stmt.name, evalIntervalExpr(stmt.expr, locals, iEnv));
+    for (let i = 0; i < stmts.length; i++) {
+      locals[i] = evalIntervalExpr(stmts[i]!.expr, locals, iEnv);
     }
     const res = evalIntervalExpr(activeExpr.result, locals, iEnv) as {
       kind: "num";

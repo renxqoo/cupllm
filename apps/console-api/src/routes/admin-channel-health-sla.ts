@@ -51,14 +51,36 @@ function getOrCreateExtra(map: Map<string, ExtraFailCounters>, key: string): Ext
   return created;
 }
 
-export async function queryChannelHealthSummary(
+type ChannelHealthSummaryQuery = {
+  readonly window: HealthWindow;
+  readonly channel_id?: string | undefined;
+  readonly model?: string | undefined;
+};
+
+type ChannelHealthSummaryResult = Awaited<ReturnType<typeof executeChannelHealthSummary>>;
+
+const summaryInFlightByDb = new WeakMap<SQL, Map<string, Promise<ChannelHealthSummaryResult>>>();
+
+export function queryChannelHealthSummary(
   db: SQL,
-  query: {
-    readonly window: HealthWindow;
-    readonly channel_id?: string | undefined;
-    readonly model?: string | undefined;
-  },
-) {
+  query: ChannelHealthSummaryQuery,
+): Promise<ChannelHealthSummaryResult> {
+  let inFlight = summaryInFlightByDb.get(db);
+  if (!inFlight) {
+    inFlight = new Map();
+    summaryInFlightByDb.set(db, inFlight);
+  }
+  const key = `${query.window}|${query.channel_id ?? ""}|${query.model ?? ""}`;
+  const existing = inFlight.get(key);
+  if (existing) return existing;
+  const pending = executeChannelHealthSummary(db, query).finally(() => {
+    if (inFlight.get(key) === pending) inFlight.delete(key);
+  });
+  inFlight.set(key, pending);
+  return pending;
+}
+
+async function executeChannelHealthSummary(db: SQL, query: ChannelHealthSummaryQuery) {
   const spec = WINDOW_SPECS[query.window];
   const nowMs = Date.now();
   const windowStartMs = Math.ceil(nowMs / spec.slotMs) * spec.slotMs - spec.windowMs;

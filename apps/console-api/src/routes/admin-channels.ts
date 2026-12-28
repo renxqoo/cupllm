@@ -25,24 +25,23 @@ import {
   mapChannel,
   type RawChannelRow,
 } from "../lib/catalog-queries.ts";
-import { createSessionMiddleware, maskSecret } from "../security.ts";
+import { maskSecret } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 
 export function registerAdminChannelRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/providers/presets", requireAdmin, (c) => {
+  app.get("/admin/v1/providers/presets", requireAdminAuth, (c) => {
     const items = listProviderPresets();
     return c.json({ items, total: items.length });
   });
 
-  app.get("/admin/v1/channels", requireAdmin, async (c) => {
+  app.get("/admin/v1/channels", requireAdminAuth, async (c) => {
     const rows = await deps.db.unsafe<RawChannelRow[]>(
       `SELECT ${CHANNEL_COLUMNS} FROM public.channels ORDER BY priority DESC, created_at ASC`,
     );
     return c.json({ items: rows.map(mapChannel) });
   });
 
-  app.post("/admin/v1/channels", requireAdmin, async (c) => {
+  app.post("/admin/v1/channels", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const input = await parseJsonBody(c, createChannelInputSchema);
     if (!hasProviderPreset(input.provider_preset)) {
@@ -94,7 +93,7 @@ export function registerAdminChannelRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return c.json({ channel }, 201);
   });
 
-  app.patch("/admin/v1/channels/:channelId", requireAdmin, async (c) => {
+  app.patch("/admin/v1/channels/:channelId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const channelId = requireUuid(c.req.param("channelId"), "channelId");
     const input = await parseJsonBody(c, updateChannelInputSchema);
@@ -191,7 +190,7 @@ export function registerAdminChannelRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return c.json({ channel });
   });
 
-  app.delete("/admin/v1/channels/:channelId", requireAdmin, async (c) => {
+  app.delete("/admin/v1/channels/:channelId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const channelId = requireUuid(c.req.param("channelId"), "channelId");
     const ip = getClientIp(c);
@@ -213,7 +212,7 @@ export function registerAdminChannelRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return c.json({ deleted: true });
   });
 
-  app.get("/admin/v1/channels/:channelId/keys", requireAdmin, async (c) => {
+  app.get("/admin/v1/channels/:channelId/keys", requireAdminAuth, async (c) => {
     const channelId = requireUuid(c.req.param("channelId"), "channelId");
     const [ch] = await deps.db<{ id: string }[]>`
       SELECT id FROM public.channels WHERE id = ${channelId}::uuid
@@ -229,7 +228,7 @@ export function registerAdminChannelRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return c.json({ items: rows });
   });
 
-  app.post("/admin/v1/channels/:channelId/keys", requireAdmin, async (c) => {
+  app.post("/admin/v1/channels/:channelId/keys", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const channelId = requireUuid(c.req.param("channelId"), "channelId");
     const input = await parseJsonBody(c, createChannelKeyInputSchema);
@@ -269,7 +268,7 @@ export function registerAdminChannelRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return c.json({ channel_key: key }, 201);
   });
 
-  app.patch("/admin/v1/channels/:channelId/keys/:keyId", requireAdmin, async (c) => {
+  app.patch("/admin/v1/channels/:channelId/keys/:keyId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const channelId = requireUuid(c.req.param("channelId"), "channelId");
     const keyId = requireUuid(c.req.param("keyId"), "keyId");
@@ -331,7 +330,7 @@ export function registerAdminChannelRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return c.json({ channel_key: key });
   });
 
-  app.delete("/admin/v1/channels/:channelId/keys/:keyId", requireAdmin, async (c) => {
+  app.delete("/admin/v1/channels/:channelId/keys/:keyId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const channelId = requireUuid(c.req.param("channelId"), "channelId");
     const keyId = requireUuid(c.req.param("keyId"), "keyId");

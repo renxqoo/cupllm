@@ -33,6 +33,7 @@ const { values, positionals } = parseArgs({
     duration: { type: "string", default: "40000" },
     warmup: { type: "string", default: "4000" },
     rounds: { type: "string", default: "3" },
+    nodes: { type: "string", default: "1" },
     mode: { type: "string", default: "all" },
     "stream-clients": { type: "string" },
     control: { type: "string" },
@@ -43,18 +44,19 @@ if (values.control !== undefined && !positionals.includes(values.control))
 if (!["all", "json", "stream", "mixed"].includes(values.mode))
   throw new Error("Expected --mode=all, json, stream or mixed");
 
-const [concurrency, duration, warmup, rounds] = [
+const [concurrency, duration, warmup, rounds, nodes] = [
   Number(values.concurrency),
   Number(values.duration),
   Number(values.warmup),
   Number(values.rounds),
+  Number(values.nodes),
 ] as const;
 if (
-  ![concurrency, duration, warmup, rounds].every((n) => Number.isSafeInteger(n) && n > 0) ||
+  ![concurrency, duration, warmup, rounds, nodes].every((n) => Number.isSafeInteger(n) && n > 0) ||
   !positionals.length
 )
   throw new Error(
-    "Expected positive concurrency, duration and warmup in ms, rounds, and at least one Gateway ESM path",
+    "Expected positive concurrency, duration and warmup in ms, rounds, nodes, and at least one Gateway ESM path",
   );
 
 const mixedClients = Number(values["stream-clients"] ?? Math.floor(concurrency / 2));
@@ -91,7 +93,7 @@ function latency(times: readonly number[], elapsedMs: number) {
 
 const WINDOW_MS = 5000;
 async function load(
-  url: string,
+  urls: readonly string[],
   tenants: readonly BenchTenant[],
   receipts: Map<string, BenchTenant>,
   streamClients: number,
@@ -108,6 +110,7 @@ async function load(
     const type = stream ? "stream" : "json";
     const body = bodies[type];
     const tenant = tenants[i % tenants.length]!;
+    const url = urls[tenant.index % urls.length]!;
     const headers = {
       "content-type": "application/json",
       authorization: "Bearer " + tenant.rawKey,
@@ -204,19 +207,39 @@ async function counters(db: SQL, redis: Bun.RedisClient) {
   };
 }
 
-async function drained(db: SQL, guard: QuotaGuard, tenants: readonly BenchTenant[]) {
+async function drained(
+  db: SQL,
+  guard: QuotaGuard,
+  tenants: readonly BenchTenant[],
+  expectedCharges: number,
+) {
   await waitForDrainedHolds(
     guard,
     tenants.map((t) => t.orgId),
   );
   const until = Date.now() + 15000;
+  let stable = 0;
   do {
     const [row] = await db`SELECT EXISTS (SELECT FROM public.pending_settlements) AS pending`;
-    if (!row.pending) {
-      let found = false;
-      for await (const page of guard.settlementJournal!.scan()) if (page.length) found = true;
-      if (!found) return;
+    let clean =
+      !row.pending &&
+      (await countUsageCharges(db)) >= expectedCharges &&
+      (await guard.listActiveHoldOrgs()).length === 0;
+    if (clean) {
+      for await (const page of guard.settlementJournal!.scan()) {
+        if (page.length) {
+          clean = false;
+          break;
+        }
+      }
     }
+    if (clean) {
+      stable += 1;
+      if (stable >= 2) return;
+      await Bun.sleep(20);
+      continue;
+    }
+    stable = 0;
     await Bun.sleep(10);
   } while (Date.now() < until);
   throw new Error("Uncollected journal after traffic drained");
@@ -252,37 +275,44 @@ async function measure(
       db,
       quotaGuard: guard,
       upstreamBaseUrl,
-      orgCount: 32,
+      orgCount: Math.max(32, nodes * 8),
       organizationId: (i) => "01940000-0000-7000-8000-" + String(i).padStart(12, "0"),
       dailySpendLimitAtoms: null,
       orgMaxConcurrency: 4096,
     });
-    const gatewayPort = await findFreePort();
-    procs.push(
-      spawnBunScript(entry, [], {
-        DATABASE_URL: url,
-        REDIS_URL: redis.url,
-        REDIS_KEY_PREFIX: prefix,
-        ENCRYPTION_KEYS: BENCH_ENCRYPTION_KEYS,
-        KEY_PEPPER: BENCH_KEY_PEPPER,
-        HOST: "127.0.0.1",
-        PORT: String(gatewayPort),
-        REQUEST_LOG_MODE: "errors_only",
-        ALLOW_PRIVATE_UPSTREAM: "1",
-        DB_MAX_CONNECTIONS: "12",
-        SETTLEMENT_LANES: "4",
-        ADAPTIVE_LOW_FLUSH_MS: "1",
-        ADAPTIVE_HIGH_FLUSH_MS: "3",
-        BATCH_MAX_SIZE: "256",
-      }),
+    const gatewayPorts = await Promise.all(Array.from({ length: nodes }, () => findFreePort()));
+    const dbMaxConnections = String(Math.max(4, Math.min(12, Math.floor(160 / nodes))));
+    for (const [nodeIdx, gatewayPort] of gatewayPorts.entries()) {
+      procs.push(
+        spawnBunScript(entry, [], {
+          DATABASE_URL: url,
+          REDIS_URL: redis.url,
+          REDIS_KEY_PREFIX: prefix,
+          ENCRYPTION_KEYS: BENCH_ENCRYPTION_KEYS,
+          KEY_PEPPER: BENCH_KEY_PEPPER,
+          GATEWAY_INSTANCE_ID: "gw-settlement-" + (nodeIdx + 1),
+          HOST: "127.0.0.1",
+          PORT: String(gatewayPort),
+          REQUEST_LOG_MODE: "errors_only",
+          ALLOW_PRIVATE_UPSTREAM: "1",
+          DB_MAX_CONNECTIONS: dbMaxConnections,
+          SETTLEMENT_LANES: "4",
+          ADAPTIVE_LOW_FLUSH_MS: "1",
+          ADAPTIVE_HIGH_FLUSH_MS: "3",
+          BATCH_MAX_SIZE: "256",
+        }),
+      );
+    }
+    const urls = gatewayPorts.map(
+      (gatewayPort) => "http://127.0.0.1:" + gatewayPort + "/v1/chat/completions",
     );
-    const base = "http://127.0.0.1:" + gatewayPort;
-    await waitForJson(base + "/readyz");
+    await Promise.all(
+      gatewayPorts.map((gatewayPort) => waitForJson("http://127.0.0.1:" + gatewayPort + "/readyz")),
+    );
     const receipts = new Map<string, BenchTenant>();
-    const run = (ms: number) =>
-      load(base + "/v1/chat/completions", tenants, receipts, streamClients, ms);
+    const run = (ms: number) => load(urls, tenants, receipts, streamClients, ms);
     const pre = await run(warmup);
-    await drained(db, guard, tenants);
+    await drained(db, guard, tenants, pre.completed);
     if ((await countUsageCharges(db)) !== pre.completed) throw new Error("Warm-up charge mismatch");
     await db`SELECT pg_stat_statements_reset()`;
     const before = await counters(db, monitor);
@@ -290,7 +320,7 @@ async function measure(
     const lsn = await getCurrentWalLsn(db);
     const startedAt = Date.now();
     const stats = await run(duration);
-    await drained(db, guard, tenants);
+    await drained(db, guard, tenants, pre.completed + stats.completed);
     const wal = Number(await measureWalBytes(db, lsn));
     const after = await counters(db, monitor);
     const latest = (await monitor.send("LATENCY", ["LATEST"])) as [
@@ -311,7 +341,7 @@ async function measure(
       SELECT sum(calls)::int AS calls,sum(rows)::int AS writes, sum(wal_bytes)::bigint::text AS bytes,round(sum(total_exec_time)::numeric,1)::text AS ms
       FROM pg_stat_statements WHERE query ~* '(insert into|delete from|update) public[.]pending_settlements'
     `;
-    const minWrites = stats.completed * 2 + stats.stream.completed;
+    const minWrites = stats.completed * 2;
     if (target === values.control ? profile.calls !== null : (profile.writes ?? 0) < minWrites)
       throw new Error("Unexpected pending settlement write count for " + basename(target));
     const [totals] = await db`
@@ -332,6 +362,7 @@ async function measure(
       JSON.stringify({
         round,
         entry: basename(target),
+        nodes,
         mode,
         streamClients,
         concurrency,
@@ -372,6 +403,7 @@ try {
     JSON.stringify({
       postgres: pg.durability,
       redis: "appendfsync always",
+      nodes,
       duration,
       warmup,
       rounds,

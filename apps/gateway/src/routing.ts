@@ -8,12 +8,10 @@ import {
   type KeyCooldownChangeEvent,
 } from "./routing-health.ts";
 import {
-  effectiveChannelPriority,
-  effectiveChannelWeight,
   getActiveRuntimeOverride,
   isRouteEligible,
   rankRouteOrder,
-  compareSupplierCost,
+  routeSupplierCostUsd,
   type DispatchCandidate,
   type ProviderRoutingPreferences,
 } from "./routing-policy.ts";
@@ -27,7 +25,6 @@ import type {
 
 export { type ChannelMetricsView, type KeyCooldownChangeEvent } from "./routing-health.ts";
 export {
-  effectiveChannelPriority,
   effectiveChannelWeight,
   getActiveRuntimeOverride,
   parseRoutingExtensions,
@@ -153,51 +150,73 @@ export class GatewayRouter {
     if (eligible.length <= 1) return eligible;
 
     const orderTokens = providerPrefs?.order;
-    return [...eligible].sort((a, b) => {
-      if (orderTokens?.length) {
-        const orderDiff = rankRouteOrder(a, orderTokens) - rankRouteOrder(b, orderTokens);
+    const hasOrder = Boolean(orderTokens?.length);
+    const isCost = strategy === "cost";
+    const isLatency = useLiveHealth && strategy === "latency";
+    const isThroughput = useLiveHealth && strategy === "throughput";
+
+    const decorated = eligible.map((route) => {
+      const override = getActiveRuntimeOverride(route.channel, nowMs);
+      const metrics = useLiveHealth ? this.health.getChannelMetrics(route.channelId) : null;
+      const channelPriority =
+        override && override.priorityOverride !== null
+          ? override.priorityOverride
+          : route.channel.priority;
+      const channelWeight =
+        override && override.weightOverride !== null
+          ? override.weightOverride
+          : route.channel.weight;
+      return {
+        route,
+        orderRank: hasOrder ? rankRouteOrder(route, orderTokens) : 0,
+        supplierCost: isCost
+          ? routeSupplierCostUsd(route, model, operation, pricingPlan, currencyDecimals, nowMs)
+          : null,
+        ewmaTtftMs: metrics ? metrics.ewmaTtftMs : 0,
+        ewmaTps: metrics ? metrics.ewmaTps : 0,
+        routePriority: override?.priorityOverride ?? route.priority,
+        channelPriority,
+        usesSharedConversion: bindingUsesSharedConversion(route.binding, operation, isStream)
+          ? 1
+          : 0,
+        effectiveWeight: route.weight * channelWeight * (metrics ? metrics.successRate : 1),
+      };
+    });
+
+    decorated.sort((a, b) => {
+      if (hasOrder) {
+        const orderDiff = a.orderRank - b.orderRank;
         if (orderDiff !== 0) return orderDiff;
       }
-      if (strategy === "cost") {
-        const costDiff = compareSupplierCost(
-          a,
-          b,
-          model,
-          operation,
-          pricingPlan,
-          currencyDecimals,
-          nowMs,
-        );
+      if (isCost) {
+        const leftCost = a.supplierCost;
+        const rightCost = b.supplierCost;
+        let costDiff: number;
+        if (leftCost !== null && rightCost !== null) {
+          costDiff = leftCost === rightCost ? 0 : leftCost < rightCost ? -1 : 1;
+        } else if (leftCost !== null) {
+          costDiff = -1;
+        } else if (rightCost !== null) {
+          costDiff = 1;
+        } else {
+          costDiff = a.route.channel.costMultiplierBps - b.route.channel.costMultiplierBps;
+        }
         if (costDiff !== 0) return costDiff;
-      } else if (useLiveHealth && strategy === "latency") {
-        const latA = this.health.getChannelMetrics(a.channelId).ewmaTtftMs;
-        const latB = this.health.getChannelMetrics(b.channelId).ewmaTtftMs;
-        if (latA !== latB) return latA - latB;
-      } else if (useLiveHealth && strategy === "throughput") {
-        const tpsA = this.health.getChannelMetrics(a.channelId).ewmaTps;
-        const tpsB = this.health.getChannelMetrics(b.channelId).ewmaTps;
-        if (tpsA !== tpsB) return tpsB - tpsA;
+      } else if (isLatency) {
+        if (a.ewmaTtftMs !== b.ewmaTtftMs) return a.ewmaTtftMs - b.ewmaTtftMs;
+      } else if (isThroughput) {
+        if (a.ewmaTps !== b.ewmaTps) return b.ewmaTps - a.ewmaTps;
       }
-      const prioA = getActiveRuntimeOverride(a.channel, nowMs)?.priorityOverride ?? a.priority;
-      const prioB = getActiveRuntimeOverride(b.channel, nowMs)?.priorityOverride ?? b.priority;
-      const prioDiff =
-        prioB - prioA ||
-        effectiveChannelPriority(b.channel, nowMs) - effectiveChannelPriority(a.channel, nowMs);
+      const prioDiff = b.routePriority - a.routePriority || b.channelPriority - a.channelPriority;
       if (prioDiff !== 0) return prioDiff;
-      const conversionDiff =
-        Number(bindingUsesSharedConversion(a.binding, operation, isStream)) -
-        Number(bindingUsesSharedConversion(b.binding, operation, isStream));
+      const conversionDiff = a.usesSharedConversion - b.usesSharedConversion;
       if (conversionDiff !== 0) return conversionDiff;
-      const weightA =
-        a.weight *
-        effectiveChannelWeight(a.channel, nowMs) *
-        (useLiveHealth ? this.health.getChannelMetrics(a.channelId).successRate : 1);
-      const weightB =
-        b.weight *
-        effectiveChannelWeight(b.channel, nowMs) *
-        (useLiveHealth ? this.health.getChannelMetrics(b.channelId).successRate : 1);
-      if (weightA !== weightB) return weightB - weightA;
-      return a.id.localeCompare(b.id);
+      if (a.effectiveWeight !== b.effectiveWeight) return b.effectiveWeight - a.effectiveWeight;
+      return a.route.id.localeCompare(b.route.id);
     });
+
+    const out: CatalogModelRoute[] = Array.from({ length: decorated.length });
+    for (let i = 0; i < decorated.length; i++) out[i] = decorated[i]!.route;
+    return out;
   }
 }

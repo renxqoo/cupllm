@@ -342,6 +342,7 @@ export async function createFormulaPricingFixture() {
   }
 
   async function assertConserved() {
+    await gateway.deps.settlementBatcher.drain();
     const audit = await auditBillingConservation(db, quotaGuard);
     expect(audit.ok).toBe(true);
     expect(audit.violations).toEqual([]);

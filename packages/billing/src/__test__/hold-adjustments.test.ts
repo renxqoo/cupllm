@@ -145,4 +145,89 @@ describe("adjusting a hold", () => {
       }
     },
   );
+
+  test.each(["redis", "memory"])(
+    "symptom: %s rejects topUpHold and shrinkHold on non-inflight kept holds and honors recheck until clean hydration",
+    async (kind) => {
+      const qg =
+        kind === "redis"
+          ? createRedisQuotaGuard(redisUrl, { keyPrefix: "parity" })
+          : createMemoryQuotaGuard();
+      try {
+        const orgId = nextOrgId();
+        await qg.hydrateOrg(makeOrgSnap(orgId, 1_000n, 1n));
+        expect(
+          (await qg.reserve({ organizationId: orgId, requestId: "kept-1", maxEstAtoms: 200n }))
+            .status,
+        ).toBe("OK");
+        expect(
+          await qg.keepHold({
+            organizationId: orgId,
+            requestId: "kept-1",
+            holdAtoms: 150n,
+            actualTokens: 10n,
+            ttlMs: 60_000,
+          }),
+        ).toBe(true);
+
+        expect(await qg.topUpHold(orgId, "kept-1", 50n)).toEqual({
+          status: "REJECT",
+          reason: "HOLD_NOT_FOUND",
+        });
+        expect(await qg.shrinkHold(orgId, "kept-1", 50n)).toBeNull();
+        expect((await qg.inspectOrgState(orgId))?.reservedAtoms).toBe(150n);
+
+        const pendingOrgId = nextOrgId();
+        await qg.syncBalance({ ...makeOrgSnap(pendingOrgId, 1_000n, 1n), hasPendingCharges: true });
+        expect(
+          (
+            await qg.reserve({
+              organizationId: pendingOrgId,
+              requestId: "pend-1",
+              maxEstAtoms: 100n,
+            })
+          ).status,
+        ).toBe("CACHE_MISS");
+
+        await qg.hydrateOrg({ ...makeOrgSnap(pendingOrgId, 1_000n, 1n), hasPendingCharges: false });
+        expect(
+          (
+            await qg.reserve({
+              organizationId: pendingOrgId,
+              requestId: "pend-2",
+              maxEstAtoms: 100n,
+            })
+          ).status,
+        ).toBe("OK");
+
+        const settleColdOrgId = nextOrgId();
+        await qg.syncSettle({
+          organizationId: settleColdOrgId,
+          requestId: "cold-1",
+          orgBalance: makeOrgSnap(settleColdOrgId, 900n, 2n),
+        });
+        expect(
+          (
+            await qg.reserve({
+              organizationId: settleColdOrgId,
+              requestId: "cold-2",
+              maxEstAtoms: 50n,
+            })
+          ).status,
+        ).toBe("CACHE_MISS");
+        await qg.hydrateOrg(makeOrgSnap(settleColdOrgId, 900n, 2n));
+        expect(
+          (
+            await qg.reserve({
+              organizationId: settleColdOrgId,
+              requestId: "cold-3",
+              maxEstAtoms: 50n,
+            })
+          ).status,
+        ).toBe("OK");
+      } finally {
+        await qg.close();
+      }
+    },
+  );
 });

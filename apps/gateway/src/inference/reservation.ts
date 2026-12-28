@@ -45,13 +45,28 @@ export function reservationMeasurementFor(
   if (reservationMeasurement.estimatedInputTokens === undefined || candidates.length === 0)
     return reservationMeasurement;
   const profiles = reservationProfiles(decoded, candidates);
-  const maxTokensPerImage = reservationImageLimit(decoded, candidates);
-  const contextWindow = Math.max(...candidates.map(({ model }) => model.contextWindow));
+  let maxTokensPerImage = -Infinity;
+  let allMarkedCacheOnly = true;
+  for (let i = 0; i < profiles.length; i++) {
+    const profile = profiles[i]!;
+    if (profile.maxTokensPerImage > maxTokensPerImage) {
+      maxTokensPerImage = profile.maxTokensPerImage;
+    }
+    if (!profile.writesMarkedCacheOnly) allMarkedCacheOnly = false;
+  }
+  let contextWindow = 0;
+  for (let i = 0; i < candidates.length; i++) {
+    const cw = candidates[i]!.model.contextWindow;
+    if (cw > contextWindow) contextWindow = cw;
+  }
   const repeatsInput = Boolean(reservationMeasurement.authorizedHostedTools?.size);
   const conservative =
     reserveRequestTokens(operation, clientBody, {
       maxTokensPerImage,
       ...(strictInput ? { unknownSizeTokens: contextWindow } : {}),
+      ...(decoded.estimatedBodyTokens !== undefined
+        ? { estimatedInputTokens: decoded.estimatedBodyTokens }
+        : {}),
     }) + (filePin?.inputTokens ?? 0);
   const reserved = Math.max(
     decoded.estimatedInputTokens,
@@ -66,9 +81,7 @@ export function reservationMeasurementFor(
         ? reserved
         : Math.min(reserved, contextWindow, sessionInputTokens ?? contextWindow),
     ),
-    cacheWrites: profiles.every(({ writesMarkedCacheOnly }) => writesMarkedCacheOnly)
-      ? requestedCacheWrites(clientBody)
-      : "any",
+    cacheWrites: allMarkedCacheOnly ? requestedCacheWrites(clientBody) : "any",
   };
 }
 

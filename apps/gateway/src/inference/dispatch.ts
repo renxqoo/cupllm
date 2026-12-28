@@ -30,6 +30,7 @@ import {
   type RequestContext,
 } from "./types.ts";
 import { readUpstreamError, readUpstreamHead, relayUpstreamError } from "./upstream-result.ts";
+import { sendUpstreamFast } from "./upstream-send.ts";
 
 const ROUTE_COMPATIBILITY_CODES = new Set([
   "billing_ceiling",
@@ -172,6 +173,7 @@ export async function dispatchInference(input: {
           signer,
           operation: decoded.operation,
           clientBody: outboundBody,
+          ...(outboundBody !== decoded.clientBody ? { canMutateClientBody: true } : {}),
           clientHeaders: decoded.clientHeaders,
           ...(ctx.admitted.effectiveOutputBound !== "ceiling" &&
           ctx.admitted.effectiveOutputBound > 0
@@ -213,19 +215,7 @@ export async function dispatchInference(input: {
       };
       if (ctx.clientSignal.aborted) throw ctx.clientSignal.reason;
       attempt.outliveClient(decoded.isStream);
-      const syncDispatch = deps.transport.tryPrepareDispatchSync(
-        prepared.url,
-        deps.config.allowPrivateUpstream,
-        deps.config.privateUpstreamCidrs,
-      );
-      const fastResult = syncDispatch
-        ? await syncDispatch.fetchFast(fetchInit)
-        : await deps.transport.fetchFast(
-            prepared.url,
-            fetchInit,
-            deps.config.allowPrivateUpstream,
-            deps.config.privateUpstreamCidrs,
-          );
+      const fastResult = await sendUpstreamFast(deps, prepared.url, fetchInit);
 
       const {
         status: upstreamStatus,

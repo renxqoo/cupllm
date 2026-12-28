@@ -27,7 +27,7 @@ export const DB_POOL_PROFILES: Record<DbProfile, DbPoolProfileConfig> = {
     applicationName: "stg-console",
   },
   worker: {
-    max: 4,
+    max: 10,
     statementTimeoutMs: 30_000,
     idleInTransactionSessionTimeoutMs: 10_000,
     lockTimeoutMs: 5_000,

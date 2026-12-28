@@ -3,13 +3,15 @@ import { RedisClient } from "bun";
 import { BILLING_LUA_SCRIPTS, type BillingLuaScriptName } from "./lua-scripts.ts";
 import {
   type NormalizedReserve,
+  type SyncSettleEntry,
   buildReserveBatchArgs,
+  buildReserveMultiArgs,
   buildSingleSyncArgs,
   memberAllocationArgs,
   orgBalanceArgs,
   parseReserveReply,
   parseSingleSyncReply,
-  runOrgSyncSettleBatch,
+  runMultiOrgSyncSettleBatch,
   runRenewHoldBatch,
   validateSyncSettleRequest,
 } from "./quota-redis-batch.ts";
@@ -24,7 +26,10 @@ export type RedisQuotaGuardOptions = Partial<
     ownsClient?: boolean | undefined;
   };
 
-const RESERVE_BATCH_MAX = 64;
+const RESERVE_BATCH_MAX = 256;
+const RESERVE_COALESCE_MS = 1;
+const SYNC_COALESCE_MAX = 512;
+const SYNC_COALESCE_MS = 2;
 const SWEEP_SLICE_LIMIT = 256;
 const SWEEP_MAX_SLICES_PER_ORG = 512;
 
@@ -111,6 +116,12 @@ type PendingReserve = {
   reject: (e: unknown) => void;
 };
 
+type PendingSyncBatch = {
+  readonly reqs: readonly B.SyncSettleRequest[];
+  readonly resolve: (r: B.SyncSettleResult[]) => void;
+  readonly reject: (e: unknown) => void;
+};
+
 export function createRedisQuotaGuard(
   redisUrlOrClient: string | RedisClient,
   opts?: RedisQuotaGuardOptions,
@@ -128,20 +139,14 @@ export function createRedisQuotaGuard(
     autoReconnect: true,
     maxRetries: 2,
   };
-  const admitClient =
-    typeof redisUrlOrClient === "string"
-      ? new RedisClient(redisUrlOrClient, clientOpts)
-      : redisUrlOrClient;
-  const settleClient =
+  const client =
     typeof redisUrlOrClient === "string"
       ? new RedisClient(redisUrlOrClient, clientOpts)
       : redisUrlOrClient;
 
   let closed = false;
   const isClosed = () => closed;
-  const admitCh = createSocketChannel(admitClient, isClosed);
-  const settleCh =
-    settleClient === admitClient ? admitCh : createSocketChannel(settleClient, isClosed);
+  const ch = createSocketChannel(client, isClosed);
 
   const actK = `${p}:holds:active_orgs`;
   const epK = `${p}:config:epoch`;
@@ -152,46 +157,168 @@ export function createRedisQuotaGuard(
     actK,
   ];
 
-  const pendingReserves = new Map<
-    string,
-    { entries: PendingReserve[]; timer: ReturnType<typeof setTimeout> }
-  >();
+  let pendingReserves: PendingReserve[] = [];
+  let activeReserves = 0;
+  let cancelReserveTimer: (() => void) | undefined;
 
-  const flushOrgReserves = (orgId: string, list: PendingReserve[]) => {
-    pendingReserves.delete(orgId);
-    for (let off = 0; off < list.length; off += RESERVE_BATCH_MAX) {
-      const slice = list.slice(off, off + RESERVE_BATCH_MAX);
-      const keys = [...orgK(orgId), epK];
-      const args = buildReserveBatchArgs(p, orgId, slice);
-      admitCh.runLua("RESERVE_BATCH", keys, args).then(
+  const scheduleReserves = () => {
+    if (cancelReserveTimer || !pendingReserves.length) return;
+    if (activeReserves > 0) {
+      const timer = setTimeout(flushReserves, RESERVE_COALESCE_MS);
+      cancelReserveTimer = () => clearTimeout(timer);
+    } else {
+      const immediate = setImmediate(flushReserves);
+      cancelReserveTimer = () => clearImmediate(immediate);
+    }
+  };
+
+  const dispatchReserveSlice = (slice: PendingReserve[]) => {
+    const byOrg = new Map<string, PendingReserve[]>();
+    for (let i = 0; i < slice.length; i++) {
+      const ent = slice[i]!;
+      let list = byOrg.get(ent.n.orgId);
+      if (!list) {
+        list = [];
+        byOrg.set(ent.n.orgId, list);
+      }
+      list.push(ent);
+    }
+    let ordered: PendingReserve[];
+    let work: Promise<unknown>;
+    let scriptLabel: string;
+    if (byOrg.size === 1) {
+      const [orgId, list] = byOrg.entries().next().value!;
+      ordered = list;
+      scriptLabel = "RESERVE_BATCH";
+      work = ch.runLua(
+        "RESERVE_BATCH",
+        [...orgK(orgId), epK],
+        buildReserveBatchArgs(p, orgId, list),
+      );
+    } else {
+      const built = buildReserveMultiArgs(p, byOrg);
+      ordered = built.ordered;
+      scriptLabel = "RESERVE_MULTI";
+      work = ch.runLua("RESERVE_MULTI", [actK, epK], built.args);
+    }
+    activeReserves += 1;
+    work
+      .then(
         (raw) => {
-          if (!Array.isArray(raw) || raw.length !== slice.length) {
-            const err = new B.QuotaUnavailableError("Bad RESERVE_BATCH reply");
-            for (const ent of slice) ent.reject(err);
+          if (!Array.isArray(raw) || raw.length !== ordered.length) {
+            const err = new B.QuotaUnavailableError(`Bad ${scriptLabel} reply`);
+            for (const ent of ordered) ent.reject(err);
             return;
           }
-          for (let i = 0; i < slice.length; i++) {
+          for (let i = 0; i < ordered.length; i++) {
             try {
-              const parsed = parseReserveReply(raw[i], slice[i]!.n);
-              slice[i]!.resolve(parsed);
+              ordered[i]!.resolve(parseReserveReply(raw[i], ordered[i]!.n));
             } catch (e) {
-              slice[i]!.reject(e);
+              ordered[i]!.reject(e);
             }
           }
         },
         (e) => {
-          for (const ent of slice) ent.reject(e);
+          for (const ent of ordered) ent.reject(e);
         },
-      );
+      )
+      .finally(() => {
+        activeReserves -= 1;
+        if (!closed && activeReserves === 0 && pendingReserves.length > 0) {
+          flushReserves();
+        }
+      });
+  };
+
+  const flushReserves = () => {
+    cancelReserveTimer?.();
+    cancelReserveTimer = undefined;
+    if (!pendingReserves.length) return;
+    const batch = pendingReserves;
+    pendingReserves = [];
+    for (let off = 0; off < batch.length; off += RESERVE_BATCH_MAX) {
+      dispatchReserveSlice(batch.slice(off, off + RESERVE_BATCH_MAX));
     }
+  };
+
+  let pendingSyncs: PendingSyncBatch[] = [];
+  let pendingSyncCount = 0;
+  let activeSyncs = 0;
+  let cancelSyncTimer: (() => void) | undefined;
+
+  const scheduleSyncs = () => {
+    if (cancelSyncTimer || !pendingSyncs.length) return;
+    if (activeSyncs > 0) {
+      const timer = setTimeout(flushSyncs, SYNC_COALESCE_MS);
+      cancelSyncTimer = () => clearTimeout(timer);
+    } else {
+      const immediate = setImmediate(flushSyncs);
+      cancelSyncTimer = () => clearImmediate(immediate);
+    }
+  };
+
+  const flushSyncs = () => {
+    cancelSyncTimer?.();
+    cancelSyncTimer = undefined;
+    if (!pendingSyncs.length) return;
+    const callers = pendingSyncs;
+    pendingSyncs = [];
+    pendingSyncCount = 0;
+    const byOrg = new Map<string, SyncSettleEntry[]>();
+    const offsets: number[] = [];
+    let flatIdx = 0;
+    for (let c = 0; c < callers.length; c++) {
+      offsets.push(flatIdx);
+      const reqs = callers[c]!.reqs;
+      for (let i = 0; i < reqs.length; i++) {
+        const req = reqs[i]!;
+        let list = byOrg.get(req.organizationId);
+        if (!list) {
+          list = [];
+          byOrg.set(req.organizationId, list);
+        }
+        list.push({ idx: flatIdx++, req });
+      }
+    }
+    activeSyncs += 1;
+    runMultiOrgSyncSettleBatch(ch.runLua, p, orgK, actK, byOrg)
+      .then(
+        (resolved) => {
+          for (let c = 0; c < callers.length; c++) {
+            const caller = callers[c]!;
+            const base = offsets[c]!;
+            const out = Array.from<B.SyncSettleResult>({ length: caller.reqs.length });
+            for (let i = 0; i < caller.reqs.length; i++) out[i] = resolved.get(base + i)!;
+            caller.resolve(out);
+          }
+        },
+        (err) => {
+          for (const caller of callers) caller.reject(err);
+        },
+      )
+      .finally(() => {
+        activeSyncs -= 1;
+        if (!closed && activeSyncs === 0 && pendingSyncs.length > 0) {
+          flushSyncs();
+        }
+      });
   };
 
   const syncBalance = async (s: B.HydratedOrgBalance) => {
     B.assertLuaSafeAtoms(s.exactAvailAtoms, "exactAvailAtoms");
-    return settleCh.luaFlag(
+    return ch.luaFlag(
       "HYDRATE_IF_NEWER",
       [`${p}:quota:org:${s.organizationId}`, `${p}:holds:meta:${s.organizationId}`],
       [...orgBalanceArgs(s), s.hasPendingCharges ? "1" : "0"],
+    );
+  };
+
+  const syncMemberAllocation = (s: B.HydratedMemberAllocation) => {
+    B.assertMemberAllocation(s);
+    return ch.luaFlag(
+      "HYDRATE_MEMBER_IF_NEWER",
+      [`${p}:quota:member:${s.organizationId}:${s.userId}`, `${p}:holds:meta:${s.organizationId}`],
+      [...memberAllocationArgs(s), s.userId],
     );
   };
 
@@ -200,20 +327,19 @@ export function createRedisQuotaGuard(
       if (closed) throw new B.QuotaUnavailableError("Redis quota client is closed");
       const n = B.normalizeReserveRequest(req, defTtl, defGw, req.nowMs ?? Date.now());
       return new Promise<B.ReserveResult>((resolve, reject) => {
-        let group = pendingReserves.get(n.orgId);
-        if (!group) {
-          const entries: PendingReserve[] = [];
-          group = { entries, timer: setTimeout(() => flushOrgReserves(n.orgId, entries), 1) };
-          pendingReserves.set(n.orgId, group);
+        pendingReserves.push({ req, n, resolve, reject });
+        if (pendingReserves.length >= RESERVE_BATCH_MAX) {
+          flushReserves();
+        } else if (pendingReserves.length === 1) {
+          scheduleReserves();
         }
-        group.entries.push({ req, n, resolve, reject });
       });
     },
     async keepHold(req) {
       B.assertNoPipe(req.organizationId, "organizationId");
       B.assertNoPipe(req.requestId, "requestId");
       B.assertNonNegAtoms(req.holdAtoms, "holdAtoms");
-      return settleCh.luaFlag("KEEP_HOLD", orgK(req.organizationId), [
+      return ch.luaFlag("KEEP_HOLD", orgK(req.organizationId), [
         p,
         req.organizationId,
         req.requestId,
@@ -238,7 +364,7 @@ export function createRedisQuotaGuard(
       B.assertNonNegAtoms(minBal, "minBalanceAtoms");
       const spendLimit = topUpOpts?.spendLimitAtoms ?? null;
       if (spendLimit !== null) B.assertNonNegAtoms(spendLimit, "spendLimitAtoms");
-      const reply = await settleCh.runLua(
+      const reply = await ch.runLua(
         "TOP_UP_HOLD",
         [`${p}:quota:org:${orgId}`, `${p}:holds:meta:${orgId}`],
         [
@@ -260,7 +386,7 @@ export function createRedisQuotaGuard(
       B.assertNoPipe(orgId, "orgId");
       B.assertNoPipe(requestId, "requestId");
       B.assertNonNegAtoms(targetAtoms, "targetAtoms");
-      const reply = await settleCh.runLua(
+      const reply = await ch.runLua(
         "SHRINK_HOLD",
         [`${p}:quota:org:${orgId}`, `${p}:holds:meta:${orgId}`],
         [p, orgId, requestId, `${targetAtoms}`],
@@ -273,19 +399,19 @@ export function createRedisQuotaGuard(
       };
     },
     renewHold: (orgId, reqId, ttlMs = defTtl) => {
-      return settleCh.luaFlag(
+      return ch.luaFlag(
         "RENEW_HOLD",
         [`${p}:holds:meta:${orgId}`, `${p}:holds:exp:${orgId}`],
         [reqId, `${Math.trunc(ttlMs)}`],
       );
     },
-    renewHoldBatch: (items) => runRenewHoldBatch(settleCh.runLua, p, items, defTtl),
+    renewHoldBatch: (items) => runRenewHoldBatch(ch.runLua, p, items, defTtl),
     releaseHold: (orgId, reqId) => {
-      return settleCh.luaFlag("RELEASE_HOLD", orgK(orgId), [p, orgId, reqId]);
+      return ch.luaFlag("RELEASE_HOLD", orgK(orgId), [p, orgId, reqId]);
     },
     syncSettle: async (req) => {
       validateSyncSettleRequest(req);
-      const raw = await settleCh.runLua(
+      const raw = await ch.runLua(
         "SYNC_SETTLE",
         orgK(req.organizationId),
         buildSingleSyncArgs(p, req),
@@ -294,43 +420,25 @@ export function createRedisQuotaGuard(
     },
     async syncSettleBatch(reqs) {
       if (!reqs.length) return [];
-      const byOrg = new Map<string, { idx: number; req: B.SyncSettleRequest }[]>();
+      if (closed) throw new B.QuotaUnavailableError("Redis quota client is closed");
       for (let i = 0; i < reqs.length; i++) {
-        const req = reqs[i]!;
-        validateSyncSettleRequest(req);
-        let list = byOrg.get(req.organizationId);
-        if (!list) {
-          list = [];
-          byOrg.set(req.organizationId, list);
-        }
-        list.push({ idx: i, req });
+        validateSyncSettleRequest(reqs[i]!);
       }
-      let firstError: unknown = null;
-      let hasError = false;
-      const settled = await Promise.allSettled(
-        [...byOrg.entries()].map(([orgId, entries]) =>
-          runOrgSyncSettleBatch(settleCh.runLua, p, orgK, orgId, entries),
-        ),
-      );
-      const results = Array.from<B.SyncSettleResult>({ length: reqs.length });
-      for (const s of settled) {
-        if (s.status === "rejected") {
-          if (!hasError) {
-            firstError = s.reason;
-            hasError = true;
-          }
-        } else {
-          for (const [idx, val] of s.value) results[idx] = val;
+      return new Promise<B.SyncSettleResult[]>((resolve, reject) => {
+        pendingSyncs.push({ reqs, resolve, reject });
+        pendingSyncCount += reqs.length;
+        if (pendingSyncCount >= SYNC_COALESCE_MAX) {
+          flushSyncs();
+        } else if (pendingSyncs.length === 1) {
+          scheduleSyncs();
         }
-      }
-      if (hasError) throw firstError;
-      return results;
+      });
     },
     syncBalance,
     hydrateOrg: syncBalance,
     hydrateKey: (s: B.HydratedKeySpend, win?: ApiKeySpendWindow) => {
       B.assertKeySpend(s);
-      return settleCh.luaFlag(
+      return ch.luaFlag(
         "HYDRATE_KEY_IF_NEWER",
         [
           `${p}:quota:key:${s.apiKeyId}:${s.windowKey}`,
@@ -345,39 +453,14 @@ export function createRedisQuotaGuard(
         ],
       );
     },
-    hydrateMemberAllocation: (s: B.HydratedMemberAllocation) => {
-      B.assertMemberAllocation(s);
-      return settleCh.luaFlag(
-        "HYDRATE_MEMBER_IF_NEWER",
-        [
-          `${p}:quota:member:${s.organizationId}:${s.userId}`,
-          `${p}:holds:meta:${s.organizationId}`,
-        ],
-        [...memberAllocationArgs(s), s.userId],
-      );
-    },
-    syncMemberAllocation: (s: B.HydratedMemberAllocation) => {
-      B.assertMemberAllocation(s);
-      return settleCh.luaFlag(
-        "SYNC_MEMBER_ALLOCATION",
-        [
-          `${p}:quota:member:${s.organizationId}:${s.userId}`,
-          `${p}:holds:meta:${s.organizationId}`,
-        ],
-        [...memberAllocationArgs(s), s.userId],
-      );
-    },
+    hydrateMemberAllocation: syncMemberAllocation,
+    syncMemberAllocation,
     heartbeat: async (gwId, ttlSec = B.DEFAULT_GATEWAY_HEARTBEAT_TTL_SEC) => {
       B.assertNoPipe(gwId, "gwId");
-      await settleCh.send("SET", [
-        `${p}:gw:alive:${gwId}`,
-        "1",
-        "EX",
-        Math.max(1, Math.trunc(ttlSec)),
-      ]);
+      await ch.send("SET", [`${p}:gw:alive:${gwId}`, "1", "EX", Math.max(1, Math.trunc(ttlSec))]);
     },
     async sweepOrphanHolds(sweepOpts) {
-      const raw = await settleCh.send("SMEMBERS", [actK]);
+      const raw = await ch.send("SMEMBERS", [actK]);
       const ids = Array.isArray(raw) ? raw.map(String) : [];
       if (!ids.length) return { orgsScanned: 0, holdsSwept: 0 };
       const grace = String(
@@ -391,7 +474,7 @@ export function createRedisQuotaGuard(
           let cursor = "0";
           let swept = 0;
           for (let slice = 0; slice < SWEEP_MAX_SLICES_PER_ORG; slice++) {
-            const reply = await settleCh.runLua("SWEEP_EXPIRED", orgK(id), [
+            const reply = await ch.runLua("SWEEP_EXPIRED", orgK(id), [
               p,
               id,
               grace,
@@ -415,11 +498,11 @@ export function createRedisQuotaGuard(
         holdsSwept: counts.reduce<number>((s, c) => s + c, 0),
       };
     },
-    settlementJournal: createRedisSettlementJournal(settleCh.send, settleCh.runLua, p),
+    settlementJournal: createRedisSettlementJournal(ch.send, ch.runLua, p),
     applySubsidy: async (req) => {
       B.assertNonNegAtoms(req.amountAtoms, "amountAtoms");
       const key = `${p}:subsidy:${req.budgetKey}`;
-      const granted = await settleCh.runLua(
+      const granted = await ch.runLua(
         "APPLY_SUBSIDY",
         [key, `${key}:amounts`],
         [
@@ -435,16 +518,16 @@ export function createRedisQuotaGuard(
       return B.toBigInt(String(granted), "granted");
     },
     publishConfigEpoch: async () => {
-      const ep = B.toNum(await settleCh.send("INCR", [epK]), "ep");
-      await settleCh.send("PUBLISH", [`${p}:config:invalidate`, `${ep}`]).catch(() => undefined);
+      const ep = B.toNum(await ch.send("INCR", [epK]), "ep");
+      await ch.send("PUBLISH", [`${p}:config:invalidate`, `${ep}`]).catch(() => undefined);
       return ep;
     },
     getConfigEpoch: async () => {
-      const r = await admitCh.send("GET", [epK]);
+      const r = await ch.send("GET", [epK]);
       return r === null || r === undefined ? 0 : B.toNum(r, "ep");
     },
     revokeKeyTombstone: async (h, ttlSec) => {
-      await settleCh.send(
+      await ch.send(
         "SET",
         ttlSec !== undefined && ttlSec > 0
           ? [`${p}:key:revoked:${h}`, "1", "EX", Math.trunc(ttlSec)]
@@ -452,13 +535,13 @@ export function createRedisQuotaGuard(
       );
     },
     clearKeyTombstone: async (h) => {
-      await settleCh.send("DEL", [`${p}:key:revoked:${h}`]);
+      await ch.send("DEL", [`${p}:key:revoked:${h}`]);
     },
     async countRequest({ organizationId, apiKeyId, orgRpmLimit, rpmLimit }) {
       const limits = [orgRpmLimit ?? 0, rpmLimit ?? 0].map((limit) => Math.trunc(limit));
       if (limits.every((limit) => limit <= 0)) return { allowed: true };
       const args = [p, organizationId, apiKeyId, ...limits.map(String)];
-      const reply = await admitCh.runLua("COUNT_REQUEST", [], args);
+      const reply = await ch.runLua("COUNT_REQUEST", [], args);
       if (!Array.isArray(reply)) throw new B.QuotaUnavailableError("Bad COUNT_REQUEST reply");
       if (reply.length === 0) return { allowed: true };
       const [scope, limit, retryAfterMs] = reply;
@@ -472,11 +555,11 @@ export function createRedisQuotaGuard(
       };
     },
     isKeyRevoked: async (h) =>
-      B.toNum(await admitCh.send("EXISTS", [`${p}:key:revoked:${h}`]), "rv") === 1,
+      B.toNum(await ch.send("EXISTS", [`${p}:key:revoked:${h}`]), "rv") === 1,
     async inspectOrgState(orgId) {
       const [h, cnt] = await Promise.all([
-        settleCh.send("HGETALL", [`${p}:quota:org:${orgId}`]),
-        settleCh.send("HLEN", [`${p}:holds:meta:${orgId}`]),
+        ch.send("HGETALL", [`${p}:quota:org:${orgId}`]),
+        ch.send("HLEN", [`${p}:holds:meta:${orgId}`]),
       ]);
       const f = asMap(h);
       if (!Object.keys(f).length) return null;
@@ -498,7 +581,7 @@ export function createRedisQuotaGuard(
       };
     },
     async inspectKeySpend(apiKeyId, windowKey) {
-      const f = asMap(await settleCh.send("HGETALL", [`${p}:quota:key:${apiKeyId}:${windowKey}`]));
+      const f = asMap(await ch.send("HGETALL", [`${p}:quota:key:${apiKeyId}:${windowKey}`]));
       if (!Object.keys(f).length) return null;
       const bi = (k: string) => B.toBigInt(f[k] ?? "0", k);
       return {
@@ -510,7 +593,7 @@ export function createRedisQuotaGuard(
       };
     },
     async inspectMemberAllocation(orgId, userId) {
-      const f = asMap(await settleCh.send("HGETALL", [`${p}:quota:member:${orgId}:${userId}`]));
+      const f = asMap(await ch.send("HGETALL", [`${p}:quota:member:${orgId}:${userId}`]));
       if (!Object.keys(f).length) return null;
       const bi = (k: string) => B.toBigInt(f[k] ?? "0", k);
       const nm = (k: string) => B.toNum(f[k] ?? "0", k);
@@ -526,25 +609,31 @@ export function createRedisQuotaGuard(
       };
     },
     listActiveHoldOrgs: async () => {
-      const r = await settleCh.send("SMEMBERS", [actK]);
+      const r = await ch.send("SMEMBERS", [actK]);
       return Array.isArray(r) ? r.map(String).sort() : [];
     },
     ping: async () =>
-      admitCh
+      ch
         .send("PING", [])
         .then((r) => r === "PONG")
         .catch(() => false),
     close: async () => {
       closed = true;
-      for (const { timer, entries } of pendingReserves.values()) {
-        clearTimeout(timer);
-        for (const entry of entries)
-          entry.reject(new B.QuotaUnavailableError("Redis quota client is closed"));
+      cancelReserveTimer?.();
+      cancelReserveTimer = undefined;
+      for (const entry of pendingReserves) {
+        entry.reject(new B.QuotaUnavailableError("Redis quota client is closed"));
       }
-      pendingReserves.clear();
+      pendingReserves = [];
+      cancelSyncTimer?.();
+      cancelSyncTimer = undefined;
+      for (const caller of pendingSyncs) {
+        caller.reject(new B.QuotaUnavailableError("Redis quota client is closed"));
+      }
+      pendingSyncs = [];
+      pendingSyncCount = 0;
       if (owns) {
-        admitClient.close();
-        if (settleClient !== admitClient) settleClient.close();
+        client.close();
       }
     },
   };

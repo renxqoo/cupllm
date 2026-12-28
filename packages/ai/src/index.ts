@@ -15,7 +15,11 @@ export { isMultipartOperation, type PreparedUpstreamRequest } from "./payload.ts
 export { readProviderTokenCount } from "./provider/token-count.ts";
 export { createProviderStream, type ProviderStream } from "./provider/stream.ts";
 export { prepareUpstreamRequest } from "./plan.ts";
-export { evaluateErrorRules, UpstreamStreamError } from "./provider/declarative.ts";
+export {
+  classifyUpstreamErrorSubcode,
+  evaluateErrorRules,
+  UpstreamStreamError,
+} from "./provider/declarative.ts";
 export { joinBase } from "./provider/endpoint-url.ts";
 export {
   assertSafeRelativePath,
@@ -96,7 +100,6 @@ export {
   stringifyExact,
 } from "./protocol/wire/json.ts";
 export {
-  classifyUpstreamErrorSubcode,
   createTerminalBuffer,
   isStreamEnd,
   extractStreamResponseId,

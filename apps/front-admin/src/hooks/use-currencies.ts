@@ -1,19 +1,13 @@
 import { useEffect, useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { currenciesApi, opsApi } from '@/api'
+import { createUseCurrenciesHook } from '@gateway/console-ui/hooks/use-currencies'
 import {
-  setCurrencyRegistry,
+  DEFAULT_CURRENCIES,
   setPlatformDefaultCurrency,
-  useCurrencyRegistry,
   usePlatformDefaultCurrency as useSharedPlatformDefaultCurrency,
 } from '@gateway/console-ui/lib/currency-registry'
-import {
-  buildDecimalsMap,
-  DEFAULT_CURRENCIES,
-  resolveSettlementCurrency,
-  type CurrencyMeta,
-  type CurrencyRegistry,
-} from '@gateway/console-ui/lib/money'
+import { resolveSettlementCurrency } from '@gateway/console-ui/lib/money'
 import { type SettlementCurrency } from '@gateway/kernel'
 import { type CurrencyView } from '@/api/currencies'
 
@@ -22,42 +16,20 @@ const FALLBACK_VIEWS: CurrencyView[] = DEFAULT_CURRENCIES.map((item) => ({
   created_at: '',
 }))
 
+const useAdminCurrenciesBase = createUseCurrenciesHook<CurrencyView>({
+  queryKey: ['admin-currencies'],
+  queryFn: () => currenciesApi.listCurrencies(),
+  fallbackItems: FALLBACK_VIEWS,
+  staleTime: 60_000,
+  retry: false,
+})
+
 export function useCurrencies(options?: { enabled?: boolean }) {
-  const syncedRegistry = useCurrencyRegistry()
-  const query = useQuery({
-    queryKey: ['admin-currencies'],
-    queryFn: async () => {
-      const response = await currenciesApi.listCurrencies()
-      if (response.items.length > 0) {
-        setCurrencyRegistry(response.items)
-      }
-      return response
-    },
-    staleTime: 60_000,
-    retry: false,
-    enabled: options?.enabled ?? true,
-  })
-
-  const currencies = useMemo<CurrencyView[]>(() => {
-    const items = query.data?.items
-    return items && items.length > 0 ? items : FALLBACK_VIEWS
-  }, [query.data?.items])
-
-  const registry = useMemo<CurrencyRegistry>(() => {
-    const map: Record<string, CurrencyMeta> = { ...syncedRegistry }
-    for (const item of currencies) map[item.code] = item
-    return map
-  }, [currencies, syncedRegistry])
-
-  const decimalsMap = useMemo(() => buildDecimalsMap(registry), [registry])
+  const { query, currencies, registry, decimalsMap, fiatCurrencies } =
+    useAdminCurrenciesBase(options)
 
   const settlementCurrencies = useMemo(
     () => currencies.filter((item) => item.settlement_enabled),
-    [currencies]
-  )
-
-  const fiatCurrencies = useMemo(
-    () => currencies.filter((item) => item.kind === 'FIAT'),
     [currencies]
   )
 

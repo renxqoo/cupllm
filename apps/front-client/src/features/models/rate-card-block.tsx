@@ -249,7 +249,7 @@ export function RateCardBlock({
             <Badge variant='outline' className='font-mono text-[11px]'>
               单笔保底：
               {formatCurrencyAtoms(spec.min_charge_atoms, card.currency, {
-                catalog: currencies,
+                registry: currencies,
               })}
             </Badge>
           )}
@@ -257,7 +257,7 @@ export function RateCardBlock({
             <Badge variant='outline' className='font-mono text-[11px]'>
               单笔封顶：
               {formatCurrencyAtoms(spec.max_charge_atoms, card.currency, {
-                catalog: currencies,
+                registry: currencies,
               })}
             </Badge>
           )}

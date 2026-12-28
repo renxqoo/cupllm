@@ -17,7 +17,7 @@ import {
   TS_ISO_US_FMT,
   writeAuditLog,
 } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 import { supersedePendingOrgInviteMailJobsInTx } from "./client-org-invitations.ts";
 
 const redeemCodeClaimsQuerySchema = z
@@ -69,9 +69,7 @@ type RawAlertDeliveryRow = Omit<AlertDeliveryView, "payload"> & {
 };
 
 export function registerAdminEnterpriseOpsRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/archives/usage-charges", requireAdmin, async (c) => {
+  app.get("/admin/v1/archives/usage-charges", requireAdminAuth, async (c) => {
     const rows = await deps.db<ArchivedUsageMonthRow[]>`
       SELECT
         to_char(month_start, 'YYYY-MM-DD') AS month_start,
@@ -93,7 +91,7 @@ export function registerAdminEnterpriseOpsRoutes(app: Hono<ConsoleEnv>, deps: Co
     return c.json({ items: rows });
   });
 
-  app.get("/admin/v1/redeem-codes/:codeId/claims", requireAdmin, async (c) => {
+  app.get("/admin/v1/redeem-codes/:codeId/claims", requireAdminAuth, async (c) => {
     const codeId = requireUuid(c.req.param("codeId"), "codeId");
     const query = parseQuery(c, redeemCodeClaimsQuerySchema);
     const [codeRow] = await deps.db<{ id: string }[]>`
@@ -137,7 +135,7 @@ export function registerAdminEnterpriseOpsRoutes(app: Hono<ConsoleEnv>, deps: Co
     return c.json({ items: page.items, next_cursor: page.nextCursor });
   });
 
-  app.get("/admin/v1/orgs/:orgId/invitations", requireAdmin, async (c) => {
+  app.get("/admin/v1/orgs/:orgId/invitations", requireAdminAuth, async (c) => {
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const [org] = await deps.db<{ id: string }[]>`
       SELECT id FROM public.organizations WHERE id = ${orgId}::uuid
@@ -164,7 +162,7 @@ export function registerAdminEnterpriseOpsRoutes(app: Hono<ConsoleEnv>, deps: Co
     return c.json({ items: rows });
   });
 
-  app.delete("/admin/v1/orgs/:orgId/invitations/:invitationId", requireAdmin, async (c) => {
+  app.delete("/admin/v1/orgs/:orgId/invitations/:invitationId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const invitationId = requireUuid(c.req.param("invitationId"), "invitationId");
@@ -206,7 +204,7 @@ export function registerAdminEnterpriseOpsRoutes(app: Hono<ConsoleEnv>, deps: Co
     return c.json({ revoked: true, id: invitationId });
   });
 
-  app.get("/admin/v1/orgs/:orgId/alerts", requireAdmin, async (c) => {
+  app.get("/admin/v1/orgs/:orgId/alerts", requireAdminAuth, async (c) => {
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const [org] = await deps.db<{ id: string }[]>`
       SELECT id FROM public.organizations WHERE id = ${orgId}::uuid

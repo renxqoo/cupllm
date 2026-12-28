@@ -1,5 +1,5 @@
 import '@/styles/index.css'
-import { type CurrencyMetadata } from '@gateway/console-ui/lib/money'
+import { type CurrencyRegistryEntry } from '@gateway/console-ui/lib/money'
 import { describe, expect, it } from 'vitest'
 import { render } from 'vitest-browser-react'
 import { userEvent } from 'vitest/browser'
@@ -22,7 +22,7 @@ import {
   formatTimeWindow,
 } from '../model-pricing-format'
 
-const eurCurrency: CurrencyMetadata = {
+const eurCurrency: CurrencyRegistryEntry = {
   code: 'EUR',
   name: 'Euro',
   symbol: '€',

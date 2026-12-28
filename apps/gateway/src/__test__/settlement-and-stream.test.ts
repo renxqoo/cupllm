@@ -298,7 +298,10 @@ describe("Gateway settlement, failover, and stream regressions (C1, C2, H2, H3)"
           grantDeductedAtoms: 0n,
           cashDeductedAtoms: 0n,
         });
-        for (let i = 0; i < 100 && (await holds()) !== 0; i++) await Bun.sleep(5);
+        await Bun.sleep(20);
+        expect(await holds()).toBe(1);
+        await Bun.sleep(350);
+        await fx.quotaGuard.sweepOrphanHolds();
         expect(await holds()).toBe(0);
         expect(fx.deps.metrics.renderPrometheus()).toMatch(/settlement_\w*errors?\w* 1\b/);
       } finally {
@@ -615,6 +618,83 @@ describe("Gateway settlement, failover, and stream regressions (C1, C2, H2, H3)"
     } finally {
       fxMid.close();
       midStreamSrv.stop(true);
+    }
+  });
+
+  test("symptom: stream whose first packet is a terminal frame with prompt_tokens and zero output tokens releases hold without billing instead of settling", async () => {
+    const encoder = new TextEncoder();
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () =>
+        new Response(
+          new ReadableStream({
+            async start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  'data: {"id":"cmpl-input-only","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":0,"total_tokens":42}}\n\n',
+                ),
+              );
+              await Bun.sleep(25);
+              controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+              controller.close();
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        ),
+    });
+
+    const submitted: SettlementItem[] = [];
+    const fx = makeGatewayUnitFixture({
+      upstreamBaseUrl: `http://127.0.0.1:${srv.port}/v1`,
+    });
+    const baseSubmit = fx.deps.settlementBatcher.submit.bind(fx.deps.settlementBatcher);
+    const depsWithTracker = {
+      ...fx.deps,
+      settlementBatcher: {
+        submit: async (item: SettlementItem, onRecorded?: () => void) => {
+          submitted.push(item);
+          return baseSubmit(item, onRecorded);
+        },
+        databaseReady: async () => true,
+        checkpoint: async () => true,
+        drain: () => fx.deps.settlementBatcher.drain(),
+      },
+    };
+    try {
+      const res = await proxyInferenceRequest({
+        deps: depsWithTracker,
+        operation: "chat",
+        request: new Request("http://gw.local/v1/chat/completions", {
+          method: "POST",
+          headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "gpt-4o",
+            stream: true,
+            stream_options: { include_usage: true },
+            messages: [{ role: "user", content: "hi" }],
+          }),
+        }),
+      });
+      expect(res.status).toBe(200);
+      const sseText = await res.text();
+      expect(sseText).toContain('"finish_reason":"stop"');
+      expect(sseText).toContain("data: [DONE]");
+      expect(sseText).not.toContain("stream_no_output");
+
+      expect(submitted).toHaveLength(1);
+      expect(submitted[0]?.status).toBe("SETTLED");
+      expect(submitted[0]?.inputTokens).toBe(42n);
+      expect(submitted[0]?.outputTokens).toBe(0n);
+      expect(submitted[0]?.customerCostAtoms).toBe(84_000n);
+      expect(submitted[0]?.errorCode).toBeUndefined();
+
+      const orgState = await fx.quotaGuard.inspectOrgState(fx.apiKeyRecord.organizationId);
+      expect(orgState?.reservedAtoms).toBe(0n);
+      expect(orgState?.holdsCount).toBe(0);
+    } finally {
+      fx.close();
+      srv.stop(true);
     }
   });
 });

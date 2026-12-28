@@ -25,7 +25,7 @@ import {
   TS_ISO_FMT,
   writeAuditLog,
 } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 import { cancelStripeSubscriptionBestEffort } from "./client-commerce.ts";
 
 const adminReferralsQuerySchema = z
@@ -51,9 +51,7 @@ type AdminSubscriptionRow = SubscriptionView & {
 };
 
 export function registerAdminBillingCommerceRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/plans", requireAdmin, async (c) => {
+  app.get("/admin/v1/plans", requireAdminAuth, async (c) => {
     const rows = await deps.db<PlanView[]>`
       SELECT
         id, code, name, currency, billing_cycle, price_fiat_cents, price_fiat_currency,
@@ -65,7 +63,7 @@ export function registerAdminBillingCommerceRoutes(app: Hono<ConsoleEnv>, deps: 
     return c.json({ items: rows });
   });
 
-  app.post("/admin/v1/plans", requireAdmin, async (c) => {
+  app.post("/admin/v1/plans", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const input = await parseJsonBody(c, createPlanInputSchema);
     const ip = getClientIp(c);
@@ -99,7 +97,7 @@ export function registerAdminBillingCommerceRoutes(app: Hono<ConsoleEnv>, deps: 
     return c.json({ plan }, 201);
   });
 
-  app.patch("/admin/v1/plans/:planId", requireAdmin, async (c) => {
+  app.patch("/admin/v1/plans/:planId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const planId = requireUuid(c.req.param("planId"), "planId");
     const input = await parseJsonBody(c, updatePlanInputSchema);
@@ -144,7 +142,7 @@ export function registerAdminBillingCommerceRoutes(app: Hono<ConsoleEnv>, deps: 
     return c.json({ plan });
   });
 
-  app.get("/admin/v1/redeem-codes", requireAdmin, async (c) => {
+  app.get("/admin/v1/redeem-codes", requireAdminAuth, async (c) => {
     const rows = await deps.db<RedeemCodeView[]>`
       SELECT
         id, code_prefix, currency, grant_atoms::text,
@@ -158,7 +156,7 @@ export function registerAdminBillingCommerceRoutes(app: Hono<ConsoleEnv>, deps: 
     return c.json({ items: rows });
   });
 
-  app.post("/admin/v1/redeem-codes", requireAdmin, async (c) => {
+  app.post("/admin/v1/redeem-codes", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const input = await parseJsonBody(c, createRedeemCodeInputSchema);
     const created = await deps.payments.createRedeemCode({
@@ -185,7 +183,7 @@ export function registerAdminBillingCommerceRoutes(app: Hono<ConsoleEnv>, deps: 
     return c.json({ code: created.code, redeem_code: created.record }, 201);
   });
 
-  app.patch("/admin/v1/redeem-codes/:codeId", requireAdmin, async (c) => {
+  app.patch("/admin/v1/redeem-codes/:codeId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const codeId = requireUuid(c.req.param("codeId"), "codeId");
     const input = await parseJsonBody(c, updateRedeemCodeInputSchema);
@@ -240,7 +238,7 @@ export function registerAdminBillingCommerceRoutes(app: Hono<ConsoleEnv>, deps: 
     return c.json({ redeem_code: redeemCode });
   });
 
-  app.post("/admin/v1/redeem-codes/:codeId/expire", requireAdmin, async (c) => {
+  app.post("/admin/v1/redeem-codes/:codeId/expire", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const codeId = requireUuid(c.req.param("codeId"), "codeId");
     const ip = getClientIp(c);
@@ -286,7 +284,7 @@ export function registerAdminBillingCommerceRoutes(app: Hono<ConsoleEnv>, deps: 
     return c.json({ redeem_code: redeemCode });
   });
 
-  app.get("/admin/v1/subscriptions", requireAdmin, async (c) => {
+  app.get("/admin/v1/subscriptions", requireAdminAuth, async (c) => {
     const query = parseQuery(c, adminSubscriptionsQuerySchema);
     const items = await deps.db<AdminSubscriptionRow[]>`
       SELECT
@@ -309,7 +307,7 @@ export function registerAdminBillingCommerceRoutes(app: Hono<ConsoleEnv>, deps: 
     return c.json({ items });
   });
 
-  app.post("/admin/v1/subscriptions/:subscriptionId/cancel", requireAdmin, async (c) => {
+  app.post("/admin/v1/subscriptions/:subscriptionId/cancel", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const subscriptionId = requireUuid(c.req.param("subscriptionId"), "subscriptionId");
     const input = await parseOptionalJsonBody(c, cancelSubscriptionInputSchema, {});
@@ -365,7 +363,7 @@ export function registerAdminBillingCommerceRoutes(app: Hono<ConsoleEnv>, deps: 
     });
   });
 
-  app.get("/admin/v1/referrals", requireAdmin, async (c) => {
+  app.get("/admin/v1/referrals", requireAdminAuth, async (c) => {
     const query = parseQuery(c, adminReferralsQuerySchema);
     const items = await deps.db<ReferralRewardView[]>`
       SELECT

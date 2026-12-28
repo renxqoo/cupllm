@@ -1,9 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type Socket } from "node:net";
+import { parseChunkSizeLine } from "../bun-http1-chunked.ts";
 import { verifier } from "../crypto.ts";
 import { resolveHttpPoolConfig } from "../dial-scheduler.ts";
+import { Lifecycle } from "../lifecycle.ts";
 import { createTransport } from "../network.ts";
 
 describe("RT-1 high-concurrency transport, backpressure, DNS cache, and native HMAC", () => {
@@ -212,5 +214,233 @@ describe("RT-1 high-concurrency transport, backpressure, DNS cache, and native H
       const expected = createHmac("sha256", pepper).update(secret).digest("hex");
       expect(verifier(secret, pepper), `${secret}:${pepper.length}`).toBe(expected);
     }
+  });
+
+  test("tryPrepareDispatchSync hits idle sockets for multi-IP cached domains while enforcing SSRF pinning", async () => {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response("multi-ok"),
+    });
+    let lookups = 0;
+    const transport = createTransport(8, {
+      dnsCacheTtlMs: 5_000,
+      dnsLookup: async (host) => {
+        lookups++;
+        if (host === "mixed.example") {
+          return [
+            { address: "93.184.216.34", family: 4 },
+            { address: "127.0.0.1", family: 4 },
+          ];
+        }
+        return [
+          { address: "::1", family: 6 },
+          { address: "127.0.0.1", family: 4 },
+        ];
+      },
+    });
+    try {
+      const url = new URL(`http://multi.example:${server.port}/ping`);
+      expect(transport.tryPrepareDispatchSync(url, true)).toBeNull();
+      const first = await transport.fetchFast(url, {}, true);
+      expect(first.fast).toBe(true);
+      expect(lookups).toBe(1);
+
+      const sync = transport.tryPrepareDispatchSync(url, true);
+      expect(sync).not.toBeNull();
+      const second = await sync!.fetchFast({});
+      expect(second.fast).toBe(true);
+      if (second.fast) {
+        expect(new TextDecoder().decode(second.body)).toBe("multi-ok");
+      }
+      expect(lookups).toBe(1);
+
+      const mixedUrl = new URL(`https://mixed.example:${server.port}/ping`);
+      await expect(transport.fetchFast(mixedUrl, {}, false)).rejects.toThrow(/not permitted/i);
+      expect(transport.tryPrepareDispatchSync(mixedUrl, false)).toBeNull();
+    } finally {
+      transport.close();
+      await server.stop(true);
+    }
+  });
+
+  test("symptom: tryPrepareDispatchSync fails over to backup IP after onCancelRegister cancels and fails to split dispatchDeadline for first IP", async () => {
+    const socketsV4 = new Set<Socket>();
+    const serverV4 = createServer((socket) => {
+      socketsV4.add(socket);
+      socket.on("close", () => socketsV4.delete(socket));
+      let buf = "";
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("latin1");
+        if (!buf.includes("\r\n\r\n")) return;
+        buf = "";
+        socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nv4");
+      });
+    });
+    await once(serverV4.listen(0, "127.0.0.1"), "listening");
+    const addrV4 = serverV4.address();
+    if (!addrV4 || typeof addrV4 === "string") throw new Error("v4 server did not bind");
+
+    let hitsV6 = 0;
+    const serverV6 = Bun.serve({
+      hostname: "::1",
+      port: addrV4.port,
+      fetch: () => {
+        hitsV6 += 1;
+        return new Response("v6");
+      },
+    });
+
+    const transport = createTransport(8, {
+      dnsCacheTtlMs: 5_000,
+      dnsLookup: async () => [
+        { address: "127.0.0.1", family: 4 },
+        { address: "::1", family: 6 },
+      ],
+    });
+
+    try {
+      const url = new URL(`http://dual.example:${addrV4.port}/req`);
+      const warm = await transport.fetchFast(url, {}, true);
+      expect(warm.fast).toBe(true);
+      expect(hitsV6).toBe(0);
+
+      const syncCancel = transport.tryPrepareDispatchSync(url, true);
+      expect(syncCancel).not.toBeNull();
+      await expect(
+        syncCancel!.fetchFast({
+          onCancelRegister: (cancel) => {
+            cancel(new Error("client_aborted"));
+            return () => undefined;
+          },
+        }),
+      ).rejects.toMatchObject({ code: "upstream_not_dispatched" });
+      expect(hitsV6).toBe(0);
+
+      const rewarm = await transport.fetchFast(url, {}, true);
+      expect(rewarm.fast).toBe(true);
+      expect(hitsV6).toBe(0);
+
+      const syncDeadline = transport.tryPrepareDispatchSync(url, true);
+      expect(syncDeadline).not.toBeNull();
+      for (const sock of socketsV4) sock.destroy();
+      await Bun.sleep(20);
+
+      const origConnect = Bun.connect;
+      const connectSpy = spyOn(Bun, "connect").mockImplementation(((opts: unknown) => {
+        const target = opts as { hostname?: string };
+        if (target.hostname === "127.0.0.1") {
+          return new Promise(() => undefined) as ReturnType<typeof Bun.connect>;
+        }
+        return origConnect(opts as Parameters<typeof Bun.connect>[0]);
+      }) as typeof Bun.connect);
+      try {
+        const result = await syncDeadline!.fetchFast({
+          dispatchDeadline: performance.now() + 220,
+        });
+        expect(result.fast).toBe(true);
+        if (result.fast) {
+          expect(new TextDecoder().decode(result.body)).toBe("v6");
+        }
+        expect(hitsV6).toBe(1);
+      } finally {
+        connectSpy.mockRestore();
+      }
+    } finally {
+      transport.close();
+      for (const sock of socketsV4) sock.destroy();
+      await new Promise<void>((resolve) => serverV4.close(() => resolve()));
+      await serverV6.stop(true);
+    }
+  });
+
+  test("symptom: mutating privateCidrs in place poisons tryPrepareDispatchSync SSRF policy cache", async () => {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response("ok"),
+    });
+    const transport = createTransport(8, {
+      dnsCacheTtlMs: 5_000,
+      dnsLookup: async () => [{ address: "127.0.0.1", family: 4 }],
+    });
+    try {
+      const url = new URL(`http://mutable-cidr.example:${server.port}/`);
+      const cidrs = ["127.0.0.1/32"];
+      const warm = await transport.fetchFast(url, {}, false, cidrs);
+      expect(warm.fast).toBe(true);
+
+      const allowedSync = transport.tryPrepareDispatchSync(url, false, cidrs);
+      expect(allowedSync).not.toBeNull();
+      allowedSync!.release();
+
+      cidrs[0] = "10.0.0.0/8";
+      expect(transport.tryPrepareDispatchSync(url, false, cidrs)).toBeNull();
+    } finally {
+      transport.close();
+      await server.stop(true);
+    }
+  });
+
+  test("Lifecycle.enter uses shared drainSignal, enforces capacity, and respects grace period", async () => {
+    const lc = new Lifecycle(2);
+    expect(lc.drainSignal.aborted).toBe(false);
+    const rel1 = lc.enter();
+    const rel2 = lc.enter();
+    expect(lc.size).toBe(2);
+    expect(() => lc.enter()).toThrow(/capacity/i);
+
+    rel1();
+    rel1();
+    expect(lc.size).toBe(1);
+
+    let abortedDuringGrace = false;
+    const draining = lc.drain(40, 200);
+    expect(lc.accepting).toBe(false);
+    expect(() => lc.enter()).toThrow(/capacity/i);
+    if (lc.drainSignal.aborted) abortedDuringGrace = true;
+    await Bun.sleep(10);
+    if (lc.drainSignal.aborted) abortedDuringGrace = true;
+    expect(abortedDuringGrace).toBe(false);
+
+    await Bun.sleep(50);
+    expect(lc.drainSignal.aborted).toBe(true);
+    rel2();
+    expect(await draining).toBe(true);
+    expect(lc.size).toBe(0);
+  });
+
+  test("parseChunkSizeLine handles hex sizes, extensions, OWS, overflow, and rejects invalid bytes", () => {
+    expect(parseChunkSizeLine(Buffer.from("1a\r\n"), 0)).toEqual({
+      kind: "ok",
+      size: 26,
+      nextOffset: 4,
+    });
+    expect(parseChunkSizeLine(Buffer.from("00FF \t;ext=1\r\n"), 0)).toEqual({
+      kind: "ok",
+      size: 255,
+      nextOffset: 14,
+    });
+    expect(parseChunkSizeLine(Buffer.from("1fffffffffffff\r\n"), 0)).toEqual({
+      kind: "ok",
+      size: Number.MAX_SAFE_INTEGER,
+      nextOffset: 16,
+    });
+    expect(parseChunkSizeLine(Buffer.from("20000000000000\r\n"), 0)).toEqual({
+      kind: "error",
+      message: "Chunk size overflow",
+    });
+    expect(parseChunkSizeLine(Buffer.from(" 10\r\n"), 0)).toEqual({
+      kind: "error",
+      message: "Invalid chunk size",
+    });
+    expect(parseChunkSizeLine(Buffer.from("10\x00;a=b\r\n"), 0)).toEqual({
+      kind: "error",
+      message: "Invalid chunk line",
+    });
+    expect(parseChunkSizeLine(Buffer.from("10;a=\x7f\r\n"), 0)).toEqual({
+      kind: "error",
+      message: "Invalid chunk line",
+    });
   });
 });

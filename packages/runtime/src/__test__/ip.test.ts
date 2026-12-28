@@ -144,3 +144,20 @@ test("symptom: an IPv6-only allowlist admits IPv4 clients", () => {
   expect(inCidrs("2606:4700::1", ["::/0"])).toBe(true);
   expect(inCidrs("203.0.113.10", ["::/0", "0.0.0.0/0"])).toBe(true);
 });
+
+test("symptom: mutating CIDR ranges array in place causes stale WeakMap matcher hit in inCidrs", () => {
+  const mutable = ["10.0.0.0/8"];
+  expect(inCidrs("10.1.2.3", mutable)).toBe(true);
+  expect(inCidrs("192.168.1.1", mutable)).toBe(false);
+
+  mutable[0] = "192.168.0.0/16";
+  expect(inCidrs("10.1.2.3", mutable)).toBe(false);
+  expect(inCidrs("192.168.1.1", mutable)).toBe(true);
+
+  mutable.push("172.16.0.0/12");
+  expect(inCidrs("172.16.5.5", mutable)).toBe(true);
+
+  const frozen = Object.freeze(["203.0.113.0/24"]);
+  expect(inCidrs("203.0.113.7", frozen)).toBe(true);
+  expect(inCidrs("10.0.0.1", frozen)).toBe(false);
+});

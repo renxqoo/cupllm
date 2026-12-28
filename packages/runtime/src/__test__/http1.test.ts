@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import { createServer } from "node:net";
 import { gzipSync } from "node:zlib";
+import { parseChunkSizeLine, tryDecodeCompleteChunked } from "../bun-http1-chunked.ts";
 import { handleNodeIncomingResponse } from "../http-response-decode.ts";
 import { createTransport } from "../network.ts";
 
@@ -313,8 +314,6 @@ test("symptom: small buffered Node response emits close with complete=false with
       request: fakeRequest,
       response: fakeResponse,
       method: "POST",
-      bufferedBodies: new WeakMap(),
-      sseFraming: new WeakMap(),
       resolve,
       reject,
     });
@@ -399,6 +398,173 @@ test("symptom: upstream responses with more than 3 Content-Encoding layers are a
     mode = "ok";
     const after = await transport.fetch(url, { signal: AbortSignal.timeout(1500) }, true);
     expect(await after.text()).toBe("ok");
+  } finally {
+    transport.close();
+    server.close();
+  }
+});
+
+test("chunked parser validates chunk-size lines consistently across streaming and complete fast-path decode", () => {
+  expect(parseChunkSizeLine(Buffer.from("1a;ext=1\r\n"), 0)).toEqual({
+    kind: "ok",
+    size: 26,
+    nextOffset: 10,
+  });
+  expect(parseChunkSizeLine(Buffer.from("4 \r\n"), 0)).toEqual({
+    kind: "ok",
+    size: 4,
+    nextOffset: 4,
+  });
+  expect(parseChunkSizeLine(Buffer.from("1a"), 0)).toEqual({ kind: "need_more" });
+  expect(parseChunkSizeLine(Buffer.from(" 4\r\n"), 0)).toEqual({
+    kind: "error",
+    message: "Invalid chunk size",
+  });
+  expect(parseChunkSizeLine(Buffer.from("\t4\r\n"), 0)).toEqual({
+    kind: "error",
+    message: "Invalid chunk size",
+  });
+  expect(parseChunkSizeLine(Buffer.from("zz\r\n"), 0)).toEqual({
+    kind: "error",
+    message: "Invalid chunk size",
+  });
+  expect(parseChunkSizeLine(Buffer.from("20000000000000\r\n"), 0)).toEqual({
+    kind: "error",
+    message: "Chunk size overflow",
+  });
+  expect(parseChunkSizeLine(Buffer.from(`1;${"a".repeat(4096)}\r\n`), 0)).toEqual({
+    kind: "error",
+    message: "Chunk size line too long",
+  });
+  expect(parseChunkSizeLine(Buffer.from(`1;${"a".repeat(4096)}`), 0)).toEqual({
+    kind: "error",
+    message: "Chunk size line too long",
+  });
+  expect(parseChunkSizeLine(Buffer.from("\n1\r\n"), 0)).toEqual({
+    kind: "error",
+    message: "Invalid chunk line",
+  });
+
+  const decoded = tryDecodeCompleteChunked(
+    Buffer.from("5;ext=a\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"),
+    64,
+  );
+  expect(decoded).not.toBeNull();
+  expect(new TextDecoder().decode(decoded!.body)).toBe("hello world");
+  expect(decoded!.extra).toBe(false);
+
+  const withExtra = tryDecodeCompleteChunked(Buffer.from("2\r\nok\r\n0\r\n\r\nextra"), 64);
+  expect(withExtra).not.toBeNull();
+  expect(new TextDecoder().decode(withExtra!.body)).toBe("ok");
+  expect(withExtra!.extra).toBe(true);
+
+  expect(tryDecodeCompleteChunked(Buffer.from("0\r\n\r\n"), 64)).toEqual({
+    body: new Uint8Array(0),
+    extra: false,
+  });
+  expect(tryDecodeCompleteChunked(Buffer.from("5\r\nhello\r\n0\r\n\r\n"), 4)).toBeNull();
+  expect(tryDecodeCompleteChunked(Buffer.from("1\r\na\r\n0\r\nX-T: 1\r\n\r\n"), 64)).toBeNull();
+});
+
+test("bun HTTP/1.1 transport skips 1xx responses, rejects 101/excess 1xx, and reuses socket after chunked trailers", async () => {
+  let reqNum = 0;
+  let connections = 0;
+  const server = createServer((socket) => {
+    connections++;
+    socket.on("data", () => {
+      reqNum++;
+      if (reqNum === 1) {
+        socket.write(
+          "HTTP/1.1 100 Continue\r\n\r\n" +
+            "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n" +
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" +
+            "5;ext=ok\r\nhello\r\n0\r\nX-Trailer: done\r\n\r\n",
+        );
+      } else if (reqNum === 2) {
+        socket.write("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nreuse");
+      } else if (reqNum === 3) {
+        socket.end("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n");
+      } else if (reqNum === 4) {
+        socket.end("HTTP/1.1 100 Continue\r\n\r\n".repeat(6) + "HTTP/1.1 200 OK\r\n\r\n");
+      } else if (reqNum === 5) {
+        socket.end(
+          `HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;${"x".repeat(4096)}\r\na\r\n0\r\n\r\n`,
+        );
+      } else {
+        socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  const transport = createTransport(1);
+  try {
+    const url = new URL(`http://127.0.0.1:${port}/`);
+    const r1 = await transport.fetch(url, { signal: AbortSignal.timeout(1500) }, true);
+    expect(r1.status).toBe(200);
+    expect(await r1.text()).toBe("hello");
+
+    const r2 = await transport.fetch(url, { signal: AbortSignal.timeout(1500) }, true);
+    expect(r2.status).toBe(200);
+    expect(await r2.text()).toBe("reuse");
+    expect(connections).toBe(1);
+
+    await expect(
+      transport.fetch(url, { signal: AbortSignal.timeout(1500) }, true),
+    ).rejects.toMatchObject({ status: 502, code: "unsupported_upstream_upgrade" });
+
+    await expect(
+      transport.fetch(url, { signal: AbortSignal.timeout(1500) }, true),
+    ).rejects.toMatchObject({ status: 502, code: "invalid_upstream" });
+
+    await expect(
+      transport.fetch(url, { signal: AbortSignal.timeout(1500) }, true).then((r) => r.text()),
+    ).rejects.toMatchObject({ status: 502, code: "invalid_upstream" });
+
+    const r6 = await transport.fetch(url, { signal: AbortSignal.timeout(1500) }, true);
+    expect(await r6.text()).toBe("ok");
+  } finally {
+    transport.close();
+    server.close();
+  }
+});
+
+test("symptom: HTTP/1.0 response with Connection: keep-alive, close is misclassified as reusable", async () => {
+  let reqNum = 0;
+  let connections = 0;
+  const server = createServer((socket) => {
+    connections++;
+    socket.on("data", () => {
+      reqNum++;
+      if (reqNum === 1) {
+        socket.write(
+          "HTTP/1.0 200 OK\r\nConnection: keep-alive, close\r\nContent-Length: 2\r\n\r\nr1",
+        );
+      } else if (reqNum === 2) {
+        socket.write("HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nr2");
+      } else {
+        socket.write("HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nr3");
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  const transport = createTransport(1);
+  try {
+    const url = new URL(`http://127.0.0.1:${port}/`);
+    const r1 = await transport.fetch(url, { signal: AbortSignal.timeout(1500) }, true);
+    expect(await r1.text()).toBe("r1");
+    expect(connections).toBe(1);
+
+    const r2 = await transport.fetch(url, { signal: AbortSignal.timeout(1500) }, true);
+    expect(await r2.text()).toBe("r2");
+    expect(connections).toBe(2);
+
+    const r3 = await transport.fetch(url, { signal: AbortSignal.timeout(1500) }, true);
+    expect(await r3.text()).toBe("r3");
+    expect(connections).toBe(2);
   } finally {
     transport.close();
     server.close();

@@ -13,6 +13,9 @@ import {
 import { decryptWithKeyring } from "@gateway/runtime";
 import type { SQL } from "bun";
 import type { ChannelHealthJobOptions } from "./channel-health-job.ts";
+import { runBoundedConcurrent } from "./concurrency.ts";
+
+const CHANNEL_PROBE_CONCURRENCY = 8;
 
 type CooledKeyRow = {
   key_id: string;
@@ -101,103 +104,115 @@ export async function probeCooledDownKeys(
   let keysProbed = 0;
   let keysRecovered = 0;
 
-  for (const row of rows) {
-    const cooldownMs = Date.parse(row.cooldown_until);
-    const expired = Number.isFinite(cooldownMs) && cooldownMs <= nowMs;
-    let recovered = false;
-    let decryptFailed = false;
-    let probeAttempted = false;
-    let failureCode: string | null = null;
-
-    if (options.keyring) {
-      let secret: string | null = null;
+  try {
+    await runBoundedConcurrent(rows, CHANNEL_PROBE_CONCURRENCY, async (row) => {
       try {
-        secret = decryptWithKeyring(
-          row.encrypted_secret,
-          options.keyring,
-          `channel_key:${row.channel_id}:${row.key_id}`,
-        );
+        const cooldownMs = Date.parse(row.cooldown_until);
+        const expired = Number.isFinite(cooldownMs) && cooldownMs <= nowMs;
+        let recovered = false;
+        let decryptFailed = false;
+        let probeAttempted = false;
+        let failureCode: string | null = null;
+
+        if (options.keyring) {
+          let secret: string | null = null;
+          try {
+            secret = decryptWithKeyring(
+              row.encrypted_secret,
+              options.keyring,
+              `channel_key:${row.channel_id}:${row.key_id}`,
+            );
+          } catch (error) {
+            decryptFailed = true;
+            failureCode = "key_decrypt_failed";
+            reportSystemEvent(db, {
+              service: "worker",
+              code: "channel_key_decrypt_failed",
+              subject: row.key_id,
+              error,
+              detail: { channel_id: row.channel_id },
+            });
+          }
+          if (!decryptFailed && secret !== null) {
+            const policy = parsePolicy(row.routing_policy);
+            let result: Pick<
+              ChannelConnectionTestResult,
+              "ok" | "http_status" | "latency_ms" | "error_code" | "error_message"
+            >;
+            try {
+              result = await testChannelConnection({
+                providerPreset: row.provider_preset,
+                baseUrl: row.base_url,
+                routingPolicy: policy,
+                secret,
+                allowPrivateUpstream: options.allowPrivateUpstream ?? false,
+                privateUpstreamCidrs: options.privateUpstreamCidrs ?? [],
+                timeoutMs,
+                fetchImpl: options.fetchImpl,
+              });
+            } catch (error) {
+              result = {
+                ok: false,
+                http_status: null,
+                latency_ms: 0,
+                error_code: "probe_blocked",
+                error_message: error instanceof Error ? error.message : String(error),
+              };
+            }
+            if (result.error_code === "unsupported_probe_auth") {
+              recovered = expired;
+            } else {
+              probeAttempted = true;
+              keysProbed += 1;
+              recovered = result.ok;
+              failureCode = result.error_code;
+              await insertChannelHealthEvent(db, {
+                channelId: row.channel_id,
+                channelKeyId: row.key_id,
+                eventType: recovered ? "PROBE_OK" : "PROBE_FAIL",
+                httpStatus: result.http_status,
+                latencyMs: result.latency_ms,
+                errorCode: failureCode,
+                detail: { source: "worker_probe", recovered, error_message: result.error_message },
+              });
+            }
+          }
+        } else {
+          recovered = expired;
+        }
+
+        if (recovered && !decryptFailed) {
+          const updated = await db<{ id: string }[]>`
+            UPDATE public.channel_keys
+            SET cooldown_until = NULL, consecutive_failures = 0, last_error_code = NULL
+            WHERE id = ${row.key_id}::uuid AND cooldown_until = ${row.cooldown_until}::timestamptz
+            RETURNING id
+          `;
+          if (updated.length > 0) keysRecovered += 1;
+        } else if (decryptFailed || probeAttempted) {
+          const backoffSec = computeProbeBackoffSeconds(Number(row.consecutive_failures ?? 0));
+          await db`
+            UPDATE public.channel_keys
+            SET
+              cooldown_until = now() + make_interval(secs => ${backoffSec}),
+              consecutive_failures = consecutive_failures + 1,
+              last_error_code = ${failureCode ?? "probe_failed"}
+            WHERE id = ${row.key_id}::uuid AND cooldown_until = ${row.cooldown_until}::timestamptz
+          `;
+        }
       } catch (error) {
-        decryptFailed = true;
-        failureCode = "key_decrypt_failed";
         reportSystemEvent(db, {
           service: "worker",
-          code: "channel_key_decrypt_failed",
+          code: "worker_job_failed",
           subject: row.key_id,
           error,
-          detail: { channel_id: row.channel_id },
+          detail: { stage: "channel_key_probe", channel_id: row.channel_id },
         });
       }
-      if (!decryptFailed && secret !== null) {
-        const policy = parsePolicy(row.routing_policy);
-        let result: Pick<
-          ChannelConnectionTestResult,
-          "ok" | "http_status" | "latency_ms" | "error_code" | "error_message"
-        >;
-        try {
-          result = await testChannelConnection({
-            providerPreset: row.provider_preset,
-            baseUrl: row.base_url,
-            routingPolicy: policy,
-            secret,
-            allowPrivateUpstream: options.allowPrivateUpstream ?? false,
-            privateUpstreamCidrs: options.privateUpstreamCidrs ?? [],
-            timeoutMs,
-            fetchImpl: options.fetchImpl,
-          });
-        } catch (error) {
-          result = {
-            ok: false,
-            http_status: null,
-            latency_ms: 0,
-            error_code: "probe_blocked",
-            error_message: error instanceof Error ? error.message : String(error),
-          };
-        }
-        if (result.error_code === "unsupported_probe_auth") {
-          recovered = expired;
-        } else {
-          probeAttempted = true;
-          keysProbed += 1;
-          recovered = result.ok;
-          failureCode = result.error_code;
-          await insertChannelHealthEvent(db, {
-            channelId: row.channel_id,
-            channelKeyId: row.key_id,
-            eventType: recovered ? "PROBE_OK" : "PROBE_FAIL",
-            httpStatus: result.http_status,
-            latencyMs: result.latency_ms,
-            errorCode: failureCode,
-            detail: { source: "worker_probe", recovered, error_message: result.error_message },
-          });
-        }
-      }
-    } else {
-      recovered = expired;
-    }
-
-    if (recovered && !decryptFailed) {
-      const updated = await db<{ id: string }[]>`
-        UPDATE public.channel_keys
-        SET cooldown_until = NULL, consecutive_failures = 0, last_error_code = NULL
-        WHERE id = ${row.key_id}::uuid AND cooldown_until = ${row.cooldown_until}::timestamptz
-        RETURNING id
-      `;
-      if (updated.length > 0) keysRecovered += 1;
-    } else if (decryptFailed || probeAttempted) {
-      const backoffSec = computeProbeBackoffSeconds(Number(row.consecutive_failures ?? 0));
-      await db`
-        UPDATE public.channel_keys
-        SET
-          cooldown_until = now() + make_interval(secs => ${backoffSec}),
-          consecutive_failures = consecutive_failures + 1,
-          last_error_code = ${failureCode ?? "probe_failed"}
-        WHERE id = ${row.key_id}::uuid AND cooldown_until = ${row.cooldown_until}::timestamptz
-      `;
-    }
+    });
+  } finally {
+    if (keysRecovered > 0) await options.invalidateConfig?.("channel_keys_recovered");
   }
-
-  if (keysRecovered > 0) await options.invalidateConfig?.("channel_keys_recovered");
   return { keysProbed, keysRecovered };
 }
 
@@ -257,42 +272,53 @@ export async function refreshChannelBalances(
   if (candidates.length === 0) return 0;
 
   let refreshed = 0;
-  for (const row of candidates) {
-    let secret: string;
+  const keyring = options.keyring;
+  await runBoundedConcurrent(candidates, CHANNEL_PROBE_CONCURRENCY, async (row) => {
     try {
-      secret = decryptWithKeyring(
-        row.encrypted_secret,
-        options.keyring,
-        `channel_key:${row.channel_id}:${row.key_id}`,
-      );
-    } catch {
-      await persistBalanceErrorSnapshot(db, row.channel_id, "Channel key decryption failed");
-      continue;
-    }
-    try {
-      const snapshot = await fetchProviderBalance({
-        providerPreset: row.provider_preset,
-        baseUrl: row.base_url,
-        routingPolicy: parsePolicy(row.routing_policy),
-        secret,
-        allowPrivateUpstream: options.allowPrivateUpstream ?? false,
-        privateUpstreamCidrs: options.privateUpstreamCidrs ?? [],
-        timeoutMs: options.probeTimeoutMs ?? 5_000,
-        fetchImpl: options.fetchImpl,
-      });
-      await db`
-        UPDATE public.channels
-        SET upstream_balance_snapshot = ${asJsonParam(db, snapshot as unknown as Record<string, unknown>)}
-        WHERE id = ${row.channel_id}::uuid
-      `;
-      refreshed += 1;
+      let secret: string;
+      try {
+        secret = decryptWithKeyring(
+          row.encrypted_secret,
+          keyring,
+          `channel_key:${row.channel_id}:${row.key_id}`,
+        );
+      } catch {
+        await persistBalanceErrorSnapshot(db, row.channel_id, "Channel key decryption failed");
+        return;
+      }
+      try {
+        const snapshot = await fetchProviderBalance({
+          providerPreset: row.provider_preset,
+          baseUrl: row.base_url,
+          routingPolicy: parsePolicy(row.routing_policy),
+          secret,
+          allowPrivateUpstream: options.allowPrivateUpstream ?? false,
+          privateUpstreamCidrs: options.privateUpstreamCidrs ?? [],
+          timeoutMs: options.probeTimeoutMs ?? 5_000,
+          fetchImpl: options.fetchImpl,
+        });
+        await db`
+          UPDATE public.channels
+          SET upstream_balance_snapshot = ${asJsonParam(db, snapshot as unknown as Record<string, unknown>)}
+          WHERE id = ${row.channel_id}::uuid
+        `;
+        refreshed += 1;
+      } catch (error) {
+        await persistBalanceErrorSnapshot(
+          db,
+          row.channel_id,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
     } catch (error) {
-      await persistBalanceErrorSnapshot(
-        db,
-        row.channel_id,
-        error instanceof Error ? error.message : String(error),
-      );
+      reportSystemEvent(db, {
+        service: "worker",
+        code: "worker_job_failed",
+        subject: row.channel_id,
+        error,
+        detail: { stage: "channel_balance_refresh", channel_key_id: row.key_id },
+      });
     }
-  }
+  });
   return refreshed;
 }

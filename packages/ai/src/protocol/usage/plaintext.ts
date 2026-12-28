@@ -2,7 +2,7 @@ import { optionalObject } from "../../values/errors.ts";
 import type { Protocol } from "../../values/vocabulary.ts";
 import { readChatReasoning } from "../wire/conversation-text.ts";
 import { stringifyExact } from "../wire/json.ts";
-import { reservedTextTokens } from "./token-rules.ts";
+import { observeReservedPlaintext } from "./token-rules.ts";
 
 type JsonObject = Record<string, unknown>;
 
@@ -34,12 +34,7 @@ export function emptyPlaintextStats(): PlaintextStats {
 
 export function observePlaintext(stats: PlaintextStats, value: unknown): void {
   if (typeof value !== "string" || !value.length) return;
-  stats.chunks++;
-  stats.reservedTokens += reservedTextTokens(value);
-  for (let i = 0; i < value.length; i++) {
-    if (value.charCodeAt(i) <= 0x7f) stats.asciiChars++;
-    else stats.nonAsciiChars++;
-  }
+  observeReservedPlaintext(stats, value);
 }
 
 export function estimateTokensFromPlaintext(asciiChars: number, nonAsciiChars: number): number {
@@ -114,9 +109,20 @@ export function observeUnaryPlaintext(
 }
 
 export function observeChatContent(stats: PlaintextStats, content: unknown): boolean {
+  if (typeof content === "string") {
+    if (!content.length) return false;
+    observePlaintext(stats, content);
+    return true;
+  }
+  if (!Array.isArray(content)) return false;
   const initialChunks = stats.chunks;
-  observePlaintext(stats, content);
-  for (const part of objects(content)) if (part.type === "text") observePlaintext(stats, part.text);
+  for (let i = 0; i < content.length; i++) {
+    const part = content[i];
+    if (part !== null && typeof part === "object" && !Array.isArray(part)) {
+      const rec = part as JsonObject;
+      if (rec.type === "text") observePlaintext(stats, rec.text);
+    }
+  }
   return stats.chunks !== initialChunks;
 }
 

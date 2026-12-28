@@ -8,6 +8,7 @@ import {
   type CreateConsoleDepsOptions,
 } from "./deps.ts";
 import { errorJson, handleConsoleError } from "./http.ts";
+import { createOrgIpAllowlistMiddleware } from "./middleware/org-guard.ts";
 import { registerAdminAnalyticsRoutes } from "./routes/admin-analytics.ts";
 import { registerAdminApiKeyRoutes } from "./routes/admin-api-keys.ts";
 import { registerAdminAuthRoutes } from "./routes/admin-auth.ts";
@@ -20,6 +21,7 @@ import {
   registerAdminCurrencyRoutes,
   registerClientCurrencyRoutes,
 } from "./routes/admin-currencies.ts";
+import { registerAdminFxRateRoutes } from "./routes/admin-fx-rates.ts";
 import { registerAdminEnterpriseOpsRoutes } from "./routes/admin-enterprise-ops.ts";
 import { registerAdminEnterpriseRoutes } from "./routes/admin-enterprise.ts";
 import { registerAdminObservabilityRoutes } from "./routes/admin-observability.ts";
@@ -31,6 +33,7 @@ import { registerAdminPricingLifecycleRoutes } from "./routes/admin-pricing-life
 import { registerAdminPricingRuleRoutes } from "./routes/admin-pricing-rules.ts";
 import { registerAdminPricingRoutes } from "./routes/admin-pricing.ts";
 import { registerAdminQuickstartRoutes } from "./routes/admin-quickstart.ts";
+import { registerAdminRiskControlRoutes } from "./routes/admin-risk-control.ts";
 import { registerAdminSettingsRoutes } from "./routes/admin-settings.ts";
 import { registerAdminUsageMonitorRoutes } from "./routes/admin-usage-monitor.ts";
 import { registerClientAlertRoutes } from "./routes/client-alerts.ts";
@@ -42,18 +45,14 @@ import { registerClientObservabilityRoutes } from "./routes/client-observability
 import { registerClientServiceRoutes } from "./routes/client-services.ts";
 import { registerClientOrgRoutes } from "./routes/client-orgs.ts";
 import {
-  registerAdminPlaygroundRoutes,
   registerClientPlaygroundRoutes,
+  registerAdminPlaygroundRoutes,
 } from "./routes/client-playground.ts";
+import { registerClientRiskControlRoutes } from "./routes/client-risk-control.ts";
 import {
   registerAdminEnterpriseApplicationRoutes,
   registerClientEnterpriseApplicationRoutes,
 } from "./routes/enterprise-applications.ts";
-import {
-  createOrgIpAllowlistMiddleware,
-  registerAdminRiskControlRoutes,
-  registerClientRiskControlRoutes,
-} from "./routes/rate-limit-overrides.ts";
 import {
   createCsrfMiddleware,
   createSessionMiddleware,
@@ -167,9 +166,6 @@ export function createConsoleApps(options: CreateConsoleAppsOptions): ConsoleApp
       exemptPathPatterns: [PAYMENT_WEBHOOK_CSRF_EXEMPT_RE],
     }),
   );
-  const orgIpGuard = createOrgIpAllowlistMiddleware(deps);
-  clientApp.use("/api/v1/orgs/:orgId", orgIpGuard);
-  clientApp.use("/api/v1/orgs/:orgId/*", orgIpGuard);
   const requireClientSession = createSessionMiddleware(deps.db, deps.config, "client");
   clientApp.use("/api/v1/*", async (c, next) => {
     if (isPublicClientRoute(c.req.method, c.req.path)) {
@@ -178,6 +174,9 @@ export function createConsoleApps(options: CreateConsoleAppsOptions): ConsoleApp
     }
     return requireClientSession(c, next);
   });
+  const orgIpGuard = createOrgIpAllowlistMiddleware(deps);
+  clientApp.use("/api/v1/orgs/:orgId", orgIpGuard);
+  clientApp.use("/api/v1/orgs/:orgId/*", orgIpGuard);
   registerHealthEndpoints(clientApp, deps, "client");
   registerClientAuthRoutes(clientApp, deps);
   registerClientCurrencyRoutes(clientApp, deps);
@@ -254,6 +253,7 @@ export function createConsoleApps(options: CreateConsoleAppsOptions): ConsoleApp
   registerAdminAuthRoutes(adminApp, deps);
   registerAdminQuickstartRoutes(adminApp, deps);
   registerAdminCurrencyRoutes(adminApp, deps);
+  registerAdminFxRateRoutes(adminApp, deps);
   registerAdminChannelHealthRoutes(adminApp, deps);
   registerAdminChannelRoutes(adminApp, deps);
   registerAdminCatalogRoutes(adminApp, deps);

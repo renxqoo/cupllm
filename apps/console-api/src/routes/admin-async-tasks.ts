@@ -18,7 +18,7 @@ import {
   TS_ISO_FMT,
   TS_ISO_US_FMT,
 } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 
 const adminAsyncTasksQuerySchema = z
   .object({
@@ -78,9 +78,7 @@ function mapAdminAsyncTask(row: RawAdminAsyncTaskRow) {
 }
 
 export function registerAdminAsyncTaskRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/async-tasks", requireAdmin, async (c) => {
+  app.get("/admin/v1/async-tasks", requireAdminAuth, async (c) => {
     const query = parseQuery(c, adminAsyncTasksQuerySchema);
     const rows = await deps.db<RawAdminAsyncTaskRow[]>`
       SELECT
@@ -137,7 +135,7 @@ export function registerAdminAsyncTaskRoutes(app: Hono<ConsoleEnv>, deps: Consol
     return c.json({ items: page.items, next_cursor: page.nextCursor });
   });
 
-  app.post("/admin/v1/async-tasks/:taskId/resolve", requireAdmin, async (c) => {
+  app.post("/admin/v1/async-tasks/:taskId/resolve", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const taskUuid = parseAsyncTaskUuid(c.req.param("taskId"));
     if (!taskUuid) {

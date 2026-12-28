@@ -103,7 +103,7 @@ test("symptom: a short database outage lost the charge of a delivered answer", a
   const settlement = batcher.submit(item);
   await waitFor(async () => (failures >= 2 ? true : null), 5_000);
   expect(await cash()).toBe(1_000n);
-  expect(await held()).toBe(500n);
+  expect(await held()).toBe(300n);
   down = false;
   expect(await settlement).toMatchObject({ status: "COMMITTED", cashDeductedAtoms: 300n });
   expect(await cash()).toBe(700n);

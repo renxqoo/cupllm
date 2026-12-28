@@ -166,7 +166,7 @@ test("symptom: killing the gateway during a database outage lost the charge of a
   gateway.kill("SIGKILL");
   await gateway.exited;
   expect(log).toContain("settlement_retry");
-  expect(await state()).toEqual({ cash: "1000", held: 500n, charges: [] });
+  expect(await state()).toEqual({ cash: "1000", held: 300n, charges: [] });
 
   expect(await recover(Date.now())).toEqual({ recovered: 0, refused: 0 });
   expect(await recover(Date.now() + LEASE_OVER_MS)).toEqual({ recovered: 1, refused: 0 });
@@ -670,7 +670,7 @@ test("a failed quota sync after commit must leave recovery work until reservatio
   const batcher = createSettlementBatcher(infra.gatewayDb, unavailableSync);
   expect((await batcher.submit(item)).status).toBe("COMMITTED");
   await batcher.drain();
-  expect(await state()).toEqual({ cash: "700", held: 500n, charges: [charge] });
+  expect(await state()).toEqual({ cash: "700", held: 300n, charges: [charge] });
   expect(await recover(Date.now() + LEASE_OVER_MS)).toEqual({ recovered: 1, refused: 0 });
   expect(await state()).toEqual({ cash: "700", held: 0n, charges: [charge] });
   expect((await guard.inspectOrgState(item.organizationId))?.availAtoms).toBe(700n);

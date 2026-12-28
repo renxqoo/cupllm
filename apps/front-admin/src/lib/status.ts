@@ -1,3 +1,4 @@
+import { SHARED_DOMAIN_STATUSES } from '@gateway/console-ui/lib/domain-statuses'
 import {
   createStatusLookup,
   type StatusMeta,
@@ -7,6 +8,7 @@ import {
 export type { StatusMeta, Tone }
 
 const statuses = {
+  ...SHARED_DOMAIN_STATUSES,
   enabled: {
     true: { label: '启用', tone: 'success' },
     false: { label: '停用', tone: 'neutral' },
@@ -18,16 +20,6 @@ const statuses = {
   userRole: {
     SUPER_ADMIN: { label: '超级管理员', tone: 'info' },
     USER: { label: '普通用户', tone: 'neutral' },
-  },
-  orgKind: {
-    PERSONAL: { label: '个人客户', tone: 'neutral' },
-    TEAM: { label: '组织客户', tone: 'info' },
-  },
-  enterpriseApplicationStatus: {
-    PENDING: { label: '待审核', tone: 'warning' },
-    APPROVED: { label: '已通过', tone: 'success' },
-    REJECTED: { label: '已驳回', tone: 'danger' },
-    CANCELLED: { label: '已撤回', tone: 'neutral' },
   },
   currency: {
     USD: { label: 'USD', tone: 'info' },
@@ -82,36 +74,10 @@ const statuses = {
     unchanged: { label: '未变化', tone: 'neutral' },
     skipped: { label: '已跳过', tone: 'danger' },
   },
-  paymentOrder: {
-    PENDING: { label: '待支付', tone: 'warning' },
-    PAID: { label: '已支付', tone: 'success' },
-    PARTIALLY_REFUNDED: { label: '部分退款', tone: 'info' },
-    REFUNDED: { label: '已全额退款', tone: 'neutral' },
-    CHARGEBACK: { label: '拒付争议', tone: 'danger' },
-    FAILED: { label: '支付失败', tone: 'danger' },
-    EXPIRED: { label: '已过期', tone: 'neutral' },
-  },
-  paymentOrderKind: {
-    TOPUP: { label: '余额充值', tone: 'info' },
-    SUBSCRIPTION: { label: '套餐订阅', tone: 'success' },
-  },
   paymentRefund: {
     PENDING: { label: '退款处理中', tone: 'warning' },
     SUCCEEDED: { label: '退款成功', tone: 'success' },
     FAILED: { label: '退款失败', tone: 'danger' },
-  },
-  planCycle: {
-    MONTHLY: { label: '按月', tone: 'info' },
-    YEARLY: { label: '按年', tone: 'success' },
-  },
-  resetInterval: {
-    DAILY: { label: '每日重置', tone: 'warning' },
-    MONTHLY: { label: '每月重置', tone: 'info' },
-  },
-  referralTrigger: {
-    FIRST_TOPUP: { label: '首次充值', tone: 'success' },
-    TOPUP: { label: '充值返佣', tone: 'info' },
-    USAGE: { label: '消费返佣', tone: 'neutral' },
   },
   channelHealthStatus: {
     healthy: { label: '有样本健康', tone: 'success' },
@@ -134,27 +100,6 @@ const statuses = {
     CIRCUIT_RESET: { label: '解除熔断', tone: 'info' },
     SOFT_BUDGET_DISABLED: { label: '软预算停用', tone: 'warning' },
     RUNTIME_OVERRIDE: { label: '运行时覆盖', tone: 'info' },
-  },
-  usageChargeStatus: {
-    SETTLED: { label: '已结算', tone: 'success' },
-    ERROR: { label: '异常', tone: 'danger' },
-  },
-  asyncTaskStatus: {
-    QUEUED: { label: '排队中', tone: 'neutral' },
-    PROCESSING: { label: '处理中', tone: 'info' },
-    SUCCEEDED: { label: '已完成', tone: 'success' },
-    FAILED: { label: '已失败', tone: 'danger' },
-    CANCELLED: { label: '已取消', tone: 'warning' },
-  },
-  refundEligibility: {
-    PENDING: { label: '待判定', tone: 'neutral' },
-    AUTO_REFUNDED: { label: '已自动退款', tone: 'success' },
-    DENIED_USER_CANCELLED: { label: '拒退（用户取消）', tone: 'neutral' },
-    DENIED_POLICY_OR_CLIENT: { label: '拒退（策略/驳回）', tone: 'neutral' },
-    DENIED_UPSTREAM_BILLED: { label: '拒退（上游已计费）', tone: 'warning' },
-    DENIED_ABUSE_LIMIT: { label: '拒退（超限）', tone: 'danger' },
-    MANUAL_REVIEW: { label: '待人工复核', tone: 'warning' },
-    NOT_APPLICABLE: { label: '不适用', tone: 'neutral' },
   },
   usageMonitorSeverity: {
     INFO: { label: '提示', tone: 'info' },

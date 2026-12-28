@@ -6,7 +6,6 @@ import {
   currencySelectLabel,
   currencyUnitLabel,
   decimalToAtoms,
-  formatAtoms,
   formatBpsMultiplier,
   formatBpsPercent,
   formatCurrencyAtoms,
@@ -20,11 +19,11 @@ import {
   parseFiatToCents,
   resolveSettlementCurrency,
   splitMicroDecimals,
-  type CurrencyMetadata,
+  type CurrencyRegistryEntry,
 } from '@gateway/console-ui/lib/money'
 import { describe, expect, it } from 'vitest'
 
-const eurMeta: CurrencyMetadata = {
+const eurMeta: CurrencyRegistryEntry = {
   code: 'EUR',
   name: 'Euro',
   symbol: '€',
@@ -35,7 +34,7 @@ const eurMeta: CurrencyMetadata = {
   fiat_payment_enabled: true,
 }
 
-const jpyMeta: CurrencyMetadata = {
+const jpyMeta: CurrencyRegistryEntry = {
   code: 'JPY',
   name: 'Japanese Yen',
   symbol: '¥',
@@ -46,7 +45,7 @@ const jpyMeta: CurrencyMetadata = {
   fiat_payment_enabled: true,
 }
 
-const credMeta: CurrencyMetadata = {
+const credMeta: CurrencyRegistryEntry = {
   code: 'CRED',
   name: 'AI Credits',
   symbol: 'cr',
@@ -79,9 +78,11 @@ describe('dynamic multi-currency money helpers', () => {
     )
     expect(formatCurrencyAtoms('1', 'USD')).toBe('$0.000000001')
 
-    expect(formatAtoms('1500000000', 'CNY')).toBe('¥1.50')
-    expect(formatAtoms('-12500000000', 'CNY')).toBe('-¥12.50')
-    expect(formatAtoms('500000000', 'CNY', { showSign: true })).toBe('+¥0.50')
+    expect(formatCurrencyAtoms('1500000000', 'CNY')).toBe('¥1.50')
+    expect(formatCurrencyAtoms('-12500000000', 'CNY')).toBe('-¥12.50')
+    expect(formatCurrencyAtoms('500000000', 'CNY', { showSign: true })).toBe(
+      '+¥0.50'
+    )
 
     expect(formatCurrencyAtoms('0', 'POINTS')).toBe('0.00 pts')
     expect(formatCurrencyAtoms('1234500000', 'POINTS')).toBe('1,234.50 pts')
@@ -91,18 +92,18 @@ describe('dynamic multi-currency money helpers', () => {
     )
     expect(formatCurrencyAtoms('1', 'POINTS')).toBe('0.000001 pts')
 
-    expect(formatAtoms('2750000000', 'EUR', { catalog: customCatalog })).toBe(
-      '€2.75'
-    )
-    expect(formatAtoms('-1500000000', 'EUR', { catalog: customCatalog })).toBe(
-      '-€1.50'
-    )
-    expect(formatAtoms('500000000', 'JPY', { catalog: customCatalog })).toBe(
-      '¥500.00'
-    )
-    expect(formatAtoms('125000', 'CRED', { catalog: customCatalog })).toBe(
-      '12.50 cr'
-    )
+    expect(
+      formatCurrencyAtoms('2750000000', 'EUR', { registry: customCatalog })
+    ).toBe('€2.75')
+    expect(
+      formatCurrencyAtoms('-1500000000', 'EUR', { registry: customCatalog })
+    ).toBe('-€1.50')
+    expect(
+      formatCurrencyAtoms('500000000', 'JPY', { registry: customCatalog })
+    ).toBe('¥500.00')
+    expect(
+      formatCurrencyAtoms('125000', 'CRED', { registry: customCatalog })
+    ).toBe('12.50 cr')
   })
 
   it('parses decimal strings strictly within each currency scale', () => {

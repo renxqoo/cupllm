@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     "./styles/*": "./src/styles/*",
+    "./account/*": "./src/account/*.tsx",
     "./ui/*": "./src/ui/*.tsx",
     "./display/svg-path": "./src/display/svg-path.ts",
     "./display/*": "./src/display/*.tsx",

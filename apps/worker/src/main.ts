@@ -1,7 +1,8 @@
 import { createRedisQuotaGuard } from "@gateway/billing";
 import { createDbPool } from "@gateway/db";
 import { loadWorkerConfig } from "./config.ts";
-import { createWorkerHttpHandler, createWorkerRunner } from "./runner.ts";
+import { createWorkerHttpHandler } from "./http-server.ts";
+import { createWorkerRunner } from "./runner.ts";
 
 export async function startWorker(): Promise<void> {
   const config = loadWorkerConfig();

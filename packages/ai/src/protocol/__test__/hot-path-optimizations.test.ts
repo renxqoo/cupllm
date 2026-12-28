@@ -6,6 +6,7 @@ import {
   parseProviderJson,
   stringifyExact,
 } from "../wire/json.ts";
+import { replaceResponseText } from "../review/response.ts";
 import { isPlainChatMessage } from "../usage/plaintext.ts";
 import { SSEParser } from "../wire/sse.ts";
 import { encodeSameProtocolEvent } from "../native/stream.ts";
@@ -94,6 +95,45 @@ describe("AI-1 exact JSON fast path vs reviver path", () => {
     } finally {
       parseSpy.mockRestore();
     }
+  });
+
+  test("symptom: replaceResponseText on Responses body drops top-level and nested exact numeric literals when output_text matches source", () => {
+    const raw =
+      '{"id":"resp_1","created_at":9007199254740993,"output_text":"secret token","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"secret token","seq":9007199254740995}]}],"usage":{"total_tokens":9007199254740997}}';
+    const parsed = parseProviderJson(raw) as Record<string, unknown>;
+    const reviewed = replaceResponseText(
+      parsed,
+      "responses",
+      "answer",
+      "secret token",
+      "[redacted]",
+      "req-1",
+    );
+    expect(hasExactLiterals(reviewed)).toBe(true);
+    expect(numberLiteral(reviewed, "created_at")).toBe("9007199254740993");
+    const serialized = stringifyExact(reviewed);
+    expect(serialized).toContain('"created_at":9007199254740993');
+    expect(serialized).toContain('"seq":9007199254740995');
+    expect(serialized).toContain('"total_tokens":9007199254740997');
+    expect(serialized).toContain('"output_text":"[redacted]"');
+  });
+
+  test("symptom: parseClientJson halves object field budget by counting both colons and commas", () => {
+    const pairs = Array.from({ length: 80_000 }, (_, i) => `"k${i}":1`);
+    const largeObject = `{${pairs.join(",")}}`;
+    const parsed = parseClientJson(largeObject) as Record<string, unknown>;
+    expect(parsed.k0).toBe(1);
+    expect(parsed.k79999).toBe(1);
+
+    const exactLimitPairs = Array.from({ length: 100_000 }, (_, i) => `"f${i}":1`);
+    const exactLimitObject = `{${exactLimitPairs.join(",")}}`;
+    expect((parseClientJson(exactLimitObject) as Record<string, unknown>).f99999).toBe(1);
+
+    const overLimitPairs = Array.from({ length: 100_001 }, (_, i) => `"f${i}":1`);
+    expect(() => parseClientJson(`{${overLimitPairs.join(",")}}`)).toThrow(/protocol limits/i);
+
+    const overLimitArray = `[${Array.from({ length: 100_002 }, () => "1").join(",")}]`;
+    expect(() => parseClientJson(overLimitArray)).toThrow(/protocol limits/i);
   });
 });
 

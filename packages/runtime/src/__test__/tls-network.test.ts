@@ -539,7 +539,7 @@ test("symptom: aborting TLS dial before handshake leaks dialScheduler active slo
     startsPerSecond: 1000,
     maxQueueWaitMs: 200,
   });
-  const pool = createBunHttp1Pool(4, new WeakMap(), new WeakMap(), dialScheduler);
+  const pool = createBunHttp1Pool(4, dialScheduler);
   const target = dialTargetKey("127.0.0.1", 44443);
   const connectSpy = spyOn(Bun, "connect").mockImplementation(((opts: {
     data: unknown;
@@ -576,18 +576,16 @@ test("symptom: aborting TLS dial before handshake leaks dialScheduler active slo
 
   try {
     const aborter = new AbortController();
-    const attempt = pool.send(
-      "127.0.0.1",
-      44443,
-      "/",
-      "GET",
-      { host: "127.0.0.1:44443" },
-      undefined,
-      aborter.signal,
-      undefined,
-      () => undefined,
-      { rejectUnauthorized: true },
-    );
+    const attempt = pool.send({
+      hostname: "127.0.0.1",
+      port: 44443,
+      path: "/",
+      method: "GET",
+      headers: { host: "127.0.0.1:44443" },
+      signal: aborter.signal,
+      releaseSlot: () => undefined,
+      tls: { rejectUnauthorized: true },
+    });
     aborter.abort(new Error("abort before tcp open"));
     await expect(attempt).rejects.toMatchObject({ code: "upstream_not_dispatched" });
     await assertZeroActiveSlots();
@@ -596,35 +594,30 @@ test("symptom: aborting TLS dial before handshake leaks dialScheduler active slo
     await assertZeroActiveSlots();
 
     const aborter2 = new AbortController();
-    const attempt2 = pool.send(
-      "127.0.0.1",
-      44443,
-      "/",
-      "GET",
-      { host: "127.0.0.1:44443" },
-      undefined,
-      aborter2.signal,
-      undefined,
-      () => undefined,
-      { rejectUnauthorized: true },
-    );
+    const attempt2 = pool.send({
+      hostname: "127.0.0.1",
+      port: 44443,
+      path: "/",
+      method: "GET",
+      headers: { host: "127.0.0.1:44443" },
+      signal: aborter2.signal,
+      releaseSlot: () => undefined,
+      tls: { rejectUnauthorized: true },
+    });
     await Bun.sleep(10);
     aborter2.abort(new Error("abort after tcp open before tls handshake"));
     await expect(attempt2).rejects.toMatchObject({ code: "upstream_not_dispatched" });
     await assertZeroActiveSlots();
 
-    const attempt3 = pool.send(
-      "127.0.0.1",
-      44443,
-      "/",
-      "GET",
-      { host: "127.0.0.1:44443" },
-      undefined,
-      undefined,
-      undefined,
-      () => undefined,
-      { rejectUnauthorized: true },
-    );
+    const attempt3 = pool.send({
+      hostname: "127.0.0.1",
+      port: 44443,
+      path: "/",
+      method: "GET",
+      headers: { host: "127.0.0.1:44443" },
+      releaseSlot: () => undefined,
+      tls: { rejectUnauthorized: true },
+    });
     pool.close();
     await expect(attempt3).rejects.toMatchObject({ code: "upstream_not_dispatched" });
     await assertZeroActiveSlots();

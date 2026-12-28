@@ -1,4 +1,5 @@
 import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import { UpstreamPreDispatchError, type CancelRegistrar } from "@gateway/contracts";
 
 export type DnsAddress = { address: string; family: number };
@@ -16,10 +17,52 @@ export type DnsResolverOptions = {
   dnsLookup?: DnsLookupFn;
 };
 
-type CachedDnsEntry = {
-  addresses: DnsAddress[];
-  expiresAt: number;
+export type DnsPolicyVerdict = {
+  readonly protocol: string;
+  readonly allowPrivate: boolean;
+  readonly privateCidrs: readonly string[];
+  readonly cidrCount: number;
+  readonly permitted: boolean;
 };
+
+export type CachedDnsEntry = {
+  readonly addresses: DnsAddress[];
+  readonly ordered: DnsAddress[];
+  readonly valid: boolean;
+  readonly expiresAt: number;
+  lastPolicy?: DnsPolicyVerdict;
+};
+
+function validateAndOrderDnsAddresses(addresses: DnsAddress[]): {
+  readonly valid: boolean;
+  readonly ordered: DnsAddress[];
+} {
+  if (addresses.length === 0) return { valid: false, ordered: addresses };
+  for (let i = 0; i < addresses.length; i++) {
+    const entry = addresses[i]!;
+    if (!entry.family || entry.address.includes("%") || isIP(entry.address) !== entry.family) {
+      return { valid: false, ordered: addresses };
+    }
+  }
+  if (addresses.length === 1) return { valid: true, ordered: addresses };
+  const seen = new Set<string>();
+  const ordered: DnsAddress[] = [];
+  for (let i = 0; i < addresses.length; i++) {
+    const entry = addresses[i]!;
+    if (entry.family === 4 && !seen.has(entry.address)) {
+      seen.add(entry.address);
+      ordered.push(entry);
+    }
+  }
+  for (let i = 0; i < addresses.length; i++) {
+    const entry = addresses[i]!;
+    if (entry.family === 6 && !seen.has(entry.address)) {
+      seen.add(entry.address);
+      ordered.push(entry);
+    }
+  }
+  return { valid: true, ordered };
+}
 
 export function awaitDnsWithCancel(
   pending: Promise<DnsAddress[]>,
@@ -115,13 +158,16 @@ export function createDnsResolver(options: DnsResolverOptions = {}) {
   const inFlight = new Map<string, Promise<DnsAddress[]>>();
 
   return {
-    peekCached(hostname: string): DnsAddress[] | undefined {
+    peekCachedEntry(hostname: string): CachedDnsEntry | undefined {
       if (ttlMs <= 0) return undefined;
       const hit = cache.get(hostname);
       if (!hit) return undefined;
-      if (hit.expiresAt > performance.now()) return hit.addresses;
+      if (hit.expiresAt > performance.now()) return hit;
       cache.delete(hostname);
       return undefined;
+    },
+    peekCached(hostname: string): DnsAddress[] | undefined {
+      return this.peekCachedEntry(hostname)?.addresses;
     },
     resolve(
       hostname: string,
@@ -152,7 +198,13 @@ export function createDnsResolver(options: DnsResolverOptions = {}) {
                 const oldest = cache.keys().next().value;
                 if (oldest !== undefined) cache.delete(oldest);
               }
-              cache.set(hostname, { addresses, expiresAt: performance.now() + ttlMs });
+              const { valid, ordered } = validateAndOrderDnsAddresses(addresses);
+              cache.set(hostname, {
+                addresses,
+                ordered,
+                valid,
+                expiresAt: performance.now() + ttlMs,
+              });
             }
             return addresses;
           })

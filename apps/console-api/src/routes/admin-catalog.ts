@@ -24,19 +24,17 @@ import {
   type RawModelRow,
   type RawRouteRow,
 } from "../lib/catalog-queries.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 
 export function registerAdminCatalogRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/models", requireAdmin, async (c) => {
+  app.get("/admin/v1/models", requireAdminAuth, async (c) => {
     const rows = await deps.db.unsafe<RawModelRow[]>(
       `SELECT ${MODEL_COLUMNS} FROM public.models ORDER BY public_id ASC`,
     );
     return c.json({ items: rows.map(mapModel) });
   });
 
-  app.post("/admin/v1/models", requireAdmin, async (c) => {
+  app.post("/admin/v1/models", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const input = await parseJsonBody(c, createModelInputSchema);
     const id = fastUuidV7();
@@ -81,7 +79,7 @@ export function registerAdminCatalogRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return c.json({ model }, 201);
   });
 
-  app.patch("/admin/v1/models/:modelId", requireAdmin, async (c) => {
+  app.patch("/admin/v1/models/:modelId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const modelId = requireUuid(c.req.param("modelId"), "modelId");
     const input = await parseJsonBody(c, updateModelInputSchema);
@@ -139,7 +137,7 @@ export function registerAdminCatalogRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return c.json({ model });
   });
 
-  app.delete("/admin/v1/models/:modelId", requireAdmin, async (c) => {
+  app.delete("/admin/v1/models/:modelId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const modelId = requireUuid(c.req.param("modelId"), "modelId");
     const ip = getClientIp(c);
@@ -161,7 +159,7 @@ export function registerAdminCatalogRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return c.json({ deleted: true });
   });
 
-  app.get("/admin/v1/routes", requireAdmin, async (c) => {
+  app.get("/admin/v1/routes", requireAdminAuth, async (c) => {
     const modelId = c.req.query("model_id")
       ? requireUuid(c.req.query("model_id")!, "model_id")
       : null;
@@ -179,7 +177,7 @@ export function registerAdminCatalogRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return c.json({ items: rows.map(mapRoute) });
   });
 
-  app.post("/admin/v1/routes", requireAdmin, async (c) => {
+  app.post("/admin/v1/routes", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const input = await parseJsonBody(c, createModelRouteInputSchema);
     const id = fastUuidV7();
@@ -233,7 +231,7 @@ export function registerAdminCatalogRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return c.json({ route }, 201);
   });
 
-  app.patch("/admin/v1/routes/:routeId", requireAdmin, async (c) => {
+  app.patch("/admin/v1/routes/:routeId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const routeId = requireUuid(c.req.param("routeId"), "routeId");
     const input = await parseJsonBody(c, updateModelRouteInputSchema);
@@ -282,7 +280,7 @@ export function registerAdminCatalogRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return c.json({ route });
   });
 
-  app.delete("/admin/v1/routes/:routeId", requireAdmin, async (c) => {
+  app.delete("/admin/v1/routes/:routeId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const routeId = requireUuid(c.req.param("routeId"), "routeId");
     const ip = getClientIp(c);

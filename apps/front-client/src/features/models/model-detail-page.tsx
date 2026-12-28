@@ -8,7 +8,7 @@ import { DetailList } from '@gateway/console-ui/display/detail-list'
 import { resolveGatewayPublicOrigin } from '@gateway/console-ui/lib/gateway-origin'
 import {
   toCurrencyMap,
-  type CurrencyMetadata,
+  type CurrencyRegistryEntry,
 } from '@gateway/console-ui/lib/money'
 import { QueryContent } from '@gateway/console-ui/page/query-content'
 import { SectionCard } from '@gateway/console-ui/page/section-card'
@@ -44,7 +44,7 @@ export function ModelDetailPage({ modelName }: { modelName: string }) {
   })
 
   const currencies = useMemo(() => {
-    const merged: Record<string, CurrencyMetadata> = { ...byCode }
+    const merged: Record<string, CurrencyRegistryEntry> = { ...byCode }
     for (const item of query.data?.currencies ?? []) {
       merged[item.code.toUpperCase()] = item
     }

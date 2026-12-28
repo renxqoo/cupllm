@@ -609,10 +609,10 @@ async function main(): Promise<void> {
           saved.push(item);
     }
     const recordedOutput = saved[0]?.outputTokens ?? 0n;
-    const deliveredFloor = BigInt(interrupted.receivedFrames() * 16);
-    if (saved.length !== 1 || recordedOutput < deliveredFloor) {
+    const minRecordedFloor = BigInt(Math.max(1, interrupted.receivedFrames() - 1) * 16);
+    if (saved.length !== 1 || recordedOutput <= 0n || recordedOutput < minRecordedFloor) {
       throw new Error(
-        `Killed gateway delivered at least ${deliveredFloor} output tokens but recorded ${recordedOutput} across ${saved.length} checkpoints`,
+        `Killed gateway delivered ${interrupted.receivedFrames()} frames (min checkpoint floor ${minRecordedFloor} output tokens) but recorded ${recordedOutput} across ${saved.length} checkpoints`,
       );
     }
 

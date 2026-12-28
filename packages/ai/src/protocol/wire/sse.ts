@@ -21,8 +21,35 @@ export interface SSEEvent {
   id: string;
   wire: string;
   wireBytes?: Uint8Array;
+  canonicalWire?: true;
   stray?: true;
   repaired?: true;
+}
+
+class CanonicalMessageSSEEvent implements SSEEvent {
+  readonly event = "message";
+  readonly id = "";
+  readonly canonicalWire = true as const;
+  constructor(
+    readonly data: string,
+    readonly wireBytes: Uint8Array,
+  ) {}
+  get wire(): string {
+    return `data: ${this.data}\n\n`;
+  }
+}
+
+class CanonicalNamedSSEEvent implements SSEEvent {
+  readonly id = "";
+  readonly canonicalWire = true as const;
+  constructor(
+    readonly event: string,
+    readonly data: string,
+    readonly wireBytes: Uint8Array,
+  ) {}
+  get wire(): string {
+    return `event: ${this.event}\ndata: ${this.data}\n\n`;
+  }
 }
 
 export type EventBoundary = (lines: readonly string[], next: string) => number;
@@ -204,38 +231,6 @@ export function hasSseSubstantiveContent(
   );
 }
 
-const QUOTA_DEPLETED_PATTERN =
-  /\b(?:insufficient_quota|quota_exceeded|billing_hard_limit|credit_balance|credit balance is too low|exceeded your current quota|spending limit|insufficient balance|account balance)\b/i;
-
-const AUTH_FAILURE_PATTERN =
-  /\b(?:invalid_api_key|authentication_error|invalid_x_api_key|api_key_invalid|expired_api_key|unauthorized|permission_error)\b/i;
-
-export function classifyUpstreamErrorSubcode(
-  status: number,
-  body: unknown,
-): "upstream_quota_depleted" | "auth_error" | "rate_limited_429" | null {
-  if (status === 402) return "upstream_quota_depleted";
-  const root = optionalObject(body);
-  const errObj = optionalObject(root.error ?? root);
-  const combined = [
-    typeof errObj.code === "string" ? errObj.code : "",
-    typeof errObj.type === "string" ? errObj.type : "",
-    typeof errObj.status === "string" ? errObj.status : "",
-    typeof errObj.message === "string" ? errObj.message : "",
-    typeof root.message === "string" ? root.message : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
-  if (combined && QUOTA_DEPLETED_PATTERN.test(combined)) {
-    return "upstream_quota_depleted";
-  }
-  if (status === 401 || (status === 403 && (!combined || AUTH_FAILURE_PATTERN.test(combined)))) {
-    return "auth_error";
-  }
-  if (status === 429) return "rate_limited_429";
-  return null;
-}
-
 function readEvent(lines: readonly string[]): SSEEvent {
   const data: string[] = [];
   let event = "message";
@@ -270,9 +265,20 @@ export class SSEParser {
   private eventSize = 0;
   private trailingBytes = 0;
   constructor(
-    private readonly maxBytes = MAX_SSE_EVENT_BYTES,
+    private maxBytes = MAX_SSE_EVENT_BYTES,
     private readonly boundary?: EventBoundary,
   ) {}
+
+  reset(maxBytes?: number): void {
+    if (maxBytes !== undefined) this.maxBytes = maxBytes;
+    this.utf8Tail = undefined;
+    this.error = undefined;
+    this.seenBytes = false;
+    this.buffer = "";
+    this.eventLines.length = 0;
+    this.eventSize = 0;
+    this.trailingBytes = 0;
+  }
 
   feed(chunk: Uint8Array, flush = false): SSEEvent[] {
     const { events, error } = this.read(chunk, flush);
@@ -344,36 +350,44 @@ export class SSEParser {
       }
       if (this.eventLines.length) {
         const lines = this.eventLines;
-        this.eventLines = [];
+        const lineCount = lines.length;
         this.eventSize = 0;
-        if (lines.length === 1 && lines[0]!.startsWith("data: ")) {
+        const wireBytes = eventStart >= 0 ? chunk.subarray(eventStart, start) : undefined;
+        if (lineCount === 1 && lines[0]!.startsWith("data: ")) {
           const single = lines[0]!;
-          const ev: SSEEvent = {
-            event: "message",
-            id: "",
-            data: single.slice(6),
-            wire: `${single}\n\n`,
-          };
-          if (eventStart >= 0) ev.wireBytes = chunk.subarray(eventStart, start);
-          events.push(ev);
+          lines.length = 0;
+          const data = single.slice(6);
+          events.push(
+            wireBytes
+              ? new CanonicalMessageSSEEvent(data, wireBytes)
+              : { event: "message", id: "", data, wire: `${single}\n\n` },
+          );
         } else if (
-          lines.length === 2 &&
+          lineCount === 2 &&
           lines[0]!.startsWith("event: ") &&
           lines[1]!.startsWith("data: ")
         ) {
           const first = lines[0]!;
           const second = lines[1]!;
-          const ev: SSEEvent = {
-            event: first.slice(7),
-            id: "",
-            data: second.slice(6),
-            wire: `${first}\n${second}\n\n`,
-          };
-          if (eventStart >= 0) ev.wireBytes = chunk.subarray(eventStart, start);
-          events.push(ev);
+          lines.length = 0;
+          const eventName = first.slice(7);
+          const data = second.slice(6);
+          if (wireBytes && eventName.length > 0 && eventName !== "message") {
+            events.push(new CanonicalNamedSSEEvent(eventName, data, wireBytes));
+          } else {
+            const ev: SSEEvent = {
+              event: eventName,
+              id: "",
+              data,
+              wire: `${first}\n${second}\n\n`,
+            };
+            if (wireBytes) ev.wireBytes = wireBytes;
+            events.push(ev);
+          }
         } else {
           const ev = readEvent(lines);
-          if (eventStart >= 0) ev.wireBytes = chunk.subarray(eventStart, start);
+          lines.length = 0;
+          if (wireBytes) ev.wireBytes = wireBytes;
           events.push(ev);
         }
         eventStart = -1;

@@ -1,16 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { catalogApi, opsApi } from '@/api'
-import {
-  buildPlaygroundCurl,
-  playgroundLabels,
-  runPlayground,
-} from '@gateway/ai/playground'
+import { buildPlaygroundCurl, runPlayground } from '@gateway/ai/playground'
 import {
   isConversationalOperation,
   playgroundOperations,
   type PlaygroundOperation,
 } from '@gateway/ai/values'
+import { playgroundLabels } from '@gateway/console-ui/lib/playground-labels'
 import {
   splitModelSuffix,
   useRevokeObjectUrl,

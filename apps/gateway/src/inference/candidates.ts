@@ -2,7 +2,6 @@ import { conversationSeed } from "@gateway/ai";
 import type { Operation } from "@gateway/ai/values";
 import { GatewayError } from "@gateway/contracts";
 import type { AuthenticatedApiKey } from "../auth.ts";
-import type { ServiceCall } from "../services/call.ts";
 import type { FilePin } from "../provider-files.ts";
 import {
   resolveModelSuffix,
@@ -10,7 +9,9 @@ import {
   type GatewayRouter,
   type ParsedRoutingRequest,
 } from "../routing.ts";
+import type { ServiceCall } from "../services/call.ts";
 import type { CatalogModel, GatewaySnapshot } from "../snapshot.ts";
+import { resolveActiveFallbackSubsidy } from "../subsidy.ts";
 
 type SelectionInput = {
   readonly router: GatewayRouter;
@@ -99,5 +100,62 @@ export function selectDispatchCandidates(
     503,
     "no_healthy_channel",
     `No healthy channel available for model ${primaryModel.publicId}`,
+  );
+}
+
+export function collectCandidateModels(candidates: readonly DispatchCandidate[]): CatalogModel[] {
+  if (candidates.length === 1) return [candidates[0]!.model];
+  return [
+    ...new Map(candidates.map((candidate) => [candidate.model.id, candidate.model])).values(),
+  ];
+}
+
+export function resolveNominalPrimaryCandidate(
+  input: SelectionInput & {
+    readonly primaryModel: CatalogModel;
+    readonly candidates: readonly DispatchCandidate[];
+  },
+): DispatchCandidate {
+  const { router, snapshot, primaryModel, operation, isStream, routing, filePin, candidates } =
+    input;
+  const fallbackPrimary = candidates[0]!;
+  const primaryRoutes = snapshot.routesByModelId.get(primaryModel.id) ?? [];
+  const nominalPrimary =
+    primaryRoutes.length <= 1
+      ? fallbackPrimary
+      : router.selectNominalPrimaryCandidate({
+          model: primaryModel,
+          routes: primaryRoutes,
+          pricingPlan: snapshot.pricingPlan,
+          currencyDecimals: snapshot.currencyDecimals,
+          operation,
+          isStream,
+          strategy: routing.strategy,
+          providerPrefs: routing.providerPrefs,
+        });
+  if (
+    nominalPrimary &&
+    !filePin &&
+    nominalPrimary.route.id !== fallbackPrimary.route.id &&
+    !router.hasHealthyKey(nominalPrimary.route.channel)
+  ) {
+    return nominalPrimary;
+  }
+  return fallbackPrimary;
+}
+
+export function filterAdmittedCandidates(input: {
+  readonly candidates: readonly DispatchCandidate[];
+  readonly admittedModelIds: ReadonlySet<string>;
+  readonly primaryCandidate: DispatchCandidate;
+  readonly organizationId: string;
+}): DispatchCandidate[] {
+  const { candidates, admittedModelIds, primaryCandidate, organizationId } = input;
+  return candidates.filter(
+    (candidate) =>
+      admittedModelIds.has(candidate.model.id) ||
+      (candidate.route.id !== primaryCandidate.route.id &&
+        resolveActiveFallbackSubsidy(primaryCandidate.route, candidate.route, organizationId) !==
+          null),
   );
 }

@@ -5,7 +5,7 @@ import {
   type FastUpstreamResult,
   type UpstreamTimingObserver,
 } from "@gateway/contracts";
-import { createBunHttp1Pool } from "./bun-http1.ts";
+import { createBunHttp1Pool, type Http1ExchangeOptions } from "./bun-http1.ts";
 import { notDispatched, readUrlParts, type OutboundReservation } from "./bun-http1-codec.ts";
 import {
   createDialScheduler,
@@ -54,16 +54,12 @@ function toPlainHeaders(input: HeadersInit | undefined): Record<string, string> 
 export function createHttpPool(maxConnections: number, poolOptions?: HttpPoolOptions) {
   const { maxIdle, maxQueued, maxQueueBytes, maxQueueWaitMs, dialMaxQueued, dialLimits } =
     resolveHttpPoolConfig(maxConnections, poolOptions);
-  const sseFraming = new WeakMap<Response, "chunked" | number>();
-  const bufferedBodies = new WeakMap<Response, Uint8Array>();
   const dialScheduler = createDialScheduler(dialMaxQueued, dialLimits);
-  const bunPlain = createBunHttp1Pool(maxIdle, sseFraming, bufferedBodies, dialScheduler);
+  const bunPlain = createBunHttp1Pool(maxIdle, dialScheduler);
   const nodeFallback = createNodeHttpFallback({
     maxConnections,
     maxIdle,
     dialScheduler,
-    sseFraming,
-    bufferedBodies,
   });
   const httpSlots = { inUse: 0, waiting: new Map<() => void, () => void>() };
   const httpsSlots = { inUse: 0, waiting: new Map<() => void, () => void>() };
@@ -178,9 +174,6 @@ export function createHttpPool(maxConnections: number, poolOptions?: HttpPoolOpt
         !Array.isArray(init.headers) &&
         typeof init.headers === "object" &&
         init.headers !== null;
-      const plainHeaders = headersValidated
-        ? { ...(init.headers as Record<string, string>) }
-        : toPlainHeaders(init.headers);
       const input = init.body;
       let bytes: string | Uint8Array | undefined;
       let streamBody: ReadableStream<Uint8Array> | null = null;
@@ -191,6 +184,17 @@ export function createHttpPool(maxConnections: number, poolOptions?: HttpPoolOpt
         bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
       else if (input instanceof Blob) bytes = new Uint8Array(await input.arrayBuffer());
       else if (input instanceof ReadableStream) streamBody = input;
+      let plainHeaders: Record<string, string>;
+      if (headersValidated) {
+        const validated = init.headers as Record<string, string>;
+        const needsHeaderMutation = !streamBody
+          ? "transfer-encoding" in validated ||
+            (bytes === undefined && "content-length" in validated)
+          : bytes !== undefined;
+        plainHeaders = needsHeaderMutation ? { ...validated } : validated;
+      } else {
+        plainHeaders = toPlainHeaders(init.headers);
+      }
       if (!streamBody) {
         if ("transfer-encoding" in plainHeaders) delete plainHeaders["transfer-encoding"];
         if (bytes === undefined && "content-length" in plainHeaders)
@@ -204,40 +208,26 @@ export function createHttpPool(maxConnections: number, poolOptions?: HttpPoolOpt
         const tlsOpts = secureRequest
           ? { rejectUnauthorized: true as const, ...(serverName ? { serverName } : {}) }
           : undefined;
+        const exchangeOptions: Http1ExchangeOptions = {
+          hostname,
+          port,
+          path,
+          method,
+          headers: plainHeaders,
+          body: bytes,
+          signal: init.signal ?? undefined,
+          dispatchDeadline: init.dispatchDeadline,
+          releaseSlot: release,
+          tls: tlsOpts,
+          headersValidated,
+          onCancelRegister: init.onCancelRegister,
+          outbound: init.outbound?.connection,
+          timing: init.onTiming,
+        };
         const promise = fastMode
-          ? bunPlain.sendFast(
-              hostname,
-              port,
-              path,
-              method,
-              plainHeaders,
-              bytes,
-              init.signal ?? undefined,
-              init.dispatchDeadline,
-              release,
-              tlsOpts,
-              headersValidated,
-              init.onCancelRegister,
-              init.outbound?.connection,
-              init.onTiming,
-            )
+          ? bunPlain.sendFast(exchangeOptions)
           : bunPlain
-              .send(
-                hostname,
-                port,
-                path,
-                method,
-                plainHeaders,
-                bytes,
-                init.signal ?? undefined,
-                init.dispatchDeadline,
-                release,
-                tlsOpts,
-                headersValidated,
-                init.onCancelRegister,
-                init.outbound?.connection,
-                init.onTiming,
-              )
+              .send(exchangeOptions)
               .then((response): FastUpstreamResult => ({ fast: false, response }));
         releaseOnClose = true;
         return await promise;
@@ -340,23 +330,13 @@ export function createHttpPool(maxConnections: number, poolOptions?: HttpPoolOpt
       }
     },
 
-    sseFraming(response: Response) {
-      return sseFraming.get(response);
-    },
-
-    bufferedBody(response: Response) {
-      return bufferedBodies.get(response);
-    },
-
     async send(url: URL, init: PinnedRequestInit): Promise<Response> {
       const result = await sendInternal(url, init, false);
       if (!result.fast) return result.response;
-      const res = new Response(result.body as BodyInit, {
+      return new Response(result.body as BodyInit, {
         status: result.status,
         headers: result.headers,
       });
-      bufferedBodies.set(res, result.body);
-      return res;
     },
 
     sendFast(url: URL, init: PinnedRequestInit): Promise<FastUpstreamResult> {

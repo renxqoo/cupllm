@@ -2,6 +2,7 @@ import {
   type LockedWallet,
   type QuotaGuard,
   type WalletDeltaOptions,
+  activateOrResetSubscriptionInTx,
   applyWalletDeltaInTx,
   bumpWalletVersionInTx,
   cancelOrExpireSubscription,
@@ -170,43 +171,20 @@ async function fulfillSubscriptionInTx(
   const allowanceAtoms = toBigInt(plan.allowance_atoms, "allowance_atoms");
   const periodEndIso = addCalendarPeriodIso(paidIso, plan.billing_cycle);
   const nextResetIso = computeNextResetIso(paidIso, periodEndIso, plan.reset_interval);
-  const [activeSubscription]: { id: string; plan_id: string; remaining_atoms: string }[] =
-    await tx`SELECT id, plan_id, remaining_atoms::text FROM public.subscriptions WHERE organization_id = ${order.organization_id}::uuid AND status = 'ACTIVE' FOR UPDATE`;
-  const createSubscription = async () => {
-    const [inserted]: { id: string }[] =
-      await tx`INSERT INTO public.subscriptions (organization_id, plan_id, currency, status, allowance_atoms, remaining_atoms, period_start, period_end, next_allowance_reset_at, external_subscription_id) VALUES (${order.organization_id}::uuid, ${plan.id}::uuid, ${wallet.currency}, 'ACTIVE', ${`${allowanceAtoms}`}::bigint, ${`${allowanceAtoms}`}::bigint, ${paidIso}::timestamptz, ${periodEndIso}::timestamptz, ${nextResetIso}::timestamptz, ${externalSubscriptionId ?? null}) RETURNING id`;
-    return inserted!.id;
-  };
-  let subscriptionId: string;
-  let transactionKind: "SUBSCRIPTION_GRANT" | "SUBSCRIPTION_RESET" = "SUBSCRIPTION_GRANT";
-  if (activeSubscription) {
-    await expireRemainingSubscriptionInTx(
-      tx,
-      wallet,
-      activeSubscription.id,
-      toBigInt(activeSubscription.remaining_atoms, "remaining_atoms"),
-      `payment_order:${order.id}:sub_expire`,
-    );
-    if (activeSubscription.plan_id === plan.id) {
-      subscriptionId = activeSubscription.id;
-      transactionKind = "SUBSCRIPTION_RESET";
-      await tx`UPDATE public.subscriptions SET allowance_atoms = ${`${allowanceAtoms}`}::bigint, remaining_atoms = ${`${allowanceAtoms}`}::bigint, period_start = ${paidIso}::timestamptz, period_end = ${periodEndIso}::timestamptz, next_allowance_reset_at = ${nextResetIso}::timestamptz, external_subscription_id = COALESCE(${externalSubscriptionId ?? null}, external_subscription_id), updated_at = now() WHERE id = ${activeSubscription.id}::uuid`;
-    } else {
-      await tx`UPDATE public.subscriptions SET status = 'EXPIRED', remaining_atoms = 0, updated_at = now() WHERE id = ${activeSubscription.id}::uuid`;
-      subscriptionId = await createSubscription();
-    }
-  } else {
-    subscriptionId = await createSubscription();
-  }
-  await applyWalletDeltaInTx(
-    tx,
-    wallet,
-    `payment_order:${order.id}`,
-    transactionKind,
-    [allowanceAtoms, 0n, 0n],
-    { subscriptionId, reference: ["payment_order", order.id] },
-  );
-  return subscriptionId;
+  const activated = await activateOrResetSubscriptionInTx(tx, wallet, {
+    planId: plan.id,
+    allowanceAtoms,
+    periodStart: paidIso,
+    periodEnd: periodEndIso,
+    nextAllowanceResetAt: nextResetIso,
+    idempotencyKey: `payment_order:${order.id}`,
+    expireIdempotencyKey: `payment_order:${order.id}:sub_expire`,
+    externalSubscriptionId,
+    mode: "ACTIVATE",
+    reference: ["payment_order", order.id],
+    skipPlanCheck: true,
+  });
+  return activated.subscriptionId;
 }
 
 async function processOrderPaid(

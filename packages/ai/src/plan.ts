@@ -365,10 +365,10 @@ export function planDeclarativeRequest(
     url,
     headers,
     headersValidated:
-      extraHeaderEntries.length === 0 &&
+      plan.extraHeadersValidated &&
+      plan.authHeaderValidated &&
       !ruleHeaders &&
       !hasClientBeta &&
-      auth.scheme !== "header" &&
       secretValid,
     body,
     outputLimit: observedOutputLimit(payload, upstreamProtocol ?? options.operation),

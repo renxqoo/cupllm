@@ -100,6 +100,30 @@ export function assertSafeFieldPath(path: string): string[] {
   return parts;
 }
 
+const HEADER_TCHAR_TABLE = new Uint8Array(128);
+for (const ch of "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") {
+  HEADER_TCHAR_TABLE[ch.charCodeAt(0)] = 1;
+}
+
+export function isValidProviderHeaderName(name: string): boolean {
+  const len = name.length;
+  if (len === 0) return false;
+  for (let i = 0; i < len; i++) {
+    const c = name.charCodeAt(i);
+    if (c >= 128 || HEADER_TCHAR_TABLE[c] !== 1) return false;
+  }
+  return true;
+}
+
+export function isValidProviderHeaderValue(value: string): boolean {
+  const len = value.length;
+  for (let i = 0; i < len; i++) {
+    const c = value.charCodeAt(i);
+    if (c > 255 || (c < 32 && c !== 9) || c === 127) return false;
+  }
+  return true;
+}
+
 export function sanitizeProviderHeaders(
   headers: Record<string, string> | undefined,
 ): Record<string, string> {

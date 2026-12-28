@@ -64,7 +64,11 @@ export {
   pickTightestHeader,
   type SlidingWindowEval,
 } from "./rate-limit-math.ts";
-export { drainUsageDailyRollups, refreshUsageDailyRollups } from "./rollups.ts";
+export {
+  drainUsageDailyRollups,
+  parseRollupWatermark,
+  refreshUsageDailyRollups,
+} from "./rollups.ts";
 export {
   createSettlementBatcher,
   recoverPendingSettlements,
@@ -128,6 +132,7 @@ export {
 } from "./usage-monitor.ts";
 export {
   activateOrResetSubscription,
+  activateOrResetSubscriptionInTx,
   adminAdjustWallet,
   cancelOrExpireSubscription,
   creditTopup,
@@ -136,6 +141,8 @@ export {
   grantCreditInTx,
   refundUsageCharge,
   switchOrganizationCurrencyInTx,
+  type ActivateOrResetSubscriptionInTxInput,
+  type ActivateOrResetSubscriptionInTxResult,
 } from "./wallet-mutations.ts";
 export {
   applyWalletDeltaInTx,

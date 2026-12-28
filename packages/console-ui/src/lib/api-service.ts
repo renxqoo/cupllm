@@ -51,7 +51,7 @@ export function formatServicePrice(
 ): string {
   if (price.per_call !== null)
     return formatWithCurrencySymbol(price.per_call, price.currency, {
-      catalog,
+      registry: catalog,
       unitSuffix: '次',
     })
   return `${price.unit_label ?? '按公式计费'}（${price.currency}）`

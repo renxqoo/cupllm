@@ -1,11 +1,11 @@
 export {
   runAlertsAndMailJob,
-  signAlertPayload,
   type AlertsAndMailJobOptions,
   type AlertsAndMailJobSummary,
   type MailMessage,
   type MailSender,
 } from "./alerts-and-mail-job.ts";
+export { signAlertPayload } from "./alert-webhook-dispatcher.ts";
 export {
   runAsyncTasksJob,
   type AsyncTasksJobOptions,
@@ -43,8 +43,8 @@ export {
   type UsageMonitorJobOptions,
   type UsageMonitorJobSummary,
 } from "./usage-monitor-job.ts";
+export { createWorkerHttpHandler } from "./http-server.ts";
 export {
-  createWorkerHttpHandler,
   createWorkerRunner,
   type WorkerRunner,
   type WorkerRunnerOptions,

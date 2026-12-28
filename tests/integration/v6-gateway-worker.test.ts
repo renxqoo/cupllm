@@ -70,6 +70,10 @@ let ptsRawKey = "";
 let orgSeq = 0;
 
 async function assertConserved(): Promise<void> {
+  await Promise.all([
+    gateway.deps.settlementBatcher.drain(),
+    ...extraGateways.map(({ instance }) => instance.deps.settlementBatcher.drain()),
+  ]);
   const report = await auditBillingConservation(db, quotaGuard);
   expect(report.violations).toEqual([]);
   expect(report.ok).toBe(true);
@@ -476,6 +480,7 @@ describe("v6 Gateway + Worker real PG17 + Redis8.4 integration", () => {
     expect(await res.text()).toContain("Unsupported tool schema property foo");
 
     mock.scenarios.clear();
+    await gateway.deps.settlementBatcher.drain();
     const inspect = await quotaGuard.inspectOrgState(usdOrgId);
     expect(inspect?.reservedAtoms ?? 0n).toBe(0n);
     expect(inspect?.holdsCount ?? 0).toBe(0);

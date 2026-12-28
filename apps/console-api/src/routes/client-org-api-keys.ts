@@ -26,8 +26,8 @@ import {
   type ExistingApiKeyRow,
   type RawApiKeyRow,
 } from "../lib/api-key-queries.ts";
-import { createSessionMiddleware, generateApiKey, hashApiKey } from "../security.ts";
-import { requireOrgMember } from "./client-orgs.ts";
+import { requireClientAuth, requireOrgRole } from "../middleware/org-guard.ts";
+import { generateApiKey, hashApiKey } from "../security.ts";
 
 export type { ExistingApiKeyRow };
 
@@ -119,12 +119,10 @@ export function assertMemberPatchRestrictions(
 }
 
 export function registerClientOrgApiKeyRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireClient = createSessionMiddleware(deps.db, deps.config, "client");
-
-  app.get("/api/v1/orgs/:orgId/api-keys", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/api-keys", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    const actor = await requireOrgMember(deps.db, orgId, auth.user.id);
+    const actor = await requireOrgRole(c, deps.db, orgId, auth.user.id);
     const rows = await listApiKeysWithSpend(deps.db, {
       organizationId: orgId,
       memberUserId: actor.role === "MEMBER" ? auth.user.id : null,
@@ -132,10 +130,10 @@ export function registerClientOrgApiKeyRoutes(app: Hono<ConsoleEnv>, deps: Conso
     return c.json({ items: rows.map(mapApiKeyRow) });
   });
 
-  app.post("/api/v1/orgs/:orgId/api-keys", requireClient, async (c) => {
+  app.post("/api/v1/orgs/:orgId/api-keys", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    const actor = await requireOrgMember(deps.db, orgId, auth.user.id);
+    const actor = await requireOrgRole(c, deps.db, orgId, auth.user.id);
     const input = await parseJsonBody(c, createApiKeyInputSchema);
     let memberUserId: string | null = input.member_user_id ?? null;
     if (actor.role === "MEMBER") {
@@ -233,14 +231,14 @@ export function registerClientOrgApiKeyRoutes(app: Hono<ConsoleEnv>, deps: Conso
     return c.json({ api_key: mapApiKeyRow(createdRow), secret_key: secretKey }, 201);
   });
 
-  app.patch("/api/v1/orgs/:orgId/api-keys/:keyId", requireClient, async (c) => {
+  app.patch("/api/v1/orgs/:orgId/api-keys/:keyId", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const keyId = requireUuid(c.req.param("keyId"), "keyId");
     const input = await parseJsonBody(c, updateApiKeyInputSchema);
 
     const outcome = await deps.db.begin("isolation level read committed", async (tx) => {
-      const actor = await requireOrgMember(tx, orgId, auth.user.id);
+      const actor = await requireOrgRole(c, tx, orgId, auth.user.id);
       const [existing] = await tx<ExistingApiKeyRow[]>`
         SELECT
           id, created_by_user_id, member_user_id, name, key_hash,
@@ -353,13 +351,13 @@ export function registerClientOrgApiKeyRoutes(app: Hono<ConsoleEnv>, deps: Conso
     return c.json({ api_key: mapApiKeyRow(outcome.updated) });
   });
 
-  app.delete("/api/v1/orgs/:orgId/api-keys/:keyId", requireClient, async (c) => {
+  app.delete("/api/v1/orgs/:orgId/api-keys/:keyId", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const keyId = requireUuid(c.req.param("keyId"), "keyId");
 
     const outcome = await deps.db.begin("isolation level read committed", async (tx) => {
-      const actor = await requireOrgMember(tx, orgId, auth.user.id);
+      const actor = await requireOrgRole(c, tx, orgId, auth.user.id);
       const [existing] = await tx<
         { id: string; member_user_id: string | null; key_hash: string }[]
       >`

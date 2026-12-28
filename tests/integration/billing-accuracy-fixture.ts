@@ -294,8 +294,12 @@ export async function startBillingAccuracyFixture(
       return rows.length >= count && state?.reservedAtoms === 0n ? rows : null;
     });
 
-  const expectBooksBalanced = async () => {
+  const drain = async () => {
     await Promise.all(gateways.map(({ app }) => app.deps.settlementBatcher.drain()));
+  };
+
+  const expectBooksBalanced = async () => {
+    await drain();
     expect([...(await db`SELECT request_id FROM public.pending_settlements LIMIT 1`)]).toEqual([]);
     const redis = new Bun.RedisClient(infra.redisUrl);
     try {
@@ -341,6 +345,7 @@ export async function startBillingAccuracyFixture(
     charges,
     chargesOnceSettled,
     cash,
+    drain,
     expectBooksBalanced,
     metric,
     startGateway,

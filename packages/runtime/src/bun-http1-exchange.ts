@@ -17,7 +17,7 @@ export function createHttp1ExchangeHandlers({
   const cleanupExchange = (ex: ActiveExchange) => {
     stopDialWait(ex);
     ex.dialAbort?.abort();
-    delete ex.dialAbort;
+    ex.dialAbort = undefined;
     ex.pendingWrite = null;
     ex.pendingWriteBytes = 0;
     if (ex.dispatchTimer) {

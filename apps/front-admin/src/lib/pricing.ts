@@ -1,10 +1,23 @@
 import { type Dimension, type Operation } from '@gateway/ai/values'
 import {
   buildDecimalsMap,
-  currencyDecimalsFor,
   formatRateWithCurrency,
   type CurrencyRegistry,
 } from '@gateway/console-ui/lib/money'
+import {
+  atomRationalToDisplayRate,
+  formatAtomRationalRate,
+  formatDimensionLabel,
+  formatDimensionUnit,
+  formatMinuteOfDay,
+  formatOperationLabel,
+  formatTimeWindow,
+  formatTimeWindowsSummary as formatSharedTimeWindowsSummary,
+  isPerMillionDimension,
+  operationModality as sharedOperationModality,
+  WEEKDAY_OPTIONS,
+  type OperationModality,
+} from '@gateway/console-ui/lib/pricing-format'
 import {
   formatDecimalRational,
   formatRational,
@@ -17,37 +30,71 @@ import {
 } from '@gateway/kernel'
 import { type PricingOperation, type PriceVersionView } from '@/api/pricing'
 
+export {
+  atomRationalToDisplayRate,
+  formatMinuteOfDay,
+  isPerMillionDimension,
+  WEEKDAY_OPTIONS,
+}
+
 export type OperationOption = {
   readonly value: PricingOperation
   readonly label: string
-  readonly modality: 'text' | 'image' | 'video' | 'audio'
+  readonly modality: OperationModality
 }
 
-export const OPERATION_OPTIONS: readonly OperationOption[] = [
-  { value: '*', label: '全部操作 (*)', modality: 'text' },
-  { value: 'chat', label: '文本对话 (chat)', modality: 'text' },
-  { value: 'responses', label: 'Responses (responses)', modality: 'text' },
-  { value: 'messages', label: 'Messages (messages)', modality: 'text' },
-  { value: 'gemini', label: 'Gemini (gemini)', modality: 'text' },
-  { value: 'completions', label: '文本补全 (completions)', modality: 'text' },
-  { value: 'embeddings', label: '向量嵌入 (embeddings)', modality: 'text' },
-  { value: 'rerank', label: '重排检索 (rerank)', modality: 'text' },
-  { value: 'images', label: '图片生成 (images)', modality: 'image' },
-  { value: 'image_edits', label: '图片编辑 (image_edits)', modality: 'image' },
-  { value: 'videos', label: '视频生成 (videos)', modality: 'video' },
-  { value: 'speech', label: '语音合成 (speech)', modality: 'audio' },
-  {
-    value: 'transcription',
-    label: '语音转写 (transcription)',
-    modality: 'audio',
-  },
-  { value: 'translation', label: '语音翻译 (translation)', modality: 'audio' },
-  { value: 'music', label: '音乐生成 (music)', modality: 'audio' },
-  { value: 'moderations', label: '内容审核 (moderations)', modality: 'text' },
-  { value: 'files', label: '文件处理 (files)', modality: 'text' },
-  { value: 'batches', label: '批处理 (batches)', modality: 'text' },
-  { value: 'services', label: 'API 服务 (services)', modality: 'text' },
+const ADMIN_OPERATION_ORDER: readonly PricingOperation[] = [
+  '*',
+  'chat',
+  'responses',
+  'messages',
+  'gemini',
+  'completions',
+  'embeddings',
+  'rerank',
+  'images',
+  'image_edits',
+  'videos',
+  'speech',
+  'transcription',
+  'translation',
+  'music',
+  'moderations',
+  'files',
+  'batches',
+  'services',
 ]
+
+const ADMIN_OPERATION_LABEL_OVERRIDES: Readonly<Record<string, string>> = {
+  responses: 'Responses (responses)',
+  messages: 'Messages (messages)',
+  gemini: 'Gemini (gemini)',
+  rerank: '重排检索 (rerank)',
+  images: '图片生成 (images)',
+  image_edits: '图片编辑 (image_edits)',
+  transcription: '语音转写 (transcription)',
+  files: '文件处理 (files)',
+}
+
+export function operationModality(
+  operation: PricingOperation
+): OperationModality {
+  return sharedOperationModality(operation)
+}
+
+export function operationLabel(operation: PricingOperation): string {
+  return formatOperationLabel(operation, {
+    wildcardLabel: '全部操作 (*)',
+    overrides: ADMIN_OPERATION_LABEL_OVERRIDES,
+  })
+}
+
+export const OPERATION_OPTIONS: readonly OperationOption[] =
+  ADMIN_OPERATION_ORDER.map((value) => ({
+    value,
+    label: operationLabel(value),
+    modality: operationModality(value),
+  }))
 
 export const SIMULATOR_OPERATIONS: readonly (OperationOption & {
   readonly value: Operation
@@ -56,36 +103,12 @@ export const SIMULATOR_OPERATIONS: readonly (OperationOption & {
     item.value !== '*'
 )
 
-export function operationModality(
-  operation: PricingOperation
-): 'text' | 'image' | 'video' | 'audio' {
-  return (
-    OPERATION_OPTIONS.find((item) => item.value === operation)?.modality ??
-    'text'
-  )
-}
-
-export function operationLabel(operation: PricingOperation): string {
-  return (
-    OPERATION_OPTIONS.find((item) => item.value === operation)?.label ??
-    operation
-  )
-}
-
-const DIMENSION_LABELS: Record<string, string> = {
-  input_tokens: '输入 Token',
-  output_tokens: '输出 Token',
+const ADMIN_DIMENSION_LABEL_OVERRIDES: Readonly<Record<string, string>> = {
   cached_input_tokens: '缓存命中',
-  cache_write_tokens: '缓存写入',
   cache_write_5m_tokens: '5m 缓存写入',
   cache_write_1h_tokens: '1h 缓存写入',
   cache_write_12h_tokens: '12h 缓存写入',
   reasoning_tokens: '思考 Token',
-  image_input_tokens: '图像输入 Token',
-  image_output_tokens: '图像输出 Token',
-  audio_input_tokens: '音频输入 Token',
-  audio_output_tokens: '音频输出 Token',
-  video_input_tokens: '视频输入 Token',
   images: '图片张数',
   video_seconds: '视频时长（秒）',
   audio_seconds: '音频时长（秒）',
@@ -96,11 +119,7 @@ const DIMENSION_LABELS: Record<string, string> = {
   requests: '请求次数',
   search_units: '检索单元',
   pages: '页数',
-  web_search_calls: '联网搜索',
-  code_interpreter_sessions: '代码解释器',
   file_search_calls: '文件搜索',
-  web_fetch_calls: '网页抓取',
-  mcp_calls: 'MCP 调用',
   formula: '公式计算',
   input_cost: '输入费用',
   output_cost: '输出费用',
@@ -109,52 +128,19 @@ const DIMENSION_LABELS: Record<string, string> = {
   supplier_cost: '上游基准成本',
 }
 
-const PER_MILLION_DIMENSIONS = new Set<string>([
-  'input_tokens',
-  'output_tokens',
-  'cached_input_tokens',
-  'cache_write_tokens',
-  'cache_write_5m_tokens',
-  'cache_write_1h_tokens',
-  'cache_write_12h_tokens',
-  'reasoning_tokens',
-  'image_input_tokens',
-  'image_output_tokens',
-  'audio_input_tokens',
-  'audio_output_tokens',
-  'video_input_tokens',
-  'characters',
-])
-
-const UNIT_LABELS: Record<string, string> = {
-  images: '张',
-  video_seconds: '秒',
-  audio_seconds: '秒',
+const ADMIN_DIMENSION_UNIT_OVERRIDES: Readonly<Record<string, string>> = {
+  characters: '1M 字符',
   video_ms: '毫秒',
   audio_ms: '毫秒',
   music_ms: '毫秒',
-  requests: '次',
-  search_units: '次',
-  pages: '页',
-  web_search_calls: '次',
-  code_interpreter_sessions: '次',
-  file_search_calls: '次',
-  web_fetch_calls: '次',
-  mcp_calls: '次',
 }
 
 export function dimensionLabel(dim: string): string {
-  return DIMENSION_LABELS[dim] ?? dim
-}
-
-export function isPerMillionDimension(dim: string): boolean {
-  return PER_MILLION_DIMENSIONS.has(dim)
+  return formatDimensionLabel(dim, ADMIN_DIMENSION_LABEL_OVERRIDES)
 }
 
 export function dimensionUnitLabel(dim: string): string {
-  if (dim === 'characters') return '1M 字符'
-  if (PER_MILLION_DIMENSIONS.has(dim)) return '1M'
-  return UNIT_LABELS[dim] ?? '单位'
+  return formatDimensionUnit(dim, { overrides: ADMIN_DIMENSION_UNIT_OVERRIDES })
 }
 
 export function parsePositiveRationalInput(raw: string): Rational {
@@ -208,20 +194,6 @@ export function displayRateToAtomRational(
     : perUnitRateToAtomRational(trimmed, currency, decimalsMap)
 }
 
-export function atomRationalToDisplayRate(
-  rate: Rational | undefined,
-  currency: string,
-  perMillion: boolean,
-  registry?: CurrencyRegistry
-): string {
-  if (!rate) return ''
-  const decimals = currencyDecimalsFor(currency, registry)
-  const scale = 10n ** BigInt(decimals)
-  const num = BigInt(rate.numerator) * (perMillion ? 1_000_000n : 1n)
-  const den = BigInt(rate.denominator) * scale
-  return formatDecimalRational(reduceRational(num, den))
-}
-
 export function formatAtomRateForDisplay(
   rate: Rational | undefined,
   dim: string,
@@ -229,14 +201,10 @@ export function formatAtomRateForDisplay(
   registry?: CurrencyRegistry
 ): string {
   if (!rate) return '—'
-  const perMillion = isPerMillionDimension(dim)
-  const raw = atomRationalToDisplayRate(rate, currency, perMillion, registry)
-  return formatRateWithCurrency(
-    raw,
-    currency,
-    dimensionUnitLabel(dim),
-    registry
-  )
+  return formatAtomRationalRate(rate, dim, currency, {
+    registry,
+    unitOverrides: ADMIN_DIMENSION_UNIT_OVERRIDES,
+  })
 }
 
 export function summarizePriceVersion(
@@ -329,16 +297,6 @@ export const TIMEZONE_OPTIONS: readonly { value: string; label: string }[] = [
   { value: 'Asia/Singapore', label: '新加坡时间 (Asia/Singapore)' },
 ]
 
-export const WEEKDAY_OPTIONS: readonly { value: number; label: string }[] = [
-  { value: 0, label: '周日' },
-  { value: 1, label: '周一' },
-  { value: 2, label: '周二' },
-  { value: 3, label: '周三' },
-  { value: 4, label: '周四' },
-  { value: 5, label: '周五' },
-  { value: 6, label: '周六' },
-]
-
 export function parseTimeToMinute(raw: string): number | null {
   const match = /^(\d{2}):(\d{2})$/.exec(raw.trim())
   if (!match) return null
@@ -347,13 +305,6 @@ export function parseTimeToMinute(raw: string): number | null {
   if (hour === 24 && minute === 0) return 1440
   if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null
   return hour * 60 + minute
-}
-
-export function formatMinuteOfDay(minute: number): string {
-  const clamped = Math.max(0, Math.min(1440, Math.trunc(minute)))
-  const hh = String(Math.floor(clamped / 60)).padStart(2, '0')
-  const mm = String(clamped % 60).padStart(2, '0')
-  return `${hh}:${mm}`
 }
 
 export function splitTimeWindow(input: {
@@ -421,27 +372,21 @@ export function splitTimeWindow(input: {
   ]
 }
 
+const ADMIN_TIME_WINDOW_OPTIONS = {
+  everydayLabel: '每日',
+  collapseCommonGroups: false,
+  daySeparator: '/',
+  timezonePosition: 'prefix',
+} as const
+
 export function formatTimeWindowLabel(window: TimeWindow): string {
-  const daysText =
-    window.days_of_week &&
-    window.days_of_week.length > 0 &&
-    window.days_of_week.length < 7
-      ? window.days_of_week
-          .map(
-            (d) =>
-              WEEKDAY_OPTIONS.find((item) => item.value === d)?.label ??
-              String(d)
-          )
-          .join('/')
-      : '每日'
-  return `${window.timezone} · ${daysText} ${formatMinuteOfDay(window.start_minute)}–${formatMinuteOfDay(window.end_minute)}`
+  return formatTimeWindow(window, ADMIN_TIME_WINDOW_OPTIONS)
 }
 
 export function formatTimeWindowsSummary(
   windows: readonly TimeWindow[]
 ): string {
-  if (windows.length === 0) return '全时段生效'
-  return windows.map(formatTimeWindowLabel).join('；')
+  return formatSharedTimeWindowsSummary(windows, ADMIN_TIME_WINDOW_OPTIONS)
 }
 
 export type NegativeMarginDetails = {

@@ -1,11 +1,10 @@
-import { keepsRequestLog } from "./request-log-writer.ts";
 import { ModelError, type Operation } from "@gateway/ai/values";
 import { BillingError, QuotaUnavailableError } from "@gateway/billing";
-import { type RequestNotice, GatewayError } from "@gateway/contracts";
+import { GatewayError, type RequestNotice } from "@gateway/contracts";
 import {
-  reportSystemEvent,
   fastUuidV7,
   isPgUnavailable,
+  reportSystemEvent,
   type InferenceLogAttempt,
 } from "@gateway/db";
 import { DomainError } from "@gateway/kernel";
@@ -13,27 +12,29 @@ import { assertIpAllowed, authenticateRequest, type AuthenticatedApiKey } from "
 import { protocolErrorResponse, type RequestFailure } from "./error-response.ts";
 import { createRequestAccounting } from "./inference/accounting.ts";
 import { admitInferenceRequest } from "./inference/admission.ts";
-import { dispatchCountTokens } from "./inference/count-tokens.ts";
 import {
   candidatesForModel,
+  collectCandidateModels,
   conversationIdentity,
+  filterAdmittedCandidates,
+  resolveNominalPrimaryCandidate,
   selectDispatchCandidates,
 } from "./inference/candidates.ts";
+import { dispatchCountTokens } from "./inference/count-tokens.ts";
 import { dispatchInference } from "./inference/dispatch.ts";
 import { decodeCountTokensRequest, decodeInferenceRequest } from "./inference/request.ts";
 import type { GatewayDeps, RecordRequestLogInput, RequestContext } from "./inference/types.ts";
+import { decorateInferenceResponse, launchBackgroundInference } from "./proxy-artifacts.ts";
 import {
   buildEdgeIpBlockError,
   GatewayAccessError,
   resolveGatewayClientIp,
 } from "./rate-limit-headers.ts";
+import { keepsRequestLog } from "./request-log-writer.ts";
 import type { DispatchCandidate } from "./routing.ts";
-import { attachStoredTurn, publicResponseId } from "./stored-responses.ts";
-import { registerResponseFiles, registerUploadedFile } from "./provider-files.ts";
-import { startBackgroundResponse } from "./background-responses.ts";
 import { decodeServiceRequest, type ServiceTarget } from "./services/call.ts";
 import { dispatchService } from "./services/dispatch.ts";
-import { resolveActiveFallbackSubsidy } from "./subsidy.ts";
+import { publicResponseId } from "./stored-responses.ts";
 
 function parseRequestTags(headers: Headers, apiKeyTags: readonly string[]): string[] {
   const combined: string[] = [...apiKeyTags];
@@ -181,14 +182,12 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
   const { deps, request, operation, modelFromPath, streamFromPath, service } = input;
   const startedAtMs = performance.now();
   const startedEpochMs = deps.nowMs();
-  const drainController = new AbortController();
-  const slot = deps.lifecycle.enterCallback(() => {
-    drainController.abort(new Error("gateway_draining"));
-  });
+  const releaseLifecycle = deps.lifecycle.enter();
+  const drainSignal = deps.lifecycle.drainSignal;
   const bodyLease = deps.bodyBudget.open();
   const releaseSlot = () => {
     bodyLease.release();
-    slot.release();
+    releaseLifecycle();
   };
   let streamHandoff = false;
   const handoffStreamLifecycle = (done: Promise<void>) => {
@@ -267,7 +266,7 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
       },
     });
     const snapshot = deps.snapshotStore.get();
-    const bodyInput = { onBodyBytes: bodyLease.track, drainSignal: drainController.signal };
+    const bodyInput = { onBodyBytes: bodyLease.track, drainSignal };
     const decoded = service
       ? await decodeServiceRequest({
           ...bodyInput,
@@ -316,31 +315,17 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
       }),
     });
 
-    const candidateModels =
-      candidates.length === 1
-        ? [candidates[0]!.model]
-        : [...new Map(candidates.map((c) => [c.model.id, c.model])).values()];
-    const primaryRoutes = snapshot.routesByModelId.get(primaryModel.id) ?? [];
-    const nominalPrimary =
-      primaryRoutes.length <= 1
-        ? candidates[0]!
-        : deps.router.selectNominalPrimaryCandidate({
-            model: primaryModel,
-            routes: primaryRoutes,
-            pricingPlan: snapshot.pricingPlan,
-            currencyDecimals: snapshot.currencyDecimals,
-            operation,
-            isStream: decoded.isStream,
-            strategy: decoded.routing.strategy,
-            providerPrefs: decoded.routing.providerPrefs,
-          });
-    const requestedPrimary =
-      nominalPrimary &&
-      !decoded.filePin &&
-      nominalPrimary.route.id !== candidates[0]!.route.id &&
-      !deps.router.hasHealthyKey(nominalPrimary.route.channel)
-        ? nominalPrimary
-        : candidates[0]!;
+    const candidateModels = collectCandidateModels(candidates);
+    const requestedPrimary = resolveNominalPrimaryCandidate({
+      router: deps.router,
+      snapshot,
+      primaryModel,
+      operation,
+      isStream: decoded.isStream,
+      routing: decoded.routing,
+      filePin: decoded.filePin,
+      candidates,
+    });
 
     const admitted = await admitInferenceRequest({
       deps,
@@ -354,16 +339,12 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
     });
     const primaryCandidateRef = admitted.primaryCandidate ?? requestedPrimary;
 
-    const admittedCandidates = admitted.candidates.filter(
-      (c) =>
-        admitted.admittedModelIds.has(c.model.id) ||
-        (c.route.id !== primaryCandidateRef.route.id &&
-          resolveActiveFallbackSubsidy(
-            primaryCandidateRef.route,
-            c.route,
-            apiKey.organizationId,
-          ) !== null),
-    );
+    const admittedCandidates = filterAdmittedCandidates({
+      candidates: admitted.candidates,
+      admittedModelIds: admitted.admittedModelIds,
+      primaryCandidate: primaryCandidateRef,
+      organizationId: apiKey.organizationId,
+    });
     if (admittedCandidates.length === 0) {
       admitted.stopRenew();
       await deps.quotaGuard
@@ -381,7 +362,7 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
       primaryModel,
       admitted,
       clientSignal: background?.signal ?? request.signal,
-      drainSignal: drainController.signal,
+      drainSignal,
       handoffStreamLifecycle,
       attempts,
       notices,
@@ -412,9 +393,9 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
           statusForMetrics = response.status;
           return response;
         }
-        const uploads = operation === "files";
         const writesFiles =
-          uploads || Boolean(decoded.reservationMeasurement.authorizedHostedTools?.size);
+          operation === "files" ||
+          Boolean(decoded.reservationMeasurement.authorizedHostedTools?.size);
         let served: DispatchCandidate | undefined;
         const upstreamResponse = await dispatchInference({
           deps,
@@ -425,20 +406,13 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
           ...(writesFiles ? { onAttempt: (candidate) => (served = candidate) } : {}),
         });
         statusForMetrics = upstreamResponse.status;
-        const owner = served && { deps, apiKey, candidate: served, response: upstreamResponse };
-        if (owner && uploads)
-          return await registerUploadedFile({
-            ...owner,
-            entries: decoded.multipartEntries ?? [],
-          });
-        const response = owner ? await registerResponseFiles(owner) : upstreamResponse;
-        if (!decoded.storedTurn) return response;
-        return await attachStoredTurn({
+        return await decorateInferenceResponse({
           deps,
           apiKey,
-          plan: decoded.storedTurn,
-          requestInput: decoded.clientBody.input,
-          response,
+          operation,
+          decoded,
+          served,
+          response: upstreamResponse,
         });
       } catch (error) {
         await release(error);
@@ -446,28 +420,21 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
       }
     };
     if (!background || !decoded.storedTurn) return await dispatch();
-    try {
-      const response = await startBackgroundResponse({
-        deps,
-        apiKey,
-        plan: decoded.storedTurn,
-        request: decoded.clientBody,
-        model: primaryModel.publicId,
-        isStream: decoded.isStream,
-        controller: background,
-        track: handoffStreamLifecycle,
-        dispatch: () => dispatch().catch(fail),
-        onStartFailure: async (error) => {
-          await release(error);
-          fail(error);
-        },
-      });
-      statusForMetrics = 200;
-      return response;
-    } catch (error) {
-      await release(error);
-      throw error;
-    }
+    const response = await launchBackgroundInference({
+      deps,
+      apiKey,
+      plan: decoded.storedTurn,
+      request: decoded.clientBody,
+      model: primaryModel.publicId,
+      isStream: decoded.isStream,
+      controller: background,
+      track: handoffStreamLifecycle,
+      dispatch,
+      release,
+      fail,
+    });
+    statusForMetrics = 200;
+    return response;
   } catch (error) {
     return fail(error);
   } finally {

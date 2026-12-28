@@ -18,6 +18,8 @@ const INTEGER_FIELDS: Record<AtomField, true> = {
   subsidyAtoms: true,
 };
 
+const INTEGER_FIELD_KEYS = Object.keys(INTEGER_FIELDS) as AtomField[];
+
 type StoredField = Exclude<keyof SettlementItem, "id" | "requestId" | "organizationId">;
 const positions = {
   createdAt: 0,
@@ -61,28 +63,118 @@ export type StoredRow = {
   recover_after_ms: string;
 };
 
-function fieldValues(item: SettlementItem) {
-  return fields.map((key) => item[key]);
+function atomText(value: bigint | undefined): string | null {
+  return value === undefined ? null : value.toString();
 }
 
-function encode(value: unknown): string {
-  return JSON.stringify(value, (_key, field) =>
-    typeof field === "bigint" ? field.toString() : field,
-  );
+function packStoredFields(item: SettlementItem): unknown[] {
+  return [
+    item.createdAt ?? null,
+    item.apiKeyId ?? null,
+    item.modelId,
+    item.channelId ?? null,
+    item.channelKeyId ?? null,
+    item.operation,
+    item.status,
+    item.customerCurrency,
+    item.supplierCurrency ?? null,
+    item.fxRateSnapshot ?? null,
+    item.memberUserId ?? null,
+    item.spendWindowKey ?? null,
+    item.responseId ?? null,
+    item.ttftMs ?? null,
+    item.pricingSnapshot ?? null,
+    atomText(item.inputTokens),
+    atomText(item.outputTokens),
+    atomText(item.cacheReadTokens),
+    atomText(item.cacheWrite5mTokens),
+    atomText(item.cacheWrite1hTokens),
+    atomText(item.reasoningTokens),
+    atomText(item.mediaUnits),
+    item.customerCostAtoms.toString(),
+    atomText(item.supplierCostAtoms),
+    atomText(item.supplierCostUsdAtoms),
+    atomText(item.subsidyAtoms),
+    item.latencyMs ?? null,
+    item.errorCode ?? null,
+  ];
+}
+
+function packFullItem(item: SettlementItem): unknown[] {
+  return [
+    item.requestId,
+    item.organizationId,
+    item.id ?? null,
+    item.createdAt ?? null,
+    item.apiKeyId ?? null,
+    item.modelId,
+    item.channelId ?? null,
+    item.channelKeyId ?? null,
+    item.operation,
+    item.status,
+    item.customerCurrency,
+    item.supplierCurrency ?? null,
+    item.fxRateSnapshot ?? null,
+    item.memberUserId ?? null,
+    item.spendWindowKey ?? null,
+    item.responseId ?? null,
+    item.ttftMs ?? null,
+    item.pricingSnapshot ?? null,
+    atomText(item.inputTokens),
+    atomText(item.outputTokens),
+    atomText(item.cacheReadTokens),
+    atomText(item.cacheWrite5mTokens),
+    atomText(item.cacheWrite1hTokens),
+    atomText(item.reasoningTokens),
+    atomText(item.mediaUnits),
+    item.customerCostAtoms.toString(),
+    atomText(item.supplierCostAtoms),
+    atomText(item.supplierCostUsdAtoms),
+    atomText(item.subsidyAtoms),
+    item.latencyMs ?? null,
+    item.errorCode ?? null,
+  ];
+}
+
+function encodeDirect(value: unknown): string {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return JSON.stringify(value, (_key, field) =>
+      typeof field === "bigint" ? field.toString() : field,
+    );
+  }
 }
 
 export function encodePayload(item: SettlementItem): string {
-  return encode(fieldValues(item));
+  return encodeDirect(packStoredFields(item));
 }
 
-export function encodeSettlement({
-  item,
-  ...metadata
-}: PendingSettlement & { readonly stream?: string }): string {
-  return encode({
-    item: [item.requestId, item.organizationId, item.id, ...fieldValues(item)],
-    ...metadata,
-  });
+export function encodeSettlement(entry: PendingSettlement & { readonly stream?: string }): string {
+  const { item, stream, recoverAfterMs, interrupted } = entry;
+  const packed = packFullItem(item);
+  if (stream !== undefined) {
+    return encodeDirect(
+      interrupted !== undefined
+        ? { stream, recoverAfterMs, interrupted, item: packed }
+        : { stream, recoverAfterMs, item: packed },
+    );
+  }
+  return encodeDirect(
+    interrupted !== undefined
+      ? { recoverAfterMs, interrupted, item: packed }
+      : { recoverAfterMs, item: packed },
+  );
+}
+
+function isDigits(raw: string): boolean {
+  const len = raw.length;
+  if (len === 0) return false;
+  for (let i = 0; i < len; i++) {
+    const code = raw.charCodeAt(i);
+    if (code < 48 || code > 57) return false;
+  }
+  return true;
 }
 
 function unpack(values: unknown): SettlementItem {
@@ -111,10 +203,11 @@ export function decodeSettlement(requestId: string, raw: string | StoredRow): Pe
     (Partial<PendingSettlement> & { stream?: string }) | null;
   const item = Array.isArray(entry?.item) ? unpack(entry.item) : entry?.item;
   if (item) {
-    for (const field of Object.keys(INTEGER_FIELDS) as AtomField[]) {
+    for (let i = 0; i < INTEGER_FIELD_KEYS.length; i++) {
+      const field = INTEGER_FIELD_KEYS[i]!;
       const value: unknown = item[field];
       if (value === undefined) continue;
-      if (typeof value !== "string" || !/^\d+$/.test(value))
+      if (typeof value !== "string" || !isDigits(value))
         throw new Error("Invalid settlement quantity");
       item[field] = BigInt(value);
     }

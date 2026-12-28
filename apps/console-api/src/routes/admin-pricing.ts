@@ -3,27 +3,29 @@ import {
   GatewayError,
   priceVersionsQuerySchema,
 } from "@gateway/contracts";
-import { fastUuidV7 } from "@gateway/db";
+import { fastUuidV7, loadCurrencyDecimalsMap } from "@gateway/db";
 import { currencyDecimals as resolveCurrencyDecimals } from "@gateway/kernel";
 import type { Hono } from "hono";
 import type { ConsoleDeps, ConsoleEnv } from "../deps.ts";
 import { getClientIp, parseJsonBody, parseQuery, TS_ISO_FMT, writeAuditLog } from "../http.ts";
 import {
+  resolvePriceVersionLifecycleStatus,
+  type RawPriceVersionDbRow,
+  type RawPriceVersionRow,
+} from "../lib/pricing-lifecycle.ts";
+import {
   allocateNextPriceVersionInTx,
+  assertCurrenciesExistInTx,
   assertCustomerMarginInTx,
   assertFormulaGuardrailInTx,
   buildKernelRateCard,
   insertPriceVersionInTx,
-  loadDbCurrenciesMap,
   mapPriceVersionRow,
   resolveEffectiveFromInTx,
-  resolvePriceVersionLifecycleStatus,
   validateAndPrepareRateCard,
   type ModelLockRow,
-  type RawPriceVersionDbRow,
-  type RawPriceVersionRow,
 } from "../lib/pricing-versions.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 import { registerAdminPricingSyncRoutes } from "./admin-pricing-sync.ts";
 
 export {
@@ -35,9 +37,7 @@ export {
 };
 
 export function registerAdminPricingRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/pricing/versions", requireAdmin, async (c) => {
+  app.get("/admin/v1/pricing/versions", requireAdminAuth, async (c) => {
     const query = parseQuery(c, priceVersionsQuerySchema);
     const excludeOverrideCards =
       query.include_override_cards !== undefined
@@ -147,7 +147,7 @@ export function registerAdminPricingRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
     return c.json({ items: rows.map(mapPriceVersionRow) });
   });
 
-  app.post("/admin/v1/pricing/versions", requireAdmin, async (c) => {
+  app.post("/admin/v1/pricing/versions", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const input = await parseJsonBody(c, createPriceVersionInputSchema);
     const allowNegativeMargin = input.allow_negative_margin === true;
@@ -156,10 +156,8 @@ export function registerAdminPricingRoutes(app: Hono<ConsoleEnv>, deps: ConsoleD
 
     const priceVersion = await deps.db.begin("isolation level read committed", async (tx) => {
       const effectiveFrom = await resolveEffectiveFromInTx(tx, input.effective_from);
-      const { existingCodes, decimalsMap } = await loadDbCurrenciesMap(tx);
-      if (!existingCodes.has(input.currency)) {
-        throw new GatewayError(404, "currency_not_found", `Currency not found: ${input.currency}`);
-      }
+      await assertCurrenciesExistInTx(tx, [input.currency]);
+      const decimalsMap = await loadCurrencyDecimalsMap(tx);
       resolveCurrencyDecimals(input.currency, decimalsMap);
 
       let modelRow: ModelLockRow | null = null;

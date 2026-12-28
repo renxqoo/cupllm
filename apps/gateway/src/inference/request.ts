@@ -284,7 +284,9 @@ export async function decodeInferenceRequest(
 
   const candidates = validateMeterableRequest(clientBody, operation);
   const filePin = await resolveReferencedFiles(deps, apiKey, clientBody);
-  const estimatedInputTokens = estimateInputTokens(operation, clientBody, filePin, model);
+  const estimatedBodyTokens = estimateRequestTokens(operation, clientBody);
+  const estimatedInputTokens =
+    estimatedBodyTokens + Math.min(filePin?.inputTokens ?? 0, model.contextWindow);
   const effectiveModelOutputLimit =
     snapshot.settings.reservationOutputCapTokens !== null
       ? Math.min(model.maxOutputTokens, snapshot.settings.reservationOutputCapTokens)
@@ -348,6 +350,7 @@ export async function decodeInferenceRequest(
     rawModel,
     routing,
     estimatedInputTokens,
+    estimatedBodyTokens,
     requestedOutputBound,
     candidates,
     requiredOutputTokens,

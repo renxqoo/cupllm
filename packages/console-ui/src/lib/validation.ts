@@ -45,7 +45,7 @@ export function currencyAmount(
   rule: AmountRule = {},
   catalog?: CurrencyCatalog
 ) {
-  const effectiveCatalog = rule.registry ?? rule.catalog ?? catalog
+  const effectiveCatalog = rule.registry ?? catalog
   const maxDec =
     rule.decimals ?? currencyDecimalsFor(currency, effectiveCatalog)
   const sign = rule.allowNegative ? '支持正负值' : '不能为负数'

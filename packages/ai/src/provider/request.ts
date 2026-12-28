@@ -17,17 +17,8 @@ import {
   resolveMessagesCompatibility,
   stripCustomToolType,
 } from "./compatibility.ts";
-import {
-  type ProviderAdapterOverrides,
-  type ProviderModelProfile,
-  type RequestPolicy,
-} from "./config.ts";
-import {
-  applyBodyTransforms,
-  getAtPath,
-  renderEndpointUrl,
-  resolveEndpointPath,
-} from "./declarative.ts";
+import { type ProviderModelProfile, type RequestPolicy } from "./config.ts";
+import { applyBodyTransforms, getAtPath } from "./declarative.ts";
 import { removeForeignHistory } from "../protocol/native/foreign-history.ts";
 import { applyRequestParameterAliases, captureAliasedParameters } from "./request-aliases.ts";
 import { type MergedProviderOverrides } from "./request-config.ts";
@@ -40,104 +31,7 @@ import {
 } from "./request-validation.ts";
 import { type DeclarativeProvider } from "./resolved.ts";
 import { ModelError, optionalObject } from "../values/errors.ts";
-import {
-  isConversationalOperation,
-  protocols,
-  type Operation,
-  type Protocol,
-} from "../values/vocabulary.ts";
-
-function endpointPathname(path: string | undefined): string | undefined {
-  return path === undefined ? undefined : new URL(path, "https://provider.invalid").pathname;
-}
-
-export function upstreamProtocolFor(
-  resolved: DeclarativeProvider,
-  clientOp: Operation,
-  upstreamModel: string,
-  isStream = false,
-  pathOverride?: ProviderAdapterOverrides["path_override"],
-  extraQuery?: Record<string, string>,
-  protocolOverride?: Protocol,
-): Protocol | null {
-  if (!isConversationalOperation(clientOp)) return null;
-  if (protocolOverride) return protocolOverride;
-  const dialect = resolved.config.base_dialect;
-  const { config } = resolved;
-  const { endpoints } = config;
-  const endpoint = endpoints[clientOp] ?? endpoints.default;
-  function address(
-    operation: Operation,
-    streaming: boolean,
-    override?: ProviderAdapterOverrides["path_override"],
-    preserveSelectors = false,
-  ) {
-    const url = renderEndpointUrl({
-      baseUrl: "https://provider.invalid",
-      config,
-      operation,
-      upstreamModel,
-      isStream: streaming,
-      pathOverride: override,
-    });
-    for (const [key, value] of Object.entries(extraQuery ?? {})) {
-      if (!preserveSelectors || !url.searchParams.has(key)) url.searchParams.set(key, value);
-    }
-    url.searchParams.sort();
-    return url.pathname + url.search;
-  }
-  function matchesDeclaredAddress(actual: string, operation: Operation, streaming: boolean) {
-    try {
-      return actual === address(operation, streaming, undefined, true);
-    } catch {
-      return false;
-    }
-  }
-  function declaredProtocol(template: typeof endpoint, streaming: boolean) {
-    return streaming
-      ? (template?.stream_protocol ?? (template?.stream_path ? undefined : template?.protocol))
-      : template?.protocol;
-  }
-  const protocol = declaredProtocol(endpoint, isStream);
-  if (pathOverride !== undefined || Object.keys(extraQuery ?? {}).length) {
-    const actual = address(clientOp, isStream, pathOverride);
-    if (protocol && matchesDeclaredAddress(actual, clientOp, isStream)) return protocol;
-    for (const operation of protocols) {
-      for (const streaming of [isStream, !isStream]) {
-        const candidate = declaredProtocol(endpoints[operation], streaming);
-        if (candidate && matchesDeclaredAddress(actual, operation, streaming)) return candidate;
-      }
-    }
-  } else if (protocol) return protocol;
-  if (dialect === "openai_chat" || dialect === "openai_responses") {
-    const path = endpointPathname(
-      resolveEndpointPath(endpoint, {
-        operation: clientOp,
-        upstreamModel,
-        isStream,
-        pathOverride,
-      }),
-    );
-    if (path && /\/responses\/?$/.test(path)) return "responses";
-    if (path && /\/chat\/completions\/?$/.test(path)) return "chat";
-    if (dialect === "openai_chat" && clientOp === "responses" && endpoints.responses) {
-      if (endpoints.chat ?? endpoints.default) {
-        const responses = address(clientOp, isStream, pathOverride);
-        if (
-          matchesDeclaredAddress(responses, "chat", false) ||
-          matchesDeclaredAddress(responses, "chat", true)
-        )
-          return "chat";
-      }
-      return "responses";
-    }
-  }
-  if (dialect === "anthropic_messages") return "messages";
-  if (dialect === "gemini") return "gemini";
-  if (dialect === "openai_chat") return "chat";
-  if (dialect === "openai_responses") return "responses";
-  return null;
-}
+import { isConversationalOperation, type Operation, type Protocol } from "../values/vocabulary.ts";
 
 function capCompletionOutput(body: Record<string, unknown>, bound: number): void {
   const requested = body.max_tokens;
@@ -149,7 +43,7 @@ function capCompletionOutput(body: Record<string, unknown>, bound: number): void
 }
 
 function chatOutputField(body: Record<string, unknown>) {
-  return "max_tokens" in body && !("max_completion_tokens" in body)
+  return !isUnset(body.max_tokens) && isUnset(body.max_completion_tokens)
     ? "max_tokens"
     : "max_completion_tokens";
 }
@@ -159,7 +53,7 @@ function geminiOutputField(body: Record<string, unknown>) {
   const usesSnake = config === body.generation_config;
   const configKey = usesSnake ? "generation_config" : "generationConfig";
   const fieldKey =
-    usesSnake || ("max_output_tokens" in config && !("maxOutputTokens" in config))
+    usesSnake || (!isUnset(config.max_output_tokens) && isUnset(config.maxOutputTokens))
       ? "max_output_tokens"
       : "maxOutputTokens";
   return { config, usesSnake, configKey, fieldKey };
@@ -176,9 +70,11 @@ export function capKnownOutput(
       : bound;
   if (protocol === "chat") {
     const name = chatOutputField(body);
-    body[name] = cap(body[name]);
+    const otherName = name === "max_tokens" ? "max_completion_tokens" : "max_tokens";
+    body[name] = cap(body[name] ?? body.max_tokens);
+    delete body[otherName];
     clearExactProperty(body, name);
-    if (name === "max_completion_tokens") delete body.max_tokens;
+    clearExactProperty(body, otherName);
   } else if (protocol === "responses") {
     body.max_output_tokens = cap(body.max_output_tokens);
     clearExactProperty(body, "max_output_tokens");
@@ -414,9 +310,12 @@ export function prepareProviderPayload(options: {
       : undefined;
   const hasTransforms = merged.request_transforms.length > 0;
   const protocol = upstreamProtocol ?? (isConversationalOperation(operation) ? operation : null);
-  if (options.outputBound !== undefined && protocol && (hasTransforms || !upstreamProtocol)) {
-    capKnownOutput(payload, protocol, options.outputBound);
-  }
+  let outputCapped = false;
+  const ensureOutputCap = (target: Protocol | null) => {
+    if (outputCapped || options.outputBound === undefined || !target) return;
+    capKnownOutput(payload, target, options.outputBound);
+    outputCapped = true;
+  };
   const requestUsage = resolved.config.include_stream_usage_option;
   if (isStream && upstreamProtocol === "chat" && (requestUsage ?? operation !== upstreamProtocol)) {
     payload.stream_options = { ...optionalObject(payload.stream_options), include_usage: true };
@@ -436,7 +335,9 @@ export function prepareProviderPayload(options: {
     delete payload.stream;
   }
   if (hasTransforms) {
+    ensureOutputCap(protocol);
     payload = applyBodyTransforms(payload, merged.request_transforms);
+    outputCapped = false;
   }
   if (merged.backfill_missing_reasoning_on_tool_turns) {
     backfillMissingReasoningOnToolTurns(payload, upstreamProtocol, cfg.reasoning_field);
@@ -448,8 +349,7 @@ export function prepareProviderPayload(options: {
     prepareProviderBinaryRequest(merged.binary_response, operation, clientBody, payload);
   }
   if (merged.requestRules) {
-    if (options.outputBound !== undefined && protocol)
-      capKnownOutput(payload, protocol, options.outputBound);
+    ensureOutputCap(protocol);
     const result = applyProviderRequestRules(
       payload,
       merged.requestRules,
@@ -470,13 +370,12 @@ export function prepareProviderPayload(options: {
         "conversion_loss",
         "A conditional provider rule changed the model or stream binding",
       );
+    if (result.payload !== payload) outputCapped = false;
     payload = result.payload;
     ruleHeaders = result.headers;
   }
 
-  if (options.outputBound !== undefined && upstreamProtocol) {
-    capKnownOutput(payload, upstreamProtocol, options.outputBound);
-  }
+  ensureOutputCap(upstreamProtocol ?? (!hasTransforms && !merged.requestRules ? protocol : null));
   if (options.outputBound !== undefined && operation === "completions") {
     capCompletionOutput(payload, options.outputBound);
   }

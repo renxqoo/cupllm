@@ -11,24 +11,29 @@ import { copyExact } from "../wire/json.ts";
 import { encodeSSE, type SSEEvent } from "../wire/sse.ts";
 import { deleteAtPath, getAtPath, setAtPath } from "../../provider/declarative.ts";
 import { assertSafeFieldPath } from "../../provider/guards.ts";
-import { isPlainObject, optionalObject } from "../../values/errors.ts";
+import { isPlainObject } from "../../values/errors.ts";
 import { type Protocol, type Usage, type UsageCachePartition } from "../../values/vocabulary.ts";
 
 const passthroughEncoder = new TextEncoder();
+const EMPTY_OBJECT: Record<string, unknown> = Object.freeze({});
+
+function readObject(value: unknown): Record<string, unknown> {
+  return isPlainObject(value) ? value : EMPTY_OBJECT;
+}
 
 function restoreOpenAICacheDetail(
   source: "chat" | "responses",
   body: Record<string, unknown>,
   usage: Usage,
 ): boolean {
-  const payload = source === "responses" ? optionalObject(body.response) : body;
+  const payload = source === "responses" ? readObject(body.response) : body;
   if (!isPlainObject(payload.usage)) return false;
   const key = openAIUsageInputDetails[source];
-  const detail = optionalObject(payload.usage[key]);
+  const detail = readObject(payload.usage[key]);
   const writes = readUsageQuantity(detail, "cache_write_tokens", "cache_write_tokens");
   const cached = readUsageQuantity(detail, "cached_tokens", "cached_input_tokens");
   const long = readUsageQuantity(
-    optionalObject(detail.cache_write_tokens_details),
+    readObject(detail.cache_write_tokens_details),
     "ttl_12h_tokens",
     "cache_write_12h_tokens",
   );
@@ -38,7 +43,7 @@ function restoreOpenAICacheDetail(
     long === usage.cache_write_12h_tokens
   )
     return false;
-  const metered = optionalObject(publicUsage(usage, source)[key]);
+  const metered = readObject(publicUsage(usage, source)[key]);
   payload.usage = copyExact(payload.usage, {
     ...payload.usage,
     [key]: copyExact(detail, {
@@ -54,6 +59,7 @@ function restoreOpenAICacheDetail(
 }
 
 function isCanonicalPassthroughWire(event: SSEEvent): boolean {
+  if (event.canonicalWire === true) return true;
   const wire = event.wire;
   const len = wire.length;
   if (event.event === "message") {
@@ -146,9 +152,12 @@ export function encodeSameProtocolEvent(
     body.model = model;
     modified = true;
   }
-  const nested = optionalObject(body.message);
-  if (typeof nested.model === "string" && nested.model !== model) {
-    body.message = copyExact(nested, { ...nested, model });
+  if (
+    isPlainObject(body.message) &&
+    typeof body.message.model === "string" &&
+    body.message.model !== model
+  ) {
+    body.message = copyExact(body.message, { ...body.message, model });
     modified = true;
   }
   if (body.response && isPlainObject(body.response)) {
@@ -180,6 +189,36 @@ const chatUsageDetails = [
   ["completion_tokens_details", "image_tokens", "image_output_tokens"],
 ] as const;
 
+type CacheWriteMetric =
+  | "cache_write_tokens"
+  | "cache_write_5m_tokens"
+  | "cache_write_1h_tokens"
+  | "cache_write_12h_tokens";
+
+type CompiledCacheWritePath = {
+  readonly path: string;
+  readonly parts: readonly string[];
+  readonly parentParts: readonly string[];
+  readonly leaf: string;
+  readonly metric: CacheWriteMetric;
+};
+
+function compileCacheWritePath(path: string, metric: CacheWriteMetric): CompiledCacheWritePath {
+  const parts = assertSafeFieldPath(path);
+  return {
+    path,
+    parts,
+    parentParts: parts.slice(0, -1),
+    leaf: parts[parts.length - 1]!,
+    metric,
+  };
+}
+
+const DEFAULT_OPENAI_CACHE_WRITE_PATHS: readonly CompiledCacheWritePath[] = [
+  ...openAIIncludedCacheWritePaths.map((path) => compileCacheWritePath(path, "cache_write_tokens")),
+  ...openAILongCacheWritePaths.map((path) => compileCacheWritePath(path, "cache_write_12h_tokens")),
+];
+
 export function createNativeChatUsageTail(
   model: string,
   metersOpenAI: boolean,
@@ -188,52 +227,68 @@ export function createNativeChatUsageTail(
 ) {
   const observedDetails = new Set<(typeof chatUsageDetails)[number][2]>();
   const writes = cachePartition?.writes;
-  const configured = [
-    ...openAIIncludedCacheWritePaths.map((path) => [path, "cache_write_tokens"] as const),
-    ...openAILongCacheWritePaths.map((path) => [path, "cache_write_12h_tokens"] as const),
-    ...(writes?.total_fields ?? []).map((path) => [path, "cache_write_tokens"] as const),
-    [writes?.ttl_5m_field, "cache_write_5m_tokens"],
-    [writes?.ttl_1h_field, "cache_write_1h_tokens"],
-  ] as const;
-  const observedWrites = new Map<
-    string,
-    | "cache_write_tokens"
-    | "cache_write_5m_tokens"
-    | "cache_write_1h_tokens"
-    | "cache_write_12h_tokens"
-  >();
+  let configured: readonly CompiledCacheWritePath[] = DEFAULT_OPENAI_CACHE_WRITE_PATHS;
+  if (metersOpenAI && writes) {
+    const list: CompiledCacheWritePath[] = [...DEFAULT_OPENAI_CACHE_WRITE_PATHS];
+    if (writes.total_fields) {
+      for (let i = 0; i < writes.total_fields.length; i++) {
+        list.push(compileCacheWritePath(writes.total_fields[i]!, "cache_write_tokens"));
+      }
+    }
+    if (writes.ttl_5m_field !== undefined) {
+      list.push(compileCacheWritePath(writes.ttl_5m_field, "cache_write_5m_tokens"));
+    }
+    if (writes.ttl_1h_field !== undefined) {
+      list.push(compileCacheWritePath(writes.ttl_1h_field, "cache_write_1h_tokens"));
+    }
+    configured = list;
+  }
+  const observedWrites = new Map<string, CompiledCacheWritePath>();
   let identity: Record<string, unknown> | undefined;
   let pending: { body: Record<string, unknown>; event: SSEEvent; complete: boolean } | undefined;
   return {
     observe(event: SSEEvent, body: Record<string, unknown>, meteredFinal: boolean): boolean {
       if (!identity && typeof body.id === "string")
         identity = { id: body.id, created: body.created };
-      const reported = optionalObject(body.usage);
-      if (metersOpenAI) {
-        for (const [path, metric] of configured)
-          if (path !== undefined && getAtPath(reported, assertSafeFieldPath(path)) !== undefined)
-            observedWrites.set(path, metric);
-        for (const [group, key, metric] of chatUsageDetails) {
-          const quantity = optionalObject(reported[group])[key];
-          if (quantity !== undefined && quantity !== null) observedDetails.add(metric);
+      const rawUsage = body.usage;
+      if (!rawUsage) return false;
+      if (isPlainObject(rawUsage)) {
+        if (metersOpenAI) {
+          for (let i = 0; i < configured.length; i++) {
+            const entry = configured[i]!;
+            if (getAtPath(rawUsage, entry.parts) !== undefined) {
+              observedWrites.set(entry.path, entry);
+            }
+          }
+          for (let i = 0; i < chatUsageDetails.length; i++) {
+            const detail = chatUsageDetails[i]!;
+            const group = rawUsage[detail[0]];
+            if (isPlainObject(group)) {
+              const quantity = group[detail[1]];
+              if (quantity !== undefined && quantity !== null) observedDetails.add(detail[2]);
+            }
+          }
         }
+        if (!Array.isArray(body.choices) || body.choices.length !== 0) return false;
+        const complete =
+          meteredFinal &&
+          rawUsage.prompt_tokens !== undefined &&
+          rawUsage.prompt_tokens !== null &&
+          rawUsage.completion_tokens !== undefined &&
+          rawUsage.completion_tokens !== null;
+        if (complete || !pending?.complete) pending = { body, event, complete };
+        return true;
       }
-      if (!Array.isArray(body.choices) || body.choices.length !== 0 || !body.usage) return false;
-      const complete =
-        meteredFinal &&
-        reported.prompt_tokens !== undefined &&
-        reported.prompt_tokens !== null &&
-        reported.completion_tokens !== undefined &&
-        reported.completion_tokens !== null;
-      if (complete || !pending?.complete) pending = { body, event, complete };
+      if (!Array.isArray(body.choices) || body.choices.length !== 0) return false;
+      if (!pending?.complete) pending = { body, event, complete: false };
       return true;
     },
     complete(usage: Usage | undefined, nativeFinalUsage: boolean): Uint8Array[] {
       let usageFrame: Uint8Array | undefined;
-      const reported = optionalObject(pending?.body.usage);
+      const reported = readObject(pending?.body.usage);
       const cacheUpdates: [readonly string[], unknown][] = [];
-      const nativeUsage = observedWrites.size > 0 ? publicUsage(usage, "messages") : {};
-      const writeDetails = optionalObject(nativeUsage.cache_creation);
+      const nativeUsage = observedWrites.size > 0 ? publicUsage(usage, "messages") : EMPTY_OBJECT;
+      const writeDetails = readObject(nativeUsage.cache_creation);
       const cacheValues = {
         cache_write_tokens: nativeUsage.cache_creation_input_tokens,
         cache_write_5m_tokens: writeDetails.ephemeral_5m_input_tokens,
@@ -241,27 +296,29 @@ export function createNativeChatUsageTail(
         cache_write_12h_tokens:
           usage?.cache_write_12h_tokens === undefined
             ? undefined
-            : optionalObject(
-                optionalObject(publicUsage(usage, "chat").prompt_tokens_details)
+            : readObject(
+                readObject(publicUsage(usage, "chat").prompt_tokens_details)
                   .cache_write_tokens_details,
               ).ttl_12h_tokens,
       };
-      for (const [path, metric] of observedWrites) {
-        const parts = assertSafeFieldPath(path);
+      for (const entry of observedWrites.values()) {
         const prior = attemptUsage(() =>
           readUsageQuantity(
-            optionalObject(getAtPath(reported, parts.slice(0, -1))),
-            parts.at(-1)!,
-            metric,
+            readObject(getAtPath(reported, entry.parentParts)),
+            entry.leaf,
+            entry.metric,
           ),
         );
-        if (prior === usage?.[metric]) continue;
-        cacheUpdates.push([parts, usage?.[metric] === undefined ? undefined : cacheValues[metric]]);
+        if (prior === usage?.[entry.metric]) continue;
+        cacheUpdates.push([
+          entry.parts,
+          usage?.[entry.metric] === undefined ? undefined : cacheValues[entry.metric],
+        ]);
       }
       const missingDetails = chatUsageDetails.some(
         ([group, key, metric]) =>
           (observedDetails.has(metric) || usage?.[metric] !== undefined) &&
-          attemptUsage(() => readUsageQuantity(optionalObject(reported[group]), key, metric)) !==
+          attemptUsage(() => readUsageQuantity(readObject(reported[group]), key, metric)) !==
             usage?.[metric],
       );
       const missingPartition =
@@ -286,12 +343,12 @@ export function createNativeChatUsageTail(
             cacheUpdates.length > 0
           : !nativeFinalUsage)
       ) {
-        const base = pending?.body ?? identity ?? {};
+        const base = pending?.body ?? identity ?? EMPTY_OBJECT;
         const metered = publicUsage(usage, "chat");
         const merged = copyExact(reported, { ...reported, ...metered });
         for (const key of ["prompt_tokens_details", "completion_tokens_details"]) {
-          const original = optionalObject(reported[key]);
-          const details = copyExact(original, { ...original, ...optionalObject(metered[key]) });
+          const original = readObject(reported[key]);
+          const details = copyExact(original, { ...original, ...readObject(metered[key]) });
           if (missingPartition) {
             if (key === "prompt_tokens_details") delete details.cached_tokens;
             if (key === "completion_tokens_details" && usage.reasoning_tokens === undefined)

@@ -8,7 +8,6 @@ import { isPlainObject } from "../values/errors.ts";
 
 const jsonString = /"(?:[^"\\]|\\[^])*"/g;
 const controlCharacter = /\p{Cc}/gu;
-const anyControlCharacter = /\p{Cc}/u;
 
 function parsesAsObject(source: string): boolean {
   try {
@@ -40,9 +39,19 @@ function payloadLine(line: string): string | undefined {
   return dataValue(line) ?? (line.startsWith("{") ? line : undefined);
 }
 
+function isPayloadLine(line: string): boolean {
+  return line.startsWith("data:") || line.charCodeAt(0) === 123;
+}
+
 function endOfCompleteEvent(lines: readonly string[], next: string): number {
-  if (payloadLine(next) === undefined) return 0;
-  const first = lines.findIndex((line) => payloadLine(line) !== undefined);
+  if (!isPayloadLine(next)) return 0;
+  let first = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (isPayloadLine(lines[i]!)) {
+      first = i;
+      break;
+    }
+  }
   if (first < 0) return 0;
   const payload = payloadLine(lines[first]!)!;
   return payload === "[DONE]" || readableObject(payload) !== undefined ? first + 1 : 0;
@@ -59,8 +68,42 @@ function strayPayload(event: SSEEvent): string {
 
 function isWhole({ data, stray }: SSEEvent): boolean {
   if (stray) return false;
-  if (!data.startsWith("{")) return true;
-  return data.endsWith("}") && !anyControlCharacter.test(data);
+  const len = data.length;
+  if (len === 0 || data.charCodeAt(0) !== 123) return true;
+  if (len < 2 || data.charCodeAt(len - 1) !== 125) return false;
+  let depth = 0;
+  let bracketDepth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < len; i++) {
+    const c = data.charCodeAt(i);
+    if (c <= 0x1f || (c >= 0x7f && c <= 0x9f)) return false;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (c === 92) {
+        escaped = true;
+      } else if (c === 34) {
+        inString = false;
+      }
+      continue;
+    }
+    if (c === 34) {
+      inString = true;
+    } else if (c === 123) {
+      depth += 1;
+    } else if (c === 125) {
+      depth -= 1;
+      if (depth < 0) return false;
+      if (depth === 0 && i !== len - 1) return false;
+    } else if (c === 91) {
+      bracketDepth += 1;
+    } else if (c === 93) {
+      bracketDepth -= 1;
+      if (bracketDepth < 0) return false;
+    }
+  }
+  return !inString && depth === 0 && bracketDepth === 0;
 }
 
 function repaired({ event, id }: SSEEvent, source: string): SSEEvent {
@@ -94,8 +137,21 @@ export class RepairingSseDecoder {
 
   read(chunk: Uint8Array, final = false): StreamFrames {
     const { events: received, error } = this.parser.read(chunk, final);
+    if (!this.fragment) {
+      let allWhole = true;
+      for (let i = 0; i < received.length; i++) {
+        if (!isWhole(received[i]!)) {
+          allWhole = false;
+          break;
+        }
+      }
+      if (allWhole) {
+        return error ? { events: received, error } : { events: received };
+      }
+    }
     const events: SSEEvent[] = [];
-    for (const event of received) {
+    for (let i = 0; i < received.length; i++) {
+      const event = received[i]!;
       if (!this.fragment && isWhole(event)) events.push(event);
       else this.accept(event, events);
     }

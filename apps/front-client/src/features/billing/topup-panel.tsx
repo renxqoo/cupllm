@@ -338,7 +338,7 @@ export function TopUpPanel({
                     onClick={() => setAmountInput(preset)}
                   >
                     {formatWithCurrencySymbol(preset, fiatCurrency, {
-                      catalog: byCode,
+                      registry: byCode,
                     })}
                   </Button>
                 ))}

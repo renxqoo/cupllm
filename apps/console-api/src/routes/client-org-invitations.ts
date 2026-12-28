@@ -24,8 +24,8 @@ import {
   readSmtpEnabled,
   supersedePendingOrgInviteMailJobsInTx,
 } from "../lib/org-members.ts";
-import { createSessionMiddleware, generateOpaqueToken, hashSessionToken } from "../security.ts";
-import { requireOrgMember } from "./client-orgs.ts";
+import { requireClientAuth, requireOrgRole } from "../middleware/org-guard.ts";
+import { generateOpaqueToken, hashSessionToken } from "../security.ts";
 
 export { enqueueOrgInviteMailInTx, maskEmailForPreview, supersedePendingOrgInviteMailJobsInTx };
 
@@ -99,12 +99,10 @@ async function acceptInvitationInTx(
 }
 
 export function registerClientOrgInvitationRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireClient = createSessionMiddleware(deps.db, deps.config, "client");
-
-  app.get("/api/v1/orgs/:orgId/invitations", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/invitations", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const rows = await deps.db.unsafe<OrgInvitationView[]>(
       `SELECT ${ORG_INVITATION_COLUMNS}
        FROM public.org_invitations
@@ -115,10 +113,10 @@ export function registerClientOrgInvitationRoutes(app: Hono<ConsoleEnv>, deps: C
     return c.json({ items: rows });
   });
 
-  app.post("/api/v1/orgs/:orgId/invitations", requireClient, async (c) => {
+  app.post("/api/v1/orgs/:orgId/invitations", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    const actor = await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    const actor = await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const input = await parseJsonBody(c, createOrgInvitationInputSchema);
     if (input.role === "OWNER" && actor.role !== "OWNER") {
       throw new GatewayError(403, "forbidden", "Only owners can invite new owners");
@@ -217,10 +215,10 @@ export function registerClientOrgInvitationRoutes(app: Hono<ConsoleEnv>, deps: C
     );
   });
 
-  app.post("/api/v1/orgs/:orgId/invitations/batch", requireClient, async (c) => {
+  app.post("/api/v1/orgs/:orgId/invitations/batch", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    const actor = await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    const actor = await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const input = await parseJsonBody(c, batchOrgInvitationsInputSchema);
     if (actor.role !== "OWNER" && input.items.some((item) => item.role === "OWNER")) {
       throw new GatewayError(403, "forbidden", "Only owners can invite new owners");
@@ -260,11 +258,11 @@ export function registerClientOrgInvitationRoutes(app: Hono<ConsoleEnv>, deps: C
     );
   });
 
-  app.delete("/api/v1/orgs/:orgId/invitations/:invitationId", requireClient, async (c) => {
+  app.delete("/api/v1/orgs/:orgId/invitations/:invitationId", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const invitationId = requireUuid(c.req.param("invitationId"), "invitationId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const ip = getClientIp(c);
 
     await deps.db.begin("isolation level read committed", async (tx) => {
@@ -300,11 +298,11 @@ export function registerClientOrgInvitationRoutes(app: Hono<ConsoleEnv>, deps: C
     return c.json({ revoked: true, id: invitationId });
   });
 
-  app.post("/api/v1/orgs/:orgId/invitations/:invitationId/resend", requireClient, async (c) => {
+  app.post("/api/v1/orgs/:orgId/invitations/:invitationId/resend", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const invitationId = requireUuid(c.req.param("invitationId"), "invitationId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
 
     const token = generateOpaqueToken(32);
     const tokenHash = hashSessionToken(token, deps.config.keyPepper);
@@ -373,7 +371,7 @@ export function registerClientOrgInvitationRoutes(app: Hono<ConsoleEnv>, deps: C
     });
   });
 
-  app.get("/api/v1/invitations/pending", requireClient, async (c) => {
+  app.get("/api/v1/invitations/pending", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     if (!auth.user.email_verified) {
       return c.json({ items: [], email_verification_required: true });
@@ -399,7 +397,7 @@ export function registerClientOrgInvitationRoutes(app: Hono<ConsoleEnv>, deps: C
     });
   });
 
-  app.post("/api/v1/invitations/accept", requireClient, async (c) => {
+  app.post("/api/v1/invitations/accept", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const input = await parseJsonBody(c, acceptOrgInvitationInputSchema);
     const tokenHash = hashSessionToken(input.token, deps.config.keyPepper);
@@ -415,7 +413,7 @@ export function registerClientOrgInvitationRoutes(app: Hono<ConsoleEnv>, deps: C
     return c.json({ accepted: true, ...accepted });
   });
 
-  app.post("/api/v1/invitations/:invitationId/accept", requireClient, async (c) => {
+  app.post("/api/v1/invitations/:invitationId/accept", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     if (!auth.user.email_verified) {
       throw new GatewayError(

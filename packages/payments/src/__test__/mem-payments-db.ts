@@ -73,11 +73,26 @@ export type MemInvoice = {
   external_pdf_url: string | null;
 };
 
+export type MemPlan = {
+  id: string;
+  code: string;
+  name: string;
+  currency: "USD" | "CNY";
+  billing_cycle: "MONTHLY" | "YEARLY";
+  price_fiat_cents: number;
+  price_fiat_currency: "USD" | "CNY";
+  allowance_atoms: string;
+  reset_interval: "MONTHLY" | "DAILY";
+  stripe_price_id: string | null;
+  enabled: boolean;
+};
+
 export type MemWalletTx = {
   id: string;
   idempotency_key: string;
   reference_type: string | null;
   reference_id: string | null;
+  subscription_id?: string | null;
   kind: string;
   cash_delta_atoms: bigint;
   sub_delta_atoms: bigint;
@@ -87,6 +102,7 @@ export type MemDbState = {
   wallets: Map<string, MemWallet>;
   orders: Map<string, MemOrder>;
   refunds: MemRefund[];
+  plans: Map<string, MemPlan>;
   subs: Map<string, MemSub>;
   invoices: MemInvoice[];
   walletTxs: MemWalletTx[];
@@ -144,6 +160,7 @@ export function createInMemoryPaymentsDb(initial?: Partial<MemDbState>): {
     wallets: initial?.wallets ?? new Map(),
     orders: initial?.orders ?? new Map(),
     refunds: initial?.refunds ?? [],
+    plans: initial?.plans ?? new Map(),
     subs: initial?.subs ?? new Map(),
     invoices: initial?.invoices ?? [],
     walletTxs: initial?.walletTxs ?? [],
@@ -285,6 +302,35 @@ export function createInMemoryPaymentsDb(initial?: Partial<MemDbState>): {
       const order = state.orders.get(String(params[0]));
       if (order && order.status === "PENDING") order.status = "FAILED";
       return [];
+    }
+
+    if (
+      q.includes(
+        "FROM public.payment_orders o JOIN public.organizations org ON org.id = o.organization_id WHERE o.id =",
+      )
+    ) {
+      const order = state.orders.get(String(params[0]));
+      return order
+        ? [{ id: order.id, organization_id: order.organization_id, referred_by_org_id: null }]
+        : [];
+    }
+
+    if (q.startsWith("SELECT referred_by_org_id FROM public.organizations WHERE id =")) {
+      return [{ referred_by_org_id: null }];
+    }
+
+    if (q.startsWith("UPDATE public.payment_orders SET status = 'PAID'")) {
+      const order = state.orders.get(String(params[1]));
+      if (!order || order.status !== "PENDING") return [];
+      order.status = "PAID";
+      if (params[0]) order.external_id = String(params[0]);
+      order.paid_at = "2026-12-27T12:00:00.000Z";
+      return [{ id: order.id, yyyymm: "202612", paid_iso: "2026-12-27T12:00:00.000000Z" }];
+    }
+
+    if (q.includes("FROM public.plans WHERE id =")) {
+      const plan = state.plans.get(String(params[0]));
+      return plan ? [{ ...plan }] : [];
     }
 
     if (q.includes("FROM public.payment_orders o LEFT JOIN public.referral_rewards")) {
@@ -439,6 +485,7 @@ export function createInMemoryPaymentsDb(initial?: Partial<MemDbState>): {
         kind: String(params[3]),
         sub_delta_atoms: BigInt(String(params[5])),
         cash_delta_atoms: BigInt(String(params[7])),
+        subscription_id: params[9] ? String(params[9]) : null,
         reference_type: params[10] ? String(params[10]) : null,
         reference_id: params[11] ? String(params[11]) : null,
       });
@@ -467,6 +514,66 @@ export function createInMemoryPaymentsDb(initial?: Partial<MemDbState>): {
       q.includes("FROM public.org_billing_profiles")
     ) {
       return [];
+    }
+
+    if (
+      q.includes("FROM public.subscriptions WHERE organization_id =") &&
+      q.includes("status = 'ACTIVE'") &&
+      !q.includes("plan_id =")
+    ) {
+      const sub = [...state.subs.values()].find(
+        (s) => s.organization_id === String(params[0]) && s.status === "ACTIVE",
+      );
+      return sub
+        ? [
+            {
+              id: sub.id,
+              plan_id: sub.plan_id,
+              allowance_atoms: sub.allowance_atoms.toString(),
+              remaining_atoms: sub.remaining_atoms.toString(),
+            },
+          ]
+        : [];
+    }
+
+    if (q.startsWith("UPDATE public.subscriptions SET plan_id =")) {
+      const sub = state.subs.get(String(params[7]));
+      if (sub) {
+        sub.plan_id = String(params[0]);
+        sub.allowance_atoms = BigInt(String(params[1]));
+        sub.remaining_atoms = BigInt(String(params[2]));
+        if (params[6] !== null && params[6] !== undefined) {
+          sub.external_subscription_id = String(params[6]);
+        }
+      }
+      return [];
+    }
+
+    if (q.startsWith("UPDATE public.subscriptions SET status = 'EXPIRED'")) {
+      const sub = state.subs.get(String(params[0]));
+      if (sub) {
+        sub.status = "EXPIRED";
+        sub.remaining_atoms = 0n;
+      }
+      return [];
+    }
+
+    if (q.startsWith("INSERT INTO public.subscriptions")) {
+      const id = crypto.randomUUID();
+      const plan = state.plans.get(String(params[1]));
+      state.subs.set(id, {
+        id,
+        organization_id: String(params[0]),
+        plan_id: String(params[1]),
+        status: "ACTIVE",
+        allowance_atoms: BigInt(String(params[3])),
+        remaining_atoms: BigInt(String(params[4])),
+        reset_interval: plan?.reset_interval ?? "MONTHLY",
+        external_subscription_id: params[8] ? String(params[8]) : null,
+        price_fiat_cents: plan?.price_fiat_cents ?? 0,
+        price_fiat_currency: plan?.price_fiat_currency ?? "USD",
+      });
+      return [{ id }];
     }
 
     if (

@@ -1,4 +1,4 @@
-import { optionalObject } from "../../values/errors.ts";
+import { isPlainObject, optionalObject } from "../../values/errors.ts";
 import type { Operation } from "../../values/vocabulary.ts";
 import { copyExact } from "./json.ts";
 
@@ -55,6 +55,16 @@ export function placeCandidates(
   const field = candidateField(operation);
   const entries = field && body[field];
   if (!field || !Array.isArray(entries)) return { body, parts: [], changed: false };
+  if (entries.length === 1) {
+    const raw = entries[0];
+    if (isPlainObject(raw)) {
+      const index = Number(raw.index ?? 0);
+      const slot = slots.place(index === 0 ? "0" : String(index), index);
+      if (slot !== undefined && (raw.index ?? slot) === slot) {
+        return { body, parts: [{ index: slot, body }], changed: false };
+      }
+    }
+  }
   const indexed = entries.some((entry) => typeof optionalObject(entry).index === "number");
   const seen = new Set<string>();
   const parts: CandidatePart[] = [];

@@ -17,6 +17,7 @@ import {
   readUpstreamHead,
   relayUpstreamError,
 } from "../inference/upstream-result.ts";
+import { sendUpstreamFast } from "../inference/upstream-send.ts";
 import type { DispatchCandidate } from "../routing.ts";
 import type { ServiceCall } from "./call.ts";
 import { relayServiceAnswer } from "./relay.ts";
@@ -75,7 +76,7 @@ export async function dispatchService(input: {
   readonly candidates: readonly DispatchCandidate[];
 }): Promise<Response> {
   const { deps, ctx, accounting, call, candidates } = input;
-  const { allowPrivateUpstream, privateUpstreamCidrs, maxBodyBytes } = deps.config;
+  const { maxBodyBytes } = deps.config;
   const budget = createAttemptBudget(deps, ctx, accounting, candidates[0]);
   let last: AttemptRetrySignal | undefined;
   let upstreamAttempts = 0;
@@ -95,12 +96,7 @@ export async function dispatchService(input: {
       attempt.outliveClient(false);
       executed = true;
       upstreamAttempts++;
-      const result = await deps.transport.fetchFast(
-        url,
-        init,
-        allowPrivateUpstream,
-        privateUpstreamCidrs,
-      );
+      const result = await sendUpstreamFast(deps, url, init);
       const { status, headers, contentType } = readUpstreamHead(result);
       if (status >= 200 && status < 300)
         return await relayServiceAnswer({ ...scope, deps, result, attempt, attemptStartedAtMs });

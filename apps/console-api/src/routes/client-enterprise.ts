@@ -30,15 +30,16 @@ import {
 } from "../http.ts";
 import {
   formatClientOrgAuditRow,
-  mapOrgRoutingPrefRow,
   redactSuperAdminAuditPayload,
+  type OrgAuditRow,
+} from "../lib/org-audit.ts";
+import {
+  mapOrgRoutingPrefRow,
   upsertOrgBillingProfileInTx,
   upsertOrgRoutingPreferencesInTx,
-  type OrgAuditRow,
   type RawOrgPrefRow,
-} from "../lib/org-queries.ts";
-import { createSessionMiddleware } from "../security.ts";
-import { requireOrgMember } from "./client-orgs.ts";
+} from "../lib/org-preferences.ts";
+import { requireClientAuth, requireOrgRole } from "../middleware/org-guard.ts";
 import { queryOrgBudgetSummary, queryOrgMemberUsage } from "./org-member-usage.ts";
 
 export { redactSuperAdminAuditPayload };
@@ -68,12 +69,10 @@ const orgAuditLogsQuerySchema = z
   });
 
 export function registerClientEnterpriseRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireClient = createSessionMiddleware(deps.db, deps.config, "client");
-
-  app.get("/api/v1/orgs/:orgId/allocations", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/allocations", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    const membership = await requireOrgMember(deps.db, orgId, auth.user.id);
+    const membership = await requireOrgRole(c, deps.db, orgId, auth.user.id);
     const query = parseQuery(c, listAllocationsQuerySchema);
     const [items, budgetSummary] = await Promise.all([
       queryOrgAllocations(deps.db, {
@@ -88,10 +87,10 @@ export function registerClientEnterpriseRoutes(app: Hono<ConsoleEnv>, deps: Cons
     return c.json({ items, ...(budgetSummary ? { budget_summary: budgetSummary } : {}) });
   });
 
-  app.get("/api/v1/orgs/:orgId/usage/by-member", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/usage/by-member", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    const membership = await requireOrgMember(deps.db, orgId, auth.user.id);
+    const membership = await requireOrgRole(c, deps.db, orgId, auth.user.id);
     const query = parseQuery(c, memberUsageQuerySchema);
     const nowMs = Date.now();
     const toIso = query.to ?? new Date(nowMs).toISOString();
@@ -114,10 +113,10 @@ export function registerClientEnterpriseRoutes(app: Hono<ConsoleEnv>, deps: Cons
     return c.json(report);
   });
 
-  app.post("/api/v1/orgs/:orgId/allocations", requireClient, async (c) => {
+  app.post("/api/v1/orgs/:orgId/allocations", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const input = await parseJsonBody(c, createMemberAllocationInputSchema);
     const allocation = await upsertOrgMemberAllocationWithAudit(deps.db, deps.quotaGuard, {
       organizationId: orgId,
@@ -131,10 +130,10 @@ export function registerClientEnterpriseRoutes(app: Hono<ConsoleEnv>, deps: Cons
     return c.json({ allocation }, 201);
   });
 
-  app.post("/api/v1/orgs/:orgId/allocations/batch", requireClient, async (c) => {
+  app.post("/api/v1/orgs/:orgId/allocations/batch", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const input = await parseJsonBody(c, batchMemberAllocationsInputSchema);
     const items = await batchUpsertOrgMemberAllocationsWithAudit(deps.db, deps.quotaGuard, {
       organizationId: orgId,
@@ -150,11 +149,11 @@ export function registerClientEnterpriseRoutes(app: Hono<ConsoleEnv>, deps: Cons
     return c.json({ items }, 201);
   });
 
-  app.patch("/api/v1/orgs/:orgId/allocations/:allocationId", requireClient, async (c) => {
+  app.patch("/api/v1/orgs/:orgId/allocations/:allocationId", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const allocationId = requireUuid(c.req.param("allocationId"), "allocationId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const input = await parseJsonBody(c, updateMemberAllocationInputSchema);
     const allocation = await updateOrgMemberAllocationWithAudit(deps.db, deps.quotaGuard, {
       organizationId: orgId,
@@ -169,11 +168,11 @@ export function registerClientEnterpriseRoutes(app: Hono<ConsoleEnv>, deps: Cons
     return c.json({ allocation });
   });
 
-  app.delete("/api/v1/orgs/:orgId/allocations/:allocationId", requireClient, async (c) => {
+  app.delete("/api/v1/orgs/:orgId/allocations/:allocationId", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const allocationId = requireUuid(c.req.param("allocationId"), "allocationId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const result = await revokeOrgMemberAllocationWithAudit(deps.db, deps.quotaGuard, {
       organizationId: orgId,
       allocationId,
@@ -183,10 +182,10 @@ export function registerClientEnterpriseRoutes(app: Hono<ConsoleEnv>, deps: Cons
     return c.json(result);
   });
 
-  app.get("/api/v1/orgs/:orgId/preferences", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/preferences", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id);
     const [row] = await deps.db<RawOrgPrefRow[]>`
       SELECT
         organization_id, default_provider_sort, allowed_providers, ignored_providers,
@@ -216,10 +215,10 @@ export function registerClientEnterpriseRoutes(app: Hono<ConsoleEnv>, deps: Cons
     });
   });
 
-  app.put("/api/v1/orgs/:orgId/preferences", requireClient, async (c) => {
+  app.put("/api/v1/orgs/:orgId/preferences", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const rawBody = await readRawJsonObject(c);
     const parsed = upsertOrgRoutingPreferencesInputSchema.parse(rawBody);
     const ip = getClientIp(c);
@@ -253,10 +252,10 @@ export function registerClientEnterpriseRoutes(app: Hono<ConsoleEnv>, deps: Cons
     return c.json({ preferences: outcome.preferences });
   });
 
-  app.get("/api/v1/orgs/:orgId/billing-profile", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/billing-profile", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const [row] = await deps.db<OrgBillingProfileView[]>`
       SELECT
         organization_id, legal_name, tax_id, billing_email, address_line1, city, country,
@@ -267,10 +266,10 @@ export function registerClientEnterpriseRoutes(app: Hono<ConsoleEnv>, deps: Cons
     return c.json({ billing_profile: row ?? null });
   });
 
-  app.put("/api/v1/orgs/:orgId/billing-profile", requireClient, async (c) => {
+  app.put("/api/v1/orgs/:orgId/billing-profile", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const input = await parseJsonBody(c, upsertOrgBillingProfileInputSchema);
     const ip = getClientIp(c);
 
@@ -295,10 +294,10 @@ export function registerClientEnterpriseRoutes(app: Hono<ConsoleEnv>, deps: Cons
     return c.json({ billing_profile: billingProfile });
   });
 
-  app.get("/api/v1/orgs/:orgId/audit-logs", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/audit-logs", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const query = parseQuery(c, orgAuditLogsQuerySchema);
     const rows = await deps.db<OrgAuditRow[]>`
       SELECT

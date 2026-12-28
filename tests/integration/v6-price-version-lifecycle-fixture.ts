@@ -278,6 +278,7 @@ export async function createPriceLifecycleFixture() {
     orgId: string,
     modelPublicId: string,
   ): Promise<UsageChargeSnapshot> {
+    await gateway.deps.settlementBatcher.drain();
     const [row] = await db<
       {
         id: string;
@@ -316,6 +317,7 @@ export async function createPriceLifecycleFixture() {
   }
 
   async function getWalletCashAtoms(orgId: string): Promise<string> {
+    await gateway.deps.settlementBatcher.drain();
     const [row] = await db<{ cash_atoms: string }[]>`
       SELECT cash_atoms::text FROM public.wallets WHERE organization_id = ${orgId}::uuid
     `;
@@ -350,6 +352,7 @@ export async function createPriceLifecycleFixture() {
   }
 
   async function assertConserved() {
+    await gateway.deps.settlementBatcher.drain();
     const audit = await auditBillingConservation(db, quotaGuard);
     expect(audit.ok).toBe(true);
     expect(audit.violations).toEqual([]);

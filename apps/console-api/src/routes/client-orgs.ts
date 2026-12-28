@@ -11,7 +11,6 @@ import {
 } from "@gateway/contracts";
 import type { OrganizationKind, OrgMemberRole } from "@gateway/db";
 import { inCidrs, normalizeCidrList } from "@gateway/runtime";
-import type { SQL } from "bun";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { ConsoleDeps, ConsoleEnv } from "../deps.ts";
@@ -25,52 +24,20 @@ import {
   TS_ISO_FMT,
   writeAuditLog,
 } from "../http.ts";
+import { buildOrgAuditDiffEntries } from "../lib/org-audit.ts";
 import {
-  buildOrgAuditDiffEntries,
   formatOrgMemberAllocationSummary,
   loadDefaultOrgRateLimits,
   loadOrgBalancesMap,
   mapOrgRow,
   orgSelectColumns,
   type RawOrgRow,
-} from "../lib/org-queries.ts";
+} from "../lib/org-sql.ts";
+import { requireClientAuth, requireOrgRole } from "../middleware/org-guard.ts";
 import { createOrgWithWalletInTx, readEnterpriseOnboardingMode } from "../org-provisioning.ts";
-import { createSessionMiddleware } from "../security.ts";
 import { registerClientOrgApiKeyRoutes } from "./client-org-api-keys.ts";
 import { registerClientOrgInvitationRoutes } from "./client-org-invitations.ts";
 import { registerClientOrgMemberRoutes } from "./client-org-members.ts";
-
-export type OrgMembership = {
-  readonly organizationId: string;
-  readonly role: OrgMemberRole;
-};
-
-export async function requireOrgMember(
-  db: SQL,
-  organizationId: string,
-  userId: string,
-  allowedRoles?: readonly OrgMemberRole[],
-): Promise<OrgMembership> {
-  const [row] = await db<{ role: OrgMemberRole; suspended: boolean }[]>`
-    SELECT role, suspended
-    FROM public.org_members
-    WHERE organization_id = ${organizationId}::uuid AND user_id = ${userId}::uuid
-  `;
-  if (!row) {
-    throw new GatewayError(403, "forbidden", "You do not have access to this organization");
-  }
-  if (row.suspended) {
-    throw new GatewayError(
-      403,
-      "member_suspended",
-      "Your membership in this organization is suspended",
-    );
-  }
-  if (allowedRoles && !allowedRoles.includes(row.role)) {
-    throw new GatewayError(403, "forbidden", "Insufficient organization permissions");
-  }
-  return { organizationId, role: row.role };
-}
 
 const clientUpdateOrgSchema = z
   .object({
@@ -104,9 +71,7 @@ type OrgListRow = RawOrgRow & {
 const ORG_COLUMNS = orgSelectColumns("o");
 
 export function registerClientOrgRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireClient = createSessionMiddleware(deps.db, deps.config, "client");
-
-  app.get("/api/v1/orgs", requireClient, async (c) => {
+  app.get("/api/v1/orgs", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const clientIp = getClientIp(c);
     const [rows, defaults, onboardingMode] = await Promise.all([
@@ -181,7 +146,7 @@ export function registerClientOrgRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps
     });
   });
 
-  app.post("/api/v1/orgs", requireClient, async (c) => {
+  app.post("/api/v1/orgs", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const mode = await readEnterpriseOnboardingMode(deps.db);
     if (mode === "ADMIN_ONLY") {
@@ -242,10 +207,10 @@ export function registerClientOrgRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps
     return c.json({ organization: org }, 201);
   });
 
-  app.get("/api/v1/orgs/:orgId", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    const membership = await requireOrgMember(deps.db, orgId, auth.user.id);
+    const membership = await requireOrgRole(c, deps.db, orgId, auth.user.id);
     const [[row], defaults, currencyLocked] = await Promise.all([
       deps.db.unsafe<RawOrgRow[]>(
         `SELECT ${ORG_COLUMNS}, ref.name AS referred_by_org_name, ref.slug AS referred_by_org_slug
@@ -277,10 +242,10 @@ export function registerClientOrgRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps
     });
   });
 
-  app.patch("/api/v1/orgs/:orgId", requireClient, async (c) => {
+  app.patch("/api/v1/orgs/:orgId", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const input = await parseJsonBody(c, clientUpdateOrgSchema);
     const clientIp = getClientIp(c);
     const normalizedCidrs =

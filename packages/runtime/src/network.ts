@@ -14,6 +14,8 @@ import {
 import { createHttpPool, type PinnedRequestInit } from "./http-pool.ts";
 import { isForbiddenPrivateHostname } from "./ip.ts";
 import {
+  canTryAnotherAddress,
+  getCachedPinnedUrl,
   isPermittedUpstreamAddress,
   pinAddress,
   pinnedRequest,
@@ -27,6 +29,23 @@ import {
 } from "./upstream-origin.ts";
 
 export { isValidHttpHeaderName, isValidHttpHeaderValue };
+
+const EMPTY_CIDRS: readonly string[] = Object.freeze([]);
+
+function cidrsMatch(cached: readonly string[], current: readonly string[]): boolean {
+  if (cached === current) return true;
+  const len = current.length;
+  if (cached.length !== len) return false;
+  for (let i = 0; i < len; i++) {
+    if (cached[i] !== current[i]) return false;
+  }
+  return true;
+}
+
+function freezeCidrsSnapshot(cidrs: readonly string[]): readonly string[] {
+  if (cidrs.length === 0) return EMPTY_CIDRS;
+  return Object.isFrozen(cidrs) ? cidrs : Object.freeze([...cidrs]);
+}
 
 export type TransportOptions = {
   dnsCacheTtlMs?: number;
@@ -80,64 +99,136 @@ export function createTransport(maxConnections = 1024, options: TransportOptions
     tryPrepareDispatchSync(
       url: URL,
       allowPrivate: boolean,
-      privateCidrs: readonly string[] = [],
+      privateCidrs: readonly string[] = EMPTY_CIDRS,
     ): PreparedDispatch | null {
       const meta = readUrlMeta(url);
       if (meta.unsafe) return null;
       if (!allowPrivate && !meta.ipFamily && isForbiddenPrivateHostname(meta.hostname)) return null;
-      const addresses = meta.literalAddresses ?? dns.peekCached(meta.hostname);
-      if (!addresses || addresses.length !== 1) return null;
-      const entry = addresses[0]!;
-      if (!entry.family || entry.address.includes("%")) return null;
-      if (!isPermittedUpstreamAddress(meta.protocol, entry.address, allowPrivate, privateCidrs)) {
-        return null;
+      let ordered: DnsAddress[];
+      if (meta.literalAddresses) {
+        const entry = meta.literalAddresses[0]!;
+        if (!entry.family || entry.address.includes("%")) return null;
+        if (!isPermittedUpstreamAddress(meta.protocol, entry.address, allowPrivate, privateCidrs)) {
+          return null;
+        }
+        ordered = meta.literalAddresses;
+      } else {
+        const cached = dns.peekCachedEntry(meta.hostname);
+        if (!cached || !cached.valid || cached.ordered.length === 0) return null;
+        let policy = cached.lastPolicy;
+        if (
+          !policy ||
+          policy.protocol !== meta.protocol ||
+          policy.allowPrivate !== allowPrivate ||
+          !cidrsMatch(policy.privateCidrs, privateCidrs)
+        ) {
+          let permitted = true;
+          for (let i = 0; i < cached.ordered.length; i++) {
+            if (
+              !isPermittedUpstreamAddress(
+                meta.protocol,
+                cached.ordered[i]!.address,
+                allowPrivate,
+                privateCidrs,
+              )
+            ) {
+              permitted = false;
+              break;
+            }
+          }
+          policy = {
+            protocol: meta.protocol,
+            allowPrivate,
+            privateCidrs: freezeCidrsSnapshot(privateCidrs),
+            cidrCount: privateCidrs.length,
+            permitted,
+          };
+          cached.lastPolicy = policy;
+        }
+        if (!policy.permitted) return null;
+        ordered = cached.ordered;
       }
       const secure = meta.protocol === "https:";
-      const outbound = pool.tryReserveSync(entry.address, meta.port, meta.tls, secure);
+      let outbound: ReturnType<typeof pool.tryReserveSync> = null;
+      let selectedIndex = -1;
+      for (let i = 0; i < ordered.length; i++) {
+        const reserved = pool.tryReserveSync(ordered[i]!.address, meta.port, meta.tls, secure);
+        if (reserved) {
+          outbound = reserved;
+          selectedIndex = i;
+          break;
+        }
+      }
       if (!outbound) return null;
       const origin: UpstreamOrigin = {
         url: meta.url,
         host: meta.host,
-        addresses,
+        addresses: ordered,
         tls: meta.tls,
         ipLiteral: Boolean(meta.ipFamily),
       };
-      let pinnedUrl: URL;
-      if (meta.ipFamily) {
-        pinnedUrl = meta.url;
-      } else {
-        const host = entry.family === 6 ? `[${entry.address}]` : entry.address;
-        if (host === meta.rawHostname) {
-          pinnedUrl = meta.url;
-        } else {
-          let cachedPinned = meta.pinnedUrls.get(host);
-          if (!cachedPinned) {
-            cachedPinned = new URL(meta.url);
-            cachedPinned.hostname = host;
-            if (meta.pinnedUrls.size >= 8) meta.pinnedUrls.clear();
-            meta.pinnedUrls.set(host, cachedPinned);
-          }
-          pinnedUrl = cachedPinned;
-        }
-      }
+      const pinnedUrl = getCachedPinnedUrl(meta, ordered[selectedIndex]!);
       return createPreparedDispatch(outbound, (request) => {
         const sendInit = pinnedRequest(origin, request);
-        if (!origin.tls) {
-          sendInit.outbound = outbound;
-          return pool.sendFast(pinnedUrl, sendInit);
-        }
-        return runWithTransientTlsRetry(
-          sendInit,
-          (attemptInit, retry) => {
-            if (retry) {
-              delete attemptInit.outbound;
+        if (ordered.length === 1) {
+          if (!origin.tls) {
+            sendInit.outbound = outbound;
+            return pool.sendFast(pinnedUrl, sendInit);
+          }
+          return runWithTransientTlsRetry(
+            sendInit,
+            (attemptInit, retry) => {
+              if (retry) {
+                delete attemptInit.outbound;
+                return pool.sendFast(pinnedUrl, attemptInit);
+              }
+              attemptInit.outbound = outbound;
               return pool.sendFast(pinnedUrl, attemptInit);
-            }
-            attemptInit.outbound = outbound;
-            return pool.sendFast(pinnedUrl, attemptInit);
-          },
-          () => outbound.release(),
-        );
+            },
+            () => outbound.release(),
+          );
+        }
+        const now = performance.now();
+        const deadline = sendInit.dispatchDeadline ?? now + fallbackBudget;
+        const firstDeadline = Math.min(now + fallbackBudget, now + (deadline - now) / 2);
+        const register = sendInit.onCancelRegister;
+        let cancelled = false;
+        const onCancelRegister: CancelRegistrar | undefined = register
+          ? (cancel) =>
+              register((reason) => {
+                cancelled = true;
+                cancel(reason);
+              })
+          : undefined;
+        sendInit.outbound = outbound;
+        sendInit.dispatchDeadline = firstDeadline;
+        if (onCancelRegister) sendInit.onCancelRegister = onCancelRegister;
+        return pool.sendFast(pinnedUrl, sendInit).catch((error) => {
+          outbound.release();
+          delete sendInit.outbound;
+          if (
+            cancelled ||
+            request.signal?.aborted ||
+            performance.now() >= deadline ||
+            !canTryAnotherAddress(error)
+          ) {
+            throw error;
+          }
+          const remainingAddresses: DnsAddress[] = [];
+          for (let i = 0; i < ordered.length; i++) {
+            if (i !== selectedIndex) remainingAddresses.push(ordered[i]!);
+          }
+          const fallbackOrigin: UpstreamOrigin = {
+            url: meta.url,
+            host: meta.host,
+            addresses: remainingAddresses,
+            tls: meta.tls,
+            ipLiteral: Boolean(meta.ipFamily),
+          };
+          sendInit.dispatchDeadline = deadline;
+          if (register) sendInit.onCancelRegister = register;
+          return useAddresses(fallbackOrigin, sendInit, fallbackBudget, pool.sendFast);
+        });
       });
     },
     async prepareDispatch(
@@ -145,7 +236,7 @@ export function createTransport(maxConnections = 1024, options: TransportOptions
       bytes: number,
       init: DispatchInit,
       allowPrivate: boolean,
-      privateCidrs: readonly string[] = [],
+      privateCidrs: readonly string[] = EMPTY_CIDRS,
     ): Promise<PreparedDispatch> {
       const cancel = init.onCancelRegister ? new AbortController() : null;
       const detach = cancel && init.onCancelRegister?.((reason) => cancel.abort(reason));
@@ -209,7 +300,7 @@ export function createTransport(maxConnections = 1024, options: TransportOptions
       url: URL,
       init: FetchInit,
       allowPrivate: boolean,
-      privateCidrs: readonly string[] = [],
+      privateCidrs: readonly string[] = EMPTY_CIDRS,
     ) {
       const origin = await resolveUpstreamOrigin(
         url,
@@ -224,7 +315,7 @@ export function createTransport(maxConnections = 1024, options: TransportOptions
       url: URL,
       init: FetchInit,
       allowPrivate: boolean,
-      privateCidrs: readonly string[] = [],
+      privateCidrs: readonly string[] = EMPTY_CIDRS,
     ): Promise<FastUpstreamResult> {
       const origin = await resolveUpstreamOrigin(
         url,
@@ -235,8 +326,6 @@ export function createTransport(maxConnections = 1024, options: TransportOptions
       );
       return useAddresses(origin, pinnedRequest(origin, init), fallbackBudget, pool.sendFast);
     },
-    sseFraming: pool.sseFraming,
-    bufferedBody: pool.bufferedBody,
     close() {
       dns.clear();
       pool.close();
@@ -249,7 +338,7 @@ export async function safeFetch(
   init: RequestInit &
     Pick<PinnedRequestInit, "dispatchDeadline" | "headersValidated" | "onCancelRegister">,
   allowPrivate: boolean,
-  privateCidrs: readonly string[] = [],
+  privateCidrs: readonly string[] = EMPTY_CIDRS,
   send: (url: URL, init: PinnedRequestInit) => Promise<Response> = fetch,
   resolveDns: (
     hostname: string,

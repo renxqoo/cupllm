@@ -27,7 +27,6 @@ import { awardSignupBonusInTx, syncSignupBonusBalanceBestEffort } from "../signu
 import {
   appendSetCookie,
   clearHostOnlyCookie,
-  createSessionMiddleware,
   createSessionRecord,
   getDummyPasswordHash,
   getSessionCookieName,
@@ -35,6 +34,7 @@ import {
   revokePriorSessionCookie,
   verifyPassword,
 } from "../security.ts";
+import { requireClientAuth } from "../middleware/org-guard.ts";
 import { registerAccountSecurityRoutes, toUserView, type UserAuthRow } from "./auth-account.ts";
 import { registerClientPasswordResetRoutes } from "./client-password-reset.ts";
 
@@ -46,8 +46,6 @@ type OAuthAccountRow = {
 };
 
 export function registerClientAuthRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireClient = createSessionMiddleware(deps.db, deps.config, "client");
-
   app.post("/api/v1/auth/register", async (c) => {
     const input = await parseJsonBody(c, emailRegisterInputSchema);
     const ip = getClientIp(c);
@@ -240,7 +238,7 @@ export function registerClientAuthRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDep
     return c.json({ user: toUserView(row), session: sessionResult.session });
   });
 
-  app.post("/api/v1/auth/logout", requireClient, async (c) => {
+  app.post("/api/v1/auth/logout", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     await deps.db`DELETE FROM public.sessions WHERE id = ${auth.session.id}::uuid`;
     const cookieName = getSessionCookieName("client", deps.config.insecureLocalDev);
@@ -248,7 +246,7 @@ export function registerClientAuthRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDep
     return c.json({ ok: true });
   });
 
-  app.get("/api/v1/auth/me", requireClient, async (c) => {
+  app.get("/api/v1/auth/me", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const [[userPwd], oauthAccounts] = await Promise.all([
       deps.db<{ has_password: boolean }[]>`
@@ -276,7 +274,7 @@ export function registerClientAuthRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDep
     });
   });
 
-  app.delete("/api/v1/auth/oauth/:accountId", requireClient, async (c) => {
+  app.delete("/api/v1/auth/oauth/:accountId", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const accountId = requireUuid(c.req.param("accountId"), "accountId");
     const ip = getClientIp(c);
@@ -330,7 +328,7 @@ export function registerClientAuthRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDep
   registerAccountSecurityRoutes(app, deps, {
     prefix: "/api/v1",
     audience: "client",
-    requireAuth: requireClient,
+    requireAuth: requireClientAuth,
   });
 
   registerOAuthRoutes(app, deps);

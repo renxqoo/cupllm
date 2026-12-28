@@ -8,7 +8,7 @@ export type MemoryQuotaGuardOptions = {
   defaultHoldTtlMs?: number | undefined;
   defaultGwId?: string | undefined;
 };
-type OrgEntry = B.QuotaOrgState;
+type OrgEntry = B.QuotaOrgState & { recheck: boolean };
 type HoldEntry = {
   inflight: boolean;
   holdAtoms: bigint;
@@ -146,27 +146,42 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
     if (m.size === 0) holdsByOrg.delete(orgId);
     return n;
   };
-  const applyOrg = (s: B.HydratedOrgBalance) => {
+  const applyOrg = (s: B.HydratedOrgBalance, pending: boolean) => {
     B.assertLuaSafeAtoms(s.exactAvailAtoms, "exactAvailAtoms");
     const [asOf, cur] = [Math.trunc(s.hydratedAsOfMs), orgs.get(s.organizationId)];
+    if (!cur) {
+      orgs.set(s.organizationId, {
+        organizationId: s.organizationId,
+        availAtoms: s.exactAvailAtoms,
+        balanceVersion: s.balanceVersion,
+        hydratedAsOfMs: asOf,
+        frozenDebt: s.frozenDebt,
+        nextExpiryMs: Math.trunc(s.nextExpiryMs),
+        reservedAtoms: 0n,
+        overdraftAtoms: 0n,
+        inflight: 0,
+        holdsCount: 0,
+        recheck: pending,
+      });
+      return true;
+    }
+    const atLeastCurrent =
+      s.balanceVersion > cur.balanceVersion ||
+      (s.balanceVersion === cur.balanceVersion && asOf >= cur.hydratedAsOfMs);
+    if (!pending && atLeastCurrent) {
+      cur.recheck = false;
+    }
     if (
-      cur &&
-      s.balanceVersion <= cur.balanceVersion &&
-      (s.balanceVersion < cur.balanceVersion || asOf <= cur.hydratedAsOfMs)
-    )
+      s.balanceVersion < cur.balanceVersion ||
+      (s.balanceVersion === cur.balanceVersion && asOf <= cur.hydratedAsOfMs)
+    ) {
       return false;
-    orgs.set(s.organizationId, {
-      organizationId: s.organizationId,
-      availAtoms: s.exactAvailAtoms,
-      balanceVersion: s.balanceVersion,
-      hydratedAsOfMs: asOf,
-      frozenDebt: s.frozenDebt,
-      nextExpiryMs: Math.trunc(s.nextExpiryMs),
-      reservedAtoms: cur?.reservedAtoms ?? 0n,
-      overdraftAtoms: cur?.overdraftAtoms ?? 0n,
-      inflight: cur?.inflight ?? 0,
-      holdsCount: cur?.holdsCount ?? 0,
-    });
+    }
+    cur.availAtoms = s.exactAvailAtoms;
+    cur.balanceVersion = s.balanceVersion;
+    cur.hydratedAsOfMs = asOf;
+    cur.frozenDebt = s.frozenDebt;
+    cur.nextExpiryMs = Math.trunc(s.nextExpiryMs);
     return true;
   };
   const applyKey = (s: B.HydratedKeySpend, win: ApiKeySpendWindow | undefined, nowMs: number) => {
@@ -237,7 +252,7 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
     return { keys, tightest, rejected };
   };
 
-  const syncBalance = async (s: B.HydratedOrgBalance) => applyOrg(s);
+  const syncBalance = async (s: B.HydratedOrgBalance) => applyOrg(s, Boolean(s.hasPendingCharges));
   return {
     async countRequest(req) {
       const nowMs = Math.trunc(req.nowMs ?? clock());
@@ -264,7 +279,7 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
       if (req.keyHash && isRevokedAt(req.keyHash, nowMs)) return rej("KEY_REVOKED");
       pruneExpired(n.orgId, nowMs, 64);
       const o = orgs.get(n.orgId);
-      if (!o) return { status: "CACHE_MISS", nowMs, configEpoch };
+      if (!o || o.recheck) return { status: "CACHE_MISS", nowMs, configEpoch };
       if (o.frozenDebt) return rej("FROZEN_DEBT");
       if (o.nextExpiryMs > 0 && nowMs >= o.nextExpiryMs)
         return { status: "STALE_EXPIRY", nowMs, configEpoch };
@@ -486,7 +501,7 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
       const o = orgs.get(orgId);
       if (!o) return { status: "REJECT", reason: "ORG_UNHYDRATED" };
       const h = holdsByOrg.get(orgId)?.get(requestId);
-      if (!h) return { status: "REJECT", reason: "HOLD_NOT_FOUND" };
+      if (!h || !h.inflight) return { status: "REJECT", reason: "HOLD_NOT_FOUND" };
       if (deltaAtoms === 0n) return { status: "OK", newHoldAtoms: h.holdAtoms };
       const nowMs = Math.trunc(topUpOpts?.nowMs ?? clock());
       if (o.frozenDebt) return { status: "REJECT", reason: "FROZEN_DEBT" };
@@ -524,7 +539,7 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
       B.assertNonNegAtoms(targetAtoms, "targetAtoms");
       const o = orgs.get(orgId);
       const h = holdsByOrg.get(orgId)?.get(requestId);
-      if (!o || !h) return null;
+      if (!o || !h || !h.inflight) return null;
       const coveredAtoms = h.holdAtoms + h.overdraftAtoms;
       const releasedAtoms = coveredAtoms - targetAtoms;
       if (releasedAtoms > 0n) {
@@ -598,7 +613,7 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
     async syncSettle(req: B.SyncSettleRequest) {
       const atok = req.actualTokens !== undefined ? req.actualTokens : null;
       const h = req.requestId ? dropHold(req.organizationId, req.requestId, atok) : null;
-      const orgUpdated = applyOrg(req.orgBalance);
+      const orgUpdated = applyOrg(req.orgBalance, true);
       const apiKeyId = req.keySpend?.apiKeyId || h?.apiKeyId || "";
       const windowKey = req.keySpend?.windowKey || h?.windowKey || "";
       const keyUpdated =
@@ -668,7 +683,9 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
     isKeyRevoked: async (h) => isRevokedAt(h, Math.trunc(clock())),
     inspectOrgState: async (orgId) => {
       const o = orgs.get(orgId);
-      return o ? { ...o } : null;
+      if (!o) return null;
+      const { recheck: _, ...rest } = o;
+      return rest;
     },
     inspectKeySpend: async (k, w) => {
       const e = activeKey(k, w, Math.trunc(clock()));

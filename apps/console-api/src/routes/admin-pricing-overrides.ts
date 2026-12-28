@@ -17,7 +17,7 @@ import {
   TS_ISO_FMT,
   writeAuditLog,
 } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 import {
   loadAndClaimDedicatedRateCardInTx,
   type ReferencedRateCard,
@@ -66,9 +66,7 @@ function assertOverrideRateCardCompatible(
 }
 
 export function registerAdminPricingOverrideRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/pricing/overrides", requireAdmin, async (c) => {
+  app.get("/admin/v1/pricing/overrides", requireAdminAuth, async (c) => {
     const query = parseQuery(c, orgPricingOverridesQuerySchema);
     const rows = await deps.db.unsafe<OrgPricingOverrideView[]>(
       `SELECT ${OVERRIDE_COLUMNS}
@@ -83,7 +81,7 @@ export function registerAdminPricingOverrideRoutes(app: Hono<ConsoleEnv>, deps: 
     return c.json({ items: rows });
   });
 
-  app.post("/admin/v1/pricing/overrides", requireAdmin, async (c) => {
+  app.post("/admin/v1/pricing/overrides", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const input = await parseJsonBody(c, createOrgPricingOverrideInputSchema);
     const id = fastUuidV7();
@@ -165,7 +163,7 @@ export function registerAdminPricingOverrideRoutes(app: Hono<ConsoleEnv>, deps: 
     return c.json({ override }, 201);
   });
 
-  app.patch("/admin/v1/pricing/overrides/:overrideId", requireAdmin, async (c) => {
+  app.patch("/admin/v1/pricing/overrides/:overrideId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const overrideId = requireUuid(c.req.param("overrideId"), "overrideId");
     const input = await parseJsonBody(c, updateOrgPricingOverrideInputSchema);
@@ -265,7 +263,7 @@ export function registerAdminPricingOverrideRoutes(app: Hono<ConsoleEnv>, deps: 
     return c.json({ override });
   });
 
-  app.delete("/admin/v1/pricing/overrides/:overrideId", requireAdmin, async (c) => {
+  app.delete("/admin/v1/pricing/overrides/:overrideId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const overrideId = requireUuid(c.req.param("overrideId"), "overrideId");
     const ip = getClientIp(c);

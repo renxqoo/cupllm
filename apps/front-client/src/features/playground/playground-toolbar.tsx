@@ -1,9 +1,9 @@
 import { useState } from 'react'
-import { playgroundLabels } from '@gateway/ai/playground'
 import {
   playgroundOperations,
   type PlaygroundOperation,
 } from '@gateway/ai/values'
+import { playgroundLabels } from '@gateway/console-ui/lib/playground-labels'
 import { SectionCard } from '@gateway/console-ui/page/section-card'
 import { Button } from '@gateway/console-ui/ui/button'
 import { Input } from '@gateway/console-ui/ui/input'

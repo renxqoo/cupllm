@@ -409,6 +409,7 @@ export type PendingSettlement = {
 
 export type SettlementJournal = {
   record(items: readonly SettlementItem[], recoverAfterMs: number): Promise<void>;
+  finalizeHolds?(items: readonly SettlementItem[], recoverAfterMs: number): Promise<void>;
   forget(requestIds: readonly string[]): Promise<void>;
   writeStreams(
     batch: readonly { item: SettlementItem; final: boolean }[],
@@ -514,6 +515,8 @@ export type SettlementBatcherOptions = PR<
   U<number>
 >;
 export type SettlementBatcher = {
+  readonly pendingCount?: number;
+  acceptsAsyncDelivery?: () => boolean;
   submit(
     item: SettlementItem,
     onRecorded?: () => void,

@@ -6,12 +6,16 @@ import {
 } from "./provider/config.ts";
 import { renderEndpointUrl, selectEndpointPath } from "./provider/declarative.ts";
 import { joinBase } from "./provider/endpoint-url.ts";
-import { sanitizeProviderHeaders } from "./provider/guards.ts";
+import {
+  isValidProviderHeaderName,
+  isValidProviderHeaderValue,
+  sanitizeProviderHeaders,
+} from "./provider/guards.ts";
 import {
   mergeOverridesForResolved,
   type MergedProviderOverrides,
 } from "./provider/request-config.ts";
-import { upstreamProtocolFor } from "./provider/request.ts";
+import { upstreamProtocolFor } from "./provider/protocol-resolution.ts";
 import { type DeclarativeProvider } from "./provider/resolved.ts";
 import { getProviderStreamFraming, type ProviderStreamFraming } from "./provider/stream-framing.ts";
 import { ModelError } from "./values/errors.ts";
@@ -32,6 +36,8 @@ export type ProviderBinding = {
   readonly overrides: MergedProviderOverrides;
   readonly streamFraming: ProviderStreamFraming;
   readonly extraHeaderEntries: readonly [string, string][];
+  readonly extraHeadersValidated: boolean;
+  readonly authHeaderValidated: boolean;
   readonly staticEndpoints: Map<string, URL>;
   readonly upstreamProtocols: Map<string, Protocol | null>;
   readonly requestPolicy: RequestPolicy | undefined;
@@ -50,10 +56,19 @@ export function compileProviderBinding(
   );
   const sanitized = sanitizeProviderHeaders(overrides.extra_headers);
   const extraHeaderEntries: [string, string][] = [];
+  let extraHeadersValidated = true;
   for (const [k, v] of Object.entries(sanitized)) {
-    extraHeaderEntries.push([k.toLowerCase(), v]);
+    const lower = k.toLowerCase();
+    if (!isValidProviderHeaderName(lower) || !isValidProviderHeaderValue(v)) {
+      extraHeadersValidated = false;
+    }
+    extraHeaderEntries.push([lower, v]);
   }
   const cfg = resolved.config;
+  const authHeaderValidated =
+    cfg.auth.scheme !== "header" ||
+    (isValidProviderHeaderName(cfg.auth.header_name.toLowerCase()) &&
+      isValidProviderHeaderValue(cfg.auth.prefix ?? ""));
   const payloadPreservesMetering =
     overrides.request_transforms.length === 0 &&
     !overrides.requestRules?.some((rule) => rule.body_transforms?.length) &&
@@ -67,6 +82,8 @@ export function compileProviderBinding(
     resolved,
     overrides,
     extraHeaderEntries,
+    extraHeadersValidated,
+    authHeaderValidated,
     streamFraming: getProviderStreamFraming(resolved.config.stream_framing),
     staticEndpoints: new Map(),
     upstreamProtocols: new Map(),

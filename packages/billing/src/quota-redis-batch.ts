@@ -119,17 +119,15 @@ function isNewerMember(a: B.HydratedMemberAllocation, b: B.HydratedMemberAllocat
   );
 }
 
-type SyncSettleEntry = { readonly idx: number; readonly req: B.SyncSettleRequest };
+export type SyncSettleEntry = { readonly idx: number; readonly req: B.SyncSettleRequest };
 
 type PreparedOrgSyncSettle = {
   readonly keyIndex: Map<string, number>;
   readonly memIndex: Map<string, number>;
-  readonly args: string[];
 };
 
-function prepareOrgSyncSettlePayload(
-  prefix: string,
-  orgId: string,
+function appendOrgSyncSettleArgs(
+  args: string[],
   entries: readonly SyncSettleEntry[],
 ): PreparedOrgSyncSettle {
   let bestOrg = entries[0]!.req.orgBalance;
@@ -160,15 +158,15 @@ function prepareOrgSyncSettlePayload(
   const memList = [...bestMembers.entries()];
   const memIndex = new Map(memList.map(([u], i) => [u, i]));
 
-  const args: string[] = [
-    prefix,
-    orgId,
-    ...orgBalanceArgs(bestOrg),
-    `${entries.length}`,
-    ...entries.map((e) => e.req.requestId),
-    ...entries.map((e) => (e.req.actualTokens === undefined ? "-1" : `${e.req.actualTokens}`)),
-    `${keyList.length}`,
-  ];
+  args.push(...orgBalanceArgs(bestOrg), `${entries.length}`);
+  for (let i = 0; i < entries.length; i++) {
+    args.push(entries[i]!.req.requestId);
+  }
+  for (let i = 0; i < entries.length; i++) {
+    const atok = entries[i]!.req.actualTokens;
+    args.push(atok === undefined ? "-1" : `${atok}`);
+  }
+  args.push(`${keyList.length}`);
   for (const [, { ks, expSec }] of keyList) {
     args.push(ks.apiKeyId, ks.windowKey, `${ks.spentAtoms}`, `${ks.spendVersion}`, `${expSec}`);
   }
@@ -177,7 +175,7 @@ function prepareOrgSyncSettlePayload(
     args.push(ma.userId, ...memberAllocationArgs(ma));
   }
 
-  return { keyIndex, memIndex, args };
+  return { keyIndex, memIndex };
 }
 
 function parseOrgSyncSettleReply(
@@ -185,8 +183,8 @@ function parseOrgSyncSettleReply(
   keyIndex: ReadonlyMap<string, number>,
   memIndex: ReadonlyMap<string, number>,
   reply: readonly unknown[],
-): Map<number, B.SyncSettleResult> {
-  const out = new Map<number, B.SyncSettleResult>();
+  out: Map<number, B.SyncSettleResult>,
+): void {
   let curOrgVer = B.toBigInt(reply[0] ?? "-1", "pov");
   let curOrgAsOf = B.toNum(reply[1] ?? "-1", "poa");
   const relFlags = Array.isArray(reply[2]) ? reply[2] : [];
@@ -240,30 +238,62 @@ function parseOrgSyncSettleReply(
     }
     out.set(idx, res);
   }
-  return out;
 }
 
-export async function runOrgSyncSettleBatch(
+export async function runMultiOrgSyncSettleBatch(
   runLua: LuaRunner,
   prefix: string,
   orgKeys: OrgKeysFn,
-  orgId: string,
-  entries: readonly SyncSettleEntry[],
+  activeOrgsKey: string,
+  byOrg: ReadonlyMap<string, readonly SyncSettleEntry[]>,
 ): Promise<Map<number, B.SyncSettleResult>> {
   const out = new Map<number, B.SyncSettleResult>();
-  if (entries.length === 1) {
-    const only = entries[0]!;
-    const raw = await runLua("SYNC_SETTLE", orgKeys(orgId), buildSingleSyncArgs(prefix, only.req));
-    out.set(only.idx, parseSingleSyncReply(raw, Boolean(only.req.memberAllocation)));
+  if (byOrg.size === 1) {
+    const [orgId, entries] = byOrg.entries().next().value!;
+    if (entries.length === 1) {
+      const only = entries[0]!;
+      const raw = await runLua(
+        "SYNC_SETTLE",
+        orgKeys(orgId),
+        buildSingleSyncArgs(prefix, only.req),
+      );
+      out.set(only.idx, parseSingleSyncReply(raw, Boolean(only.req.memberAllocation)));
+      return out;
+    }
+    const args: string[] = [prefix, orgId];
+    const { keyIndex, memIndex } = appendOrgSyncSettleArgs(args, entries);
+    const reply = await runLua("SYNC_SETTLE_BATCH", orgKeys(orgId), args);
+    if (!Array.isArray(reply) || reply.length < 6) {
+      throw new B.QuotaUnavailableError("Bad SYNC_SETTLE_BATCH reply");
+    }
+    parseOrgSyncSettleReply(entries, keyIndex, memIndex, reply, out);
     return out;
   }
 
-  const { keyIndex, memIndex, args } = prepareOrgSyncSettlePayload(prefix, orgId, entries);
-  const reply = await runLua("SYNC_SETTLE_BATCH", orgKeys(orgId), args);
-  if (!Array.isArray(reply) || reply.length < 6) {
-    throw new B.QuotaUnavailableError("Bad SYNC_SETTLE_BATCH reply");
+  const args: string[] = [prefix, `${byOrg.size}`];
+  const orgMeta: {
+    readonly entries: readonly SyncSettleEntry[];
+    readonly keyIndex: Map<string, number>;
+    readonly memIndex: Map<string, number>;
+  }[] = [];
+  for (const [orgId, entries] of byOrg) {
+    args.push(orgId);
+    const { keyIndex, memIndex } = appendOrgSyncSettleArgs(args, entries);
+    orgMeta.push({ entries, keyIndex, memIndex });
   }
-  return parseOrgSyncSettleReply(entries, keyIndex, memIndex, reply);
+  const reply = await runLua("SYNC_SETTLE_MULTI", [activeOrgsKey], args);
+  if (!Array.isArray(reply) || reply.length !== orgMeta.length) {
+    throw new B.QuotaUnavailableError("Bad SYNC_SETTLE_MULTI reply");
+  }
+  for (let i = 0; i < orgMeta.length; i++) {
+    const sub = reply[i];
+    if (!Array.isArray(sub) || sub.length < 6) {
+      throw new B.QuotaUnavailableError("Bad SYNC_SETTLE_MULTI org reply");
+    }
+    const meta = orgMeta[i]!;
+    parseOrgSyncSettleReply(meta.entries, meta.keyIndex, meta.memIndex, sub, out);
+  }
+  return out;
 }
 
 export async function runRenewHoldBatch(
@@ -307,43 +337,67 @@ export async function runRenewHoldBatch(
   return results;
 }
 
+function pushReserveItemArgs(
+  args: string[],
+  prefix: string,
+  req: B.ReserveRequest,
+  n: NormalizedReserve,
+): void {
+  args.push(
+    n.requestId,
+    n.apiKeyId,
+    n.gwId,
+    `${n.maxEst}`,
+    `${n.minBal}`,
+    `${n.ttlMs}`,
+    `${n.orgMaxConc}`,
+    `${n.keyMaxConc}`,
+    `${n.rpmLimit}`,
+    `${n.tpmLimit}`,
+    `${n.estTokens}`,
+    `${n.spendLimit ?? -1n}`,
+    n.explicitWindowKey ? n.windowKey : "",
+    `${n.explicitWindowKey ? n.winExpSec : 0}`,
+    n.spendWindow ?? "",
+    n.memberUserId,
+    req.keyHash ? `${prefix}:key:revoked:${req.keyHash}` : "",
+    n.modelId,
+    `${n.orgRpmLimit}`,
+    `${n.orgTpmLimit}`,
+    `${n.orgModelMaxConc}`,
+    `${n.orgModelRpmLimit}`,
+    `${n.orgModelTpmLimit}`,
+    `${n.keyModelMaxConc}`,
+    `${n.keyModelRpmLimit}`,
+    `${n.keyModelTpmLimit}`,
+    `${n.overdraft}`,
+    `${n.overdraftLimit}`,
+  );
+}
+
 export function buildReserveBatchArgs(
   prefix: string,
   orgId: string,
   items: readonly { req: B.ReserveRequest; n: NormalizedReserve }[],
 ): string[] {
   const args: string[] = [prefix, orgId, `${items.length}`];
-  for (const { req, n } of items) {
-    args.push(
-      n.requestId,
-      n.apiKeyId,
-      n.gwId,
-      `${n.maxEst}`,
-      `${n.minBal}`,
-      `${n.ttlMs}`,
-      `${n.orgMaxConc}`,
-      `${n.keyMaxConc}`,
-      `${n.rpmLimit}`,
-      `${n.tpmLimit}`,
-      `${n.estTokens}`,
-      `${n.spendLimit ?? -1n}`,
-      n.explicitWindowKey ? n.windowKey : "",
-      `${n.explicitWindowKey ? n.winExpSec : 0}`,
-      n.spendWindow ?? "",
-      n.memberUserId,
-      req.keyHash ? `${prefix}:key:revoked:${req.keyHash}` : "",
-      n.modelId,
-      `${n.orgRpmLimit}`,
-      `${n.orgTpmLimit}`,
-      `${n.orgModelMaxConc}`,
-      `${n.orgModelRpmLimit}`,
-      `${n.orgModelTpmLimit}`,
-      `${n.keyModelMaxConc}`,
-      `${n.keyModelRpmLimit}`,
-      `${n.keyModelTpmLimit}`,
-      `${n.overdraft}`,
-      `${n.overdraftLimit}`,
-    );
-  }
+  for (const { req, n } of items) pushReserveItemArgs(args, prefix, req, n);
   return args;
+}
+
+export function buildReserveMultiArgs<T extends { req: B.ReserveRequest; n: NormalizedReserve }>(
+  prefix: string,
+  byOrg: ReadonlyMap<string, readonly T[]>,
+): { readonly ordered: T[]; readonly args: string[] } {
+  const ordered: T[] = [];
+  const args: string[] = [prefix, `${byOrg.size}`];
+  for (const [orgId, items] of byOrg) {
+    args.push(orgId, `${items.length}`);
+    for (let i = 0; i < items.length; i++) {
+      const entry = items[i]!;
+      ordered.push(entry);
+      pushReserveItemArgs(args, prefix, entry.req, entry.n);
+    }
+  }
+  return { ordered, args };
 }

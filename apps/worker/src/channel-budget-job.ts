@@ -12,7 +12,7 @@ import {
 } from "@gateway/kernel";
 import { safeFetch } from "@gateway/runtime";
 import type { SQL } from "bun";
-import { signAlertPayload } from "./alerts-and-mail-job.ts";
+import { signAlertPayload } from "./alert-webhook-dispatcher.ts";
 import type { ChannelHealthJobOptions } from "./channel-health-job.ts";
 import { asJsonParam, insertChannelHealthEvent } from "./channel-probe-job.ts";
 
@@ -29,6 +29,57 @@ type CurrencySpendGroupRow = {
   supplier_cost_atoms: string;
   supplier_cost_usd_atoms: string;
 };
+
+type ChannelCurrencySpendGroupRow = CurrencySpendGroupRow & {
+  channel_id: string;
+};
+
+async function queryWindowChannelSpend(
+  db: SQL,
+  channelIds: readonly string[],
+  windowStartIso: string,
+  windowEndIso: string,
+): Promise<Map<string, CurrencySpendGroupRow[]>> {
+  const byChannel = new Map<string, CurrencySpendGroupRow[]>();
+  if (channelIds.length === 0) return byChannel;
+  const idsParam = typeof db.array === "function" ? db.array([...channelIds], "UUID") : channelIds;
+  const rows = await db<ChannelCurrencySpendGroupRow[]>`
+    SELECT
+      channel_id,
+      supplier_currency,
+      coalesce(sum(
+        CASE
+          WHEN refunded_atoms <= 0 OR customer_cost_atoms <= 0 THEN supplier_cost_atoms
+          WHEN refunded_atoms >= customer_cost_atoms THEN 0::bigint
+          ELSE floor((supplier_cost_atoms::numeric * (customer_cost_atoms - refunded_atoms)::numeric) / customer_cost_atoms::numeric)::bigint
+        END
+      ), 0)::text AS supplier_cost_atoms,
+      coalesce(sum(
+        CASE
+          WHEN refunded_atoms <= 0 OR customer_cost_atoms <= 0 THEN supplier_cost_usd_atoms
+          WHEN refunded_atoms >= customer_cost_atoms THEN 0::bigint
+          ELSE floor((supplier_cost_usd_atoms::numeric * (customer_cost_atoms - refunded_atoms)::numeric) / customer_cost_atoms::numeric)::bigint
+        END
+      ), 0)::text AS supplier_cost_usd_atoms
+    FROM public.usage_charges
+    WHERE channel_id = ANY(${idsParam}::uuid[])
+      AND status = 'SETTLED'
+      AND created_at >= ${windowStartIso}::timestamptz
+      AND created_at < ${windowEndIso}::timestamptz
+    GROUP BY channel_id, supplier_currency
+  `;
+  for (const row of rows) {
+    const channelId = row.channel_id;
+    const list = byChannel.get(channelId) ?? [];
+    list.push({
+      supplier_currency: row.supplier_currency,
+      supplier_cost_atoms: row.supplier_cost_atoms,
+      supplier_cost_usd_atoms: row.supplier_cost_usd_atoms,
+    });
+    byChannel.set(channelId, list);
+  }
+  return byChannel;
+}
 
 async function sendSoftBudgetAlert(
   webhookUrl: string,
@@ -140,39 +191,23 @@ export async function checkChannelSoftBudgets(
   const nextDayIso = new Date(Date.UTC(utcYear, utcMonth, utcDay + 1)).toISOString();
   const monthStartIso = new Date(Date.UTC(utcYear, utcMonth, 1)).toISOString();
   const nextMonthIso = new Date(Date.UTC(utcYear, utcMonth + 1, 1)).toISOString();
+  const dailyChannelIds = channels
+    .filter((ch) => ch.soft_budget_window === "DAILY")
+    .map((ch) => ch.id);
+  const monthlyChannelIds = channels
+    .filter((ch) => ch.soft_budget_window === "MONTHLY")
+    .map((ch) => ch.id);
+  const [dailySpend, monthlySpend] = await Promise.all([
+    queryWindowChannelSpend(db, dailyChannelIds, dayStartIso, nextDayIso),
+    queryWindowChannelSpend(db, monthlyChannelIds, monthStartIso, nextMonthIso),
+  ]);
   const disabledChannelIds: string[] = [];
 
   for (const channel of channels) {
     const budget = BigInt(channel.soft_budget_usd_atoms);
     const budgetCurrency = channel.soft_budget_currency ?? "USD";
     const isDaily = channel.soft_budget_window === "DAILY";
-    const windowStartIso = isDaily ? dayStartIso : monthStartIso;
-    const windowEndIso = isDaily ? nextDayIso : nextMonthIso;
-
-    const grouped = await db<CurrencySpendGroupRow[]>`
-      SELECT
-        supplier_currency,
-        coalesce(sum(
-          CASE
-            WHEN refunded_atoms <= 0 OR customer_cost_atoms <= 0 THEN supplier_cost_atoms
-            WHEN refunded_atoms >= customer_cost_atoms THEN 0::bigint
-            ELSE floor((supplier_cost_atoms::numeric * (customer_cost_atoms - refunded_atoms)::numeric) / customer_cost_atoms::numeric)::bigint
-          END
-        ), 0)::text AS supplier_cost_atoms,
-        coalesce(sum(
-          CASE
-            WHEN refunded_atoms <= 0 OR customer_cost_atoms <= 0 THEN supplier_cost_usd_atoms
-            WHEN refunded_atoms >= customer_cost_atoms THEN 0::bigint
-            ELSE floor((supplier_cost_usd_atoms::numeric * (customer_cost_atoms - refunded_atoms)::numeric) / customer_cost_atoms::numeric)::bigint
-          END
-        ), 0)::text AS supplier_cost_usd_atoms
-      FROM public.usage_charges
-      WHERE channel_id = ${channel.id}::uuid
-        AND status = 'SETTLED'
-        AND created_at >= ${windowStartIso}::timestamptz
-        AND created_at < ${windowEndIso}::timestamptz
-      GROUP BY supplier_currency
-    `;
+    const grouped = (isDaily ? dailySpend : monthlySpend).get(channel.id) ?? [];
 
     const { spent, fxMissing } = sumSpendInBudgetCurrency(
       grouped,

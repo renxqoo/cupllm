@@ -151,6 +151,7 @@ describe("Deep review worker and billing regressions", () => {
       if (q.includes("FROM public.usage_charges") && q.includes("supplier_cost_usd_atoms")) {
         return [
           {
+            channel_id: chId,
             supplier_currency: "USD",
             supplier_cost_atoms: "500",
             supplier_cost_usd_atoms: "500",
@@ -280,13 +281,13 @@ describe("Deep review worker and billing regressions", () => {
         }
         if (q.includes("FROM public.usage_charges")) {
           chargeQueries.push({ sql: q, values });
-          return [
-            {
-              supplier_currency: "USD",
-              supplier_cost_atoms: "5000000000",
-              supplier_cost_usd_atoms: "5000000000",
-            },
-          ];
+          const ids = Array.isArray(values[0]) ? (values[0] as string[]) : [String(values[0])];
+          return ids.map((id) => ({
+            channel_id: id,
+            supplier_currency: "USD",
+            supplier_cost_atoms: "5000000000",
+            supplier_cost_usd_atoms: "5000000000",
+          }));
         }
         if (q.includes("FROM public.usage_daily_rollups")) {
           return [{ spent_usd_atoms: "500" }];

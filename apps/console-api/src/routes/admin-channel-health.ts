@@ -30,7 +30,7 @@ import {
   writeAuditLog,
 } from "../http.ts";
 import { executeChannelTestProbe, loadChannelAndSecret } from "../lib/channel-probe.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 import { queryChannelHealthTimeseries } from "./admin-channel-health-metrics.ts";
 import { queryChannelHealthSummary } from "./admin-channel-health-sla.ts";
 
@@ -121,19 +121,17 @@ async function insertHealthEvent(
 }
 
 export function registerAdminChannelHealthRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/channels/health/summary", requireAdmin, async (c) => {
+  app.get("/admin/v1/channels/health/summary", requireAdminAuth, async (c) => {
     const query = parseQuery(c, healthSummaryQuerySchema);
     return c.json(await queryChannelHealthSummary(deps.db, query));
   });
 
-  app.get("/admin/v1/channels/health/timeseries", requireAdmin, async (c) => {
+  app.get("/admin/v1/channels/health/timeseries", requireAdminAuth, async (c) => {
     const query = parseQuery(c, healthTimeseriesQuerySchema);
     return c.json(await queryChannelHealthTimeseries(deps.db, query));
   });
 
-  app.get("/admin/v1/channels/health/events", requireAdmin, async (c) => {
+  app.get("/admin/v1/channels/health/events", requireAdminAuth, async (c) => {
     const query = parseQuery(c, healthEventsQuerySchema);
     const rows = await deps.db<RawHealthEventRow[]>`
       SELECT
@@ -163,7 +161,7 @@ export function registerAdminChannelHealthRoutes(app: Hono<ConsoleEnv>, deps: Co
     return c.json({ items: page.items, next_cursor: page.nextCursor });
   });
 
-  app.post("/admin/v1/channels/:channelId/test", requireAdmin, async (c) => {
+  app.post("/admin/v1/channels/:channelId/test", requireAdminAuth, async (c) => {
     const channelId = requireUuid(c.req.param("channelId"), "channelId");
     const input = await parseOptionalJsonBody(c, channelTestInputSchema, {});
     const { channel, routingPolicy, secret, keyId } = await loadChannelAndSecret(
@@ -225,7 +223,7 @@ export function registerAdminChannelHealthRoutes(app: Hono<ConsoleEnv>, deps: Co
     return c.json(result);
   });
 
-  app.post("/admin/v1/channels/:channelId/balance/refresh", requireAdmin, async (c) => {
+  app.post("/admin/v1/channels/:channelId/balance/refresh", requireAdminAuth, async (c) => {
     const channelId = requireUuid(c.req.param("channelId"), "channelId");
     const input = await parseOptionalJsonBody(c, balanceRefreshBodySchema, {});
     const { channel, routingPolicy, secret } = await loadChannelAndSecret(
@@ -260,7 +258,7 @@ export function registerAdminChannelHealthRoutes(app: Hono<ConsoleEnv>, deps: Co
     return c.json({ channel_id: channelId, upstream_balance_snapshot: snapshot });
   });
 
-  app.post("/admin/v1/channels/:channelId/circuit/reset", requireAdmin, async (c) => {
+  app.post("/admin/v1/channels/:channelId/circuit/reset", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const channelId = requireUuid(c.req.param("channelId"), "channelId");
     const ip = getClientIp(c);
@@ -320,7 +318,7 @@ export function registerAdminChannelHealthRoutes(app: Hono<ConsoleEnv>, deps: Co
     });
   });
 
-  app.put("/admin/v1/channels/:channelId/runtime-override", requireAdmin, async (c) => {
+  app.put("/admin/v1/channels/:channelId/runtime-override", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const channelId = requireUuid(c.req.param("channelId"), "channelId");
     const input = await parseJsonBody(c, upsertChannelRuntimeOverrideInputSchema);
@@ -378,7 +376,7 @@ export function registerAdminChannelHealthRoutes(app: Hono<ConsoleEnv>, deps: Co
     return c.json({ override });
   });
 
-  app.delete("/admin/v1/channels/:channelId/runtime-override", requireAdmin, async (c) => {
+  app.delete("/admin/v1/channels/:channelId/runtime-override", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const channelId = requireUuid(c.req.param("channelId"), "channelId");
     const ip = getClientIp(c);

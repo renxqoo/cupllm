@@ -20,7 +20,7 @@ import {
   TS_ISO_FMT,
   writeAuditLog,
 } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 import { enqueuePasswordResetInTx } from "./client-password-reset.ts";
 
 const conservationQuerySchema = z
@@ -77,9 +77,7 @@ type RawInvoiceRow = {
 };
 
 export function registerAdminOpsActionsRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/billing/conservation", requireAdmin, async (c) => {
+  app.get("/admin/v1/billing/conservation", requireAdminAuth, async (c) => {
     const query = parseQuery(c, conservationQuerySchema);
     const includeRedis = query.include_redis === "true";
     const report = await auditBillingConservation(deps.db, includeRedis ? deps.quotaGuard : null);
@@ -154,7 +152,7 @@ export function registerAdminOpsActionsRoutes(app: Hono<ConsoleEnv>, deps: Conso
     });
   });
 
-  app.get("/admin/v1/invoices/export.csv", requireAdmin, async (c) => {
+  app.get("/admin/v1/invoices/export.csv", requireAdminAuth, async (c) => {
     const query = parseQuery(c, adminInvoicesCsvQuerySchema);
     const csv = await deps.payments.exportInvoicesCsv({
       organizationId: query.organization_id,
@@ -171,7 +169,7 @@ export function registerAdminOpsActionsRoutes(app: Hono<ConsoleEnv>, deps: Conso
     });
   });
 
-  app.post("/admin/v1/invoices/:invoiceId/void", requireAdmin, async (c) => {
+  app.post("/admin/v1/invoices/:invoiceId/void", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const invoiceId = requireUuid(c.req.param("invoiceId"), "invoiceId");
     const input = await parseJsonBody(c, voidInvoiceInputSchema);
@@ -218,7 +216,7 @@ export function registerAdminOpsActionsRoutes(app: Hono<ConsoleEnv>, deps: Conso
     return c.json({ invoice });
   });
 
-  app.get("/admin/v1/orgs/:orgId/wallet/grants", requireAdmin, async (c) => {
+  app.get("/admin/v1/orgs/:orgId/wallet/grants", requireAdminAuth, async (c) => {
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const [org] = await deps.db<{ id: string }[]>`
       SELECT id FROM public.organizations WHERE id = ${orgId}::uuid
@@ -240,7 +238,7 @@ export function registerAdminOpsActionsRoutes(app: Hono<ConsoleEnv>, deps: Conso
     return c.json({ items });
   });
 
-  app.post("/admin/v1/orgs/:orgId/wallet/grants/:grantId/revoke", requireAdmin, async (c) => {
+  app.post("/admin/v1/orgs/:orgId/wallet/grants/:grantId/revoke", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const grantId = requireUuid(c.req.param("grantId"), "grantId");
@@ -264,7 +262,7 @@ export function registerAdminOpsActionsRoutes(app: Hono<ConsoleEnv>, deps: Conso
     });
   });
 
-  app.get("/admin/v1/users/:userId/detail", requireAdmin, async (c) => {
+  app.get("/admin/v1/users/:userId/detail", requireAdminAuth, async (c) => {
     const userId = requireUuid(c.req.param("userId"), "userId");
     const [userRow] = await deps.db<(AuthUserView & { has_password: boolean })[]>`
       SELECT
@@ -321,7 +319,7 @@ export function registerAdminOpsActionsRoutes(app: Hono<ConsoleEnv>, deps: Conso
     });
   });
 
-  app.post("/admin/v1/users/:userId/password-reset", requireAdmin, async (c) => {
+  app.post("/admin/v1/users/:userId/password-reset", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const userId = requireUuid(c.req.param("userId"), "userId");
     const ip = getClientIp(c);

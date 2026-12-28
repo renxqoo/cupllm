@@ -22,7 +22,7 @@ import {
   createOrgWithWalletInTx,
   readEnterpriseOnboardingMode,
 } from "../org-provisioning.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireClientAuth } from "../middleware/org-guard.ts";
 
 const MAX_PENDING_APPLICATIONS_PER_USER = 3;
 
@@ -30,9 +30,7 @@ export function registerClientEnterpriseApplicationRoutes(
   app: Hono<ConsoleEnv>,
   deps: ConsoleDeps,
 ): void {
-  const requireClient = createSessionMiddleware(deps.db, deps.config, "client");
-
-  app.get("/api/v1/enterprise-applications", requireClient, async (c) => {
+  app.get("/api/v1/enterprise-applications", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const [mode, rows] = await Promise.all([
       readEnterpriseOnboardingMode(deps.db),
@@ -54,7 +52,7 @@ export function registerClientEnterpriseApplicationRoutes(
     });
   });
 
-  app.post("/api/v1/enterprise-applications", requireClient, async (c) => {
+  app.post("/api/v1/enterprise-applications", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const input = await parseJsonBody(c, createEnterpriseApplicationInputSchema);
     const mode = await readEnterpriseOnboardingMode(deps.db);
@@ -236,47 +234,51 @@ export function registerClientEnterpriseApplicationRoutes(
     return c.json(outcome, 201);
   });
 
-  app.post("/api/v1/enterprise-applications/:applicationId/cancel", requireClient, async (c) => {
-    const auth = c.get("auth")!;
-    const applicationId = requireUuid(c.req.param("applicationId"), "applicationId");
-    const ip = getClientIp(c);
+  app.post(
+    "/api/v1/enterprise-applications/:applicationId/cancel",
+    requireClientAuth,
+    async (c) => {
+      const auth = c.get("auth")!;
+      const applicationId = requireUuid(c.req.param("applicationId"), "applicationId");
+      const ip = getClientIp(c);
 
-    const application = await deps.db.begin("isolation level read committed", async (tx) => {
-      const [existing] = await tx<{ id: string; applicant_user_id: string; status: string }[]>`
+      const application = await deps.db.begin("isolation level read committed", async (tx) => {
+        const [existing] = await tx<{ id: string; applicant_user_id: string; status: string }[]>`
         SELECT id, applicant_user_id, status
         FROM public.enterprise_applications
         WHERE id = ${applicationId}::uuid
         FOR UPDATE
       `;
-      if (!existing || existing.applicant_user_id !== auth.user.id) {
-        throw new GatewayError(404, "application_not_found", "Enterprise application not found");
-      }
-      if (existing.status !== "PENDING") {
-        throw new GatewayError(
-          409,
-          "application_already_processed",
-          "Only pending enterprise applications can be cancelled",
-        );
-      }
-      await tx`
+        if (!existing || existing.applicant_user_id !== auth.user.id) {
+          throw new GatewayError(404, "application_not_found", "Enterprise application not found");
+        }
+        if (existing.status !== "PENDING") {
+          throw new GatewayError(
+            409,
+            "application_already_processed",
+            "Only pending enterprise applications can be cancelled",
+          );
+        }
+        await tx`
         UPDATE public.enterprise_applications
         SET status = 'CANCELLED', updated_at = now()
         WHERE id = ${applicationId}::uuid
       `;
-      await writeAuditLog(tx, {
-        actorUserId: auth.user.id,
-        action: "enterprise_application.cancel",
-        targetType: "enterprise_application",
-        targetId: applicationId,
-        payload: {},
-        ip,
+        await writeAuditLog(tx, {
+          actorUserId: auth.user.id,
+          action: "enterprise_application.cancel",
+          targetType: "enterprise_application",
+          targetId: applicationId,
+          payload: {},
+          ip,
+        });
+        const updated = await findEnterpriseApplicationById(tx, applicationId);
+        if (!updated) {
+          throw new GatewayError(404, "application_not_found", "Enterprise application not found");
+        }
+        return updated;
       });
-      const updated = await findEnterpriseApplicationById(tx, applicationId);
-      if (!updated) {
-        throw new GatewayError(404, "application_not_found", "Enterprise application not found");
-      }
-      return updated;
-    });
-    return c.json({ application });
-  });
+      return c.json({ application });
+    },
+  );
 }

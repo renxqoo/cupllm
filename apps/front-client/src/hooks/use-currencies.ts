@@ -1,51 +1,27 @@
-import { useEffect, useMemo } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useMemo } from 'react'
 import { currenciesApi } from '@/api'
+import { createUseCurrenciesHook } from '@gateway/console-ui/hooks/use-currencies'
 import {
-  BUILTIN_CURRENCY_LIST,
+  DEFAULT_CURRENCIES,
   resolveCurrencyMetadata,
-  setCurrencyRegistry,
-  useCurrencyRegistry,
-  type CurrencyMetadata,
-  type CurrencyRegistryMap,
+  type CurrencyRegistryEntry,
 } from '@gateway/console-ui/lib/currency-registry'
 import { type CurrencyView } from '@/api/currencies'
 
-const fallbackCurrencies: CurrencyView[] = BUILTIN_CURRENCY_LIST.map(
-  (item) => ({
-    ...item,
-    created_at: '',
-  })
-)
+const fallbackCurrencies: CurrencyView[] = DEFAULT_CURRENCIES.map((item) => ({
+  ...item,
+  created_at: '',
+}))
+
+const useClientCurrenciesBase = createUseCurrenciesHook<CurrencyView>({
+  queryKey: ['client-currencies'],
+  queryFn: () => currenciesApi.listClientCurrencies(),
+  fallbackItems: fallbackCurrencies,
+  staleTime: 60_000,
+})
 
 export function useCurrencies() {
-  const registryByCode = useCurrencyRegistry()
-
-  const query = useQuery({
-    queryKey: ['client-currencies'],
-    queryFn: () => currenciesApi.listClientCurrencies(),
-    staleTime: 60_000,
-  })
-
-  useEffect(() => {
-    if (query.data?.items && query.data.items.length > 0) {
-      setCurrencyRegistry(query.data.items)
-    }
-  }, [query.data])
-
-  const currencies = useMemo(() => {
-    const items = query.data?.items
-    if (items && items.length > 0) return items
-    return fallbackCurrencies
-  }, [query.data])
-
-  const byCode = useMemo<CurrencyRegistryMap>(() => {
-    const map: Record<string, CurrencyMetadata> = { ...registryByCode }
-    for (const item of currencies) {
-      map[item.code.toUpperCase()] = item
-    }
-    return map
-  }, [currencies, registryByCode])
+  const { query, currencies, registry } = useClientCurrenciesBase()
 
   const settlementCurrencies = useMemo(() => {
     const enabled = currencies.filter((item) => item.settlement_enabled)
@@ -63,9 +39,9 @@ export function useCurrencies() {
     currencies,
     settlementCurrencies,
     fiatPaymentCurrencies,
-    byCode,
-    getCurrency: (code: string): CurrencyMetadata =>
-      resolveCurrencyMetadata(code, byCode),
+    byCode: registry,
+    getCurrency: (code: string): CurrencyRegistryEntry =>
+      resolveCurrencyMetadata(code, registry),
     loading: query.isPending,
     error: query.error,
     refetch: () => {

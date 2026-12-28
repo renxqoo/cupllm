@@ -511,7 +511,7 @@ describe("connection pool profiles", () => {
       applicationName: "stg-console",
     });
     expect(DB_POOL_PROFILES.worker).toEqual({
-      max: 4,
+      max: 10,
       statementTimeoutMs: 30_000,
       idleInTransactionSessionTimeoutMs: 10_000,
       lockTimeoutMs: 5_000,

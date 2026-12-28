@@ -467,6 +467,10 @@ export async function startRiskControlHarness(redisPrefix: string): Promise<Risk
   }
 
   async function assertCleanConservation(): Promise<void> {
+    await Promise.all([
+      gateway1.deps.settlementBatcher.drain(),
+      gateway2.deps.settlementBatcher.drain(),
+    ]);
     const report = await auditBillingConservation(db, quotaGuard);
     if (!report.ok) {
       throw new Error(`Conservation violation: ${report.violations.join("; ")}`);

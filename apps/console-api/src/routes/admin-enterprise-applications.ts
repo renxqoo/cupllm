@@ -29,7 +29,7 @@ import {
   type RawEnterpriseAppRow,
 } from "../lib/enterprise-application-queries.ts";
 import { assertSettlementCurrencyEnabled, createOrgWithWalletInTx } from "../org-provisioning.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 
 const adminApplicationsQuerySchema = z
   .object({
@@ -48,9 +48,7 @@ export function registerAdminEnterpriseApplicationRoutes(
   app: Hono<ConsoleEnv>,
   deps: ConsoleDeps,
 ): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/enterprise-applications", requireAdmin, async (c) => {
+  app.get("/admin/v1/enterprise-applications", requireAdminAuth, async (c) => {
     const query = parseQuery(c, adminApplicationsQuerySchema);
     const searchPattern = query.q ? `%${query.q}%` : null;
     const statusFilter = query.status ?? null;
@@ -120,33 +118,36 @@ export function registerAdminEnterpriseApplicationRoutes(
     });
   });
 
-  app.post("/admin/v1/enterprise-applications/:applicationId/approve", requireAdmin, async (c) => {
-    const auth = c.get("auth")!;
-    const applicationId = requireUuid(c.req.param("applicationId"), "applicationId");
-    const input = await parseJsonBody(c, approveEnterpriseApplicationInputSchema);
-    const ip = getClientIp(c);
+  app.post(
+    "/admin/v1/enterprise-applications/:applicationId/approve",
+    requireAdminAuth,
+    async (c) => {
+      const auth = c.get("auth")!;
+      const applicationId = requireUuid(c.req.param("applicationId"), "applicationId");
+      const input = await parseJsonBody(c, approveEnterpriseApplicationInputSchema);
+      const ip = getClientIp(c);
 
-    let approved: {
-      readonly application: EnterpriseApplicationView;
-      readonly organization: OrganizationView;
-      readonly grant: { grant_id: string | null; amount_atoms: string; currency: string } | null;
-      readonly grantSyncSnapshot: HydratedOrgBalance | null;
-    };
-    try {
-      approved = await deps.db.begin("isolation level read committed", async (tx) => {
-        const [existing] = await tx<
-          {
-            id: string;
-            applicant_user_id: string;
-            company_name: string;
-            slug: string | null;
-            settlement_currency: string;
-            legal_name: string;
-            tax_id: string | null;
-            billing_email: string | null;
-            status: string;
-          }[]
-        >`
+      let approved: {
+        readonly application: EnterpriseApplicationView;
+        readonly organization: OrganizationView;
+        readonly grant: { grant_id: string | null; amount_atoms: string; currency: string } | null;
+        readonly grantSyncSnapshot: HydratedOrgBalance | null;
+      };
+      try {
+        approved = await deps.db.begin("isolation level read committed", async (tx) => {
+          const [existing] = await tx<
+            {
+              id: string;
+              applicant_user_id: string;
+              company_name: string;
+              slug: string | null;
+              settlement_currency: string;
+              legal_name: string;
+              tax_id: string | null;
+              billing_email: string | null;
+              status: string;
+            }[]
+          >`
           SELECT
             id, applicant_user_id, company_name, slug, settlement_currency,
             legal_name, tax_id, billing_email, status
@@ -154,74 +155,78 @@ export function registerAdminEnterpriseApplicationRoutes(
           WHERE id = ${applicationId}::uuid
           FOR UPDATE
         `;
-        if (!existing) {
-          throw new GatewayError(404, "application_not_found", "Enterprise application not found");
-        }
-        if (existing.status !== "PENDING") {
-          throw new GatewayError(
-            409,
-            "application_already_processed",
-            "Enterprise application has already been processed",
-          );
-        }
+          if (!existing) {
+            throw new GatewayError(
+              404,
+              "application_not_found",
+              "Enterprise application not found",
+            );
+          }
+          if (existing.status !== "PENDING") {
+            throw new GatewayError(
+              409,
+              "application_already_processed",
+              "Enterprise application has already been processed",
+            );
+          }
 
-        const [applicant] = await tx<{ id: string; disabled: boolean }[]>`
+          const [applicant] = await tx<{ id: string; disabled: boolean }[]>`
           SELECT id, disabled
           FROM public.users
           WHERE id = ${existing.applicant_user_id}::uuid
           FOR SHARE
         `;
-        if (applicant?.disabled) {
-          throw new GatewayError(
-            409,
-            "user_disabled",
-            "Cannot approve enterprise application for a disabled user",
-          );
-        }
+          if (applicant?.disabled) {
+            throw new GatewayError(
+              409,
+              "user_disabled",
+              "Cannot approve enterprise application for a disabled user",
+            );
+          }
 
-        const currency = await assertSettlementCurrencyEnabled(
-          tx,
-          input.settlement_currency ?? existing.settlement_currency,
-        );
-        const createdOrg = await createOrgWithWalletInTx(tx, {
-          ownerUserId: existing.applicant_user_id,
-          name: existing.company_name,
-          slug: existing.slug ?? undefined,
-          kind: "TEAM",
-          settlementCurrency: currency,
-          isInternal: false,
-          customerGroupId: input.customer_group_id ?? null,
-          minBalanceAtoms: input.min_balance_atoms,
-          maxConcurrency: input.max_concurrency,
-          rpmLimit: input.rpm_limit ?? null,
-          tpmLimit: input.tpm_limit ?? null,
-        });
-        await maybeUpsertBillingProfileInTx(tx, createdOrg.id, {
-          legalName: existing.legal_name,
-          taxId: existing.tax_id,
-          billingEmail: existing.billing_email,
-        });
-        let grant: { grant_id: string | null; amount_atoms: string; currency: string } | null =
-          null;
-        let grantSyncSnapshot: HydratedOrgBalance | null = null;
-        if (input.initial_grant_atoms) {
-          const granted = await grantCreditInTx(tx, {
-            organizationId: createdOrg.id,
-            source: "ADMIN_GRANT",
-            amountAtoms: BigInt(input.initial_grant_atoms),
-            expiresAt: input.grant_expires_at ?? null,
-            idempotencyKey: `enterprise_app_grant:${applicationId}`,
-            referenceType: "enterprise_application",
-            referenceId: applicationId,
+          const currency = await assertSettlementCurrencyEnabled(
+            tx,
+            input.settlement_currency ?? existing.settlement_currency,
+          );
+          const createdOrg = await createOrgWithWalletInTx(tx, {
+            ownerUserId: existing.applicant_user_id,
+            name: existing.company_name,
+            slug: existing.slug ?? undefined,
+            kind: "TEAM",
+            settlementCurrency: currency,
+            isInternal: false,
+            customerGroupId: input.customer_group_id ?? null,
+            minBalanceAtoms: input.min_balance_atoms,
+            maxConcurrency: input.max_concurrency,
+            rpmLimit: input.rpm_limit ?? null,
+            tpmLimit: input.tpm_limit ?? null,
           });
-          grant = {
-            grant_id: granted.result.grantId,
-            amount_atoms: input.initial_grant_atoms,
-            currency,
-          };
-          grantSyncSnapshot = granted.syncSnapshot;
-        }
-        await tx`
+          await maybeUpsertBillingProfileInTx(tx, createdOrg.id, {
+            legalName: existing.legal_name,
+            taxId: existing.tax_id,
+            billingEmail: existing.billing_email,
+          });
+          let grant: { grant_id: string | null; amount_atoms: string; currency: string } | null =
+            null;
+          let grantSyncSnapshot: HydratedOrgBalance | null = null;
+          if (input.initial_grant_atoms) {
+            const granted = await grantCreditInTx(tx, {
+              organizationId: createdOrg.id,
+              source: "ADMIN_GRANT",
+              amountAtoms: BigInt(input.initial_grant_atoms),
+              expiresAt: input.grant_expires_at ?? null,
+              idempotencyKey: `enterprise_app_grant:${applicationId}`,
+              referenceType: "enterprise_application",
+              referenceId: applicationId,
+            });
+            grant = {
+              grant_id: granted.result.grantId,
+              amount_atoms: input.initial_grant_atoms,
+              currency,
+            };
+            grantSyncSnapshot = granted.syncSnapshot;
+          }
+          await tx`
           UPDATE public.enterprise_applications
           SET
             status = 'APPROVED',
@@ -233,75 +238,83 @@ export function registerAdminEnterpriseApplicationRoutes(
             updated_at = now()
           WHERE id = ${applicationId}::uuid
         `;
-        await writeAuditLog(tx, {
-          actorUserId: auth.user.id,
-          organizationId: createdOrg.id,
-          action: "enterprise_application.approve",
-          targetType: "enterprise_application",
-          targetId: applicationId,
-          payload: {
-            applicant_user_id: existing.applicant_user_id,
-            company_name: existing.company_name,
-            settlement_currency: currency,
-            created_organization_id: createdOrg.id,
-            customer_group_id: input.customer_group_id ?? null,
-            initial_grant_atoms: input.initial_grant_atoms ?? null,
-            review_note: input.review_note ?? null,
-          },
-          ip,
+          await writeAuditLog(tx, {
+            actorUserId: auth.user.id,
+            organizationId: createdOrg.id,
+            action: "enterprise_application.approve",
+            targetType: "enterprise_application",
+            targetId: applicationId,
+            payload: {
+              applicant_user_id: existing.applicant_user_id,
+              company_name: existing.company_name,
+              settlement_currency: currency,
+              created_organization_id: createdOrg.id,
+              customer_group_id: input.customer_group_id ?? null,
+              initial_grant_atoms: input.initial_grant_atoms ?? null,
+              review_note: input.review_note ?? null,
+            },
+            ip,
+          });
+          const [application, organization] = await Promise.all([
+            findEnterpriseApplicationById(tx, applicationId),
+            fetchEnterpriseCreatedOrgById(tx, createdOrg.id),
+          ]);
+          if (!application) {
+            throw new GatewayError(
+              404,
+              "application_not_found",
+              "Enterprise application not found",
+            );
+          }
+          return { application, organization, grant, grantSyncSnapshot };
         });
-        const [application, organization] = await Promise.all([
-          findEnterpriseApplicationById(tx, applicationId),
-          fetchEnterpriseCreatedOrgById(tx, createdOrg.id),
-        ]);
-        if (!application) {
-          throw new GatewayError(404, "application_not_found", "Enterprise application not found");
+      } catch (error) {
+        const uniq = isPgUniqueViolation(error);
+        if (uniq && uniq.constraint.includes("slug")) {
+          throw new GatewayError(409, "slug_already_taken", "Organization slug is already taken");
         }
-        return { application, organization, grant, grantSyncSnapshot };
-      });
-    } catch (error) {
-      const uniq = isPgUniqueViolation(error);
-      if (uniq && uniq.constraint.includes("slug")) {
-        throw new GatewayError(409, "slug_already_taken", "Organization slug is already taken");
+        throw error;
       }
-      throw error;
-    }
 
-    if (approved.grantSyncSnapshot) {
-      await deps.quotaGuard.syncBalance(approved.grantSyncSnapshot);
-    }
-    await deps.invalidator.bumpConfigEpoch();
-    return c.json({
-      application: approved.application,
-      organization: approved.organization,
-      grant: approved.grant,
-    });
-  });
+      if (approved.grantSyncSnapshot) {
+        await deps.quotaGuard.syncBalance(approved.grantSyncSnapshot);
+      }
+      await deps.invalidator.bumpConfigEpoch();
+      return c.json({
+        application: approved.application,
+        organization: approved.organization,
+        grant: approved.grant,
+      });
+    },
+  );
 
-  app.post("/admin/v1/enterprise-applications/:applicationId/reject", requireAdmin, async (c) => {
-    const auth = c.get("auth")!;
-    const applicationId = requireUuid(c.req.param("applicationId"), "applicationId");
-    const input = await parseJsonBody(c, rejectEnterpriseApplicationInputSchema);
-    const ip = getClientIp(c);
+  app.post(
+    "/admin/v1/enterprise-applications/:applicationId/reject",
+    requireAdminAuth,
+    async (c) => {
+      const auth = c.get("auth")!;
+      const applicationId = requireUuid(c.req.param("applicationId"), "applicationId");
+      const input = await parseJsonBody(c, rejectEnterpriseApplicationInputSchema);
+      const ip = getClientIp(c);
 
-    const application = await deps.db.begin("isolation level read committed", async (tx) => {
-      const [existing] = await tx<{ id: string; applicant_user_id: string; status: string }[]>`
+      const application = await deps.db.begin("isolation level read committed", async (tx) => {
+        const [existing] = await tx<{ id: string; applicant_user_id: string; status: string }[]>`
         SELECT id, applicant_user_id, status
         FROM public.enterprise_applications
         WHERE id = ${applicationId}::uuid
         FOR UPDATE
       `;
-      if (!existing) {
-        throw new GatewayError(404, "application_not_found", "Enterprise application not found");
-      }
-      if (existing.status !== "PENDING") {
-        throw new GatewayError(
-          409,
-          "application_already_processed",
-          "Enterprise application has already been processed",
-        );
-      }
-      await tx`
+        if (!existing) {
+          throw new GatewayError(404, "application_not_found", "Enterprise application not found");
+        }
+        if (existing.status !== "PENDING") {
+          throw new GatewayError(
+            409,
+            "application_already_processed",
+            "Enterprise application has already been processed",
+          );
+        }
+        await tx`
         UPDATE public.enterprise_applications
         SET
           status = 'REJECTED',
@@ -311,23 +324,24 @@ export function registerAdminEnterpriseApplicationRoutes(
           updated_at = now()
         WHERE id = ${applicationId}::uuid
       `;
-      await writeAuditLog(tx, {
-        actorUserId: auth.user.id,
-        action: "enterprise_application.reject",
-        targetType: "enterprise_application",
-        targetId: applicationId,
-        payload: {
-          applicant_user_id: existing.applicant_user_id,
-          review_note: input.review_note,
-        },
-        ip,
+        await writeAuditLog(tx, {
+          actorUserId: auth.user.id,
+          action: "enterprise_application.reject",
+          targetType: "enterprise_application",
+          targetId: applicationId,
+          payload: {
+            applicant_user_id: existing.applicant_user_id,
+            review_note: input.review_note,
+          },
+          ip,
+        });
+        const updated = await findEnterpriseApplicationById(tx, applicationId);
+        if (!updated) {
+          throw new GatewayError(404, "application_not_found", "Enterprise application not found");
+        }
+        return updated;
       });
-      const updated = await findEnterpriseApplicationById(tx, applicationId);
-      if (!updated) {
-        throw new GatewayError(404, "application_not_found", "Enterprise application not found");
-      }
-      return updated;
-    });
-    return c.json({ application });
-  });
+      return c.json({ application });
+    },
+  );
 }

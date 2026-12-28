@@ -83,6 +83,112 @@ export function isDefinitivePreExecutionRejection(error: unknown): boolean {
 const REFUND_SELECT_COLUMNS = `id, payment_order_id, external_refund_id, request_key, kind, fiat_cents, credit_atoms::text, bonus_clawback_atoms::text, status`;
 const ORDER_PROBE_SQL = `SELECT o.id, o.organization_id, array_agg(DISTINCT r.referrer_org_id) FILTER (WHERE r.referrer_org_id IS NOT NULL) AS referrer_org_ids FROM public.payment_orders o LEFT JOIN public.referral_rewards r ON r.trigger_id = o.id::text AND r.trigger_type IN ('FIRST_TOPUP', 'TOPUP')`;
 
+type SerializedBonusClawbackEntry = {
+  grantId: string;
+  atoms: string;
+};
+
+type SerializedReferralClawbackEntry = {
+  rewardId: string;
+  referrerOrgId: string;
+  grantId: string;
+  grantAtoms: string;
+  cashAtoms: string;
+};
+
+type SerializedSubscriptionRevertState = {
+  subscriptionId: string;
+  previousStatus: SubscriptionRevertState["previousStatus"];
+  priorRemainingAtoms: string;
+};
+
+type SerializedPendingRefundCompensation = Omit<
+  PendingRefundCompensation,
+  | "creditAtoms"
+  | "bonusCashClawbackAtoms"
+  | "bonusClawbacks"
+  | "referralClawbacks"
+  | "subscriptionRevertState"
+> & {
+  creditAtoms: string;
+  bonusCashClawbackAtoms: string;
+  bonusClawbacks: readonly SerializedBonusClawbackEntry[];
+  referralClawbacks: readonly SerializedReferralClawbackEntry[];
+  subscriptionRevertState?: SerializedSubscriptionRevertState | undefined;
+};
+
+export function serializeRefundCompensation(compensation: PendingRefundCompensation): string {
+  const encoded: SerializedPendingRefundCompensation = {
+    refundId: compensation.refundId,
+    reason: compensation.reason,
+    order: compensation.order,
+    fiatCents: compensation.fiatCents,
+    kind: compensation.kind,
+    idempotencyKey: compensation.idempotencyKey,
+    creditAtoms: compensation.creditAtoms.toString(),
+    bonusCashClawbackAtoms: compensation.bonusCashClawbackAtoms.toString(),
+    bonusClawbacks: compensation.bonusClawbacks.map((entry) => ({
+      grantId: entry.grantId,
+      atoms: entry.atoms.toString(),
+    })),
+    referralClawbacks: compensation.referralClawbacks.map((entry) => ({
+      rewardId: entry.rewardId,
+      referrerOrgId: entry.referrerOrgId,
+      grantId: entry.grantId,
+      grantAtoms: entry.grantAtoms.toString(),
+      cashAtoms: entry.cashAtoms.toString(),
+    })),
+    ...(compensation.subscriptionRevertState
+      ? {
+          subscriptionRevertState: {
+            subscriptionId: compensation.subscriptionRevertState.subscriptionId,
+            previousStatus: compensation.subscriptionRevertState.previousStatus,
+            priorRemainingAtoms:
+              compensation.subscriptionRevertState.priorRemainingAtoms.toString(),
+          },
+        }
+      : {}),
+  };
+  return JSON.stringify(encoded);
+}
+
+export function deserializeRefundCompensation(rawPayload: string): PendingRefundCompensation {
+  const parsed = JSON.parse(rawPayload) as SerializedPendingRefundCompensation;
+  return {
+    refundId: parsed.refundId,
+    reason: parsed.reason,
+    order: parsed.order,
+    fiatCents: parsed.fiatCents,
+    kind: parsed.kind,
+    idempotencyKey: parsed.idempotencyKey,
+    creditAtoms: toBigInt(parsed.creditAtoms, "creditAtoms"),
+    bonusCashClawbackAtoms: toBigInt(parsed.bonusCashClawbackAtoms, "bonusCashClawbackAtoms"),
+    bonusClawbacks: (parsed.bonusClawbacks ?? []).map((entry) => ({
+      grantId: entry.grantId,
+      atoms: toBigInt(entry.atoms, "atoms"),
+    })),
+    referralClawbacks: (parsed.referralClawbacks ?? []).map((entry) => ({
+      rewardId: entry.rewardId,
+      referrerOrgId: entry.referrerOrgId,
+      grantId: entry.grantId,
+      grantAtoms: toBigInt(entry.grantAtoms, "grantAtoms"),
+      cashAtoms: toBigInt(entry.cashAtoms, "cashAtoms"),
+    })),
+    ...(parsed.subscriptionRevertState
+      ? {
+          subscriptionRevertState: {
+            subscriptionId: parsed.subscriptionRevertState.subscriptionId,
+            previousStatus: parsed.subscriptionRevertState.previousStatus,
+            priorRemainingAtoms: toBigInt(
+              parsed.subscriptionRevertState.priorRemainingAtoms,
+              "priorRemainingAtoms",
+            ),
+          },
+        }
+      : {}),
+  };
+}
+
 async function probeOrderForRefund(
   db: SQL,
   options: Pick<ExecuteOrderRefundOptions, "orderId" | "externalOrderId" | "provider">,
@@ -322,11 +428,7 @@ async function executeOrderRefund(
           subscriptionRevertState,
         }
       : undefined;
-    const payload = compensation
-      ? JSON.stringify(compensation, (_, value) =>
-          typeof value === "bigint" ? value.toString() : value,
-        )
-      : null;
+    const payload = compensation ? serializeRefundCompensation(compensation) : null;
     await tx`
       INSERT INTO public.payment_refunds (
         id, payment_order_id, provider, external_refund_id, kind, fiat_cents,
@@ -384,9 +486,7 @@ async function claimRefundDispatch(
     RETURNING dispatch_payload::text AS payload
   `;
   if (!claimed) return undefined;
-  return JSON.parse(claimed.payload, (key, value) =>
-    key === "atoms" || key.endsWith("Atoms") ? toBigInt(value, key) : value,
-  ) as PendingRefundCompensation;
+  return deserializeRefundCompensation(claimed.payload);
 }
 
 export async function initiateOrderRefund(

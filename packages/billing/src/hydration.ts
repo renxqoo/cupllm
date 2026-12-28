@@ -288,9 +288,9 @@ export async function admitWithHydration(
 
 async function runChunked<T>(db: SQL, items: readonly T[], fn: (item: T) => Promise<unknown>) {
   let ok = 0;
-  for (let i = 0; i < items.length; i += 16) {
+  for (let i = 0; i < items.length; i += 64) {
     const res = await Promise.allSettled(
-      items.slice(i, i + 16).map((x) => Promise.resolve().then(() => fn(x))),
+      items.slice(i, i + 64).map((x) => Promise.resolve().then(() => fn(x))),
     );
     for (const r of res)
       if (r.status === "fulfilled") ok += 1;
@@ -305,7 +305,7 @@ export async function reconcileQuotaCache(db: SQL, qg: B.QuotaGuard) {
     async (tx) => {
       const orgs = await readOrgBalancesInTx(tx);
       const bRows: BuckR[] =
-        await tx`SELECT api_key_id, window_key, currency, spent_atoms::text, spend_version::text, (SELECT organization_id FROM public.api_keys k WHERE k.id = b.api_key_id) AS organization_id FROM public.api_key_spend_buckets b WHERE window_key = 'LIFETIME' OR (window_key ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' AND window_key >= to_char((now() AT TIME ZONE 'UTC')::date - 2, 'YYYY-MM-DD')) OR (window_key ~ '^[0-9]{4}-[0-9]{2}$' AND window_key >= to_char(now() AT TIME ZONE 'UTC' - INTERVAL '48 hours', 'YYYY-MM')) ORDER BY api_key_id ASC, window_key ASC`;
+        await tx`SELECT b.api_key_id, b.window_key, b.currency, b.spent_atoms::text, b.spend_version::text, k.organization_id FROM public.api_key_spend_buckets b JOIN public.api_keys k ON k.id = b.api_key_id WHERE b.window_key = 'LIFETIME' OR (b.window_key ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' AND b.window_key >= to_char((now() AT TIME ZONE 'UTC')::date - 2, 'YYYY-MM-DD')) OR (b.window_key ~ '^[0-9]{4}-[0-9]{2}$' AND b.window_key >= to_char(now() AT TIME ZONE 'UTC' - INTERVAL '48 hours', 'YYYY-MM')) ORDER BY b.api_key_id ASC, b.window_key ASC`;
       const mRows: MemberAllocR[] = await tx`
         SELECT DISTINCT ON (organization_id, user_id)
           organization_id,
@@ -345,9 +345,14 @@ export async function reconcileQuotaCache(db: SQL, qg: B.QuotaGuard) {
       };
     },
   );
+  const [orgsSynced, keyBucketsSynced, memberAllocationsSynced] = await Promise.all([
+    runChunked(db, orgs, (s) => qg.syncBalance(s)),
+    runChunked(db, keys, (b) => qg.hydrateKey(b)),
+    runChunked(db, members, (m) => qg.syncMemberAllocation(m)),
+  ]);
   return {
-    orgsSynced: await runChunked(db, orgs, (s) => qg.syncBalance(s)),
-    keyBucketsSynced: await runChunked(db, keys, (b) => qg.hydrateKey(b)),
-    memberAllocationsSynced: await runChunked(db, members, (m) => qg.syncMemberAllocation(m)),
+    orgsSynced,
+    keyBucketsSynced,
+    memberAllocationsSynced,
   };
 }

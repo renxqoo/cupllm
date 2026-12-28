@@ -17,15 +17,10 @@ export type CurrencyRegistryEntry = {
   readonly fiat_payment_enabled: boolean
 }
 
-export type CurrencyMeta = CurrencyRegistryEntry
-export type CurrencyMetadata = CurrencyRegistryEntry
-export type CurrencyRegistryMap = Readonly<
-  Record<string, CurrencyRegistryEntry>
->
-export type CurrencyRegistry = CurrencyRegistryMap
+export type CurrencyRegistry = Readonly<Record<string, CurrencyRegistryEntry>>
 
 export type CurrencyCatalog =
-  CurrencyRegistryEntry | CurrencyRegistryMap | readonly CurrencyRegistryEntry[]
+  CurrencyRegistryEntry | CurrencyRegistry | readonly CurrencyRegistryEntry[]
 
 export const DEFAULT_CURRENCIES: readonly CurrencyRegistryEntry[] = [
   {
@@ -60,14 +55,11 @@ export const DEFAULT_CURRENCIES: readonly CurrencyRegistryEntry[] = [
   },
 ]
 
-export const BUILTIN_CURRENCY_LIST = DEFAULT_CURRENCIES
+export const DEFAULT_CURRENCY_REGISTRY: CurrencyRegistry = Object.fromEntries(
+  DEFAULT_CURRENCIES.map((item) => [item.code, item])
+)
 
-export const DEFAULT_CURRENCY_REGISTRY: CurrencyRegistryMap =
-  Object.fromEntries(DEFAULT_CURRENCIES.map((item) => [item.code, item]))
-
-export const BUILTIN_CURRENCY_MAP = DEFAULT_CURRENCY_REGISTRY
-
-let activeCurrencyRegistry: CurrencyRegistryMap = DEFAULT_CURRENCY_REGISTRY
+let activeCurrencyRegistry: CurrencyRegistry = DEFAULT_CURRENCY_REGISTRY
 let platformDefaultCurrency: SettlementCurrency | null = null
 const registryListeners = new Set<() => void>()
 
@@ -82,7 +74,7 @@ export function subscribeCurrencyRegistry(listener: () => void): () => void {
   }
 }
 
-export function getCurrencyRegistrySnapshot(): CurrencyRegistryMap {
+export function getCurrencyRegistrySnapshot(): CurrencyRegistry {
   return activeCurrencyRegistry
 }
 
@@ -146,15 +138,13 @@ export function setCurrencyRegistry(
   emitRegistryChange()
 }
 
-export const syncCurrencyRegistry = setCurrencyRegistry
-
 export function resetCurrencyRegistry(): void {
   activeCurrencyRegistry = DEFAULT_CURRENCY_REGISTRY
   platformDefaultCurrency = null
   emitRegistryChange()
 }
 
-export function toCurrencyMap(catalog?: CurrencyCatalog): CurrencyRegistryMap {
+export function toCurrencyMap(catalog?: CurrencyCatalog): CurrencyRegistry {
   if (!catalog) return activeCurrencyRegistry
   if (Array.isArray(catalog)) {
     const map: Record<string, CurrencyRegistryEntry> = {
@@ -174,7 +164,7 @@ export function toCurrencyMap(catalog?: CurrencyCatalog): CurrencyRegistryMap {
   }
   return {
     ...activeCurrencyRegistry,
-    ...(catalog as CurrencyRegistryMap),
+    ...(catalog as CurrencyRegistry),
   }
 }
 
@@ -193,7 +183,7 @@ export function getCurrencyMeta(
         return catalog as CurrencyRegistryEntry
       }
     } else if (Object.hasOwn(catalog, code)) {
-      const entry = (catalog as CurrencyRegistryMap)[code]
+      const entry = (catalog as CurrencyRegistry)[code]
       if (entry) return entry
     }
   }
@@ -228,7 +218,7 @@ export function resolveCurrencyMetadata(
   }
 }
 
-export function useCurrencyRegistry(): CurrencyRegistryMap {
+export function useCurrencyRegistry(): CurrencyRegistry {
   return useSyncExternalStore(
     subscribeCurrencyRegistry,
     getCurrencyRegistrySnapshot,

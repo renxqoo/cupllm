@@ -29,7 +29,7 @@ import {
   type ExistingApiKeyRow,
   type RawApiKeyRow,
 } from "../lib/api-key-queries.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 
 const adminApiKeysQuerySchema = z
   .object({
@@ -63,9 +63,7 @@ const adminUpdateApiKeySchema = z
   .strict();
 
 export function registerAdminApiKeyRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/api-keys", requireAdmin, async (c) => {
+  app.get("/admin/v1/api-keys", requireAdminAuth, async (c) => {
     const query = parseQuery(c, adminApiKeysQuerySchema);
     const searchPattern = query.q ? `%${query.q.toLowerCase()}%` : null;
     const enabledFilter =
@@ -117,7 +115,7 @@ export function registerAdminApiKeyRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDe
     });
   });
 
-  app.patch("/admin/v1/api-keys/:keyId", requireAdmin, async (c) => {
+  app.patch("/admin/v1/api-keys/:keyId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const keyId = requireUuid(c.req.param("keyId"), "keyId");
     const input = await parseJsonBody(c, adminUpdateApiKeySchema);
@@ -231,7 +229,7 @@ export function registerAdminApiKeyRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDe
     return c.json({ api_key: outcome.apiKey });
   });
 
-  app.delete("/admin/v1/api-keys/:keyId", requireAdmin, async (c) => {
+  app.delete("/admin/v1/api-keys/:keyId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const keyId = requireUuid(c.req.param("keyId"), "keyId");
     const ip = getClientIp(c);

@@ -15,8 +15,8 @@ import type { Context, Hono } from "hono";
 import { z } from "zod";
 import type { ConsoleDeps, ConsoleEnv } from "../deps.ts";
 import { DetailedGatewayError, getClientIp, parseJsonBody, requireUuid } from "../http.ts";
-import { createSessionMiddleware, hashApiKey } from "../security.ts";
-import { requireOrgMember } from "./client-orgs.ts";
+import { requireAdminAuth, requireClientAuth, requireOrgRole } from "../middleware/org-guard.ts";
+import { hashApiKey } from "../security.ts";
 
 const ALLOWED_STATIC_PATHS = new Set<string>([
   ...Object.values(publicInferencePaths),
@@ -307,12 +307,10 @@ async function requireOrgApiKey(
 }
 
 export function registerClientPlaygroundRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireClient = createSessionMiddleware(deps.db, deps.config, "client");
-
-  app.post("/api/v1/orgs/:orgId/playground/proxy", requireClient, async (c) => {
+  app.post("/api/v1/orgs/:orgId/playground/proxy", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id);
     const input = await parseJsonBody(c, playgroundProxyBodySchema);
 
     await requireOrgApiKey(c, deps, orgId, input.api_key);
@@ -322,10 +320,10 @@ export function registerClientPlaygroundRoutes(app: Hono<ConsoleEnv>, deps: Cons
       buildTargetRequest(deps.config.gatewayBaseUrl, input),
     );
   });
-  app.post("/api/v1/orgs/:orgId/playground/services", requireClient, async (c) => {
+  app.post("/api/v1/orgs/:orgId/playground/services", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id);
     const input = await parseJsonBody(c, apiServiceTrialInputSchema);
     await requireOrgApiKey(c, deps, orgId, input.api_key);
     return forwardPlaygroundToGateway(
@@ -337,9 +335,7 @@ export function registerClientPlaygroundRoutes(app: Hono<ConsoleEnv>, deps: Cons
 }
 
 export function registerAdminPlaygroundRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.post("/admin/v1/playground/completions", requireAdmin, async (c) => {
+  app.post("/admin/v1/playground/completions", requireAdminAuth, async (c) => {
     const input = await parseJsonBody(c, playgroundProxyBodySchema);
     return forwardPlaygroundToGateway(
       c,
@@ -347,7 +343,7 @@ export function registerAdminPlaygroundRoutes(app: Hono<ConsoleEnv>, deps: Conso
       buildTargetRequest(deps.config.gatewayBaseUrl, input),
     );
   });
-  app.post("/admin/v1/playground/services", requireAdmin, async (c) => {
+  app.post("/admin/v1/playground/services", requireAdminAuth, async (c) => {
     const input = await parseJsonBody(c, apiServiceTrialInputSchema);
     return forwardPlaygroundToGateway(
       c,

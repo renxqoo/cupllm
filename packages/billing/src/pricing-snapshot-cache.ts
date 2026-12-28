@@ -3,7 +3,14 @@ import type { SQL } from "bun";
 import * as B from "./types.ts";
 
 const MAX_SNAPSHOT_CACHE_SIZE = 8_192;
+const SNAPSHOT_PROMOTE_THRESHOLD = MAX_SNAPSHOT_CACHE_SIZE >> 1;
+const MAX_FAST_DIGEST_CACHE_SIZE = 8_192;
+const FAST_DIGEST_PROMOTE_THRESHOLD = MAX_FAST_DIGEST_CACHE_SIZE >> 1;
 const snapshotCacheByDb = new WeakMap<SQL, Map<string, number>>();
+const fastDigestCache = new Map<
+  string,
+  { readonly digestHex: string; readonly canonical: string }
+>();
 
 function getCache(db: SQL): Map<string, number> {
   let cache = snapshotCacheByDb.get(db);
@@ -12,6 +19,75 @@ function getCache(db: SQL): Map<string, number> {
     snapshotCacheByDb.set(db, cache);
   }
   return cache;
+}
+
+function hasControlSep(value: string): boolean {
+  return value.includes("\x1f") || value.includes("\x1e") || value.includes("\x00");
+}
+
+function tryBuildFastKey(snap: PricingSnapshotSummary): string | null {
+  let rc: string | undefined;
+  let sc: string | undefined;
+  let fx: string | undefined;
+  let tier: number | undefined;
+  let mods: string[] | undefined;
+  for (const key in snap) {
+    if (!Object.prototype.hasOwnProperty.call(snap, key)) continue;
+    const val = snap[key];
+    if (val === undefined) continue;
+    if (key === "rc") {
+      if (typeof val !== "string" || hasControlSep(val)) return null;
+      rc = val;
+    } else if (key === "sc") {
+      if (typeof val !== "string" || hasControlSep(val)) return null;
+      sc = val;
+    } else if (key === "fx") {
+      if (typeof val !== "string" || hasControlSep(val)) return null;
+      fx = val;
+    } else if (key === "tier") {
+      if (typeof val !== "number" || !Number.isFinite(val)) return null;
+      tier = val;
+    } else if (key === "mods") {
+      if (!Array.isArray(val)) return null;
+      for (let j = 0; j < val.length; j++) {
+        const entry = val[j];
+        if (typeof entry !== "string" || hasControlSep(entry)) return null;
+      }
+      mods = val as string[];
+    } else {
+      return null;
+    }
+  }
+  const tierPart = tier === undefined ? "\x00" : tier === 0 ? "0" : String(tier);
+  const modsPart = mods === undefined ? "\x00" : `${mods.length}\x1e${mods.join("\x1e")}`;
+  return `${rc ?? "\x00"}\x1f${sc ?? "\x00"}\x1f${fx ?? "\x00"}\x1f${tierPart}\x1f${modsPart}`;
+}
+
+function resolveSnapshotDigest(snap: PricingSnapshotSummary): {
+  readonly digestHex: string;
+  readonly canonical: string;
+} {
+  const fastKey = tryBuildFastKey(snap);
+  if (fastKey !== null) {
+    const hit = fastDigestCache.get(fastKey);
+    if (hit !== undefined) {
+      if (fastDigestCache.size >= FAST_DIGEST_PROMOTE_THRESHOLD) {
+        fastDigestCache.delete(fastKey);
+        fastDigestCache.set(fastKey, hit);
+      }
+      return hit;
+    }
+    const canonical = stableJson(snap);
+    const entry = { digestHex: B.sha256Hex(canonical), canonical };
+    if (fastDigestCache.size >= MAX_FAST_DIGEST_CACHE_SIZE) {
+      const oldest = fastDigestCache.keys().next().value;
+      if (oldest !== undefined) fastDigestCache.delete(oldest);
+    }
+    fastDigestCache.set(fastKey, entry);
+    return entry;
+  }
+  const canonical = stableJson(snap);
+  return { digestHex: B.sha256Hex(canonical), canonical };
 }
 
 function stableJson(value: unknown): string {
@@ -45,13 +121,14 @@ export function preparePricingSnapshots(
   for (let i = 0; i < items.length; i++) {
     const snap: PricingSnapshotSummary | null | undefined = items[i]!.pricingSnapshot;
     if (!snap) continue;
-    const canonical = stableJson(snap);
-    const digestHex = B.sha256Hex(canonical);
+    const { digestHex, canonical } = resolveSnapshotDigest(snap);
     itemDigests[i] = digestHex;
     const cached = cache.get(digestHex);
     if (cached !== undefined) {
-      cache.delete(digestHex);
-      cache.set(digestHex, cached);
+      if (cache.size >= SNAPSHOT_PROMOTE_THRESHOLD) {
+        cache.delete(digestHex);
+        cache.set(digestHex, cached);
+      }
       resolved.set(digestHex, cached);
     } else if (!missing.has(digestHex)) {
       missing.set(digestHex, canonical);

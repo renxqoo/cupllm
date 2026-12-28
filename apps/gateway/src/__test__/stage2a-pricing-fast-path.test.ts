@@ -5,6 +5,7 @@ import {
   DEFAULT_CURRENCY_DECIMALS,
   evaluateCompiledSnapshotInternal,
   perMillionRateToAtomRational,
+  tryEvaluateFastLinearAtoms,
   type RateCard,
 } from "@gateway/kernel";
 import {
@@ -13,7 +14,7 @@ import {
   evaluateSnapshotCost,
   resolveCustomerPricingSnapshot,
 } from "../pricing.ts";
-import { planUsesCharacterPricing, tryEvaluateFastLinearAtoms } from "../pricing-cache.ts";
+import { planUsesCharacterPricing } from "../pricing-cache.ts";
 import { createRandom } from "../../../../tests/support/random.ts";
 
 const RATED_AT = "2026-06-01T12:00:00.000Z";

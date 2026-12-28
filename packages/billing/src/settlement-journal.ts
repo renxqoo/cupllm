@@ -1,11 +1,12 @@
 import { decodeSettlement, encodeSettlement } from "./settlement-codec.ts";
+import { billedTokens } from "./settlement-sync.ts";
 import type { LuaRunner } from "./quota-redis-batch.ts";
 import * as B from "./types.ts";
 
 type RedisSend = (cmd: string, args: readonly (string | number)[]) => Promise<unknown>;
 
 const SCAN_COUNT = 256;
-
+const RECORD_BATCH_MAX = 256;
 const CHECKPOINT_HOLD_TTL_MS = 90_000;
 
 function flags(reply: unknown, size: number): boolean[] {
@@ -21,6 +22,33 @@ export function createRedisSettlementJournal(
 ): B.SettlementJournal {
   const key = `${keyPrefix}:settlements:pending`;
   const unreadableKey = `${keyPrefix}:settlements:unreadable`;
+  const activeOrgsKey = `${keyPrefix}:holds:active_orgs`;
+  const runRecordBatch = async (
+    items: readonly B.SettlementItem[],
+    recoverAfterMs: number,
+    skipPending: boolean,
+  ): Promise<void> => {
+    if (items.length === 0) return;
+    const ttlMs = Math.max(
+      CHECKPOINT_HOLD_TTL_MS,
+      Math.trunc(recoverAfterMs - Date.now()) + 300_000,
+    );
+    const skipFlag = skipPending ? "1" : "0";
+    for (let offset = 0; offset < items.length; offset += RECORD_BATCH_MAX) {
+      const slice = items.slice(offset, offset + RECORD_BATCH_MAX);
+      const args: (string | number)[] = [keyPrefix, activeOrgsKey, ttlMs, skipFlag];
+      for (const item of slice) {
+        args.push(
+          item.organizationId,
+          item.requestId,
+          skipPending ? "" : encodeSettlement({ item, recoverAfterMs }),
+          `${item.customerCostAtoms}`,
+          `${billedTokens(item)}`,
+        );
+      }
+      await runLua("RECORD_FINAL_BATCH", [key], args);
+    }
+  };
   const setAside = async (requestId: string, raw: string): Promise<boolean> => {
     const moved = await send("EVAL", [
       `
@@ -38,11 +66,10 @@ export function createRedisSettlementJournal(
   };
   return {
     async record(items, recoverAfterMs) {
-      if (items.length === 0) return;
-      await send("HSET", [
-        key,
-        ...items.flatMap((item) => [item.requestId, encodeSettlement({ item, recoverAfterMs })]),
-      ]);
+      await runRecordBatch(items, recoverAfterMs, false);
+    },
+    async finalizeHolds(items, recoverAfterMs) {
+      await runRecordBatch(items, recoverAfterMs, true);
     },
     async forget(requestIds) {
       if (requestIds.length > 0) await send("HDEL", [key, ...requestIds]);

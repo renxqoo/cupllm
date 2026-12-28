@@ -24,8 +24,7 @@ import {
   TS_ISO_US_FMT,
   writeAuditLog,
 } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
-import { requireOrgMember } from "./client-orgs.ts";
+import { requireClientAuth, requireOrgRole } from "../middleware/org-guard.ts";
 
 const CANCEL_TIMEOUT_MS = 5_000;
 
@@ -128,12 +127,10 @@ async function sendBestEffortUpstreamCancel(
 }
 
 export function registerClientAsyncTaskRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireClient = createSessionMiddleware(deps.db, deps.config, "client");
-
-  app.get("/api/v1/orgs/:orgId/async-tasks", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/async-tasks", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    const actor = await requireOrgMember(deps.db, orgId, auth.user.id);
+    const actor = await requireOrgRole(c, deps.db, orgId, auth.user.id);
     const memberFilter = actor.role === "MEMBER" ? auth.user.id : null;
     const query = parseQuery(c, clientAsyncTasksQuerySchema);
 
@@ -190,10 +187,10 @@ export function registerClientAsyncTaskRoutes(app: Hono<ConsoleEnv>, deps: Conso
     return c.json({ items: page.items, next_cursor: page.nextCursor });
   });
 
-  app.post("/api/v1/orgs/:orgId/async-tasks/:taskId/cancel", requireClient, async (c) => {
+  app.post("/api/v1/orgs/:orgId/async-tasks/:taskId/cancel", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    const actor = await requireOrgMember(deps.db, orgId, auth.user.id);
+    const actor = await requireOrgRole(c, deps.db, orgId, auth.user.id);
     const taskUuid = parseAsyncTaskUuid(c.req.param("taskId"));
     if (!taskUuid) {
       throw new GatewayError(404, "async_task_not_found", "Async task not found");

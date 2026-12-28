@@ -186,7 +186,7 @@ describe("Cross-instance Redis holds", () => {
       );
       expect(results.every((r) => r.status === "OK")).toBe(true);
       const afterReserveEvalSha = await getEvalShaCalls();
-      expect(afterReserveEvalSha - beforeEvalSha).toBe(8);
+      expect(afterReserveEvalSha - beforeEvalSha).toBe(2);
 
       const stMid = await qg.inspectOrgState(orgId);
       expect(stMid?.holdsCount).toBe(500);
@@ -614,6 +614,70 @@ describe("Cross-instance Redis holds", () => {
     } finally {
       await gw.close();
       await consoleQg.close();
+    }
+  });
+
+  test("unchanged syncBalance, hydrateKey, and syncMemberAllocation return false with zero Redis HSET/HDEL writes", async () => {
+    const prefix = "stg_noop_reconcile";
+    const qg = createRedisQuotaGuard(redisUrl, { keyPrefix: prefix });
+    const getCmdCalls = async (cmd: string) => {
+      const info = String(await rawRedis!.send("INFO", ["commandstats"]));
+      const m = new RegExp(`cmdstat_${cmd}:calls=(\\d+)`).exec(info);
+      return m ? Number(m[1]) : 0;
+    };
+    try {
+      const orgId = nextOrgId();
+      const keyId = nextKeyId(91);
+      const userId = "00000000-0000-7000-a000-000000000091";
+      const t0 = Date.now();
+      expect(await qg.syncBalance(makeOrgSnap(orgId, 50_000n, 3n, { hydratedAsOfMs: t0 }))).toBe(
+        true,
+      );
+      expect(await qg.hydrateKey(makeKeySnap(keyId, "LIFETIME", 1_200n, 4n))).toBe(true);
+      expect(
+        await qg.syncMemberAllocation({
+          organizationId: orgId,
+          userId,
+          currency: "USD",
+          allocatedAtoms: 10_000n,
+          spentAtoms: 500n,
+          allocationVersion: 2n,
+          expiresAtMs: 0,
+          revoked: false,
+        }),
+      ).toBe(true);
+
+      const hsetBefore = await getCmdCalls("hset");
+      const hdelBefore = await getCmdCalls("hdel");
+
+      expect(
+        await qg.syncBalance(makeOrgSnap(orgId, 50_000n, 3n, { hydratedAsOfMs: t0 + 60_000 })),
+      ).toBe(false);
+      expect(await qg.hydrateKey(makeKeySnap(keyId, "LIFETIME", 1_200n, 4n))).toBe(false);
+      expect(
+        await qg.syncMemberAllocation({
+          organizationId: orgId,
+          userId,
+          currency: "USD",
+          allocatedAtoms: 10_000n,
+          spentAtoms: 500n,
+          allocationVersion: 2n,
+          expiresAtMs: 0,
+          revoked: false,
+        }),
+      ).toBe(false);
+
+      expect(await getCmdCalls("hset")).toBe(hsetBefore);
+      expect(await getCmdCalls("hdel")).toBe(hdelBefore);
+
+      expect(
+        await qg.syncBalance(
+          makeOrgSnap(orgId, 40_000n, 3n, { hydratedAsOfMs: t0 + 61_000, nextExpiryMs: 0 }),
+        ),
+      ).toBe(true);
+      expect((await qg.inspectOrgState(orgId))?.availAtoms).toBe(40_000n);
+    } finally {
+      await qg.close();
     }
   });
 });

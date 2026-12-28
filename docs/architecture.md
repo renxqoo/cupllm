@@ -34,11 +34,22 @@ flowchart LR
 
 Prometheus `/metrics` endpoints are never exposed through Caddy; scrape them directly on private interfaces (`gateway:8080`, `worker:8082`, `console-api:8093`).
 
+### Multi-Core & Horizontal Scaling
+
+- **Single-host multi-worker (`GATEWAY_WORKERS`)**: On Linux, set `GATEWAY_WORKERS=<N|auto>` (`1–64`) so the gateway supervisor spawns `N` worker processes bound to the same port with `reusePort: true` for kernel-level socket distribution. Each worker receives a distinct `GATEWAY_INSTANCE_ID` (`<instanceId>-w1..wN`) for independent Redis hold heartbeats and orphan-hold recovery; size `DB_MAX_CONNECTIONS` per worker against PostgreSQL `max_connections`.
+- **Multi-instance / macOS horizontal scaling**: Across hosts (or on macOS where `SO_REUSEPORT` load distribution differs from Linux), run multiple Gateway instances behind tenant-affinity routing (partitioning tenants consistently across nodes) to avoid cross-node PostgreSQL wallet lock contention and scale throughput linearly.
+
 ---
 
 ## Inference & Settlement Lifecycle
 
 The gateway hot path avoids synchronous database reads by compiling catalog routes and pricing plans into immutable in-memory snapshots (`CompiledCatalogSnapshot` and `CompiledRatingPlan`), refreshed via Redis pub/sub epochs and periodic polling.
+
+Streaming and unary responses use a **full dual-channel delivery and asynchronous settlement architecture with bounded backpressure** to keep user-facing delivery off the synchronous storage path while preserving PostgreSQL as the strongly consistent ledger and maintaining conservation (**I1–I6 === 0**):
+
+- **User delivery channel**: Evaluates zero-I/O hold coverage (`isCoveredByHold`) against the live in-memory `HoldLedger` (tracking monotonic authorized cost/segment watermarks and a pessimistic `pendingShrinkCeilingAtoms` bound during in-flight input-hold shrinks). While cumulative cost (including segmented output generation bounds) fits within the effective admitted hold, SSE frames are delivered directly to the client without waiting on Redis or PostgreSQL. Whenever cumulative cost exceeds the effective hold, delivery synchronizes on `checkpoints.save()` (bypassing the background throttle) to expand the Redis hold and persist the checkpoint before releasing further output.
+- **Background checkpoint channel (short-stream skip)**: Triggered asynchronously (`checkpoints.notify()`) with at most one in-flight write per stream. The first covered notification records `firstNotifyAtMs` and waits the `min(100 ms, intervalMs)` throttle window: short streams completing in `<100 ms` cancel the timer on `close()` with **0 intermediate checkpoints** and proceed directly to final settlement, while long streams (`>=100 ms`) persist their first cumulative recovery anchor at `100 ms` and coalesce subsequent covered updates via latest-wins at ≤100 ms cadence with an idle `unref` timer renewing the hold lease. Uncovered hold expansions (`checkpoints.save()`) and service-relay first-byte checkpoints execute synchronously without the 100 ms delay. Any background storage or hold failure immediately trips the stream and aborts subsequent delivery.
+- **Bounded asynchronous final settlement & automatic backpressure**: Admission already locks funds via an atomic Redis hold. On unary completion or after closing the stream checkpoint channel (`checkpoints.close()` clears timers and drains at most one in-flight checkpoint), when PostgreSQL is healthy and in-flight settlement backlog is below the bounded watermark (`settlementBatcher.acceptsAsyncDelivery() === true`, i.e., `!dbProbe.isDown() && pendingCount < max(1024, maxBatchSize * lanes)`), Gateway awaits atomic Redis AOF finalization (`RECORD_FINAL_BATCH`: durable pending-settlement journal write plus immediate release of 4-dimension concurrency, 2-phase TPM refund, and shrinking/pinning the active hold to exact `actualCostAtoms` with `weight=0` — or `CHECKPOINT_BATCH` + `saveStreamBatch` ownership confirmation + `finalizeHolds` for checkpointed streams) before delivering the response body or terminal `[DONE]` frame without waiting on the PostgreSQL wallet commit. Redis admission balances, concurrency slots, and TPM counters are therefore immediately exact before HTTP 200 is returned, while PostgreSQL ledger visibility (`usage_charges`, `wallets.cash_atoms`, `/v1/generation`) converges asynchronously within ~1–15 ms via adaptive micro-batches, followed by monotonic `balance_version` Redis calibration, recovery journal cleanup, metrics/system event recording, hold-renewal stop, and full drain on graceful shutdown (`gateway.close()`). If Redis journaling fails, stream ownership (`saveStreamBatch`) fails, PostgreSQL is marked down (`dbProbe.isDown()`), or `pendingCount >= maxAsyncPending`, Gateway automatically falls back to synchronous PostgreSQL commit / backpressure (returning HTTP `503` or an SSE error frame if unrecorded settlement fails, and preserving any journal- or recovery-owned hold).
 
 ```mermaid
 sequenceDiagram
@@ -58,13 +69,28 @@ sequenceDiagram
     GW->>Up: Retry on next candidate
   end
   Up-->>GW: Unary response or SSE stream (renew hold lease every 10s)
-  loop Before each metered stream delivery
-    GW->>Redis: Check hold, extend lease and save cumulative use
-    GW->>PG: Persist cumulative charge in pending_settlements
-    GW-->>Client: Release acknowledged stream prefix
+  loop Dual-channel metered stream delivery
+    alt Cumulative cost covered by active hold (zero-I/O check)
+      GW-->>Client: Deliver SSE frames immediately (non-blocking)
+      GW--)Redis: Async latest-wins checkpoint (<=100ms throttle; <100ms short streams skip intermediate checkpoints, <=1 in-flight/stream); abort stream on failure
+      GW--)PG: Persist latest cumulative snapshot in pending_settlements (>=100ms streams)
+    else Cumulative cost exceeds active hold
+      GW->>Redis: Synchronous hold top-up & cumulative checkpoint
+      GW->>PG: Persist cumulative charge in pending_settlements
+      GW-->>Client: Deliver frames only after hold expansion succeeds
+    end
   end
-  GW->>PG: Adaptive synchronous micro-batch settlement (wallet + usage_charges)
-  GW->>Redis: Release hold & calibrate monotonic balance_version
+  GW->>GW: Close checkpoints & drain <=1 in-flight checkpoint before final submit
+  alt PG healthy & pendingCount < maxAsyncPending & Redis/stream journal ok (acceptsAsyncDelivery = true)
+    GW->>Redis: Atomic RECORD_FINAL_BATCH (durable AOF journal + release 4-dim concurrency/TPM + pin hold to actualCostAtoms, weight=0)
+    GW-->>Client: Deliver unary body / terminal [DONE] immediately after atomic Redis finalization (exact Redis balances/concurrency/TPM; ~1-15ms PG ledger visibility)
+    GW--)PG: Async adaptive micro-batch settlement (pending_settlements + wallet + usage_charges)
+    GW--)Redis: Remove weight=0 hold & calibrate monotonic balance_version (drained on graceful shutdown)
+  else Redis journal failed, stream ownership failed, databaseDown, or pendingCount >= maxAsyncPending
+    GW->>PG: Synchronous micro-batch settlement / ownership confirmation (503 / SSE error on unrecorded failure)
+    GW->>Redis: Release hold & calibrate monotonic balance_version
+    GW-->>Client: Deliver response / [DONE] only after durable confirmation
+  end
 ```
 
 ---
@@ -131,7 +157,7 @@ flowchart TD
 - **`packages/contracts`**: Shared Zod schemas, `GatewayError`, public inference path registry (`publicInferencePaths`), and console DTO types.
 - **`packages/runtime`**: HTTP/1.1 connection transport, SSRF IP/CIDR guard, versioned AES-256-GCM encryption keyring, AWS SigV4 and GCP Vertex OAuth signing, `applyApiSecurityHeaders`, and graceful shutdown `Lifecycle`.
 - **`packages/db`**: Single PostgreSQL 17 schema (16 checksummed migrations embedded in the binary), Drizzle definitions, pool presets, monthly partition runway helpers, and verified cold-month archival/drop.
-- **`packages/billing`**: Redis Lua ZSET+HASH `QuotaGuard` (the in-memory version is a test double; services require Redis), adaptive synchronous micro-batch settlement, tiered wallet mutations, and `auditBillingConservation` (I1–I6).
+- **`packages/billing`**: Redis Lua ZSET+HASH `QuotaGuard` (the in-memory version is a test double; services require Redis), adaptive micro-batch settlement with bounded async delivery backpressure, tiered wallet mutations, and `auditBillingConservation` (I1–I6).
 - **`packages/payments`**: Unified Payment SPI (`stripe`, `alipay`, `wechat`, `epay`), invoice generation, redeem codes, and cross-currency referral rewards.
 - **`packages/providers`**: 31 built-in pure-TS provider presets, pure-TS PII guard, moderation webhook client, channel/balance probes, async task polling, and OpenRouter/LiteLLM pricing catalog parsers.
 - **`packages/console-ui`**: Shared UI components, forms, tables, and HTTP/error helpers used by both `front-client` and `front-admin`.

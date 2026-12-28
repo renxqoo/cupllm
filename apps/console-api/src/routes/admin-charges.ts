@@ -11,7 +11,7 @@ import {
   TS_ISO_FMT,
   TS_ISO_US_FMT,
 } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 
 const adminChargesQuerySchema = z
   .object({
@@ -132,9 +132,7 @@ export function mapAdminCharge(row: RawAdminChargeRow) {
 }
 
 export function registerAdminChargeRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/charges", requireAdmin, async (c) => {
+  app.get("/admin/v1/charges", requireAdminAuth, async (c) => {
     const query = parseQuery(c, adminChargesQuerySchema);
     if (query.from && query.to) {
       assertDateBounds(query.from, query.to, 93);
@@ -212,7 +210,7 @@ export function registerAdminChargeRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDe
     return c.json({ items: page.items, next_cursor: page.nextCursor });
   });
 
-  app.get("/admin/v1/charges/export.csv", requireAdmin, async (c) => {
+  app.get("/admin/v1/charges/export.csv", requireAdminAuth, async (c) => {
     const query = parseQuery(c, adminChargesExportQuerySchema);
     assertDateBounds(query.from, query.to, 93);
 

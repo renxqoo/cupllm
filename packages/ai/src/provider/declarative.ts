@@ -24,7 +24,11 @@ import {
   setAtPath,
   type MediaStreamTerminal,
 } from "./declarative-paths.ts";
-import { mergeErrorDiagnostics } from "./declarative-errors.ts";
+import {
+  compileErrorRules,
+  compileUsageAliasRules,
+  mergeErrorDiagnostics,
+} from "./declarative-errors.ts";
 
 export {
   deleteAtPath,
@@ -39,13 +43,20 @@ export {
 } from "./declarative-paths.ts";
 export {
   classifyProviderResponseError,
+  classifyUpstreamErrorSubcode,
+  compileErrorRules,
+  compileUsageAliasRules,
+  evaluateCompiledErrorRules,
   evaluateErrorRules,
   extractUsageAliases,
   mergeErrorDiagnostics,
   mergeUsageSources,
   mergeUsageWithAliases,
+  mergeUsageWithCompiledAliases,
   providerErrorStatus,
   UpstreamStreamError,
+  type CompiledErrorMatchRule,
+  type CompiledUsageAliasRule,
   type MatchedProviderError,
 } from "./declarative-errors.ts";
 
@@ -109,6 +120,7 @@ export function mergeAdapterOverrides(
     ...(channelConfig?.error_rules ?? []),
     ...(routeOverrides?.error_rules ?? []),
   ];
+  compileErrorRules(error_rules);
   const errorDiagnostics = mergeErrorDiagnostics(
     mergeErrorDiagnostics(base.error_diagnostics, channelConfig?.error_diagnostics),
     routeOverrides?.error_diagnostics,
@@ -118,6 +130,7 @@ export function mergeAdapterOverrides(
     ...(channelConfig?.usage_aliases ?? []),
     ...(routeOverrides?.usage_aliases ?? []),
   ];
+  compileUsageAliasRules(usage_aliases);
   const cachePartition =
     base.usage_dialect === "openai"
       ? (routeOverrides?.usage_cache_partition ??

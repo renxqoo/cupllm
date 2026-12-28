@@ -16,7 +16,7 @@ import {
   TS_ISO_US_FMT,
   writeAuditLog,
 } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 
 type SystemEventRow = Omit<SystemEventView, "severity" | "occurrences" | "detail"> & {
   occurrences: string;
@@ -34,9 +34,7 @@ function mapSystemEvent({ cursor_last_seen_at: _cursor, ...row }: SystemEventRow
 }
 
 export function registerAdminSystemEventRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/system-events", requireAdmin, async (c) => {
+  app.get("/admin/v1/system-events", requireAdminAuth, async (c) => {
     const query = parseQuery(c, systemEventsQuerySchema);
     const status = query.status ?? null;
     const service = query.service ?? null;
@@ -84,7 +82,7 @@ export function registerAdminSystemEventRoutes(app: Hono<ConsoleEnv>, deps: Cons
     });
   });
 
-  app.post("/admin/v1/system-events/:eventId/resolve", requireAdmin, async (c) => {
+  app.post("/admin/v1/system-events/:eventId/resolve", requireAdminAuth, async (c) => {
     const eventId = requireUuid(c.req.param("eventId"), "eventId");
     const actorUserId = c.get("auth")!.user.id;
     const event = await deps.db.begin("isolation level read committed", async (tx) => {

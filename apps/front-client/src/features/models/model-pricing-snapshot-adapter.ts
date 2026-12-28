@@ -290,7 +290,7 @@ export function evaluateRateCardViaKernel(
       rawQuantity: isFormulaTerm ? '公式分项' : comp.raw_quantity,
       quantizedQuantity: isFormulaTerm ? '公式分项' : comp.quantized_quantity,
       atoms,
-      formatted: formatCurrencyAtoms(atoms, currency, { catalog: currencies }),
+      formatted: formatCurrencyAtoms(atoms, currency, { registry: currencies }),
     })
   }
 
@@ -306,15 +306,15 @@ export function evaluateRateCardViaKernel(
     totalAtoms,
     preModifierAtoms,
     formattedTotal: formatCurrencyAtoms(totalAtoms, currency, {
-      catalog: currencies,
+      registry: currencies,
     }),
     formattedPreModifier: formatCurrencyAtoms(preModifierAtoms, currency, {
-      catalog: currencies,
+      registry: currencies,
     }),
     savingsAtoms,
     formattedSavings:
       savingsAtoms > 0n
-        ? formatCurrencyAtoms(savingsAtoms, currency, { catalog: currencies })
+        ? formatCurrencyAtoms(savingsAtoms, currency, { registry: currencies })
         : null,
     matchedCliffTierIndex,
     matchedCliffMinDriver,

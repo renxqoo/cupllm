@@ -1,10 +1,4 @@
-import {
-  createCipheriv,
-  createDecipheriv,
-  createHash,
-  randomBytes,
-  timingSafeEqual,
-} from "node:crypto";
+import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual } from "node:crypto";
 
 const HEX_KEY_PATTERN = /^[0-9a-fA-F]{64}$/;
 const KEY_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
@@ -19,7 +13,7 @@ export type EncryptionKeyring = {
 };
 
 export const sha256 = (value: string | Uint8Array): string =>
-  createHash("sha256").update(value).digest("hex");
+  new Bun.CryptoHasher("sha256").update(value).digest("hex");
 
 export function verifier(value: string, pepper: string): string {
   return new Bun.CryptoHasher("sha256", pepper).update(value).digest("hex");

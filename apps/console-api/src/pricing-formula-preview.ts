@@ -26,7 +26,7 @@ import {
   type SnapshotReservationMeasurement,
 } from "@gateway/kernel";
 import type { SQL } from "bun";
-import { inferProbeOperationFromDimensions } from "./pricing-simulator.ts";
+import { inferProbeOperationFromDimensions } from "./pricing-margin-probe.ts";
 
 function collectFormulaDimensions(input: PreviewFormulaInput): Set<string> {
   const dims = new Set<string>(Object.keys(input.ceilings ?? {}));

@@ -649,7 +649,18 @@ describe("V13 Enterprise Risk Control: multi-dimensional rate limits, TPM refund
         await r.arrayBuffer();
       }
     } finally {
-      child2.child.kill("SIGKILL");
+      if (child2.child.exitCode === null) {
+        const exited = new Promise<void>((resolve) => {
+          child2.child.once("exit", () => resolve());
+        });
+        child2.child.kill("SIGTERM");
+        await Promise.race([
+          exited,
+          Bun.sleep(5_000).then(() => {
+            child2.child.kill("SIGKILL");
+          }),
+        ]);
+      }
     }
     await h.assertCleanConservation();
   }, 45_000);

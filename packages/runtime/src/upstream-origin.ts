@@ -168,6 +168,20 @@ export async function resolveUpstreamOrigin(
   return { url, host: url.host, addresses: ordered, tls, ipLiteral: Boolean(ipFamily) };
 }
 
+export function getCachedPinnedUrl(meta: CachedUrlMeta, entry: DnsAddress): URL {
+  if (meta.ipFamily) return meta.url;
+  const host = entry.family === 6 ? `[${entry.address}]` : entry.address;
+  if (host === meta.rawHostname) return meta.url;
+  let cachedPinned = meta.pinnedUrls.get(host);
+  if (!cachedPinned) {
+    cachedPinned = new URL(meta.url);
+    cachedPinned.hostname = host;
+    if (meta.pinnedUrls.size >= 32) meta.pinnedUrls.clear();
+    meta.pinnedUrls.set(host, cachedPinned);
+  }
+  return cachedPinned;
+}
+
 export function pinAddress(origin: UpstreamOrigin, address: DnsAddress): URL {
   const host = address.family === 6 ? `[${address.address}]` : address.address;
   if (host === origin.url.hostname) return origin.url;
@@ -224,7 +238,7 @@ export function pinnedRequest(origin: UpstreamOrigin, init: FetchInit): PinnedRe
   return sendInit;
 }
 
-function canTryAnotherAddress(error: unknown) {
+export function canTryAnotherAddress(error: unknown) {
   if (!(error instanceof UpstreamPreDispatchError)) return false;
   if (error.code === "upstream_connect" || error.code === "upstream_not_dispatched") return true;
   if (error.code !== "upstream_tls") return false;

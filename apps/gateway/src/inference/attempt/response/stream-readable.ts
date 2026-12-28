@@ -1,34 +1,32 @@
-import { reportSystemEvent } from "@gateway/db";
 import {
   createGeminiJsonArrayStreamTransform,
   formatProtocolSseError,
   UpstreamStreamError,
-  type createTerminalBuffer,
-  type PreparedUpstreamRequest,
-  type ProviderStream,
-  type SSEEvent,
 } from "@gateway/ai";
 import type { Usage } from "@gateway/ai/values";
 import { BillingError } from "@gateway/billing";
+import { reportSystemEvent } from "@gateway/db";
 import type { RequestFailure } from "../../../error-response.ts";
 import type { DispatchCandidate } from "../../../routing.ts";
+import { GATEWAY_DRAINING, HOLD_EXHAUSTED } from "../../failures.ts";
 import type { GatewayDeps, SettleSuccessInput } from "../../types.ts";
-import { HOLD_EXHAUSTED, GATEWAY_DRAINING } from "../../failures.ts";
 import {
   recordAdaptations,
   recordAnswerHealth,
   recordFinalAttempt,
   type AttemptScope,
 } from "../outcome.ts";
-import { createStreamCheckpoints } from "./stream-checkpoint.ts";
-import type { StreamReadGuard } from "./stream-idle-wheel.ts";
-import type { StreamResponsePolicy } from "./stream-policy.ts";
 import {
   classifyMidStreamError,
   flushReviewedAnswer,
   mapStreamRetryReason,
 } from "./broken-stream.ts";
-import { EMPTY_BYTES, readStreamAnswer } from "./stream-relay.ts";
+import { createStreamCheckpoints } from "./stream-checkpoint.ts";
+import type { StreamReadGuard } from "./stream-idle-wheel.ts";
+import type { ConversationStreamPipeline } from "./stream-pipeline.ts";
+import { EMPTY_BYTES, hasBillableEvidence, readStreamAnswer } from "./stream-relay.ts";
+
+type StreamPhase = "opening" | "streaming" | "completing" | "stopping" | "closed";
 
 export type ConversationReadableStreamInput = AttemptScope & {
   readonly deps: GatewayDeps;
@@ -37,12 +35,8 @@ export type ConversationReadableStreamInput = AttemptScope & {
   readonly ttftMs: number;
   readonly reader: ReadableStreamDefaultReader<Uint8Array>;
   readonly readGuard: StreamReadGuard;
-  readonly decoder: ReturnType<PreparedUpstreamRequest["streamFraming"]["createDecoder"]>;
-  readonly providerStream: ProviderStream;
-  readonly policy: StreamResponsePolicy;
+  readonly pipeline: ConversationStreamPipeline;
   readonly initialOutChunks: Uint8Array[];
-  readonly terminalChunks: ReturnType<typeof createTerminalBuffer>;
-  readonly responseId: { value: string | null };
   readonly headers: Record<string, string>;
 };
 
@@ -63,18 +57,14 @@ export function createConversationReadableStream(input: ConversationReadableStre
     ttftMs,
     reader,
     readGuard,
-    decoder,
-    providerStream,
-    policy,
+    pipeline,
     initialOutChunks,
-    terminalChunks,
-    responseId,
     headers,
   } = input;
 
+  const { decoder, providerStream, policy, policyActive, responseId } = pipeline;
   const { requestId, clientSignal, drainSignal } = ctx;
   const { operation } = ctx.decoded;
-  const policyActive = policy.active;
   const reusableBatch: Uint8Array[] = [];
 
   deps.metrics.incrementActiveStreams();
@@ -86,62 +76,28 @@ export function createConversationReadableStream(input: ConversationReadableStre
   });
   ctx.handoffStreamLifecycle(streamLifetime);
 
-  let streamClosed = false;
-  let controllerClosed = false;
-  let errorEmitted = false;
+  let phase: StreamPhase = "opening";
   let completedCleanly = false;
   let abortedByClient = false;
+  let errorEmitted = false;
   let deliveredBytes = initialOutChunks.length > 0;
   let settlementError: unknown = null;
   let finalizePromise: Promise<void> | null = null;
-  let initialFlushed = false;
   let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
 
-  const consumeEventsSync = (events: readonly SSEEvent[], target: Uint8Array[]): void => {
-    for (let i = 0; i < events.length; i++) {
-      const frame = providerStream.consume(events[i]!, false);
-      const hold = frame.terminal || providerStream.holdTerminal;
-      const chunks = frame.chunks;
-      for (let j = 0; j < chunks.length; j++) {
-        const chunk = chunks[j]!;
-        if (hold) terminalChunks.push(chunk);
-        else target.push(chunk);
-      }
-    }
-  };
-
-  const consumeEventsAsync = async (
-    events: readonly SSEEvent[],
-    target: Uint8Array[],
-  ): Promise<void> => {
-    for (let i = 0; i < events.length; i++) {
-      const frame = providerStream.consume(events[i]!, false);
-      const hold = frame.terminal || providerStream.holdTerminal;
-      const chunks = frame.chunks;
-      for (let j = 0; j < chunks.length; j++) {
-        const chunk = chunks[j]!;
-        if (hold) {
-          terminalChunks.push(chunk);
-        } else {
-          const processed = await policy.consumeChunk(chunk, false);
-          for (let k = 0; k < processed.length; k++) {
-            target.push(processed[k]!);
-          }
-        }
-      }
-    }
-  };
+  const currentPhase = (): StreamPhase => phase;
+  const isActive = (): boolean => phase === "opening" || phase === "streaming";
 
   const closeController = (): void => {
-    if (controllerClosed || !streamController) return;
-    controllerClosed = true;
+    if (phase === "closed" || !streamController) return;
+    phase = "closed";
     try {
       streamController.close();
     } catch {}
   };
 
   const emitErrorFrame = (failure: RequestFailure): void => {
-    if (errorEmitted || controllerClosed || clientSignal.aborted || !streamController) {
+    if (errorEmitted || phase === "closed" || clientSignal.aborted || !streamController) {
       return;
     }
     errorEmitted = true;
@@ -168,13 +124,21 @@ export function createConversationReadableStream(input: ConversationReadableStre
     closeController();
     void finalizeDetached();
   };
+
   const stopStream = async (failure: RequestFailure): Promise<void> => {
     if (finalizePromise) return finalizePromise;
     emitErrorFrame(failure);
+    if (phase === "opening" || phase === "streaming") phase = "stopping";
     await finalizeDetached(failure);
     closeController();
   };
+
   const onDrainAbort = () => void stopStream(GATEWAY_DRAINING);
+
+  const detachSignals = (): void => {
+    clientSignal.removeEventListener("abort", onClientAbort);
+    drainSignal.removeEventListener("abort", onDrainAbort);
+  };
 
   const currentAnswer = (): SettleSuccessInput => ({
     candidate,
@@ -184,6 +148,7 @@ export function createConversationReadableStream(input: ConversationReadableStre
     ttftMs,
     responseId: responseId.value,
   });
+
   const checkpoints = createStreamCheckpoints({
     deps,
     accounting,
@@ -196,7 +161,7 @@ export function createConversationReadableStream(input: ConversationReadableStre
     providerFailure?: UpstreamStreamError,
   ): Promise<void> => {
     if (finalizePromise) return finalizePromise;
-    streamClosed = true;
+    if (phase === "opening" || phase === "streaming") phase = "stopping";
     const saved = checkpoints.close();
     const work = (async () => {
       let settledUsage: Usage | null = null;
@@ -221,7 +186,7 @@ export function createConversationReadableStream(input: ConversationReadableStre
           await policy.cancelPending().catch(() => undefined);
         }
         const latencyMs = performance.now() - attemptStartedAtMs;
-        if (deliveredBytes || providerStream.hasTargetOutput) {
+        if (deliveredBytes || hasBillableEvidence(providerStream)) {
           const answer = currentAnswer();
           settledUsage = answer.usage;
           const settled = await accounting.settleSuccess({
@@ -293,8 +258,7 @@ export function createConversationReadableStream(input: ConversationReadableStre
         });
       } finally {
         readGuard.dispose();
-        clientSignal.removeEventListener("abort", onClientAbort);
-        drainSignal.removeEventListener("abort", onDrainAbort);
+        detachSignals();
         deps.metrics.decrementActiveStreams();
         resolveStreamLifetime();
       }
@@ -303,25 +267,49 @@ export function createConversationReadableStream(input: ConversationReadableStre
     return finalizePromise;
   };
 
+  const consumeChunkEvents = async (bytes: Uint8Array, flush: boolean): Promise<unknown> => {
+    const { events, error } = decoder.read(bytes, flush);
+    reusableBatch.length = 0;
+    if (policyActive) {
+      await pipeline.consumeEventsAsync(events, reusableBatch, { allowFallback: false });
+    } else {
+      pipeline.consumeEventsSync(events, false, reusableBatch);
+    }
+    return error;
+  };
+
   const readable = new ReadableStream<Uint8Array>({
     start(controller) {
       streamController = controller;
     },
     async pull(controller) {
-      if (streamClosed || controllerClosed) {
+      if (!isActive()) {
         await finalizeDetached();
         closeController();
         return;
       }
-      if (!initialFlushed) {
+      if (currentPhase() === "opening") {
+        const asyncFailure = checkpoints.failure();
+        if (asyncFailure) return stopStream(asyncFailure);
+        if (accounting.isCoveredByHold(currentAnswer())) {
+          phase = "streaming";
+          for (const chunk of initialOutChunks) {
+            deliveredBytes = true;
+            controller.enqueue(chunk);
+          }
+          initialOutChunks.length = 0;
+          const notifyFailure = checkpoints.notify();
+          if (notifyFailure) return stopStream(notifyFailure);
+          return;
+        }
         const failure = await checkpoints.save();
-        if (finalizePromise) {
+        if (currentPhase() !== "opening" || finalizePromise) {
           await finalizeDetached();
           closeController();
           return;
         }
         if (failure && failure !== HOLD_EXHAUSTED) return stopStream(failure);
-        initialFlushed = true;
+        phase = "streaming";
         for (const chunk of initialOutChunks) {
           deliveredBytes = true;
           controller.enqueue(chunk);
@@ -331,77 +319,65 @@ export function createConversationReadableStream(input: ConversationReadableStre
         return;
       }
       try {
-        while (!streamClosed && !controllerClosed) {
+        while (currentPhase() === "streaming") {
           const readRes = await readGuard.read(deps.config.streamIdleTimeoutMs);
-          if (streamClosed || controllerClosed) {
+          if (currentPhase() !== "streaming") {
             await finalizeDetached();
             closeController();
             return;
           }
           if (readRes.done) {
             readGuard.dispose();
-            const { events, error } = decoder.read(EMPTY_BYTES, true);
-            reusableBatch.length = 0;
-            if (policyActive) {
-              await consumeEventsAsync(events, reusableBatch);
-            } else {
-              consumeEventsSync(events, reusableBatch);
-            }
+            const error = await consumeChunkEvents(EMPTY_BYTES, true);
             if (error) throw error;
             providerStream.assertComplete();
             const { usage } = readStreamAnswer(ctx, providerStream, true);
-            const finalized = providerStream.finalize(usage);
-            terminalChunks.push(...finalized);
-            let finalOut: Iterable<Uint8Array>;
-            if (policyActive) {
-              const collected: Uint8Array[] = [];
-              for (const chunk of terminalChunks) {
-                for (const processed of await policy.consumeChunk(chunk, true)) {
-                  collected.push(processed);
-                }
-              }
-              for (const flushed of await policy.finalize(clientSignal)) {
-                collected.push(flushed);
-              }
-              finalOut = collected;
-            } else {
-              finalOut = terminalChunks;
-            }
+            const finalOut = await pipeline.finalizeTerminalChunks(usage, clientSignal);
             completedCleanly = true;
-            if (streamClosed || controllerClosed || errorEmitted) {
+            const asyncFailure = checkpoints.failure();
+            if (asyncFailure) return stopStream(asyncFailure);
+            if (currentPhase() !== "streaming" || errorEmitted) {
               await finalizeDetached();
               closeController();
               return;
             }
-            clientSignal.removeEventListener("abort", onClientAbort);
-            drainSignal.removeEventListener("abort", onDrainAbort);
+            phase = "completing";
+            detachSignals();
             await finalizeDetached();
-            if (controllerClosed || closeOnSettlementError()) return;
+            if (currentPhase() === "closed" || closeOnSettlementError()) return;
             for (let i = 0; i < reusableBatch.length; i++) controller.enqueue(reusableBatch[i]!);
             reusableBatch.length = 0;
             for (const chunk of finalOut) controller.enqueue(chunk);
             closeController();
             return;
           }
-          const { events, error } = decoder.read(readRes.value, false);
-          reusableBatch.length = 0;
-          if (policyActive) {
-            await consumeEventsAsync(events, reusableBatch);
-          } else {
-            consumeEventsSync(events, reusableBatch);
-          }
+          const error = await consumeChunkEvents(readRes.value, false);
           if (error) throw error;
-          if (streamClosed || controllerClosed) {
+          if (currentPhase() !== "streaming") {
             await finalizeDetached();
             closeController();
             return;
           }
-          if (events.length > 0) {
-            const failure = await checkpoints.save();
-            if (streamClosed || controllerClosed) return;
-            if (failure) return stopStream(failure);
-          }
           if (reusableBatch.length > 0) {
+            const asyncFailure = checkpoints.failure();
+            if (asyncFailure) {
+              reusableBatch.length = 0;
+              return stopStream(asyncFailure);
+            }
+            if (accounting.isCoveredByHold(currentAnswer())) {
+              deliveredBytes = true;
+              for (let i = 0; i < reusableBatch.length; i++) controller.enqueue(reusableBatch[i]!);
+              reusableBatch.length = 0;
+              const notifyFailure = checkpoints.notify();
+              if (notifyFailure) return stopStream(notifyFailure);
+              return;
+            }
+            const failure = await checkpoints.save();
+            if (currentPhase() !== "streaming") return;
+            if (failure) {
+              reusableBatch.length = 0;
+              return stopStream(failure);
+            }
             deliveredBytes = true;
             for (let i = 0; i < reusableBatch.length; i++) controller.enqueue(reusableBatch[i]!);
             reusableBatch.length = 0;
@@ -410,22 +386,26 @@ export function createConversationReadableStream(input: ConversationReadableStre
         }
       } catch (error) {
         readGuard.dispose();
-        clientSignal.removeEventListener("abort", onClientAbort);
-        drainSignal.removeEventListener("abort", onDrainAbort);
+        detachSignals();
         if (drainSignal.aborted && !clientSignal.aborted) {
           emitErrorFrame(GATEWAY_DRAINING);
           await finalizeDetached(GATEWAY_DRAINING);
           closeController();
           return;
         }
-        const alreadyClosed = streamClosed || controllerClosed || errorEmitted;
+        const canEmit = isActive() && !errorEmitted;
         const reviewed = await flushReviewedAnswer(policy, error, clientSignal);
         const terminalError = classifyMidStreamError(reviewed.error);
         await finalizeDetached(
           terminalError,
           reviewed.error instanceof UpstreamStreamError ? reviewed.error : undefined,
         );
-        if (!alreadyClosed && !clientSignal.aborted && !closeOnSettlementError()) {
+        if (
+          canEmit &&
+          currentPhase() !== "closed" &&
+          !clientSignal.aborted &&
+          !closeOnSettlementError()
+        ) {
           try {
             for (const chunk of [...reusableBatch, ...reviewed.chunks]) controller.enqueue(chunk);
             controller.enqueue(
@@ -446,9 +426,8 @@ export function createConversationReadableStream(input: ConversationReadableStre
       if (!completedCleanly && !drainSignal.aborted) {
         abortedByClient = true;
       }
-      controllerClosed = true;
-      clientSignal.removeEventListener("abort", onClientAbort);
-      drainSignal.removeEventListener("abort", onDrainAbort);
+      phase = "closed";
+      detachSignals();
       void finalizeDetached();
     },
   });

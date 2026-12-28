@@ -1,15 +1,5 @@
-import type { Dimension } from "@gateway/ai/values";
-import type { CompiledFormulaExpr, FormulaExpr } from "./formula-ast.ts";
-
-export const TEXT_INPUT_DIMS: readonly Dimension[] = [
-  "input_tokens",
-  "cached_input_tokens",
-  "cache_write_tokens",
-  "cache_write_5m_tokens",
-  "cache_write_1h_tokens",
-  "cache_write_12h_tokens",
-];
-export const TEXT_INPUT_DIM_SET = new Set<string>(TEXT_INPUT_DIMS);
+import type { CompiledFormulaExpr, FormulaExpr, FormulaStatement } from "./formula-lexer.ts";
+import { TEXT_INPUT_DIMENSION_SET } from "./text-dimensions.ts";
 
 type TextDimAffineKind = "const_nonneg" | "const_any" | "affine_nonneg" | "other";
 
@@ -30,7 +20,7 @@ function classifyExprTextAffineness(
     case "var": {
       if (expr.namespace === "local") return locals.get(expr.key) ?? "other";
       if (expr.namespace === "dim") {
-        return TEXT_INPUT_DIM_SET.has(expr.key) ? "affine_nonneg" : "const_nonneg";
+        return TEXT_INPUT_DIMENSION_SET.has(expr.key) ? "affine_nonneg" : "const_nonneg";
       }
       if (
         expr.namespace === "req" ||
@@ -126,10 +116,18 @@ function classifyExprTextAffineness(
   }
 }
 
-export function isAffineNonDecreasingInTextDims(compiled: CompiledFormulaExpr): boolean {
+export function computeIsAffineNonDecreasingInTextDims(
+  statements: readonly FormulaStatement[],
+  result: FormulaExpr,
+): boolean {
   const locals = new Map<string, TextDimAffineKind>();
-  for (const stmt of compiled.statements) {
+  for (let i = 0; i < statements.length; i++) {
+    const stmt = statements[i]!;
     locals.set(stmt.name, classifyExprTextAffineness(stmt.expr, locals));
   }
-  return classifyExprTextAffineness(compiled.result, locals) !== "other";
+  return classifyExprTextAffineness(result, locals) !== "other";
+}
+
+export function isAffineNonDecreasingInTextDims(compiled: CompiledFormulaExpr): boolean {
+  return compiled.isAffineNonDecreasingInTextDims;
 }

@@ -8,16 +8,13 @@ import {
   lockOrgKindAndMembersInTx,
   persistOrgMemberUpdateInTx,
 } from "../lib/org-members.ts";
-import { createSessionMiddleware } from "../security.ts";
-import { requireOrgMember } from "./client-orgs.ts";
+import { requireClientAuth, requireOrgRole } from "../middleware/org-guard.ts";
 
 export function registerClientOrgMemberRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireClient = createSessionMiddleware(deps.db, deps.config, "client");
-
-  app.get("/api/v1/orgs/:orgId/members", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/members", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const rows = await deps.db<OrgMemberView[]>`
       SELECT
         m.organization_id,
@@ -35,7 +32,7 @@ export function registerClientOrgMemberRoutes(app: Hono<ConsoleEnv>, deps: Conso
     return c.json({ items: rows });
   });
 
-  app.patch("/api/v1/orgs/:orgId/members/:userId", requireClient, async (c) => {
+  app.patch("/api/v1/orgs/:orgId/members/:userId", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const targetUserId = requireUuid(c.req.param("userId"), "userId");
@@ -129,7 +126,7 @@ export function registerClientOrgMemberRoutes(app: Hono<ConsoleEnv>, deps: Conso
     return c.json({ member: outcome.member });
   });
 
-  app.delete("/api/v1/orgs/:orgId/members/:userId", requireClient, async (c) => {
+  app.delete("/api/v1/orgs/:orgId/members/:userId", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     const targetUserId = requireUuid(c.req.param("userId"), "userId");

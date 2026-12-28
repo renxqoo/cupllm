@@ -13,13 +13,15 @@ import { isResponsesTerminalEvent } from "../wire/finish.ts";
 import { readUnknownText } from "../wire/conversation-text.ts";
 import { observePlaintext } from "../usage/plaintext.ts";
 import { readSearchQuery } from "../shared/citations.ts";
-import type { StreamDecoder, StreamDecoderContext } from "../ir/stream.ts";
+import type { StreamDecoder, StreamDecoderContext, StreamDelta } from "../ir/stream.ts";
 
 function endsIncomplete(type: string, body: Record<string, unknown>): boolean {
   if (type !== "response.completed") return type === "response.incomplete";
   const { status } = optionalObject(body.response);
   return status !== undefined && status !== "completed";
 }
+
+const noopPushDelta = () => {};
 
 export function createResponsesStreamDecoder({
   observed,
@@ -34,6 +36,98 @@ export function createResponsesStreamDecoder({
   let toolArguments: ResponsesToolArguments | undefined;
   let namedCustomTool = false;
   const hostedCalls = new Set<number>();
+
+  let frameRawType = "";
+  let framePushDelta: (delta: StreamDelta) => void = noopPushDelta;
+  let frameHasSourceText = false;
+  let frameHasNamedTool = false;
+  let frameHasClientToolCall = false;
+  let frameAddsThought = false;
+  let frameTruncatedTools: number[] | undefined;
+
+  const observeContent: Parameters<ResponsesStreamContent["consume"]>[3] = (
+    delta,
+    _part,
+    _kind,
+    render = true,
+  ) => {
+    if (delta.type === "reasoning") frameAddsThought = true;
+    else frameHasSourceText = true;
+    observePlaintext(observed, delta.text);
+    if (render) framePushDelta(delta);
+  };
+
+  const observeTool = (
+    reportedIndex: number,
+    frame: ResponsesToolFrame,
+    terminalSnapshot = false,
+  ) => {
+    toolArguments ??= new ResponsesToolArguments(maxAggregate, adaptations);
+    const argumentsByIndex = toolArguments;
+    const outputIndex = argumentsByIndex.place(reportedIndex, frame, terminalSnapshot);
+    const tool = sink?.tool(outputIndex);
+    const { addition, full, startsTool, alreadyClosed } = argumentsByIndex.observe(
+      outputIndex,
+      frame,
+      convert,
+    );
+    if (frame.kind === "close" && frame.incomplete) (frameTruncatedTools ??= []).push(outputIndex);
+    if (
+      tool &&
+      frame.kind === "close" &&
+      ((frame.id && frame.id !== tool.id) ||
+        (frame.name && (toolNames?.get(frame.name) ?? frame.name) !== tool.name) ||
+        (alreadyClosed && frame.arguments !== tool.args) ||
+        (terminalSnapshot && !frame.arguments.startsWith(tool.args)))
+    )
+      adaptations.add("tool_identity");
+    frameHasNamedTool ||= Boolean(frame.name?.trim());
+    if (startsTool) observePlaintext(observed, frame.name ?? "");
+    observePlaintext(observed, addition);
+    if (startsTool || (tool && addition)) {
+      framePushDelta({
+        type: "tool",
+        index: outputIndex,
+        text: tool ? addition : full,
+        ...(!tool && frame.id !== undefined ? { id: frame.id } : {}),
+        ...(!tool && frame.name !== undefined ? { name: frame.name } : {}),
+      });
+    }
+  };
+
+  const observeItem = (outputIndex: number, item: Record<string, unknown>) => {
+    const lanes = content!;
+    if (item.type === "message") lanes.message(item, outputIndex, observeContent);
+    else if (item.type === "reasoning") lanes.reasoningSnapshot(outputIndex, item, observeContent);
+    else if (convert && item.type === "web_search_call") {
+      if (frameRawType === "response.output_item.added" || hostedCalls.has(outputIndex)) return;
+      hostedCalls.add(outputIndex);
+      framePushDelta({
+        type: "search",
+        index: outputIndex,
+        text: "",
+        id: text(item.id),
+        query: readSearchQuery(item.action),
+      });
+    } else if (convert && item.type === "code_interpreter_call") {
+      if (frameRawType === "response.output_item.added" || hostedCalls.has(outputIndex)) return;
+      hostedCalls.add(outputIndex);
+      framePushDelta({
+        type: "code",
+        index: outputIndex,
+        text: "",
+        code: readInterpreterCall(item),
+      });
+    } else {
+      if (isExtendedClientToolCall(item)) {
+        frameHasClientToolCall = true;
+        namedCustomTool ||= item.type === "custom_tool_call";
+      }
+      const value = convert ? readUnknownText(item, adaptations) : "";
+      if (value) observeContent({ type: "text", index: outputIndex, text: value }, 0);
+    }
+  };
+
   return {
     providerError: (rawType, body) =>
       isResponsesTerminalEvent(rawType) && observed.chunks > 0
@@ -42,15 +136,17 @@ export function createResponsesStreamDecoder({
     citations: () => (convert ? content?.citations() : undefined),
     decode(_event, body, rawType, _trackSourceContent, pushDelta) {
       const responsesTerminal = isResponsesTerminalEvent(rawType);
-      let hasSourceText = false;
-      let hasNamedTool = false;
-      let hasClientToolCall =
+      frameRawType = rawType;
+      framePushDelta = pushDelta;
+      frameHasSourceText = false;
+      frameHasNamedTool = false;
+      frameHasClientToolCall =
         rawType === "response.custom_tool_call_input.delta" &&
         (namedCustomTool || (typeof body.item_id === "string" && body.item_id.trim().length > 0)) &&
         typeof body.delta === "string" &&
         body.delta.length > 0;
-      let addsThought = false;
-      let truncatedTools: number[] | undefined;
+      frameAddsThought = false;
+      frameTruncatedTools = undefined;
       const index = readIndex(body.output_index);
       const lanes = (content ??= new ResponsesStreamContent(
         maxAggregate,
@@ -58,86 +154,6 @@ export function createResponsesStreamDecoder({
         adaptations,
         thinkingDisplay,
       ));
-      const observeContent: Parameters<ResponsesStreamContent["consume"]>[3] = (
-        delta,
-        part,
-        kind,
-        render = true,
-      ) => {
-        if (delta.type === "reasoning") addsThought = true;
-        else hasSourceText = true;
-        observePlaintext(observed, delta.text);
-        if (render) pushDelta(delta);
-      };
-      const observeTool = (
-        reportedIndex: number,
-        frame: ResponsesToolFrame,
-        terminalSnapshot = false,
-      ) => {
-        toolArguments ??= new ResponsesToolArguments(maxAggregate, adaptations);
-        const argumentsByIndex = toolArguments;
-        const outputIndex = argumentsByIndex.place(reportedIndex, frame, terminalSnapshot);
-        const tool = sink?.tool(outputIndex);
-        const { addition, full, startsTool, alreadyClosed } = argumentsByIndex.observe(
-          outputIndex,
-          frame,
-          convert,
-        );
-        if (frame.kind === "close" && frame.incomplete) (truncatedTools ??= []).push(outputIndex);
-        if (
-          tool &&
-          frame.kind === "close" &&
-          ((frame.id && frame.id !== tool.id) ||
-            (frame.name && (toolNames?.get(frame.name) ?? frame.name) !== tool.name) ||
-            (alreadyClosed && frame.arguments !== tool.args) ||
-            (terminalSnapshot && !frame.arguments.startsWith(tool.args)))
-        )
-          adaptations.add("tool_identity");
-        hasNamedTool ||= Boolean(frame.name?.trim());
-        if (startsTool) observePlaintext(observed, frame.name ?? "");
-        observePlaintext(observed, addition);
-        if (startsTool || (tool && addition)) {
-          pushDelta({
-            type: "tool",
-            index: outputIndex,
-            text: tool ? addition : full,
-            ...(!tool && frame.id !== undefined ? { id: frame.id } : {}),
-            ...(!tool && frame.name !== undefined ? { name: frame.name } : {}),
-          });
-        }
-      };
-      const observeItem = (outputIndex: number, item: Record<string, unknown>) => {
-        if (item.type === "message") lanes.message(item, outputIndex, observeContent);
-        else if (item.type === "reasoning")
-          lanes.reasoningSnapshot(outputIndex, item, observeContent);
-        else if (convert && item.type === "web_search_call") {
-          if (rawType === "response.output_item.added" || hostedCalls.has(outputIndex)) return;
-          hostedCalls.add(outputIndex);
-          pushDelta({
-            type: "search",
-            index: outputIndex,
-            text: "",
-            id: text(item.id),
-            query: readSearchQuery(item.action),
-          });
-        } else if (convert && item.type === "code_interpreter_call") {
-          if (rawType === "response.output_item.added" || hostedCalls.has(outputIndex)) return;
-          hostedCalls.add(outputIndex);
-          pushDelta({
-            type: "code",
-            index: outputIndex,
-            text: "",
-            code: readInterpreterCall(item),
-          });
-        } else {
-          if (isExtendedClientToolCall(item)) {
-            hasClientToolCall = true;
-            namedCustomTool ||= item.type === "custom_tool_call";
-          }
-          const value = convert ? readUnknownText(item, adaptations) : "";
-          if (value) observeContent({ type: "text", index: outputIndex, text: value }, 0);
-        }
-      };
       lanes.consume(rawType, body, index, observeContent);
       const toolFrame = readResponsesToolFrame(rawType, body);
       if (toolFrame) observeTool(index, toolFrame);
@@ -156,8 +172,8 @@ export function createResponsesStreamDecoder({
       if (responsesTerminal) {
         const { output } = optionalObject(body.response);
         const items: unknown[] = Array.isArray(output) ? output : [];
-        items.forEach((raw, outputIndex) => {
-          const item = optionalObject(raw);
+        for (let outputIndex = 0; outputIndex < items.length; outputIndex++) {
+          const item = optionalObject(items[outputIndex]);
           const frame = readResponsesToolFrame("response.output_item.done", { item });
           if (!frame && item.type === "message")
             lanes.finalMessage(item, outputIndex, observeContent);
@@ -165,7 +181,7 @@ export function createResponsesStreamDecoder({
             lanes.finalReasoning(item, outputIndex, observeContent);
           else if (!frame) observeItem(outputIndex, item);
           else observeTool(outputIndex, frame, true);
-        });
+        }
       }
       const files = responsesTerminal ? lanes.generatedFiles() : [];
       if (files.length)
@@ -179,14 +195,15 @@ export function createResponsesStreamDecoder({
           );
         adaptations.add("tool_identity");
       }
+      framePushDelta = noopPushDelta;
       return {
         terminal: responsesTerminal,
-        ...(hasClientToolCall && { nonTextOutput: { other: true as const } }),
-        hasSourceText,
-        hasNamedTool,
-        addsThought,
+        ...(frameHasClientToolCall && { nonTextOutput: { other: true as const } }),
+        hasSourceText: frameHasSourceText,
+        hasNamedTool: frameHasNamedTool,
+        addsThought: frameAddsThought,
         finish: endsIncomplete(rawType, body) ? responsesIncompleteFinish(body) : undefined,
-        ...(truncatedTools ? { truncatedTools } : {}),
+        ...(frameTruncatedTools ? { truncatedTools: frameTruncatedTools } : {}),
         ...(rawType === "response.output_item.done"
           ? { closedBlock: Number(body.index ?? body.output_index ?? 0) }
           : {}),

@@ -1,5 +1,4 @@
 import {
-  fastUuidV7,
   type AsyncTaskFailureCategory,
   type AsyncTaskOperation,
   type AsyncTaskRefundEligibility,
@@ -16,8 +15,8 @@ import {
   type HydratedOrgBalance,
   type QuotaGuard,
 } from "./types.ts";
-import { syncChargeSnapshots } from "./wallet-tx-primitives.ts";
-import { lockWalletsAsc, refundUsageChargeInTx } from "./wallet-mutations.ts";
+import { refundUsageChargeInTx } from "./wallet-mutations.ts";
+import { lockWalletsAsc, syncChargeSnapshots, writeAdminAuditLog } from "./wallet-tx-primitives.ts";
 
 export type AsyncTaskRecord = {
   readonly id: string;
@@ -343,19 +342,13 @@ export async function resolveManualReviewAsyncTask(
           409,
         );
       }
-      await tx`
-        INSERT INTO public.admin_audit_logs (id, actor_user_id, organization_id, action, target_type, target_id, payload, ip)
-        VALUES (
-          ${fastUuidV7()}::uuid,
-          ${input.actorUserId ?? null}::uuid,
-          ${w.organizationId}::uuid,
-          'async_task.resolve.deny',
-          'async_task',
-          ${taskUuid},
-          ${tx.json({ reason: input.reason })},
-          ${input.ip ?? null}
-        )
-      `;
+      await writeAdminAuditLog(
+        tx,
+        { actorUserId: input.actorUserId, organizationId: w.organizationId, ip: input.ip },
+        "async_task.resolve.deny",
+        ["async_task", taskUuid],
+        { reason: input.reason },
+      );
       return {
         result: {
           task: normalizeAsyncTaskRow(updated),
@@ -398,24 +391,18 @@ export async function resolveManualReviewAsyncTask(
     if (!updated) {
       throw new BillingError("ASYNC_TASK_ALREADY_RESOLVED", "Async task was already resolved", 409);
     }
-    await tx`
-      INSERT INTO public.admin_audit_logs (id, actor_user_id, organization_id, action, target_type, target_id, payload, ip)
-      VALUES (
-        ${fastUuidV7()}::uuid,
-        ${input.actorUserId ?? null}::uuid,
-        ${w.organizationId}::uuid,
-        'async_task.resolve.refund',
-        'async_task',
-        ${taskUuid},
-        ${tx.json({
-          charge_id: task.charge_id,
-          amount_atoms: refundRes.refundedAtoms.toString(),
-          transaction_id: refundRes.transactionId,
-          reason: input.reason,
-        })},
-        ${input.ip ?? null}
-      )
-    `;
+    await writeAdminAuditLog(
+      tx,
+      { actorUserId: input.actorUserId, organizationId: w.organizationId, ip: input.ip },
+      "async_task.resolve.refund",
+      ["async_task", taskUuid],
+      {
+        charge_id: task.charge_id,
+        amount_atoms: refundRes.refundedAtoms.toString(),
+        transaction_id: refundRes.transactionId,
+        reason: input.reason,
+      },
+    );
     const orgSnap = await readOrgBalanceInTx(tx, w.organizationId);
     return {
       result: {

@@ -1,5 +1,5 @@
 import { reportSystemEvent } from "@gateway/db";
-import { compileProviderBinding, type RequestPolicy } from "@gateway/ai";
+import { compileProviderBinding, type ProviderBinding, type RequestPolicy } from "@gateway/ai";
 import type { ChannelRoutingPolicy, RouteRetryPolicyContract } from "@gateway/contracts";
 import type {
   CatalogItemKind,
@@ -8,7 +8,7 @@ import type {
   FallbackSubsidyPolicy,
   OrgProviderSort,
 } from "@gateway/db";
-import { resolveChannelProvider } from "@gateway/providers";
+import { resolveChannelProvider, type ResolvedChannelProvider } from "@gateway/providers";
 import { decryptWithKeyring, type EncryptionKeyring } from "@gateway/runtime";
 import type { SQL } from "bun";
 import {
@@ -126,43 +126,99 @@ type RateLimitOverrideRow = {
   max_concurrency: number | null;
 };
 
+type KeyReuseMeta = {
+  readonly encryptedSecret: string;
+  readonly keyring: EncryptionKeyring;
+};
+
+const keyReuseMeta = new WeakMap<CatalogChannelKey, KeyReuseMeta>();
+const providerReuseKey = new WeakMap<ResolvedChannelProvider, string>();
+const bindingReuseKey = new WeakMap<ProviderBinding, string>();
+
 function hydrateChannelKeys(
   db: SQL,
   keyRows: readonly ChannelKeyRow[],
   keyring: EncryptionKeyring,
+  previous?: GatewaySnapshot | null,
 ): Map<string, CatalogChannelKey[]> {
+  const prevKeysById = new Map<string, CatalogChannelKey>();
+  if (previous) {
+    for (const channel of previous.channelsById.values()) {
+      for (const key of channel.keys) {
+        prevKeysById.set(`${key.channelId}:${key.id}`, key);
+      }
+    }
+  }
   const keysByChannel = new Map<string, CatalogChannelKey[]>();
   for (const row of keyRows) {
-    let secret: string;
-    try {
-      secret = decryptWithKeyring(
-        row.encrypted_secret,
-        keyring,
-        `channel_key:${row.channel_id}:${row.id}`,
-      );
-    } catch (error) {
-      reportSystemEvent(db, {
-        service: "gateway",
-        code: "channel_key_decrypt_failed",
-        subject: row.id,
-        error,
-        detail: { channel_id: row.channel_id },
-      });
-      continue;
-    }
     const cooldownMs = row.cooldown_until ? Date.parse(row.cooldown_until) : 0;
-    const entry: CatalogChannelKey = {
-      id: row.id,
-      channelId: row.channel_id,
-      label: row.label,
-      secret,
-      secretHint: row.secret_hint,
-      weight: row.weight,
-      enabled: row.enabled,
-      cooldownUntilMs: Number.isFinite(cooldownMs) ? cooldownMs : 0,
-      consecutiveFailures: row.consecutive_failures,
-      lastErrorCode: row.last_error_code,
-    };
+    const normalizedCooldown = Number.isFinite(cooldownMs) ? cooldownMs : 0;
+    const prevKey = prevKeysById.get(`${row.channel_id}:${row.id}`);
+    const prevMeta = prevKey ? keyReuseMeta.get(prevKey) : undefined;
+    let entry: CatalogChannelKey;
+    if (
+      prevKey &&
+      prevMeta &&
+      prevMeta.keyring === keyring &&
+      prevMeta.encryptedSecret === row.encrypted_secret
+    ) {
+      if (
+        prevKey.label === row.label &&
+        prevKey.secretHint === row.secret_hint &&
+        prevKey.weight === row.weight &&
+        prevKey.enabled === row.enabled &&
+        prevKey.cooldownUntilMs === normalizedCooldown &&
+        prevKey.consecutiveFailures === row.consecutive_failures &&
+        prevKey.lastErrorCode === row.last_error_code
+      ) {
+        entry = prevKey;
+      } else {
+        entry = {
+          id: row.id,
+          channelId: row.channel_id,
+          label: row.label,
+          secret: prevKey.secret,
+          secretHint: row.secret_hint,
+          weight: row.weight,
+          enabled: row.enabled,
+          cooldownUntilMs: normalizedCooldown,
+          consecutiveFailures: row.consecutive_failures,
+          lastErrorCode: row.last_error_code,
+        };
+        keyReuseMeta.set(entry, prevMeta);
+      }
+    } else {
+      let secret: string;
+      try {
+        secret = decryptWithKeyring(
+          row.encrypted_secret,
+          keyring,
+          `channel_key:${row.channel_id}:${row.id}`,
+        );
+      } catch (error) {
+        reportSystemEvent(db, {
+          service: "gateway",
+          code: "channel_key_decrypt_failed",
+          subject: row.id,
+          error,
+          detail: { channel_id: row.channel_id },
+        });
+        continue;
+      }
+      entry = {
+        id: row.id,
+        channelId: row.channel_id,
+        label: row.label,
+        secret,
+        secretHint: row.secret_hint,
+        weight: row.weight,
+        enabled: row.enabled,
+        cooldownUntilMs: normalizedCooldown,
+        consecutiveFailures: row.consecutive_failures,
+        lastErrorCode: row.last_error_code,
+      };
+      keyReuseMeta.set(entry, { encryptedSecret: row.encrypted_secret, keyring });
+    }
     const list = keysByChannel.get(row.channel_id);
     if (list) list.push(entry);
     else keysByChannel.set(row.channel_id, [entry]);
@@ -272,7 +328,7 @@ export async function loadGatewaySnapshot(
   ]);
   const pricingTables = { ...pricingMetadata, ...pricingRules };
   const settings = parsePlatformSettings(settingRows);
-  const keysByChannel = hydrateChannelKeys(db, keyRows, keyring);
+  const keysByChannel = hydrateChannelKeys(db, keyRows, keyring, previous);
 
   const overridesByChannel = new Map<string, ChannelRuntimeOverride>();
   for (const row of overrideRows) {
@@ -292,13 +348,23 @@ export async function loadGatewaySnapshot(
   }
 
   const channelsById = new Map<string, CatalogChannel>();
+  const channelProviderKeyById = new Map<string, string>();
   for (const row of channelRows) {
     const routingPolicy = parseJsonField<ChannelRoutingPolicy>(row.routing_policy, {});
-    const resolvedProvider = resolveChannelProvider(row.provider_preset, {
-      base_url: row.base_url,
-      routing_policy: routingPolicy,
-    });
+    const channelProviderKey = `${row.provider_preset}\0${row.base_url}\0${JSON.stringify(routingPolicy)}`;
+    const prevChannel = previous?.channelsById.get(row.id);
+    const resolvedProvider =
+      prevChannel && providerReuseKey.get(prevChannel.resolvedProvider) === channelProviderKey
+        ? prevChannel.resolvedProvider
+        : resolveChannelProvider(row.provider_preset, {
+            base_url: row.base_url,
+            routing_policy: routingPolicy,
+          });
     if (!resolvedProvider) continue;
+    if (!providerReuseKey.has(resolvedProvider)) {
+      providerReuseKey.set(resolvedProvider, channelProviderKey);
+    }
+    channelProviderKeyById.set(row.id, channelProviderKey);
     channelsById.set(row.id, {
       id: row.id,
       name: row.name,
@@ -344,6 +410,12 @@ export async function loadGatewaySnapshot(
     modelsById.set(model.id, model);
   }
 
+  const prevRoutesById = new Map<string, CatalogModelRoute>();
+  if (previous) {
+    for (const routes of previous.routesByModelId.values()) {
+      for (const route of routes) prevRoutesById.set(route.id, route);
+    }
+  }
   const routesByModelId = new Map<string, CatalogModelRoute[]>();
   for (const row of [...routeRows, ...serviceRoutes(services)]) {
     const channel = channelsById.get(row.channel_id);
@@ -353,6 +425,21 @@ export async function loadGatewaySnapshot(
       ...rawRequestPolicy,
       conversion_mode: rawRequestPolicy?.conversion_mode ?? "compat",
     };
+    const bindingKey = `${channelProviderKeyById.get(row.channel_id) ?? ""}\0${row.upstream_model_id}\0${JSON.stringify(requestPolicy)}`;
+    const prevRoute = prevRoutesById.get(row.id);
+    const binding =
+      prevRoute && bindingReuseKey.get(prevRoute.binding) === bindingKey
+        ? prevRoute.binding
+        : compileProviderBinding(channel.resolvedProvider.provider, {
+            baseUrl: channel.baseUrl,
+            upstreamModel: row.upstream_model_id,
+            channelAdapterConfig: undefined,
+            routeAdapterOverrides: undefined,
+            requestPolicy,
+          });
+    if (!bindingReuseKey.has(binding)) {
+      bindingReuseKey.set(binding, bindingKey);
+    }
     const route: CatalogModelRoute = {
       id: row.id,
       modelId: row.model_id,
@@ -366,13 +453,7 @@ export async function loadGatewaySnapshot(
       weight: row.weight,
       enabled: row.enabled,
       channel,
-      binding: compileProviderBinding(channel.resolvedProvider.provider, {
-        baseUrl: channel.baseUrl,
-        upstreamModel: row.upstream_model_id,
-        channelAdapterConfig: undefined,
-        routeAdapterOverrides: undefined,
-        requestPolicy,
-      }),
+      binding,
     };
     const list = routesByModelId.get(row.model_id);
     if (list) list.push(route);

@@ -39,7 +39,7 @@ async function runSupervisor(config: GatewayConfig): Promise<void> {
     });
     children.push(child);
     void child.exited.then((code) => {
-      if (!shuttingDown && code !== 0) {
+      if (!shuttingDown) {
         if (failureExitCode === 0) failureExitCode = code || 1;
         shuttingDown = true;
         signalAll("SIGTERM");
@@ -118,8 +118,22 @@ async function runWorker(config: GatewayConfig, reusePort: boolean): Promise<voi
   async function shutdown(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
-    await server.stop();
+    const stopping = server.stop();
     await gateway.close();
+    let forceTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        stopping,
+        new Promise<void>((resolve) => {
+          forceTimer = setTimeout(() => {
+            void server.stop(true).finally(resolve);
+          }, 1_000);
+          forceTimer.unref();
+        }),
+      ]);
+    } finally {
+      clearTimeout(forceTimer);
+    }
     await db.close({ timeout: 5 });
     process.exit(0);
   }

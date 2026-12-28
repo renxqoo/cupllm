@@ -1,29 +1,14 @@
-import { useMemo, useState } from 'react'
 import { type Dimension } from '@gateway/ai/values'
-import {
-  currencyBadgeLabel,
-  type CurrencyCatalog,
-} from '@gateway/console-ui/lib/money'
+import { type CurrencyCatalog } from '@gateway/console-ui/lib/money'
 import { SectionCard } from '@gateway/console-ui/page/section-card'
 import { Badge } from '@gateway/console-ui/ui/badge'
 import { Button } from '@gateway/console-ui/ui/button'
 import { Input } from '@gateway/console-ui/ui/input'
 import { Label } from '@gateway/console-ui/ui/label'
-import { type Rational, type SettlementCurrency } from '@gateway/kernel'
+import { type SettlementCurrency } from '@gateway/kernel'
 import { Sparkles } from 'lucide-react'
 import { type MarketplaceModelPricing } from '@/api/marketplace'
-import {
-  buildDisplayFallbackCard,
-  modifierAppliesToCard,
-  sortRateCards,
-} from './model-pricing'
-import {
-  defaultUsageForDimension,
-  deriveCardFxAtomRatio,
-  estimateRateCardCost,
-  getRateCardInputDimensions,
-  type RateUsageInputs,
-} from './model-pricing-estimate'
+import { CostEstimateBreakdownCard } from './cost-estimate-breakdown-card'
 import {
   dimensionLabel,
   formatMatrixMatchLabel,
@@ -32,6 +17,7 @@ import {
   isDecimalUsageDimension,
   operationLabel,
 } from './model-pricing-format'
+import { useModelCostEstimate } from './use-model-cost-estimate'
 
 type ModelCostEstimateProps = {
   pricing: MarketplaceModelPricing | null
@@ -46,127 +32,31 @@ export function ModelCostEstimate({
   currencies,
   modelPublicId,
 }: ModelCostEstimateProps) {
-  const cards = useMemo(() => {
-    if (pricing?.rate_cards?.length) {
-      return sortRateCards(pricing.rate_cards, orgCurrency)
-    }
-    const fallback = buildDisplayFallbackCard(pricing, currencies)
-    return fallback ? [fallback] : []
-  }, [pricing, orgCurrency, currencies])
-
-  const [selectedCardId, setSelectedCardId] = useState<string>('')
-  const [matrixIndexByCard, setMatrixIndexByCard] = useState<
-    Record<string, number>
-  >({})
-  const [selectedModifierId, setSelectedModifierId] = useState<string>('PEAK')
-  const [quantities, setQuantities] = useState<RateUsageInputs>({})
-
-  const activeCard =
-    cards.find((card) => card.id === selectedCardId) ?? cards[0] ?? null
-
-  const matrix = activeCard?.pricing_spec.matrix ?? []
-  const rawMatrixIdx = activeCard ? (matrixIndexByCard[activeCard.id] ?? 0) : 0
-  const activeMatrixIndex =
-    matrix.length > 0 ? Math.min(rawMatrixIdx, matrix.length - 1) : null
-  const activeMatrixEntry =
-    activeMatrixIndex !== null ? matrix[activeMatrixIndex] : undefined
-
-  const applicableModifiers = useMemo(() => {
-    if (!activeCard) return []
-    return (pricing?.time_window_modifiers ?? []).filter(
-      (mod) =>
-        mod.kind === 'MULTIPLIER' &&
-        Boolean(mod.multiplier_numerator && mod.multiplier_denominator) &&
-        modifierAppliesToCard(mod, activeCard)
-    )
-  }, [pricing, activeCard])
-
-  const activeModifier =
-    selectedModifierId !== 'PEAK'
-      ? (applicableModifiers.find((mod) => mod.id === selectedModifierId) ??
-        null)
-      : null
-
-  const inputDimensions = useMemo(
-    () =>
-      activeCard
-        ? getRateCardInputDimensions(activeCard, activeMatrixIndex)
-        : [],
-    [activeCard, activeMatrixIndex]
-  )
-
-  const activeQuantizers = useMemo(
-    () => ({
-      ...(activeCard?.pricing_spec.quantizers ?? {}),
-      ...(activeMatrixEntry?.quantizers ?? {}),
-    }),
-    [activeCard, activeMatrixEntry]
-  )
-
-  const effectiveUsage = useMemo(() => {
-    const next: RateUsageInputs = {}
-    for (const dim of inputDimensions) {
-      const q =
-        dim !== 'reasoning_tokens'
-          ? activeQuantizers[dim as Dimension]
-          : undefined
-      next[dim] = quantities[dim] ?? defaultUsageForDimension(dim, q)
-    }
-    return next
-  }, [inputDimensions, quantities, activeQuantizers])
-
-  const fxAtomRatio = useMemo(() => {
-    if (!activeCard) return null
-    return deriveCardFxAtomRatio(
-      activeCard,
-      pricing?.customer_rates ?? null,
-      orgCurrency,
-      currencies,
-      pricing?.fx_atom_rates,
-      pricing?.display_currency
-    )
-  }, [activeCard, pricing, orgCurrency, currencies])
-
-  const multiplier = useMemo<Rational | null>(
-    () =>
-      activeModifier?.multiplier_numerator &&
-      activeModifier.multiplier_denominator
-        ? {
-            numerator: activeModifier.multiplier_numerator,
-            denominator: activeModifier.multiplier_denominator,
-          }
-        : null,
-    [activeModifier]
-  )
-
-  const estimate = useMemo(() => {
-    if (!activeCard) return null
-    return estimateRateCardCost({
-      card: activeCard,
-      usage: effectiveUsage,
-      matrixIndex: activeMatrixIndex,
-      multiplier,
-      fxAtomRatio,
-      outputCurrency: fxAtomRatio ? orgCurrency : activeCard.currency,
-      currencies,
-      modelPublicId,
-    })
-  }, [
+  const {
+    cards,
     activeCard,
-    effectiveUsage,
+    matrix,
     activeMatrixIndex,
-    multiplier,
-    fxAtomRatio,
+    applicableModifiers,
+    activeModifier,
+    inputDimensions,
+    activeQuantizers,
+    effectiveUsage,
+    estimate,
+    hasTextPreset,
+    hasVideoPreset,
+    hasImagePreset,
+    setSelectedCardId,
+    setMatrixIndex,
+    setSelectedModifierId,
+    setQuantity,
+    patchQuantities,
+  } = useModelCostEstimate({
+    pricing,
     orgCurrency,
     currencies,
     modelPublicId,
-  ])
-
-  const hasTextPreset =
-    inputDimensions.includes('input_tokens') &&
-    inputDimensions.includes('output_tokens')
-  const hasVideoPreset = inputDimensions.includes('video_seconds')
-  const hasImagePreset = inputDimensions.includes('images')
+  })
 
   return (
     <SectionCard
@@ -229,12 +119,7 @@ export function ModelCostEstimate({
                       size='sm'
                       variant={selected ? 'default' : 'outline'}
                       aria-pressed={selected}
-                      onClick={() =>
-                        setMatrixIndexByCard((prev) => ({
-                          ...prev,
-                          [activeCard.id]: idx,
-                        }))
-                      }
+                      onClick={() => setMatrixIndex(activeCard.id, idx)}
                     >
                       {formatMatrixMatchLabel(entry.match)}
                     </Button>
@@ -320,12 +205,7 @@ export function ModelCostEstimate({
                       isDecimalUsageDimension(dim) ? 'decimal' : 'numeric'
                     }
                     value={effectiveUsage[dim] ?? '0'}
-                    onChange={(event) =>
-                      setQuantities((prev) => ({
-                        ...prev,
-                        [dim]: event.target.value,
-                      }))
-                    }
+                    onChange={(event) => setQuantity(dim, event.target.value)}
                   />
                 </div>
               )
@@ -343,11 +223,10 @@ export function ModelCostEstimate({
                     variant='outline'
                     className='h-7 px-2 text-xs'
                     onClick={() =>
-                      setQuantities((prev) => ({
-                        ...prev,
+                      patchQuantities({
                         input_tokens: '10000',
                         output_tokens: '2000',
-                      }))
+                      })
                     }
                   >
                     10K / 2K
@@ -358,11 +237,10 @@ export function ModelCostEstimate({
                     variant='outline'
                     className='h-7 px-2 text-xs'
                     onClick={() =>
-                      setQuantities((prev) => ({
-                        ...prev,
+                      patchQuantities({
                         input_tokens: '100000',
                         output_tokens: '20000',
-                      }))
+                      })
                     }
                   >
                     100K / 20K
@@ -373,11 +251,10 @@ export function ModelCostEstimate({
                     variant='outline'
                     className='h-7 px-2 text-xs'
                     onClick={() =>
-                      setQuantities((prev) => ({
-                        ...prev,
+                      patchQuantities({
                         input_tokens: '200000',
                         output_tokens: '40000',
-                      }))
+                      })
                     }
                   >
                     200K / 40K
@@ -392,12 +269,7 @@ export function ModelCostEstimate({
                     size='sm'
                     variant='outline'
                     className='h-7 px-2 text-xs'
-                    onClick={() =>
-                      setQuantities((prev) => ({
-                        ...prev,
-                        video_seconds: sec,
-                      }))
-                    }
+                    onClick={() => patchQuantities({ video_seconds: sec })}
                   >
                     {sec} 秒
                   </Button>
@@ -410,12 +282,7 @@ export function ModelCostEstimate({
                     size='sm'
                     variant='outline'
                     className='h-7 px-2 text-xs'
-                    onClick={() =>
-                      setQuantities((prev) => ({
-                        ...prev,
-                        images: count,
-                      }))
-                    }
+                    onClick={() => patchQuantities({ images: count })}
                   >
                     {count} 张
                   </Button>
@@ -423,93 +290,11 @@ export function ModelCostEstimate({
             </div>
           )}
 
-          <div className='space-y-2.5 rounded-lg border bg-muted/30 p-4'>
-            <div className='flex flex-wrap items-baseline justify-between gap-2'>
-              <div className='space-y-0.5'>
-                <div className='text-xs text-muted-foreground'>
-                  预估费用（{currencyBadgeLabel(estimate.currency, currencies)}
-                  ）
-                </div>
-                {estimate.currency !== orgCurrency && (
-                  <div className='text-[11px] text-muted-foreground'>
-                    按价卡原生币种计算，实际扣费将折算为 {orgCurrency}
-                  </div>
-                )}
-              </div>
-              <div className='text-right'>
-                <output
-                  data-testid='cost-estimate-total'
-                  className={
-                    estimate.formulaUnavailableReason
-                      ? 'block text-sm font-medium text-muted-foreground'
-                      : 'block font-mono text-2xl font-semibold'
-                  }
-                >
-                  {estimate.formattedTotal}
-                </output>
-                {estimate.formattedSavings && (
-                  <div className='flex items-center justify-end gap-1.5 text-xs'>
-                    <span className='font-mono text-muted-foreground line-through'>
-                      {estimate.formattedPreModifier}
-                    </span>
-                    <Badge className='h-4 bg-emerald-600 px-1.5 text-[10px] text-white hover:bg-emerald-600'>
-                      省 {estimate.formattedSavings}
-                    </Badge>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {estimate.formulaUnavailableReason && (
-              <p className='text-xs text-muted-foreground'>
-                {estimate.formulaUnavailableReason}
-              </p>
-            )}
-
-            {(estimate.matchedCliffMinDriver !== null ||
-              estimate.clampedBy !== null) && (
-              <div className='flex flex-wrap gap-1.5'>
-                {estimate.matchedCliffMinDriver !== null && (
-                  <Badge variant='secondary' className='font-mono text-[11px]'>
-                    命中阶梯档位：≥{' '}
-                    {BigInt(estimate.matchedCliffMinDriver).toLocaleString(
-                      'zh-CN'
-                    )}
-                  </Badge>
-                )}
-                {estimate.clampedBy === 'MIN_CHARGE' && (
-                  <Badge variant='outline' className='text-[11px]'>
-                    已触发单笔保底计费
-                  </Badge>
-                )}
-                {estimate.clampedBy === 'MAX_CHARGE' && (
-                  <Badge variant='outline' className='text-[11px]'>
-                    已触达单笔封顶计费
-                  </Badge>
-                )}
-              </div>
-            )}
-
-            {estimate.breakdown.length > 0 && (
-              <div className='space-y-1 border-t pt-2 text-xs'>
-                {estimate.breakdown.map((item) => (
-                  <div
-                    key={item.dimension}
-                    className='flex flex-wrap items-baseline justify-between gap-2'
-                  >
-                    <span className='text-muted-foreground'>
-                      {item.label}（
-                      {item.quantizedQuantity !== item.rawQuantity
-                        ? `${item.rawQuantity} → 量化 ${item.quantizedQuantity}`
-                        : item.rawQuantity}
-                      ）
-                    </span>
-                    <span className='font-mono'>{item.formatted}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+          <CostEstimateBreakdownCard
+            estimate={estimate}
+            orgCurrency={orgCurrency}
+            currencies={currencies}
+          />
         </div>
       )}
     </SectionCard>

@@ -32,8 +32,7 @@ import {
   TS_ISO_US_FMT,
   writeAuditLog,
 } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
-import { requireOrgMember } from "./client-orgs.ts";
+import { requireClientAuth, requireOrgRole } from "../middleware/org-guard.ts";
 
 const ordersListQuerySchema = z
   .object({
@@ -104,8 +103,6 @@ export async function cancelStripeSubscriptionBestEffort(
 }
 
 export function registerClientCommerceRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireClient = createSessionMiddleware(deps.db, deps.config, "client");
-
   app.get("/api/v1/payments/providers", (c) => {
     const enabledSet = new Set<PaymentProvider>(deps.payments.listProviders());
     const providers = PAYMENT_PROVIDER_CATALOG.map((item) => ({
@@ -145,10 +142,10 @@ export function registerClientCommerceRoutes(app: Hono<ConsoleEnv>, deps: Consol
     return c.json({ items: rows });
   });
 
-  app.get("/api/v1/orgs/:orgId/subscription", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/subscription", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const [row] = await deps.db<(SubscriptionView & { plan_code: string; plan_name: string })[]>`
       SELECT
         s.id,
@@ -174,10 +171,10 @@ export function registerClientCommerceRoutes(app: Hono<ConsoleEnv>, deps: Consol
     return c.json({ subscription: row ?? null });
   });
 
-  app.post("/api/v1/orgs/:orgId/subscription/cancel", requireClient, async (c) => {
+  app.post("/api/v1/orgs/:orgId/subscription/cancel", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const input = await parseOptionalJsonBody(c, cancelSubscriptionInputSchema, {});
     const [active] = await deps.db<{ id: string; external_subscription_id: string | null }[]>`
       SELECT id, external_subscription_id
@@ -227,10 +224,10 @@ export function registerClientCommerceRoutes(app: Hono<ConsoleEnv>, deps: Consol
     });
   });
 
-  app.post("/api/v1/orgs/:orgId/orders/topup", requireClient, async (c) => {
+  app.post("/api/v1/orgs/:orgId/orders/topup", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const input = await parseJsonBody(c, createTopupOrderInputSchema);
     const created = await deps.payments.createTopupOrder(input.provider, {
       organizationId: orgId,
@@ -242,10 +239,10 @@ export function registerClientCommerceRoutes(app: Hono<ConsoleEnv>, deps: Consol
     return c.json({ order: created.order, checkout_url: created.checkoutUrl }, 201);
   });
 
-  app.post("/api/v1/orgs/:orgId/orders/subscription", requireClient, async (c) => {
+  app.post("/api/v1/orgs/:orgId/orders/subscription", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const input = await parseJsonBody(c, createSubscriptionCheckoutInputSchema);
     const created = await deps.payments.createSubscriptionOrder(input.provider, {
       organizationId: orgId,
@@ -256,10 +253,10 @@ export function registerClientCommerceRoutes(app: Hono<ConsoleEnv>, deps: Consol
     return c.json({ order: created.order, checkout_url: created.checkoutUrl }, 201);
   });
 
-  app.get("/api/v1/orgs/:orgId/orders", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/orders", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const query = parseQuery(c, ordersListQuerySchema);
     const rows = await deps.db<(PaymentOrderView & { cursor_ts?: string | undefined })[]>`
       SELECT
@@ -307,10 +304,10 @@ export function registerClientCommerceRoutes(app: Hono<ConsoleEnv>, deps: Consol
     return c.json({ items: page.items, next_cursor: page.nextCursor });
   });
 
-  app.get("/api/v1/orgs/:orgId/invoices", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/invoices", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const query = parseQuery(c, invoicesQuerySchema);
     if (query.from && query.to && Date.parse(query.from) > Date.parse(query.to)) {
       throw new GatewayError(400, "invalid_date_range", "from must not exceed to");
@@ -327,10 +324,10 @@ export function registerClientCommerceRoutes(app: Hono<ConsoleEnv>, deps: Consol
     return c.json({ items });
   });
 
-  app.get("/api/v1/orgs/:orgId/invoices/export.csv", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/invoices/export.csv", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const query = parseQuery(c, invoicesExportQuerySchema);
     if (query.from && query.to && Date.parse(query.from) > Date.parse(query.to)) {
       throw new GatewayError(400, "invalid_date_range", "from must not exceed to");
@@ -349,10 +346,10 @@ export function registerClientCommerceRoutes(app: Hono<ConsoleEnv>, deps: Consol
     });
   });
 
-  app.post("/api/v1/orgs/:orgId/redeem", requireClient, async (c) => {
+  app.post("/api/v1/orgs/:orgId/redeem", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const input = await parseJsonBody(c, claimRedeemCodeInputSchema);
     const claimed = await deps.payments.claimRedeemCode({
       organizationId: orgId,
@@ -381,10 +378,10 @@ export function registerClientCommerceRoutes(app: Hono<ConsoleEnv>, deps: Consol
     });
   });
 
-  app.get("/api/v1/orgs/:orgId/referrals", requireClient, async (c) => {
+  app.get("/api/v1/orgs/:orgId/referrals", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
-    await requireOrgMember(deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const query = parseQuery(c, referralsQuerySchema);
 
     const [orgRow] = await deps.db<

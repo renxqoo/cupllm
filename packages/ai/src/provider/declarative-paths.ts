@@ -16,8 +16,9 @@ import { assertSafeFieldPath, assertSafeRelativePath } from "./guards.ts";
 
 export function getAtPath(obj: unknown, parts: readonly string[]): unknown {
   let cur: unknown = obj;
-  for (const seg of parts) {
+  for (let i = 0; i < parts.length; i++) {
     if (cur === null || typeof cur !== "object" || Array.isArray(cur)) return undefined;
+    const seg = parts[i]!;
     if (!Object.hasOwn(cur, seg)) return undefined;
     cur = (cur as Record<string, unknown>)[seg];
   }
@@ -25,17 +26,34 @@ export function getAtPath(obj: unknown, parts: readonly string[]): unknown {
 }
 
 export function literalAtPath(body: unknown, path: readonly string[]): string | undefined {
-  const parent = getAtPath(body, path.slice(0, -1));
-  return parent !== null && typeof parent === "object"
-    ? numberLiteral(parent, path.at(-1)!)
+  const last = path.length - 1;
+  if (last < 0) return undefined;
+  let parent: unknown = body;
+  for (let i = 0; i < last; i++) {
+    if (parent === null || typeof parent !== "object" || Array.isArray(parent)) return undefined;
+    const seg = path[i]!;
+    if (!Object.hasOwn(parent, seg)) return undefined;
+    parent = (parent as Record<string, unknown>)[seg];
+  }
+  return parent !== null && typeof parent === "object" && !Array.isArray(parent)
+    ? numberLiteral(parent, path[last]!)
     : undefined;
 }
 
-export function matchesField(body: unknown, path: readonly string[], expected: unknown): boolean {
-  if (getAtPath(body, path) !== expected) return false;
+export function matchesResolvedField(
+  body: unknown,
+  path: readonly string[],
+  val: unknown,
+  expected: unknown,
+): boolean {
+  if (val !== expected) return false;
   if (typeof expected !== "number") return true;
   const literal = literalAtPath(body, path);
   return literal === undefined || compareExactNumber(literal, expected) === 0;
+}
+
+export function matchesField(body: unknown, path: readonly string[], expected: unknown): boolean {
+  return matchesResolvedField(body, path, getAtPath(body, path), expected);
 }
 
 export function setAtPath(

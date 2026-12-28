@@ -275,7 +275,7 @@ function mapResponsesBody(body: JsonObject, { reasoning, answer }: MapTexts): Js
   });
   const result: JsonObject = copyExact(body, { ...body, output });
   return body.output_text === source
-    ? { ...result, output_text: approved }
+    ? copyExact(result, { ...result, output_text: approved })
     : mapText(result, "output_text", answer);
 }
 

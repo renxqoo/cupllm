@@ -70,12 +70,10 @@ function inspectRawResponseHeaders(rawHeaders: string[]): {
   contentEncoding: string;
   contentType: string;
   contentLengthStr: string | null;
-  transferEncoding: string | null;
 } {
   let contentEncoding = "";
   let contentType = "";
   let contentLengthStr: string | null = null;
-  let transferEncoding: string | null = null;
   for (let i = 0; i < rawHeaders.length; i += 2) {
     const k = rawHeaders[i]!.toLowerCase();
     const v = rawHeaders[i + 1]!;
@@ -83,9 +81,8 @@ function inspectRawResponseHeaders(rawHeaders: string[]): {
       contentEncoding = contentEncoding ? `${contentEncoding},${v}` : v;
     } else if (k === "content-type") contentType = v;
     else if (k === "content-length") contentLengthStr = v;
-    else if (k === "transfer-encoding") transferEncoding = v;
   }
-  return { contentEncoding, contentType, contentLengthStr, transferEncoding };
+  return { contentEncoding, contentType, contentLengthStr };
 }
 
 function readSmallBufferedResponse(
@@ -94,7 +91,6 @@ function readSmallBufferedResponse(
   status: number,
   rawHeaders: string[],
   contentLen: number,
-  bufferedBodies: WeakMap<Response, Uint8Array>,
   resolve: (res: Response) => void,
   reject: (err: unknown) => void,
 ): void {
@@ -137,7 +133,6 @@ function readSmallBufferedResponse(
       status,
       headers: buildResponseHeaders(rawHeaders),
     });
-    bufferedBodies.set(res, buf);
     resolve(res);
   };
   const onError = (err: Error) => {
@@ -160,23 +155,19 @@ export function handleNodeIncomingResponse({
   request,
   response,
   method,
-  bufferedBodies,
-  sseFraming,
   resolve,
   reject,
 }: {
   request: ClientRequest;
   response: IncomingMessage;
   method: string;
-  bufferedBodies: WeakMap<Response, Uint8Array>;
-  sseFraming: WeakMap<Response, "chunked" | number>;
   resolve: (res: Response) => void;
   reject: (err: unknown) => void;
 }): void {
   try {
     const status = response.statusCode ?? 502;
     const rawHeaders = response.rawHeaders;
-    const { contentEncoding, contentType, contentLengthStr, transferEncoding } =
+    const { contentEncoding, contentType, contentLengthStr } =
       inspectRawResponseHeaders(rawHeaders);
 
     if (status === 204 || status === 205 || status === 304 || method === "HEAD") {
@@ -191,16 +182,7 @@ export function handleNodeIncomingResponse({
       contentLengthStr !== null && /^\d+$/.test(contentLengthStr) ? Number(contentLengthStr) : -1;
 
     if (encodings.length === 0 && !isSse && contentLen >= 0 && contentLen <= 65536) {
-      readSmallBufferedResponse(
-        request,
-        response,
-        status,
-        rawHeaders,
-        contentLen,
-        bufferedBodies,
-        resolve,
-        reject,
-      );
+      readSmallBufferedResponse(request, response, status, rawHeaders, contentLen, resolve, reject);
       return;
     }
 
@@ -222,18 +204,6 @@ export function handleNodeIncomingResponse({
       }) as unknown as ReadableStream<Uint8Array>,
       { status, headers: output },
     );
-    if (!encodings.length && isSse) {
-      if (contentLengthStr === null && transferEncoding?.toLowerCase() === "chunked") {
-        sseFraming.set(result, "chunked");
-      } else if (
-        transferEncoding === null &&
-        contentLengthStr !== null &&
-        /^\d+$/.test(contentLengthStr) &&
-        Number.isSafeInteger(Number(contentLengthStr))
-      ) {
-        sseFraming.set(result, Number(contentLengthStr));
-      }
-    }
     resolve(result);
   } catch (error) {
     response.destroy();

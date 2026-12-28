@@ -225,7 +225,8 @@ describe("Gateway config, auth, and Prometheus metrics", () => {
   test("H5: negative-cache flood cannot evict valid cached API keys and clear resets both caches", async () => {
     let dbLookups = 0;
     const validHash = verifier("sk-valid-customer", "pepper-1");
-    const mockDb = (async (_strings: TemplateStringsArray, _holdDays: number, hash: string) => {
+    const mockDb = (async (_strings: TemplateStringsArray, ...params: unknown[]) => {
+      const hash = String(params.at(-1));
       dbLookups += 1;
       if (hash !== validHash) return [];
       return [

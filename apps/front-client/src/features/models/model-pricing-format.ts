@@ -1,23 +1,15 @@
+import { type AttrValue } from '@gateway/ai/values'
+import { type CurrencyCatalog } from '@gateway/console-ui/lib/money'
 import {
-  hostedToolDimensions,
-  type AttrValue,
-  type Dimension,
-} from '@gateway/ai/values'
-import {
-  currencyDecimalsFor,
-  formatDisplayRateNumber,
-  formatWithCurrencySymbol,
-  parseRatePerMillionNumber,
-  type CurrencyCatalog,
-} from '@gateway/console-ui/lib/money'
-import {
-  formatDecimalRational,
-  parseRational,
-  reduceRational,
-  type Quantizer,
-  type Rational,
-  type TimeWindow,
-} from '@gateway/kernel'
+  BASE_DIMENSION_LABELS,
+  formatAtomRationalRate as formatSharedAtomRationalRate,
+  formatDimensionLabel,
+  formatDimensionUnit,
+  formatTimeWindow as formatSharedTimeWindow,
+  isDecimalUsageDimension,
+  isPerMillionDimension,
+} from '@gateway/console-ui/lib/pricing-format'
+import { type Quantizer, type Rational, type TimeWindow } from '@gateway/kernel'
 import {
   type PricingBasis,
   type PublicTimeWindowModifierView,
@@ -27,36 +19,9 @@ import {
   localizedOperationLabels,
 } from '@/lib/operations'
 
-export const dimensionLabels: Record<Dimension | 'reasoning_tokens', string> = {
-  input_tokens: '输入 Token',
-  output_tokens: '输出 Token',
-  cached_input_tokens: '缓存读取',
-  cache_write_tokens: '缓存写入',
-  cache_write_5m_tokens: '缓存写入 (5m)',
-  cache_write_1h_tokens: '缓存写入 (1h)',
-  cache_write_12h_tokens: '缓存写入 (12h)',
-  image_input_tokens: '图像输入 Token',
-  image_output_tokens: '图像输出 Token',
-  audio_input_tokens: '音频输入 Token',
-  audio_output_tokens: '音频输出 Token',
-  video_input_tokens: '视频输入 Token',
-  reasoning_tokens: '推理 Token',
-  requests: '单次请求',
-  images: '图像数量',
-  audio_ms: '音频时长 (ms)',
-  music_ms: '音乐时长 (ms)',
-  video_ms: '视频时长 (ms)',
-  audio_seconds: '音频时长 (秒)',
-  video_seconds: '视频时长 (秒)',
-  characters: '输入字符数',
-  web_search_calls: '联网搜索',
-  code_interpreter_sessions: '代码解释器',
-  file_search_calls: '文件检索',
-  web_fetch_calls: '网页抓取',
-  mcp_calls: 'MCP 调用',
-  search_units: '搜索单位',
-  pages: '文档页数',
-}
+export { isDecimalUsageDimension, isPerMillionDimension }
+
+export const dimensionLabels = BASE_DIMENSION_LABELS
 
 export const operationLabels: Record<string, string> = {
   '*': '通用 (*)',
@@ -83,48 +48,12 @@ export const basisLabels: Record<PricingBasis, string> = {
   REQUEST_COMPLETION: '按完成次数',
 }
 
-const weekdayLabels = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
-
-export function isPerMillionDimension(dimension: string): boolean {
-  return (
-    dimension.endsWith('_tokens') ||
-    dimension === 'reasoning_tokens' ||
-    dimension === 'characters'
-  )
-}
-
-export function isDecimalUsageDimension(dimension: string): boolean {
-  return dimension === 'audio_seconds' || dimension === 'video_seconds'
-}
-
 export function dimensionUnitSuffix(dimension: string): string {
-  if (isPerMillionDimension(dimension)) return '1M'
-  if (dimension === 'images') return '张'
-  if (dimension === 'video_seconds' || dimension === 'audio_seconds') {
-    return '秒'
-  }
-  if (
-    dimension === 'audio_ms' ||
-    dimension === 'video_ms' ||
-    dimension === 'music_ms'
-  ) {
-    return 'ms'
-  }
-  if (dimension === 'pages') return '页'
-  if (
-    dimension === 'requests' ||
-    hostedToolDimensions.some((tool) => tool === dimension) ||
-    dimension === 'search_units'
-  ) {
-    return '次'
-  }
-  return '单位'
+  return formatDimensionUnit(dimension)
 }
 
 export function dimensionLabel(dimension: string): string {
-  return Object.hasOwn(dimensionLabels, dimension)
-    ? dimensionLabels[dimension as Dimension | 'reasoning_tokens']
-    : dimension
+  return formatDimensionLabel(dimension)
 }
 
 export function operationLabel(operation: string): string {
@@ -171,27 +100,8 @@ export function formatQuantizer(
   return parts.length > 0 ? parts.join(' · ') : null
 }
 
-function formatMinuteOfDay(minute: number): string {
-  const clamped = Math.max(0, Math.min(1440, Math.trunc(minute)))
-  const hh = Math.floor(clamped / 60)
-  const mm = clamped % 60
-  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`
-}
-
 export function formatTimeWindow(tw: TimeWindow): string {
-  const days = tw.days_of_week
-  let dayPrefix = '每天'
-  if (days && days.length > 0 && days.length < 7) {
-    const sorted = [...new Set(days)].sort((a, b) => a - b)
-    if (sorted.join(',') === '1,2,3,4,5') {
-      dayPrefix = '工作日'
-    } else if (sorted.join(',') === '0,6') {
-      dayPrefix = '周末'
-    } else {
-      dayPrefix = sorted.map((d) => weekdayLabels[d] ?? String(d)).join('、')
-    }
-  }
-  return `${dayPrefix} ${formatMinuteOfDay(tw.start_minute)}–${formatMinuteOfDay(tw.end_minute)} (${tw.timezone})`
+  return formatSharedTimeWindow(tw)
 }
 
 export function formatModifierMultiplier(
@@ -227,20 +137,7 @@ export function formatAtomRationalRate(
   currency: string,
   currencies?: CurrencyCatalog
 ): string {
-  const decimals = currencyDecimalsFor(currency, currencies)
-  const scale = 10n ** BigInt(decimals)
-  const unitScale = isPerMillionDimension(dimension) ? 1_000_000n : 1n
-  const parsed = parseRational(rate)
-  const reduced = reduceRational(
-    parsed.numerator * unitScale,
-    parsed.denominator * scale
-  )
-  const exactDecimal = formatDecimalRational(reduced)
-  const numeric = parseRatePerMillionNumber(exactDecimal)
-  const formattedNumber =
-    numeric !== null ? formatDisplayRateNumber(numeric) : exactDecimal
-  return formatWithCurrencySymbol(formattedNumber, currency, {
-    catalog: currencies,
-    unitSuffix: dimensionUnitSuffix(dimension),
+  return formatSharedAtomRationalRate(rate, dimension, currency, {
+    registry: currencies,
   })
 }

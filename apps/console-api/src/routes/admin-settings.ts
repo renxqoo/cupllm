@@ -24,7 +24,7 @@ import {
   TS_ISO_US_FMT,
   writeAuditLog,
 } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 
 const updatePlatformSettingsSchema = z
   .object({
@@ -209,13 +209,11 @@ async function loadSettingsWithEffectiveFx(sql: SQL): Promise<{
 }
 
 export function registerAdminSettingsRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/settings", requireAdmin, async (c) => {
+  app.get("/admin/v1/settings", requireAdminAuth, async (c) => {
     return c.json(await loadSettingsWithEffectiveFx(deps.db));
   });
 
-  app.patch("/admin/v1/settings", requireAdmin, async (c) => {
+  app.patch("/admin/v1/settings", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const input = await parseJsonBody(c, updatePlatformSettingsSchema);
     const entries = Object.entries(input).filter(([, value]) => value !== undefined);

@@ -8,7 +8,7 @@ services:
     command:
       - postgres
       - -c
-      - shared_buffers=128MB
+      - shared_buffers=${PG_SHARED_BUFFERS:-128MB}
       - -c
       - max_connections=200
       - -c
@@ -34,9 +34,9 @@ services:
       - --appendonly
       - "yes"
       - --appendfsync
-      - always
+      - ${REDIS_APPENDFSYNC:-always}
       - --maxmemory
-      - 128mb
+      - ${REDIS_MAXMEMORY:-128mb}
       - --maxmemory-policy
       - noeviction
     volumes:
@@ -79,6 +79,7 @@ services:
       TZ: UTC
       HOST: 0.0.0.0
       PORT: "8080"
+      GATEWAY_WORKERS: ${GATEWAY_WORKERS:-1}
       DATABASE_URL: postgres://${POSTGRES_USER:-stg}:${POSTGRES_PASSWORD:-stg_dev_change_me}@postgres:5432/${POSTGRES_DB:-stg}
       REDIS_URL: redis://redis:6379
       REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-stg}
@@ -108,7 +109,7 @@ services:
       - /tmp:size=32m
     security_opt:
       - no-new-privileges:true
-    stop_grace_period: 15s
+    stop_grace_period: 30s
     restart: unless-stopped
 
   console-api:
@@ -202,7 +203,7 @@ services:
       ENCRYPTION_KEYS: ${ENCRYPTION_KEYS:-v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
       KEY_PEPPER: ${KEY_PEPPER:-stg-dev-quickstart-pepper-change-me-in-production}
       ALERT_SIGNING_SECRET: ${ALERT_SIGNING_SECRET:-}
-      WORKER_DB_MAX: ${WORKER_DB_MAX:-4}
+      WORKER_DB_MAX: ${WORKER_DB_MAX:-10}
       ALLOW_PRIVATE_UPSTREAM: ${ALLOW_PRIVATE_UPSTREAM:-false}
       PRIVATE_UPSTREAM_CIDRS: ${PRIVATE_UPSTREAM_CIDRS:-}
     depends_on:

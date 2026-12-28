@@ -30,7 +30,13 @@ export type AcceptedUsage = {
 };
 
 function parseQuantity(raw: string | undefined): bigint {
-  return raw && /^\d+$/.test(raw) ? BigInt(raw) : 0n;
+  if (!raw) return 0n;
+  const len = raw.length;
+  for (let i = 0; i < len; i++) {
+    const code = raw.charCodeAt(i);
+    if (code < 48 || code > 57) return 0n;
+  }
+  return BigInt(raw);
 }
 
 export function recordedQuantity(raw: string | undefined): bigint {

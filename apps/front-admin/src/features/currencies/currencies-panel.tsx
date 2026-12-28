@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { currenciesApi, opsApi } from '@/api'
 import { ConfirmDialog } from '@gateway/console-ui/chrome/confirm-dialog'
 import { formatDateTime } from '@gateway/console-ui/lib/datetime'
-import { syncCurrencyRegistry } from '@gateway/console-ui/lib/money'
+import { setCurrencyRegistry } from '@gateway/console-ui/lib/money'
 import { DataTableCard } from '@gateway/console-ui/page/data-table-card'
 import { QueryContent } from '@gateway/console-ui/page/query-content'
 import { Alert, AlertDescription } from '@gateway/console-ui/ui/alert'
@@ -52,7 +52,7 @@ export function CurrenciesPanel({
     queryKey: ['admin-currencies'],
     queryFn: async () => {
       const response = await currenciesApi.listCurrencies()
-      if (response.items.length > 0) syncCurrencyRegistry(response.items)
+      if (response.items.length > 0) setCurrencyRegistry(response.items)
       return response
     },
   })

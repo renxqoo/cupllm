@@ -114,7 +114,7 @@ export function scheduleSettledChargeHydration({
       const settledCost = formatCurrencyAtoms(
         matched.customer_cost_atoms,
         matched.customer_currency,
-        { catalog }
+        { registry: catalog }
       )
       const chargeUsage = usageFromSettledCharge(matched)
       setPane((prev) =>

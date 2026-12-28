@@ -90,26 +90,74 @@ export function normalizeCidrList(values: readonly string[], maxEntries = 128): 
   return out;
 }
 type AddressFamily = "ipv4" | "ipv6";
+type CidrMatcher = Record<AddressFamily, BlockList>;
+type RangeMatcherEntry = {
+  readonly matcher: CidrMatcher;
+  readonly frozen: boolean;
+  readonly snapshot: readonly string[] | null;
+};
 const familyOf = (address: string): AddressFamily => (isIP(address) === 4 ? "ipv4" : "ipv6");
-const matchers = new Map<string, Record<AddressFamily, BlockList>>();
-export function inCidrs(address: string, ranges: readonly string[]): boolean {
-  if (ranges.length === 0) return false;
-  address = normalizeAddress(address);
-  if (!isIP(address)) return false;
-  const key = ranges.join(",");
+const matchers = new Map<string, CidrMatcher>();
+const rangeMatchers = new WeakMap<readonly string[], RangeMatcherEntry>();
+
+function snapshotMatches(snapshot: readonly string[], ranges: readonly string[]): boolean {
+  const len = ranges.length;
+  if (snapshot.length !== len) return false;
+  for (let i = 0; i < len; i++) {
+    if (snapshot[i] !== ranges[i]) return false;
+  }
+  return true;
+}
+
+function resolveCidrMatcher(ranges: readonly string[]): CidrMatcher {
+  const cached = rangeMatchers.get(ranges);
+  if (cached) {
+    if (cached.frozen) return cached.matcher;
+    if (cached.snapshot && snapshotMatches(cached.snapshot, ranges)) {
+      return cached.matcher;
+    }
+  }
+  const key = ranges.join("\0");
   let matcher = matchers.get(key);
   if (!matcher) {
     matcher = { ipv4: new BlockList(), ipv6: new BlockList() };
-    for (const range of ranges) {
-      const [base, prefix] = validateCidr(range).split("/");
+    for (let i = 0; i < ranges.length; i++) {
+      const [base, prefix] = validateCidr(ranges[i]!).split("/");
       const family = familyOf(base!);
       matcher[family].addSubnet(base!, Number(prefix), family);
     }
     if (matchers.size > 10000) matchers.clear();
     matchers.set(key, matcher);
   }
-  const family = familyOf(address);
-  return matcher[family].check(address, family);
+  const frozen = Object.isFrozen(ranges);
+  rangeMatchers.set(ranges, {
+    matcher,
+    frozen,
+    snapshot: frozen ? null : [...ranges],
+  });
+  return matcher;
+}
+
+export function inCidrs(address: string, ranges: readonly string[]): boolean {
+  if (ranges.length === 0) return false;
+  const len = address.length;
+  let normalized =
+    len > 0 && (address.charCodeAt(0) <= 32 || address.charCodeAt(len - 1) <= 32)
+      ? address.trim()
+      : address;
+  let fam = isIP(normalized);
+  if (fam === 0) return false;
+  if (fam === 6 && !normalized.includes("%")) {
+    const value = parseIpv6ToBigInt(normalized);
+    if (value >> 32n === IPV4_MAPPED_PREFIX) {
+      normalized = formatIpv4FromBigInt(value);
+      fam = 4;
+    }
+  }
+  const matcher = resolveCidrMatcher(ranges);
+  return fam === 4
+    ? matcher.ipv4.check(normalized, "ipv4")
+    : matcher.ipv6.check(normalized, "ipv6");
 }
 export function clientAddress(
   peer: string | undefined,
@@ -243,8 +291,7 @@ export function isForbiddenPrivateHostname(hostname: string): boolean {
 }
 
 export function isPublicAddress(address: string): boolean {
-  if (isIP(address) === 4) return !blocked.check(address, "ipv4");
-  return (
-    isIP(address) === 6 && globalV6.check(address, "ipv6") && !blockedV6.check(address, "ipv6")
-  );
+  const fam = isIP(address);
+  if (fam === 4) return !blocked.check(address, "ipv4");
+  return fam === 6 && globalV6.check(address, "ipv6") && !blockedV6.check(address, "ipv6");
 }

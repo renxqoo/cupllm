@@ -6,9 +6,10 @@ import {
 } from "@gateway/ai";
 import { readBounded } from "@gateway/contracts";
 import { stripRoutingExtensions, type DispatchCandidate } from "../routing.ts";
-import { createKeySigner } from "./ai.ts";
+import { getCachedKeySigner } from "./ai.ts";
 import type { GatewayDeps } from "./types.ts";
 import { readUpstreamError, readUpstreamHead, relayUpstreamError } from "./upstream-result.ts";
+import { sendUpstreamFast } from "./upstream-send.ts";
 
 const utf8Decoder = new TextDecoder("utf-8");
 
@@ -43,12 +44,13 @@ export async function dispatchCountTokens(input: {
         candidate.model.publicId,
         false,
       );
-      const signer = createKeySigner(candidate.channelKey.secret, deps.vertexTokens);
+      const signer = getCachedKeySigner(candidate.channelKey, deps.vertexTokens);
       const prepared = await prepareUpstreamRequest({
         binding: candidate.route.binding,
         signer,
         operation: protocol,
         clientBody: outboundBody,
+        ...(outboundBody !== clientBody ? { canMutateClientBody: true } : {}),
         clientHeaders,
         isStream: false,
         estimateInputTokens: false,
@@ -56,18 +58,13 @@ export async function dispatchCountTokens(input: {
       });
       if (!prepared.tokenCount) continue;
 
-      const fastResult = await deps.transport.fetchFast(
-        prepared.tokenCount.url,
-        {
-          method: "POST",
-          headers: prepared.tokenCount.headers,
-          body: prepared.tokenCount.body,
-          signal: attemptController.signal,
-          dispatchDeadline: performance.now() + timeoutMs,
-        },
-        deps.config.allowPrivateUpstream,
-        deps.config.privateUpstreamCidrs,
-      );
+      const fastResult = await sendUpstreamFast(deps, prepared.tokenCount.url, {
+        method: "POST",
+        headers: prepared.tokenCount.headers,
+        body: prepared.tokenCount.body,
+        signal: attemptController.signal,
+        dispatchDeadline: performance.now() + timeoutMs,
+      });
 
       const { status, contentType } = readUpstreamHead(fastResult);
       if (status >= 200 && status < 300) {

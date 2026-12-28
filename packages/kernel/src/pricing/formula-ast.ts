@@ -1,5 +1,6 @@
 import type { Dimension } from "@gateway/ai/values";
 import { DomainError } from "../errors.ts";
+import { computeIsAffineNonDecreasingInTextDims } from "./formula-affine.ts";
 import {
   CTX_STRING_SET,
   DIMENSION_SET,
@@ -54,7 +55,7 @@ export function compileFormulaExpression(input: {
   const refAttrs = new Set<string>();
   const refContext = new Set<string>();
   const refCustom = new Set<string>();
-  const locals = new Map<string, FormulaValueType>();
+  const locals = new Map<string, { readonly type: FormulaValueType; readonly slot: number }>();
 
   const peek = () => tokens[pos]!;
   const next = () => tokens[pos++]!;
@@ -86,9 +87,16 @@ export function compileFormulaExpression(input: {
       usesSupplierCost = true;
       return { kind: "var", name, namespace: "supplier", key: "supplier_cost", type: "number" };
     }
-    const localType = locals.get(name);
-    if (localType) {
-      return { kind: "var", name, namespace: "local", key: name, type: localType };
+    const localEntry = locals.get(name);
+    if (localEntry) {
+      return {
+        kind: "var",
+        name,
+        namespace: "local",
+        key: name,
+        slot: localEntry.slot,
+        type: localEntry.type,
+      };
     }
     if (DIMENSION_SET.has(name)) {
       refDims.add(name);
@@ -426,13 +434,15 @@ export function compileFormulaExpression(input: {
       }
       next();
       const expr = parseTernary(0);
-      locals.set(varName, expr.type);
+      const slot = statements.length;
+      locals.set(varName, { type: expr.type, slot });
       statements.push({ name: varName, expr, type: expr.type });
       resultExpr = {
         kind: "var",
         name: varName,
         namespace: "local",
         key: varName,
+        slot,
         type: expr.type,
       };
     } else {
@@ -459,6 +469,8 @@ export function compileFormulaExpression(input: {
   return {
     statements,
     result: resultExpr,
+    localCount: statements.length,
+    isAffineNonDecreasingInTextDims: computeIsAffineNonDecreasingInTextDims(statements, resultExpr),
     usesSupplierCost,
     referencedDimensions: [...refDims].sort() as Dimension[],
     referencedRequestMetrics: [...refReq].sort(),
@@ -468,7 +480,15 @@ export function compileFormulaExpression(input: {
   };
 }
 
+const formulaSpecCache = new WeakMap<
+  FormulaSpec,
+  { customer?: CompiledFormulaSpec; supplier?: CompiledFormulaSpec }
+>();
+
 export function compileFormulaSpec(spec: FormulaSpec, side: PricingSide): CompiledFormulaSpec {
+  const cachedBucket = formulaSpecCache.get(spec);
+  const cached = side === "CUSTOMER" ? cachedBucket?.customer : cachedBucket?.supplier;
+  if (cached !== undefined) return cached;
   if (spec.version !== 1) {
     throw new DomainError(
       "invalid_formula",
@@ -488,7 +508,7 @@ export function compileFormulaSpec(spec: FormulaSpec, side: PricingSide): Compil
     spec.reserve_expr !== undefined && spec.reserve_expr.trim().length > 0
       ? compileFormulaExpression({ source: spec.reserve_expr, side, customByName })
       : null;
-  return {
+  const compiled: CompiledFormulaSpec = {
     raw: spec,
     expr,
     reserveExpr,
@@ -496,4 +516,12 @@ export function compileFormulaSpec(spec: FormulaSpec, side: PricingSide): Compil
     customByName,
     usesSupplierCost: expr.usesSupplierCost || (reserveExpr?.usesSupplierCost ?? false),
   };
+  let bucket = cachedBucket;
+  if (!bucket) {
+    bucket = {};
+    formulaSpecCache.set(spec, bucket);
+  }
+  if (side === "CUSTOMER") bucket.customer = compiled;
+  else bucket.supplier = compiled;
+  return compiled;
 }

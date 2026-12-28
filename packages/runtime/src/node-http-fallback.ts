@@ -114,14 +114,10 @@ export function createNodeHttpFallback({
   maxConnections,
   maxIdle,
   dialScheduler,
-  sseFraming,
-  bufferedBodies,
 }: {
   maxConnections: number;
   maxIdle: number;
   dialScheduler: ReturnType<typeof createDialScheduler>;
-  sseFraming: WeakMap<Response, "chunked" | number>;
-  bufferedBodies: WeakMap<Response, Uint8Array>;
 }) {
   const options = {
     keepAlive: true,
@@ -253,8 +249,6 @@ export function createNodeHttpFallback({
           request,
           response,
           method,
-          bufferedBodies,
-          sseFraming,
           resolve,
           reject,
         });

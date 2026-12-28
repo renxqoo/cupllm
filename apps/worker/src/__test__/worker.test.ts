@@ -136,15 +136,17 @@ describe("Worker config, HTTP endpoints, and soft-budget guard", () => {
           ];
         }
         if (sqlText.includes("FROM public.usage_charges")) {
-          const atoms =
-            values[0] === "01960000-0000-7000-8000-000000000001" ? "1500000000" : "100000000";
-          return [
-            {
+          const ids = Array.isArray(values[0]) ? (values[0] as string[]) : [String(values[0])];
+          return ids.map((id) => {
+            const atoms =
+              id === "01960000-0000-7000-8000-000000000001" ? "1500000000" : "100000000";
+            return {
+              channel_id: id,
               supplier_currency: "USD",
               supplier_cost_atoms: atoms,
               supplier_cost_usd_atoms: atoms,
-            },
-          ];
+            };
+          });
         }
         if (sqlText.startsWith("UPDATE public.channels")) {
           return [{ id: String(values[1]) }];
@@ -209,6 +211,7 @@ describe("Worker config, HTTP endpoints, and soft-budget guard", () => {
         if (sqlText.includes("FROM public.usage_charges")) {
           return [
             {
+              channel_id: "01960000-0000-7000-8000-000000000009",
               supplier_currency: "USD",
               supplier_cost_atoms: "200",
               supplier_cost_usd_atoms: "200",

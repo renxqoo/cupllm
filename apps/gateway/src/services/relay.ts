@@ -1,7 +1,6 @@
-import { reportSystemEvent } from "@gateway/db";
 import { ModelError, type Usage } from "@gateway/ai/values";
 import { GatewayError, readBounded, type FastUpstreamResult } from "@gateway/contracts";
-import { formatAtomsToDecimal } from "@gateway/kernel";
+import { reportSystemEvent } from "@gateway/db";
 import type { RequestFailure } from "../error-response.ts";
 import type { openAttempt } from "../inference/attempt/lifecycle.ts";
 import {
@@ -9,12 +8,15 @@ import {
   settleAnswer,
   type AttemptScope,
 } from "../inference/attempt/outcome.ts";
-import { CLIENT_ABORTED, GATEWAY_DRAINING } from "../inference/failures.ts";
+import {
+  buildBaseResponseHeaders,
+  buildCostHeaders,
+} from "../inference/attempt/response/response-headers.ts";
 import { createStreamCheckpoints } from "../inference/attempt/response/stream-checkpoint.ts";
 import { createStreamReadGuard } from "../inference/attempt/response/stream-idle-wheel.ts";
+import { CLIENT_ABORTED, GATEWAY_DRAINING } from "../inference/failures.ts";
 import { sanitizeUpstreamContentType, type GatewayDeps } from "../inference/types.ts";
 import { readUpstreamHead, type UpstreamHeaders } from "../inference/upstream-result.ts";
-import { buildRateLimitResponseHeaders } from "../rate-limit-headers.ts";
 import { parseJsonBody } from "./call.ts";
 
 const RELAYED_HEADERS = [
@@ -37,12 +39,11 @@ type RelayInput = AttemptScope & {
 
 function answerHeaders({ ctx, candidate }: AttemptScope, upstream: UpstreamHeaders, type: string) {
   const source = upstream instanceof Headers ? upstream : new Headers(upstream);
-  const headers: Record<string, string> = {
-    "content-type": sanitizeUpstreamContentType(type),
-    "x-request-id": ctx.requestId,
-    "x-gateway-channel": candidate.route.channel.name,
-    ...buildRateLimitResponseHeaders(ctx.admitted.rateLimit, false),
-  };
+  const headers = buildBaseResponseHeaders({
+    ctx,
+    candidate,
+    contentType: sanitizeUpstreamContentType(type),
+  });
   for (const name of RELAYED_HEADERS) {
     const value = source.get(name);
     if (value !== null) headers[name] = value;
@@ -71,12 +72,7 @@ export async function relayServiceAnswer(input: RelayInput): Promise<Response> {
     latencyMs: performance.now() - attemptStartedAtMs,
     status,
   });
-  const currency = ctx.apiKey.orgSettlementCurrency;
-  headers["x-gateway-cost-decimal"] = formatAtomsToDecimal(customerCostAtoms, {
-    currency,
-    decimalsMap: ctx.snapshot.currencyDecimals,
-  });
-  headers["x-gateway-cost-currency"] = currency;
+  Object.assign(headers, buildCostHeaders(ctx, customerCostAtoms));
   const empty = status === 204 || status === 205;
   return new Response(empty ? null : (bytes as BodyInit), { status, headers });
 }

@@ -29,12 +29,6 @@ export function effectiveChannelWeight(channel: CatalogChannel, nowMs: number): 
   return channel.weight;
 }
 
-export function effectiveChannelPriority(channel: CatalogChannel, nowMs: number): number {
-  const override = getActiveRuntimeOverride(channel, nowMs);
-  if (override && override.priorityOverride !== null) return override.priorityOverride;
-  return channel.priority;
-}
-
 export type ProviderRoutingPreferences = {
   readonly order?: readonly string[] | undefined;
   readonly only?: readonly string[] | undefined;
@@ -354,7 +348,7 @@ export function channelRegion({ routingPolicy }: CatalogChannel): string | undef
   return typeof region === "string" && region.length > 0 ? region : undefined;
 }
 
-function supplierCostUsd(
+export function routeSupplierCostUsd(
   route: CatalogModelRoute,
   model: CatalogModel,
   operation: Operation,
@@ -375,23 +369,4 @@ function supplierCostUsd(
     executionMode: operation === "batches" ? "BATCH" : "SYNC",
     ...(region ? { region } : {}),
   });
-}
-
-export function compareSupplierCost(
-  left: CatalogModelRoute,
-  right: CatalogModelRoute,
-  model: CatalogModel,
-  operation: Operation,
-  pricingPlan: CompiledRatingPlan | undefined,
-  currencyDecimals: CurrencyDecimalsMap | undefined,
-  nowMs: number,
-): number {
-  const [leftCost, rightCost] = [left, right].map((route) =>
-    supplierCostUsd(route, model, operation, pricingPlan, currencyDecimals, nowMs),
-  ) as [bigint | null, bigint | null];
-  if (leftCost !== null && rightCost !== null)
-    return leftCost === rightCost ? 0 : leftCost < rightCost ? -1 : 1;
-  if (leftCost !== null) return -1;
-  if (rightCost !== null) return 1;
-  return left.channel.costMultiplierBps - right.channel.costMultiplierBps;
 }

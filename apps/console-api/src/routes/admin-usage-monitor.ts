@@ -21,7 +21,7 @@ import {
   TS_ISO_US_FMT,
   writeAuditLog,
 } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 import { registerAdminOrgAllocationRoutes } from "./admin-org-allocations.ts";
 
 const usageMonitorReplaySchema = z
@@ -76,10 +76,9 @@ function mapFindingRow(row: RawFindingRow) {
 }
 
 export function registerAdminUsageMonitorRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
   registerAdminOrgAllocationRoutes(app, deps);
 
-  app.get("/admin/v1/usage-monitor/findings", requireAdmin, async (c) => {
+  app.get("/admin/v1/usage-monitor/findings", requireAdminAuth, async (c) => {
     const query = parseQuery(c, usageMonitorFindingsQuerySchema);
     const includeInternal = query.include_internal === true;
     const [rows, [countRow]] = await Promise.all([
@@ -146,7 +145,7 @@ export function registerAdminUsageMonitorRoutes(app: Hono<ConsoleEnv>, deps: Con
     });
   });
 
-  app.patch("/admin/v1/usage-monitor/findings/:findingId", requireAdmin, async (c) => {
+  app.patch("/admin/v1/usage-monitor/findings/:findingId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const findingId = requireUuid(c.req.param("findingId"), "findingId");
     const input = await parseJsonBody(c, updateUsageMonitorFindingInputSchema);
@@ -208,7 +207,7 @@ export function registerAdminUsageMonitorRoutes(app: Hono<ConsoleEnv>, deps: Con
     return c.json({ finding });
   });
 
-  app.post("/admin/v1/usage-monitor/replay", requireAdmin, async (c) => {
+  app.post("/admin/v1/usage-monitor/replay", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const input = await parseOptionalJsonBody(c, usageMonitorReplaySchema, {});
     const summary = await runUsageMonitorEvaluation(deps.db, {

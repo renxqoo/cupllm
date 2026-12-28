@@ -10,6 +10,8 @@ const opaqueFields = new Set([
   "annotations",
   "args",
   "citations",
+  "functionDeclarations",
+  "function_declarations",
   "input_examples",
   "input_schema",
   "json_schema",
@@ -48,33 +50,64 @@ function readStoredFileUri(uri: string): string | undefined {
 function isOpaque(key: string, parent: string, type: string): boolean {
   if (opaqueFields.has(key)) return true;
   if (key === "input") return toolCalls.has(type);
-  return key === "response" && /^function_?response$/i.test(parent);
+  if (key === "response") {
+    return (
+      parent === "functionResponse" ||
+      parent === "function_response" ||
+      /^function_?response$/i.test(parent)
+    );
+  }
+  return false;
 }
 
 export function collectFileReferences(body: Record<string, unknown>): FileReference[] {
-  const found = new Map<string, FileReference>();
+  let found: Map<string, FileReference> | undefined;
   const add = (value: unknown, readByModel: boolean) => {
     const id = text(value);
-    if (id) found.set(id, { id, readByModel: readByModel || Boolean(found.get(id)?.readByModel) });
+    if (!id) return;
+    found ??= new Map();
+    found.set(id, { id, readByModel: readByModel || Boolean(found.get(id)?.readByModel) });
   };
   const visit = (value: unknown, parent: string): void => {
     if (Array.isArray(value)) {
-      for (const entry of value) visit(entry, parent);
+      for (let i = 0; i < value.length; i++) visit(value[i], parent);
       return;
     }
     if (!isPlainObject(value)) return;
-    const type = value === body ? "" : text(value.type);
-    for (const [name, child] of Object.entries(value)) {
-      const key = name.replace(/\[\]$/, "");
+    const isRoot = value === body;
+    const rawType = isRoot ? undefined : value.type;
+    const type = typeof rawType === "string" ? rawType.trim() : "";
+    if (parent === "tools" && type === "function") return;
+    for (const name in value) {
+      if (!Object.hasOwn(value, name)) continue;
+      const key = name.endsWith("[]") ? name.slice(0, -2) : name;
+      if (isRoot && key === "functions") continue;
       if (isOpaque(key, parent, type)) continue;
-      if (key === "file_id" && codeOutputType.test(type)) continue;
-      if (key === "file_id") add(child, type !== "container_upload");
-      else if (key === "input_file_id") add(child, false);
-      else if (key === "file_ids") for (const id of [child].flat()) add(id, false);
-      else if (key === "fileUri" || key === "file_uri") add(readStoredFileUri(text(child)), true);
-      if (typeof child === "object") visit(child, key);
+      const child = value[name];
+      if (key === "file_id") {
+        if (codeOutputType.test(type)) continue;
+        add(child, type !== "container_upload");
+      } else if (key === "input_file_id") {
+        add(child, false);
+      } else if (key === "file_ids") {
+        if (Array.isArray(child)) {
+          for (let i = 0; i < child.length; i++) {
+            const entry = child[i];
+            if (Array.isArray(entry)) {
+              for (const nested of entry.flat()) add(nested, false);
+            } else {
+              add(entry, false);
+            }
+          }
+        } else {
+          add(child, false);
+        }
+      } else if (key === "fileUri" || key === "file_uri") {
+        add(readStoredFileUri(text(child)), true);
+      }
+      if (child !== null && typeof child === "object") visit(child, key);
     }
   };
   visit(body, "");
-  return [...found.values()];
+  return found ? [...found.values()] : [];
 }

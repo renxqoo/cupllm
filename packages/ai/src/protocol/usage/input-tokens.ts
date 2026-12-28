@@ -4,7 +4,7 @@ import { geminiAudioFormat, inlineAudioTokenEstimate } from "../shared/audio.ts"
 import { isVideoMediaType } from "../shared/document.ts";
 import { openAITextHistoryMetadata } from "../shared/text-history.ts";
 import { stringifyExact } from "../wire/json.ts";
-import { optionalObject } from "../../values/errors.ts";
+import { isPlainObject, optionalObject } from "../../values/errors.ts";
 import {
   isConversationalOperation,
   type Operation,
@@ -23,14 +23,17 @@ type InputMeter = { readonly rules: TokenRules; mediaTokens: number };
 
 function collectTokenUnits(value: unknown, meter: InputMeter): number {
   if (typeof value === "string") return meter.rules.text(value);
+  if (value === null || typeof value !== "object") return 0;
   if (Array.isArray(value)) {
     let total = 0;
-    for (const item of value) total += collectTokenUnits(item, meter);
+    for (let i = 0; i < value.length; i++) total += collectTokenUnits(value[i], meter);
     return total;
   }
+  if (!isPlainObject(value)) return 0;
   let total = 0;
-  for (const child of Object.values(optionalObject(value)))
-    total += collectTokenUnits(child, meter);
+  for (const key in value) {
+    if (Object.hasOwn(value, key)) total += collectTokenUnits(value[key], meter);
+  }
   return total;
 }
 
@@ -38,7 +41,7 @@ function inputTokenUnits(value: unknown, meter: InputMeter): number {
   if (typeof value === "number") return 1;
   if (!Array.isArray(value)) return collectTokenUnits(value, meter);
   let total = 0;
-  for (const entry of value) total += inputTokenUnits(entry, meter);
+  for (let i = 0; i < value.length; i++) total += inputTokenUnits(value[i], meter);
   return total;
 }
 
@@ -222,22 +225,24 @@ function turnTokenUnits(
   omitMessageExtensions = false,
 ): number {
   if (typeof value === "string" || Array.isArray(value)) return collectTokenUnits(value, meter);
-  const turn = optionalObject(value);
-  const envelope = omitMessageExtensions ? messageEnvelopeFields(protocol, turn) : undefined;
+  if (!isPlainObject(value)) return 0;
+  const envelope = omitMessageExtensions ? messageEnvelopeFields(protocol, value) : undefined;
   let total = 0;
-  for (const [key, child] of Object.entries(turn)) {
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue;
     if (key === "role" || key === "type" || key === "id") continue;
     if (envelope && isMessageExtension(key, envelope)) continue;
     if (
       envelope &&
       protocol === "chat" &&
-      turn.role === "assistant" &&
+      value.role === "assistant" &&
       openAITextHistoryMetadata.some((field) => field === key)
     )
       continue;
+    const child = value[key];
     if (
       (protocol === "gemini" ? key === "parts" : key === "content") ||
-      (protocol === "responses" && isResponsesToolResult(turn.type) && key === "output")
+      (protocol === "responses" && isResponsesToolResult(value.type) && key === "output")
     )
       total += contentTokenUnits(child, protocol, meter, omitMessageExtensions);
     else total += collectTokenUnits(child, meter);
@@ -253,7 +258,8 @@ function requestTurnTokenUnits(
 ): number {
   if (!Array.isArray(turns)) return collectTokenUnits(turns, meter);
   let total = 0;
-  for (const turn of turns) total += turnTokenUnits(turn, protocol, meter, omitMessageExtensions);
+  for (let i = 0; i < turns.length; i++)
+    total += turnTokenUnits(turns[i], protocol, meter, omitMessageExtensions);
   return total;
 }
 
@@ -380,7 +386,13 @@ export function reserveRequestTokens(
     false,
     reservationRules(options),
   );
-  return Math.max(estimateRequestTokens(operation, body), visibleTokens + mediaEstimateTokens);
+  const reservedTotal = visibleTokens + mediaEstimateTokens;
+  if (options.estimatedInputTokens !== undefined) {
+    return Math.max(options.estimatedInputTokens, reservedTotal);
+  }
+  if (visibleTokens >= 1) return reservedTotal;
+  if (mediaEstimateTokens === 0) return 1;
+  return Math.max(estimateRequestTokens(operation, body), reservedTotal);
 }
 
 export function reserveTurnTokens(

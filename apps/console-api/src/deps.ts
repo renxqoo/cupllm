@@ -4,6 +4,7 @@ import {
   createDbPool,
   createSystemEventSpool,
   useSystemEventSpool,
+  type OrgMemberRole,
   type SystemEventSpool,
 } from "@gateway/db";
 import {
@@ -35,6 +36,13 @@ export type AuthContext = {
   readonly session: AuthSessionInfo;
 };
 
+export type CachedOrgMembership = {
+  readonly organizationId: string;
+  readonly userId: string;
+  readonly role: OrgMemberRole;
+  readonly suspended: boolean;
+};
+
 export type ConsoleEnv = {
   Bindings: {
     peerIp?: string | undefined;
@@ -42,6 +50,7 @@ export type ConsoleEnv = {
   Variables: {
     auth?: AuthContext | undefined;
     clientIp?: string | undefined;
+    orgMembership?: CachedOrgMembership | undefined;
   };
 };
 

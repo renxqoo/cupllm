@@ -163,12 +163,21 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
       })
     : null;
 
+  const pendingSettlements = new Set<Promise<void>>();
+  const trackPendingSettlement = (work: Promise<void>): void => {
+    const tracked = work.finally(() => {
+      pendingSettlements.delete(tracked);
+    });
+    pendingSettlements.add(tracked);
+  };
+
   const deps: GatewayDeps = {
     bodyBudget: createRequestBodyBudget(config.maxInFlightBodyBytes),
     db,
     quotaGuard,
     edgeIpGuard,
     settlementBatcher,
+    trackPendingSettlement,
     snapshotStore,
     apiKeyCache,
     apiKeyUsageTracker,
@@ -365,6 +374,9 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
       await lifecycle.drain(5_000, 15_000);
       await keyCooldowns.close();
       await settlementBatcher.drain();
+      while (pendingSettlements.size > 0) {
+        await Promise.allSettled(pendingSettlements);
+      }
       await requestLogWriter.close();
       sessionEvidence.close();
       await apiKeyUsageTracker.close();

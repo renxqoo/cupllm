@@ -5,10 +5,12 @@ import {
   BILLING_LUA_SCRIPTS,
   BillingError,
   type HydratedOrgBalance,
+  activateOrResetSubscriptionInTx,
   admitWithHydration,
   createMemoryQuotaGuard,
   createRedisQuotaGuard,
   createSettlementBatcher,
+  reconcileQuotaCache,
   refreshUsageDailyRollups,
   runUsageMonitorEvaluation,
   settleChargeBatch,
@@ -651,5 +653,112 @@ describe("Stage 1B perf-10x billing optimizations", () => {
     expect(results.every((r) => r.status === "COMMITTED")).toBe(true);
     expect(batchCount).toBe(1);
     expect(totalItems).toBe(7);
+  });
+
+  test("symptom B1: activateOrResetSubscriptionInTx RESET omits external_subscription_id when undefined and updates it when provided", async () => {
+    const planId = "00000000-0000-7000-8000-000000000501";
+    const subId = "00000000-0000-7000-8000-000000000502";
+    const runReset = async (externalSubscriptionId?: string) => {
+      const updates: string[] = [];
+      const fakeTx = Object.assign(
+        async (strings: TemplateStringsArray) => {
+          const q = strings.join("?").replace(/\s+/g, " ").trim();
+          if (q.includes("FROM public.subscriptions") && q.includes("FOR UPDATE")) {
+            return [{ id: subId, plan_id: planId, allowance_atoms: "500", remaining_atoms: "0" }];
+          }
+          if (q.startsWith("SELECT currency FROM public.plans")) {
+            return [{ currency: "USD" }];
+          }
+          if (q.startsWith("UPDATE public.subscriptions")) {
+            updates.push(q);
+            return [];
+          }
+          if (q.startsWith("INSERT INTO public.wallet_transactions")) {
+            return [{ id: "00000000-0000-7000-8000-000000000599" }];
+          }
+          return [];
+        },
+        { array: (v: unknown) => v, json: (v: unknown) => v },
+      ) as unknown as SQL;
+      const wallet = {
+        organizationId: ORG_A,
+        currency: "USD" as const,
+        cashAtoms: 0n,
+        balanceVersion: 1n,
+        frozenDebt: false,
+      };
+      await activateOrResetSubscriptionInTx(fakeTx, wallet, {
+        planId,
+        allowanceAtoms: 400n,
+        periodStart: "2026-12-01T00:00:00.000Z",
+        periodEnd: "2027-01-01T00:00:00.000Z",
+        nextAllowanceResetAt: "2027-01-01T00:00:00.000Z",
+        idempotencyKey: `reset-${externalSubscriptionId ?? "none"}`,
+        mode: "RESET",
+        ...(externalSubscriptionId !== undefined ? { externalSubscriptionId } : {}),
+      });
+      return updates;
+    };
+
+    const withoutExt = await runReset(undefined);
+    expect(withoutExt).toHaveLength(1);
+    expect(withoutExt[0]).not.toContain("external_subscription_id");
+
+    const withExt = await runReset("sub_stripe_123");
+    expect(withExt).toHaveLength(1);
+    expect(withExt[0]).toContain("external_subscription_id = COALESCE(");
+  });
+
+  test("refreshUsageDailyRollups omits redundant OR id > MAX_UUID predicate when watermark ends at MAX_UUID", async () => {
+    const executed: string[] = [];
+    const fakeTx = Object.assign(
+      async (strings: TemplateStringsArray) => {
+        const q = strings.join("?").replace(/\s+/g, " ").trim();
+        executed.push(q);
+        if (q.includes("usage_rollup_watermark") && q.includes("FOR UPDATE")) {
+          return [
+            { value: { last_commit_xid: "200", last_id: "ffffffff-ffff-ffff-ffff-ffffffffffff" } },
+          ];
+        }
+        if (q.includes("sample_xid")) {
+          return [{ safe_xmin: "500", sample_xid: "201" }];
+        }
+        if (q.includes("WITH batch AS")) {
+          return [{ processed_rows: "50", upserted_buckets: "2" }];
+        }
+        return [];
+      },
+      { array: (v: unknown) => v, json: (v: unknown) => v },
+    );
+    const fakeDb = {
+      begin: async (_iso: string, fn: (tx: unknown) => Promise<unknown>) => fn(fakeTx),
+    } as unknown as SQL;
+
+    const res = await refreshUsageDailyRollups(fakeDb, 100);
+    expect(res.processedRows).toBe(50);
+    const probeSql = executed.find((q) => q.includes("sample_xid")) ?? "";
+    const batchSql = executed.find((q) => q.includes("WITH batch AS")) ?? "";
+    expect(probeSql).not.toContain("OR uc.id >");
+    expect(batchSql).not.toContain("OR id >");
+  });
+
+  test("reconcileQuotaCache uses explicit JOIN public.api_keys instead of correlated scalar subquery", async () => {
+    const executed: string[] = [];
+    const fakeTx = Object.assign(
+      async (strings: TemplateStringsArray) => {
+        const q = strings.join("?").replace(/\s+/g, " ").trim();
+        executed.push(q);
+        return [];
+      },
+      { array: (v: unknown) => v, json: (v: unknown) => v },
+    );
+    const fakeDb = {
+      begin: async (_iso: string, fn: (tx: unknown) => Promise<unknown>) => fn(fakeTx),
+    } as unknown as SQL;
+    const qg = createMemoryQuotaGuard();
+    await reconcileQuotaCache(fakeDb, qg);
+    const bucketQuery = executed.find((q) => q.includes("api_key_spend_buckets")) ?? "";
+    expect(bucketQuery).toContain("JOIN public.api_keys k ON k.id = b.api_key_id");
+    expect(bucketQuery).not.toContain("(SELECT organization_id FROM public.api_keys");
   });
 });

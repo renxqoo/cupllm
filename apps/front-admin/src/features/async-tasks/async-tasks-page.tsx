@@ -1,18 +1,9 @@
 import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { observabilityApi } from '@/api'
-import { Amount } from '@gateway/console-ui/display/amount'
-import { CopyableText } from '@gateway/console-ui/display/copyable-text'
-import { DetailList } from '@gateway/console-ui/display/detail-list'
-import { DetailSheet } from '@gateway/console-ui/display/detail-sheet'
-import { JsonView } from '@gateway/console-ui/display/json-view'
-import { formatDateTime } from '@gateway/console-ui/lib/datetime'
-import { cn } from '@gateway/console-ui/lib/utils'
 import { uuidSchema } from '@gateway/console-ui/lib/validation'
-import { DataTableCard } from '@gateway/console-ui/page/data-table-card'
 import { FilterToolbar } from '@gateway/console-ui/page/filter-toolbar'
 import { QueryContent } from '@gateway/console-ui/page/query-content'
-import { Button } from '@gateway/console-ui/ui/button'
 import { Input } from '@gateway/console-ui/ui/input'
 import {
   Select,
@@ -21,16 +12,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@gateway/console-ui/ui/select'
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@gateway/console-ui/ui/table'
 import { Tabs, TabsList, TabsTrigger } from '@gateway/console-ui/ui/tabs'
-import { Eye, Gavel, Search } from 'lucide-react'
+import { Search } from 'lucide-react'
 import {
   type AdminAsyncTask,
   type AsyncTaskOperation,
@@ -39,9 +22,9 @@ import {
 } from '@/api/observability'
 import { type KeysetCursor } from '@/api/shared'
 import { useCurrencies } from '@/hooks/use-currencies'
-import { ProviderBadge } from '@/components/display/provider-badge'
-import { StatusBadge } from '@/components/display/status-badge'
 import { PageLayout } from '@/components/page/page-layout'
+import { AsyncTaskDetailSheet } from './async-task-detail-sheet'
+import { AsyncTasksTable } from './async-tasks-table'
 import { ResolveAsyncTaskDialog } from './resolve-async-task-dialog'
 
 const TASK_STATUSES: readonly AsyncTaskStatus[] = [
@@ -253,11 +236,10 @@ export function AsyncTasksPage() {
       ) : (
         <QueryContent query={tasksQuery}>
           {({ items, next_cursor }) => (
-            <DataTableCard
-              isEmpty={items.length === 0}
-              emptyTitle='暂无匹配的异步任务记录。'
-              emptyDescription='可切换为「全部任务」或放宽状态筛选查看历史队列。'
-              countLabel={`本页 ${items.length} 条 · Keyset 游标分页`}
+            <AsyncTasksTable
+              items={items}
+              registry={registry}
+              selectedTaskId={resolving?.id ?? inspecting?.id ?? null}
               hasPrev={cursorStack.length > 1}
               hasNext={Boolean(next_cursor)}
               onPrev={() =>
@@ -270,269 +252,18 @@ export function AsyncTasksPage() {
                   setCursorStack((prev) => [...prev, next_cursor])
                 }
               }}
-            >
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>创建时间 / 任务 ID</TableHead>
-                    <TableHead>组织 / 模型</TableHead>
-                    <TableHead>任务状态</TableHead>
-                    <TableHead>失败分类 / 退款资格</TableHead>
-                    <TableHead className='text-right'>关联费用</TableHead>
-                    <TableHead className='text-right'>操作</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {items.map((task) => {
-                    const needsReview =
-                      task.refund_eligibility === 'MANUAL_REVIEW'
-                    const isSelected =
-                      resolving?.id === task.id || inspecting?.id === task.id
-                    return (
-                      <TableRow
-                        key={task.id}
-                        data-state={isSelected ? 'selected' : undefined}
-                        className={cn(
-                          needsReview &&
-                            !isSelected &&
-                            'bg-[var(--status-warning-bg)]/45 shadow-[inset_3px_0_0_var(--chart-series-4)]',
-                          needsReview &&
-                            isSelected &&
-                            'shadow-[inset_3px_0_0_var(--chart-series-4)]'
-                        )}
-                      >
-                        <TableCell>
-                          <div className='space-y-0.5'>
-                            <CopyableText
-                              value={task.public_id}
-                              className='font-semibold text-[var(--text-primary)]'
-                            />
-                            <div className='font-mono-tabular text-[11.5px] whitespace-nowrap text-[var(--text-muted)]'>
-                              {formatDateTime(task.created_at)}
-                            </div>
-                          </div>
-                        </TableCell>
-                        <TableCell>
-                          <div className='space-y-0.5'>
-                            <div className='text-[13px] font-medium text-[var(--text-primary)]'>
-                              {task.organization_name ?? task.organization_id}
-                            </div>
-                            <div className='font-mono-tabular flex items-center gap-1.5 text-[12px] text-[var(--text-muted)]'>
-                              <ProviderBadge provider={task.model_public_id} />
-                              <span>
-                                {task.model_public_id} · {task.operation}
-                              </span>
-                            </div>
-                          </div>
-                        </TableCell>
-                        <TableCell>
-                          <StatusBadge
-                            domain='asyncTaskStatus'
-                            value={task.status}
-                            dot
-                          />
-                        </TableCell>
-                        <TableCell>
-                          <div className='space-y-1'>
-                            <div>
-                              <StatusBadge
-                                domain='refundEligibility'
-                                value={task.refund_eligibility}
-                                dot
-                              />
-                            </div>
-                            {task.failure_category && (
-                              <div className='font-mono-tabular text-[11.5px] text-[var(--text-secondary)]'>
-                                {task.failure_category}
-                              </div>
-                            )}
-                          </div>
-                        </TableCell>
-                        <TableCell className='text-right'>
-                          {task.charge_cost_atoms && task.charge_currency ? (
-                            <div className='space-y-0.5'>
-                              <div className='text-[13px] font-semibold text-[var(--text-primary)]'>
-                                <Amount
-                                  atoms={task.charge_cost_atoms}
-                                  currency={task.charge_currency}
-                                  registry={registry}
-                                />
-                              </div>
-                              {task.charge_refunded_atoms &&
-                              BigInt(task.charge_refunded_atoms) > 0n ? (
-                                <div className='font-mono-tabular text-[11.5px] text-[var(--status-success)]'>
-                                  已退{' '}
-                                  <Amount
-                                    atoms={task.charge_refunded_atoms}
-                                    currency={task.charge_currency}
-                                    registry={registry}
-                                  />
-                                </div>
-                              ) : task.charge_id ? (
-                                <div className='font-mono-tabular text-[11px] text-[var(--text-muted)]'>
-                                  {task.charge_id.slice(0, 12)}…
-                                </div>
-                              ) : null}
-                            </div>
-                          ) : (
-                            <span className='text-[12px] text-[var(--text-muted)]'>
-                              —
-                            </span>
-                          )}
-                        </TableCell>
-                        <TableCell className='w-px text-right whitespace-nowrap'>
-                          <div className='inline-flex items-center justify-end gap-1.5'>
-                            {needsReview && (
-                              <Button
-                                type='button'
-                                size='sm'
-                                onClick={() => setResolving(task)}
-                              >
-                                <Gavel className='size-3.5' /> 复核处理
-                              </Button>
-                            )}
-                            <Button
-                              type='button'
-                              size='sm'
-                              variant='outline'
-                              onClick={() => setInspecting(task)}
-                            >
-                              <Eye className='size-3.5' /> 详情
-                            </Button>
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    )
-                  })}
-                </TableBody>
-              </Table>
-            </DataTableCard>
+              onInspect={setInspecting}
+              onResolve={setResolving}
+            />
           )}
         </QueryContent>
       )}
 
-      <DetailSheet
-        open={Boolean(inspecting)}
+      <AsyncTaskDetailSheet
+        task={inspecting}
         onClose={() => setInspecting(null)}
-        size='md'
-        title='异步任务详情'
-        copyableId={inspecting?.public_id}
-        badge={
-          inspecting ? (
-            <StatusBadge
-              domain='asyncTaskStatus'
-              value={inspecting.status}
-              dot
-            />
-          ) : undefined
-        }
-        description={
-          inspecting
-            ? `${inspecting.model_public_id} · ${inspecting.operation}`
-            : ''
-        }
-        footer={
-          inspecting?.refund_eligibility === 'MANUAL_REVIEW' ? (
-            <Button
-              type='button'
-              onClick={() => {
-                const target = inspecting
-                setInspecting(null)
-                setResolving(target)
-              }}
-            >
-              <Gavel className='size-3.5' /> 进入人工复核
-            </Button>
-          ) : undefined
-        }
-      >
-        {inspecting && (
-          <div className='space-y-5'>
-            <section className='token-well p-4'>
-              <DetailList
-                columns={2}
-                items={[
-                  {
-                    label: '任务 ID',
-                    value: <CopyableText value={inspecting.public_id} />,
-                  },
-                  {
-                    label: 'Request ID',
-                    value: <CopyableText value={inspecting.request_id} />,
-                  },
-                  {
-                    label: 'Charge ID',
-                    value: <CopyableText value={inspecting.charge_id} />,
-                  },
-                  {
-                    label: '上游任务 ID',
-                    value: <CopyableText value={inspecting.upstream_task_id} />,
-                  },
-                  {
-                    label: '任务状态',
-                    value: (
-                      <StatusBadge
-                        domain='asyncTaskStatus'
-                        value={inspecting.status}
-                        dot
-                      />
-                    ),
-                  },
-                  {
-                    label: '退款资格',
-                    value: (
-                      <StatusBadge
-                        domain='refundEligibility'
-                        value={inspecting.refund_eligibility}
-                        dot
-                      />
-                    ),
-                  },
-                  {
-                    label: '上游已计费 / 用户取消',
-                    value: `${inspecting.upstream_billed ? '是' : '否'} / ${inspecting.user_cancelled ? '是' : '否'}`,
-                  },
-                  {
-                    label: '失败分类',
-                    value: (
-                      <span className='font-mono-tabular text-[12px]'>
-                        {inspecting.failure_category ?? '—'}
-                      </span>
-                    ),
-                  },
-                  {
-                    label: '创建时间',
-                    value: (
-                      <span className='font-mono-tabular text-[12px]'>
-                        {formatDateTime(inspecting.created_at, true)}
-                      </span>
-                    ),
-                  },
-                  {
-                    label: '完成时间',
-                    value: (
-                      <span className='font-mono-tabular text-[12px]'>
-                        {formatDateTime(inspecting.completed_at, true)}
-                      </span>
-                    ),
-                  },
-                ]}
-              />
-            </section>
-            {inspecting.result_json && (
-              <section className='space-y-2'>
-                <h3 className='text-[13px] font-semibold text-[var(--text-primary)]'>
-                  结果载荷{' '}
-                  <span className='font-mono-tabular text-[12px] font-normal text-[var(--text-muted)]'>
-                    result_json
-                  </span>
-                </h3>
-                <JsonView title='result_json' value={inspecting.result_json} />
-              </section>
-            )}
-          </div>
-        )}
-      </DetailSheet>
+        onResolve={setResolving}
+      />
 
       {resolving && (
         <ResolveAsyncTaskDialog

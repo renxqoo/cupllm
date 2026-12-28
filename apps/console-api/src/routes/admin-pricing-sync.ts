@@ -1,7 +1,3 @@
-import {
-  convertDisplayRatesToPriceVersionPayload,
-  extractDisplayRatesFromPriceVersion,
-} from "@gateway/kernel";
 import type { Dimension } from "@gateway/ai/values";
 import {
   GatewayError,
@@ -9,11 +5,13 @@ import {
   pricingSyncApplyInputSchema,
   pricingSyncPreviewInputSchema,
   simulatePricingSchema,
-  type ModelPricingRates,
-  type PriceVersionView,
 } from "@gateway/contracts";
-import { fastUuidV7, loadCurrencyDecimalsMap } from "@gateway/db";
-import type { PricingSpec, Rational } from "@gateway/kernel";
+import { loadCurrencyDecimalsMap } from "@gateway/db";
+import {
+  extractDisplayRatesFromPriceVersion,
+  type PricingSpec,
+  type Rational,
+} from "@gateway/kernel";
 import {
   computePricingSyncDiff,
   fetchCommunityPricingCatalog,
@@ -24,19 +22,15 @@ import { z } from "zod";
 import type { ConsoleDeps, ConsoleEnv } from "../deps.ts";
 import { getClientIp, parseJsonBody, writeAuditLog } from "../http.ts";
 import {
-  allocateNextPriceVersionInTx,
-  assertCustomerMarginInTx,
-  insertPriceVersionInTx,
-  loadDbCurrenciesMap,
-  mapPriceVersionRow,
+  assertCurrenciesExistInTx,
+  publishDisplayRateCardsInTx,
   resolveEffectiveFromInTx,
-  resolvePriceVersionLifecycleStatus,
-  validateAndPrepareRateCard,
+  type DisplayRateCardPublishSpec,
   type ModelLockRow,
 } from "../lib/pricing-versions.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 import { previewFormulaPricing } from "../pricing-formula-preview.ts";
 import { simulatePricing } from "../pricing-simulator.ts";
-import { createSessionMiddleware } from "../security.ts";
 
 const pricingSyncApplyExtendedSchema = pricingSyncApplyInputSchema
   .extend({
@@ -45,21 +39,19 @@ const pricingSyncApplyExtendedSchema = pricingSyncApplyInputSchema
   .strict();
 
 export function registerAdminPricingSyncRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.post("/admin/v1/pricing/simulate", requireAdmin, async (c) => {
+  app.post("/admin/v1/pricing/simulate", requireAdminAuth, async (c) => {
     const input = await parseJsonBody(c, simulatePricingSchema);
     const result = await simulatePricing(deps.db, input);
     return c.json(result);
   });
 
-  app.post("/admin/v1/pricing/formula/preview", requireAdmin, async (c) => {
+  app.post("/admin/v1/pricing/formula/preview", requireAdminAuth, async (c) => {
     const input = await parseJsonBody(c, previewFormulaInputSchema);
     const result = await previewFormulaPricing(deps.db, input);
     return c.json(result);
   });
 
-  app.post("/admin/v1/pricing/sync/preview", requireAdmin, async (c) => {
+  app.post("/admin/v1/pricing/sync/preview", requireAdminAuth, async (c) => {
     const input = await parseJsonBody(c, pricingSyncPreviewInputSchema);
     const [parsed, decimalsMap, currentRows] = await Promise.all([
       fetchCommunityPricingCatalog(input.source, {
@@ -119,7 +111,7 @@ export function registerAdminPricingSyncRoutes(app: Hono<ConsoleEnv>, deps: Cons
     return c.json(preview);
   });
 
-  app.post("/admin/v1/pricing/sync/apply", requireAdmin, async (c) => {
+  app.post("/admin/v1/pricing/sync/apply", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const input = await parseJsonBody(c, pricingSyncApplyExtendedSchema);
     const allowNegativeMargin = input.allow_negative_margin === true;
@@ -127,17 +119,12 @@ export function registerAdminPricingSyncRoutes(app: Hono<ConsoleEnv>, deps: Cons
 
     const synced = await deps.db.begin("isolation level read committed", async (tx) => {
       const effectiveFrom = await resolveEffectiveFromInTx(tx, input.effective_from);
-      const { existingCodes, decimalsMap } = await loadDbCurrenciesMap(tx);
-      if (!existingCodes.has("USD")) {
-        throw new GatewayError(404, "currency_not_found", "Currency not found: USD");
-      }
       const needsPoints = input.entries.some(
         (entry) =>
           entry.customer_rates_points !== undefined && entry.customer_rates_points !== null,
       );
-      if (needsPoints && !existingCodes.has("POINTS")) {
-        throw new GatewayError(404, "currency_not_found", "Currency not found: POINTS");
-      }
+      await assertCurrenciesExistInTx(tx, needsPoints ? ["USD", "POINTS"] : ["USD"]);
+      const decimalsMap = await loadCurrencyDecimalsMap(tx);
 
       const modelIds = [...new Set(input.entries.map((entry) => entry.model_id))].sort();
       const lockedModels = await tx<ModelLockRow[]>`
@@ -154,83 +141,46 @@ export function registerAdminPricingSyncRoutes(app: Hono<ConsoleEnv>, deps: Cons
         }
       }
 
-      const primaryEntries: PriceVersionView[] = [];
-      const allCreated: PriceVersionView[] = [];
-
+      const cards: DisplayRateCardPublishSpec[] = [];
       for (const item of input.entries) {
-        const modelRow = lockedModelsById.get(item.model_id)!;
-        const bundles: readonly (readonly ["SUPPLIER" | "CUSTOMER", string, ModelPricingRates])[] =
-          [
-            ["SUPPLIER", "USD", item.supplier_rates_usd],
-            ["CUSTOMER", "USD", item.customer_rates_usd],
-            ...(item.customer_rates_points !== undefined && item.customer_rates_points !== null
-              ? ([["CUSTOMER", "POINTS", item.customer_rates_points]] as const)
-              : []),
-          ];
-
-        for (const [side, currency, rawRates] of bundles) {
-          const payload = convertDisplayRatesToPriceVersionPayload(rawRates, currency, decimalsMap);
-          if (
-            Object.keys(payload.rates).length === 0 &&
-            payload.pricingSpec.reasoning_rate === undefined
-          ) {
-            throw new GatewayError(
-              400,
-              "validation_error",
-              `Synced ${side} ${currency} rate card for ${modelRow.public_id} must specify at least one rate`,
-            );
-          }
-          const id = fastUuidV7();
-          const candidateCard = validateAndPrepareRateCard({
-            id,
-            side,
-            currency,
-            basis: "PROVIDER_USAGE",
-            modelRow,
-            operation: "*",
-            rates: payload.rates,
-            ceilings: payload.ceilings,
-            pricingSpec: payload.pricingSpec,
-            fallbackErrorMessage: "Invalid synced rate card",
+        const model = lockedModelsById.get(item.model_id)!;
+        cards.push(
+          {
+            model,
+            side: "SUPPLIER",
+            currency: "USD",
+            displayRates: item.supplier_rates_usd,
+          },
+          {
+            model,
+            side: "CUSTOMER",
+            currency: "USD",
+            displayRates: item.customer_rates_usd,
+          },
+        );
+        if (item.customer_rates_points !== undefined && item.customer_rates_points !== null) {
+          cards.push({
+            model,
+            side: "CUSTOMER",
+            currency: "POINTS",
+            displayRates: item.customer_rates_points,
           });
-
-          await assertCustomerMarginInTx(tx, {
-            candidateCard,
-            modelPublicId: modelRow.public_id,
-            effectiveFromIso: effectiveFrom,
-            allowNegativeMargin,
-          });
-
-          const nextVersion = await allocateNextPriceVersionInTx(tx, {
-            modelId: item.model_id,
-            operation: "*",
-            side,
-            currency,
-            modelAlreadyLocked: true,
-          });
-          const row = await insertPriceVersionInTx(tx, {
-            id,
-            modelId: item.model_id,
-            operation: "*",
-            side,
-            currency,
-            basis: "PROVIDER_USAGE",
-            rates: payload.rates,
-            ceilings: payload.ceilings,
-            pricingSpec: payload.pricingSpec,
-            version: nextVersion,
-            effectiveFrom,
-            isDedicated: false,
-            source: "SYNC",
-          });
-          const lifecycleStatus = await resolvePriceVersionLifecycleStatus(tx, row);
-          const mapped = mapPriceVersionRow({ ...row, lifecycle_status: lifecycleStatus });
-          allCreated.push(mapped);
-          if (side === "CUSTOMER" && currency === "USD") {
-            primaryEntries.push(mapped);
-          }
         }
       }
+
+      const allCreated = await publishDisplayRateCardsInTx(tx, {
+        cards,
+        decimalsMap,
+        effectiveFrom,
+        source: "SYNC",
+        allowNegativeMargin,
+        errorLabel: "Synced",
+        fallbackErrorMessage: "Invalid synced rate card",
+        resolveLifecycle: true,
+      });
+      const primaryEntries = allCreated.filter(
+        (entry) => entry.side === "CUSTOMER" && entry.currency === "USD",
+      );
 
       await writeAuditLog(tx, {
         actorUserId: auth.user.id,

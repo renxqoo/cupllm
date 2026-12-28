@@ -108,9 +108,9 @@ export async function syncChargeSnapshots(
   db: SQL,
   guard: QuotaGuard | null,
   snapshots: {
-    orgSnap?: HydratedOrgBalance | null;
-    keySnap: HydratedKeySpend | null;
-    memberSnap: HydratedMemberAllocation | null;
+    orgSnap?: HydratedOrgBalance | null | undefined;
+    keySnap?: HydratedKeySpend | null | undefined;
+    memberSnap?: HydratedMemberAllocation | null | undefined;
   },
 ) {
   if (!guard) return;

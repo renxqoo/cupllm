@@ -26,7 +26,7 @@ import {
   TS_ISO_FMT,
   writeAuditLog,
 } from "../http.ts";
-import { createSessionMiddleware } from "../security.ts";
+import { requireAdminAuth } from "../middleware/org-guard.ts";
 import { assertCurrencyExists, loadAndClaimDedicatedRateCardInTx } from "./admin-pricing-rules.ts";
 
 const MODIFIER_COLUMNS = `
@@ -89,9 +89,7 @@ function toKernelModifierMatch(raw: PricingModifierMatchContract): ModifierMatch
 }
 
 export function registerAdminPricingModifierRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
-  const requireAdmin = createSessionMiddleware(deps.db, deps.config, "admin");
-
-  app.get("/admin/v1/pricing/modifiers", requireAdmin, async (c) => {
+  app.get("/admin/v1/pricing/modifiers", requireAdminAuth, async (c) => {
     const query = parseQuery(c, pricingModifiersQuerySchema);
     const rows = await deps.db.unsafe<RawModifierRow[]>(
       `SELECT ${MODIFIER_COLUMNS}
@@ -106,7 +104,7 @@ export function registerAdminPricingModifierRoutes(app: Hono<ConsoleEnv>, deps: 
     return c.json({ items: rows.map(mapModifierRow) });
   });
 
-  app.post("/admin/v1/pricing/modifiers", requireAdmin, async (c) => {
+  app.post("/admin/v1/pricing/modifiers", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const input = await parseJsonBody(c, createPricingModifierInputSchema);
     const id = fastUuidV7();
@@ -206,7 +204,7 @@ export function registerAdminPricingModifierRoutes(app: Hono<ConsoleEnv>, deps: 
     return c.json({ modifier }, 201);
   });
 
-  app.patch("/admin/v1/pricing/modifiers/:modifierId", requireAdmin, async (c) => {
+  app.patch("/admin/v1/pricing/modifiers/:modifierId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const modifierId = requireUuid(c.req.param("modifierId"), "modifierId");
     const input = await parseJsonBody(c, updatePricingModifierInputSchema);
@@ -373,7 +371,7 @@ export function registerAdminPricingModifierRoutes(app: Hono<ConsoleEnv>, deps: 
     return c.json({ modifier });
   });
 
-  app.delete("/admin/v1/pricing/modifiers/:modifierId", requireAdmin, async (c) => {
+  app.delete("/admin/v1/pricing/modifiers/:modifierId", requireAdminAuth, async (c) => {
     const auth = c.get("auth")!;
     const modifierId = requireUuid(c.req.param("modifierId"), "modifierId");
     const ip = getClientIp(c);

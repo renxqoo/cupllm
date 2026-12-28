@@ -1,28 +1,25 @@
 import { RedisClient } from "bun";
-import { z } from "zod";
 
 const TTL_SECONDS = 86_400;
 const LOOKUP_TIMEOUT_MS = 50;
 const DISTRUST_TTL_SECONDS = 30 * 86_400;
-const CREDIT_CACHE_HIT = `
-if redis.call('EXISTS', KEYS[1]) == 1 and redis.call('DECR', KEYS[1]) <= 0 then
+const CREDIT_CACHE_HIT = `if redis.call('EXISTS', KEYS[1]) == 1 and redis.call('DECR', KEYS[1]) <= 0 then
   redis.call('DEL', KEYS[1])
 end
 return 1`;
+const CREDIT_CACHE_HIT_SHA1 = new Bun.CryptoHasher("sha1").update(CREDIT_CACHE_HIT).digest("hex");
 
-const evidenceSchema = z.object({
-  input: z.number().int().positive(),
-  output: z.number().int().nonnegative(),
-  channelId: z.string(),
-  channelKeyId: z.string(),
-  cacheRead: z.number().int().nonnegative(),
-  cacheWritten: z.number().int().nonnegative(),
-  cacheMarked: z.boolean(),
-  hourlyCache: z.boolean(),
-  endedAtMs: z.number().int().positive(),
-});
-
-export type SessionEvidence = z.infer<typeof evidenceSchema>;
+export type SessionEvidence = {
+  input: number;
+  output: number;
+  channelId: string;
+  channelKeyId: string;
+  cacheRead: number;
+  cacheWritten: number;
+  cacheMarked: boolean;
+  hourlyCache: boolean;
+  endedAtMs: number;
+};
 
 export type FoundSessionEvidence = {
   readonly index: number;
@@ -40,13 +37,48 @@ export type SessionEvidenceStore = {
   close(): void;
 };
 
+function isPosInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function isNonNegInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 function parseEvidence(raw: unknown): SessionEvidence | null {
   if (typeof raw !== "string") return null;
+  let parsed: unknown;
   try {
-    return evidenceSchema.safeParse(JSON.parse(raw)).data ?? null;
+    parsed = JSON.parse(raw);
   } catch {
     return null;
   }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  if (
+    !isPosInt(obj.input) ||
+    !isNonNegInt(obj.output) ||
+    typeof obj.channelId !== "string" ||
+    typeof obj.channelKeyId !== "string" ||
+    !isNonNegInt(obj.cacheRead) ||
+    !isNonNegInt(obj.cacheWritten) ||
+    typeof obj.cacheMarked !== "boolean" ||
+    typeof obj.hourlyCache !== "boolean" ||
+    !isPosInt(obj.endedAtMs)
+  ) {
+    return null;
+  }
+  return {
+    input: obj.input,
+    output: obj.output,
+    channelId: obj.channelId,
+    channelKeyId: obj.channelKeyId,
+    cacheRead: obj.cacheRead,
+    cacheWritten: obj.cacheWritten,
+    cacheMarked: obj.cacheMarked,
+    hourlyCache: obj.hourlyCache,
+    endedAtMs: obj.endedAtMs,
+  };
 }
 
 export function createSessionEvidenceStore(
@@ -90,8 +122,17 @@ export function createSessionEvidenceStore(
     },
     async recordCacheOutcome(organizationId, hit, recoverHits) {
       const key = distrustKeyOf(organizationId);
-      if (hit) await send("EVAL", [CREDIT_CACHE_HIT, "1", key]);
-      else await send("SET", [key, String(recoverHits), "EX", String(DISTRUST_TTL_SECONDS)]);
+      if (hit) {
+        try {
+          await send("EVALSHA", [CREDIT_CACHE_HIT_SHA1, "1", key]);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : "";
+          if (!msg.includes("NOSCRIPT")) throw error;
+          await send("EVAL", [CREDIT_CACHE_HIT, "1", key]);
+        }
+      } else {
+        await send("SET", [key, String(recoverHits), "EX", String(DISTRUST_TTL_SECONDS)]);
+      }
     },
     close: () => client.close(),
   };
