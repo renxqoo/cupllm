@@ -189,6 +189,19 @@ function streamAnswer(
       ttftMs,
     }),
     stop: (failure) => stop(failure),
+    onBackgroundRetry: (failure, attempt) => {
+      reportSystemEvent(deps.db, {
+        service: "gateway",
+        code: "stream_checkpoint_retry",
+        subject: ctx.apiKey.organizationId,
+        error: failure.message,
+        detail: {
+          request_id: ctx.requestId,
+          attempt,
+          error_code: failure.code,
+        },
+      });
+    },
   });
   const readable = new ReadableStream<Uint8Array>({
     start(controller) {

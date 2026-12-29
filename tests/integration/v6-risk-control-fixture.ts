@@ -33,6 +33,7 @@ export type MockUpstreamController = {
   statusCode: number;
   promptTokens: number;
   completionTokens: number;
+  completionContent?: string | undefined;
   holdDeferred: (() => void)[];
   holdMode: boolean;
   reset(): void;
@@ -174,6 +175,7 @@ export async function startRiskControlHarness(redisPrefix: string): Promise<Risk
     statusCode: 200,
     promptTokens: 100,
     completionTokens: 50,
+    completionContent: undefined,
     holdDeferred: [],
     holdMode: false,
     reset() {
@@ -184,6 +186,7 @@ export async function startRiskControlHarness(redisPrefix: string): Promise<Risk
       this.statusCode = 200;
       this.promptTokens = 100;
       this.completionTokens = 50;
+      this.completionContent = undefined;
       this.holdMode = false;
       this.releaseAllHeld();
     },
@@ -256,7 +259,11 @@ export async function startRiskControlHarness(redisPrefix: string): Promise<Risk
           created: 1700000000,
           model: body.model ?? "m-pro",
           choices: [
-            { index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" },
+            {
+              index: 0,
+              message: { role: "assistant", content: mock.completionContent ?? "ok" },
+              finish_reason: "stop",
+            },
           ],
           usage: {
             prompt_tokens: mock.promptTokens,

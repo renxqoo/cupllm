@@ -84,9 +84,9 @@ export function chatAnswer(usage: Json | null, init: { type?: string; content?: 
   );
 }
 
-export function chatStream(usage: Json | null) {
+export function chatStream(usage: Json | null, content = ANSWER) {
   const chunks = [
-    { choices: [{ index: 0, delta: { role: "assistant", content: ANSWER } }] },
+    { choices: [{ index: 0, delta: { role: "assistant", content } }] },
     { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
     ...(usage ? [{ choices: [], usage }] : []),
   ];

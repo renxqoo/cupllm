@@ -423,7 +423,7 @@ test("covered frames deliver non-blocking while persistence is stalled and coale
 
 test("background persistence failure halts subsequent covered deliveries with billing_unavailable", async () => {
   const { ask, checkpoints, charges, org, send } = controlled(chunk("first", 5), {
-    renewMs: 60_000,
+    renewMs: 20,
     stored: (item) => item.outputTokens === 5n,
   });
   await withReader(ask(), async (reader) => {
@@ -431,7 +431,7 @@ test("background persistence failure halts subsequent covered deliveries with bi
     await until(() => checkpoints.length === 1);
     send(chunk("second", 50));
     expect(await readNext(reader)).toContain("second");
-    await until(() => checkpoints.length === 2);
+    await until(() => checkpoints.length === 4);
     try {
       send(chunk("after-failure", 80));
     } catch {}
@@ -543,12 +543,13 @@ test("symptom: an answer kept streaming while its cost could not be stored anywh
   const beforeRefusedCheckpoints = running.checkpoints.length;
   const refused = await (await running.ask()).text();
   expect(refused).toContain("billing_unavailable");
-  expect((refused.match(/Hello/g) ?? []).length).toBeLessThanOrEqual(20);
-  expect(running.checkpoints.length).toBe(beforeRefusedCheckpoints + 1);
+  expect((refused.match(/Hello/g) ?? []).length).toBeLessThanOrEqual(30);
+  expect(running.checkpoints.length).toBe(beforeRefusedCheckpoints + 3);
   expect(running.charges).toHaveLength(2);
   expect((await running.org()).holdsCount).toBe(0);
 });
 
+const fiftyTokenHello = chunk(`Hello ${"word ".repeat(30)}`, 50);
 test.each([
   { name: "stops when the balance cannot cover it", spare: 100_000n, stops: true },
   {
@@ -558,9 +559,8 @@ test.each([
   },
   { name: "goes on when the balance covers it", spare: 1_000_000n, stops: false },
 ])("a stream that costs more than its hold $name", async ({ spare, stops }) => {
-  const { ask, charges, checkpoints, org, organizationId, quotaGuard, finish } = controlled(
-    chunk("Hello", 50),
-  );
+  const { ask, charges, checkpoints, org, organizationId, quotaGuard, finish } =
+    controlled(fiftyTokenHello);
   const taken = await holdAllExcept(quotaGuard, organizationId, spare);
   const response = await ask({ stream: true, max_tokens: 5 });
   expect(response.status).toBe(200);
@@ -580,7 +580,7 @@ test.each([
 test.each(["checkpoint", "unavailable", "missing", "stale"])(
   "an uncovered stream must stop on billing failure (%s)",
   async (kind) => {
-    const { ask, quotaGuard, charges, org, checkpoints, finish } = controlled(chunk("Hello", 50), {
+    const { ask, quotaGuard, charges, org, checkpoints, finish } = controlled(fiftyTokenHello, {
       stored: () => {
         if (kind === "checkpoint") throw new Error("checkpoint rejected");
         return true;
@@ -683,11 +683,11 @@ test("symptom: stalled first checkpoint shrinks hold below output already delive
   });
   const shrinkTargets = spyShrinks(quotaGuard);
   await withReader(
-    ask({ stream: true, max_tokens: 100, messages: slackMessages }),
+    ask({ stream: true, max_tokens: 250, messages: slackMessages }),
     async (reader) => {
       expect(await readNext(reader)).toContain("f1");
       await gate.entered;
-      send(chunk("f2", 500, null, 1_000));
+      send(chunk(`f2 ${"a".repeat(320)}`, 500, null, 1_000));
       expect(await readNext(reader)).toContain("f2");
       gate.release();
       await until(() => shrinkTargets.length === 1);
@@ -721,7 +721,7 @@ test("symptom: frames exceeding targetAtoms delivered while shrinkHold RPC is in
     async (reader) => {
       expect(await readNext(reader)).toContain("frame-one");
       await shrinkEntered.promise;
-      send(chunk("frame-two", 500, null, 1_000));
+      send(chunk(`frame-two ${"word ".repeat(260)}`, 500, null, 1_000));
       let deliveredWhileShrinking = false;
       const blockedRead = reader.read().then((res) => ((deliveredWhileShrinking = true), res));
       await Bun.sleep(25);

@@ -571,6 +571,9 @@ export function createProviderStream(options: ProviderStreamOptions) {
           translator.targetOutput.chunks > 0)
       );
     },
+    get hasNonTextOutput(): boolean {
+      return translator.hasNonTextOutput;
+    },
     get terminal(): boolean {
       return translator.terminal;
     },

@@ -34,7 +34,11 @@ import {
 } from "../../response-headers.ts";
 import type { AttemptResult, GatewayDeps, RequestContext } from "../../types.ts";
 import { relayUpstreamError } from "../../upstream-result.ts";
-import { estimateDeliveredOutput, requestedOutputLimit } from "../../usage-bounds.ts";
+import {
+  estimateDeliveredOutput,
+  measureDeliveredOutput,
+  requestedOutputLimit,
+} from "../../usage-bounds.ts";
 import { endInterruptedRequest, endRequest, errorResponse, settleAnswer } from "../outcome.ts";
 import { reviewUnaryAnswer } from "./unary-review.ts";
 import {
@@ -89,15 +93,14 @@ function mapRetryKind(retryKind: string): "rate_limit" | "auth_error" | "upstrea
   return "upstream_5xx";
 }
 
-function estimateUnaryOutput(
+function observeUnaryOutputStats(
   { upstreamProtocol, mergedOverrides }: PreparedUpstreamRequest,
   rawJson: Record<string, unknown>,
-  outputLimit: number | undefined,
-): number {
-  if (!upstreamProtocol) return 0;
+): PlaintextStats | null {
+  if (!upstreamProtocol) return null;
   const stats: PlaintextStats = emptyPlaintextStats();
   observeUnaryPlaintext(stats, upstreamProtocol, rawJson, mergedOverrides.chatReasoningPath);
-  return estimateDeliveredOutput(stats, outputLimit);
+  return stats;
 }
 
 function buildFallbackUsage(
@@ -368,8 +371,25 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
   const imageCount = isImageOperation(decoded.operation)
     ? countImageArtifacts(clientJson.data)
     : undefined;
-  const estimateOutput = () =>
-    estimateUnaryOutput(prepared, rawJson, requestedOutputLimit(ctx.admitted, decoded));
+  let unaryStats: PlaintextStats | null | undefined;
+  const readUnaryStats = () =>
+    unaryStats === undefined
+      ? (unaryStats = observeUnaryOutputStats(prepared, unary.adaptedBody))
+      : unaryStats;
+  const estimateOutput = () => {
+    const stats = readUnaryStats();
+    return stats ? estimateDeliveredOutput(stats, requestedOutputLimit(ctx.admitted, decoded)) : 0;
+  };
+  const deliveredOutput = () => {
+    const stats = readUnaryStats();
+    return stats
+      ? measureDeliveredOutput(stats, undefined, unary.hasNonTextOutput)
+      : {
+          estimated: 0,
+          upperBound: 0,
+          ...(unary.hasNonTextOutput ? { hasNonTextOutput: true } : {}),
+        };
+  };
   const usage = buildFallbackUsage(
     rawUsage,
     decoded.estimatedInputTokens,
@@ -437,6 +457,7 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
     chargeId: plannedChargeId,
     usage,
     estimateOutput,
+    ...(prepared.upstreamProtocol ? { deliveredOutput } : {}),
     usageConflict: unary.usageConflict,
     adaptations: replacedBytes
       ? new Set([...unary.adaptations, "invalid_utf8" as const])

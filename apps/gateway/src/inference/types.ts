@@ -156,6 +156,12 @@ export type AttemptRetrySignal = {
 export type AttemptResult =
   { readonly kind: "response"; readonly response: Response } | AttemptRetrySignal;
 
+export type DeliveredOutputEvidence = {
+  readonly estimated: number;
+  readonly upperBound: number;
+  readonly hasNonTextOutput?: boolean | undefined;
+};
+
 export type SettleSuccessInput = {
   readonly adaptations?: ReadonlySet<RequestNoticeCode> | undefined;
   readonly usageConflict?: ModelError | undefined;
@@ -166,6 +172,7 @@ export type SettleSuccessInput = {
   readonly measuredInput?: boolean | undefined;
   readonly reservedOutputTokens?: number | undefined;
   readonly estimateOutput?: (() => number) | undefined;
+  readonly deliveredOutput?: (() => DeliveredOutputEvidence) | undefined;
   readonly responseBody?: JsonBody | undefined;
   readonly latencyMs: number;
   readonly ttftMs?: number | null | undefined;

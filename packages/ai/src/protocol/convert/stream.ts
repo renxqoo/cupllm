@@ -102,6 +102,13 @@ export class StreamTranslator {
   }
   readonly observedOutput: PlaintextStats = emptyPlaintextStats();
   private readonly nonTextOutput: StreamNonTextOutput = {};
+  private deliveredNonText = false;
+  get hasNonTextOutput(): boolean {
+    return (
+      this.deliveredNonText ||
+      Boolean(this.nonTextOutput.image || this.nonTextOutput.audio || this.nonTextOutput.other)
+    );
+  }
   terminal = false;
   private streamFailed = false;
   get failed(): boolean {
@@ -319,6 +326,15 @@ export class StreamTranslator {
         const deltas: StreamDelta[] = [];
         const push = collectDeltas
           ? (delta: StreamDelta) => {
+              if (
+                delta.redacted ||
+                delta.image ||
+                delta.audio ||
+                delta.code ||
+                (delta.files && delta.files.length > 0)
+              ) {
+                this.deliveredNonText = true;
+              }
               const sealed = Boolean(delta.signature || delta.redacted);
               if (delta.type === "reasoning" && omitReasoning && !sealed) return;
               if (

@@ -179,6 +179,7 @@ export async function settleAnswer(
       readonly primaryCandidate?: DispatchCandidate | undefined;
       readonly usage: Usage;
       readonly estimateOutput?: SettleSuccessInput["estimateOutput"];
+      readonly deliveredOutput?: SettleSuccessInput["deliveredOutput"];
       readonly usageConflict?: ModelError | undefined;
       readonly adaptations?: ReadonlySet<RequestNoticeCode> | undefined;
       readonly measuredInput?: boolean | undefined;
@@ -197,6 +198,7 @@ export async function settleAnswer(
     primaryCandidate: input.primaryCandidate,
     usage: input.usage,
     estimateOutput: input.estimateOutput,
+    deliveredOutput: input.deliveredOutput,
     usageConflict: input.usageConflict,
     measuredInput: input.measuredInput,
     responseBody: input.responseBody,

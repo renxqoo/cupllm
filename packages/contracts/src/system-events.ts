@@ -33,6 +33,7 @@ export const SYSTEM_EVENT_SEVERITY = {
   snapshot_reload_failed: "ERROR",
   soft_budget_fx_missing: "ERROR",
   spend_spike_threshold_fx_missing: "WARNING",
+  stream_checkpoint_retry: "WARNING",
   stream_settlement_failed: "ERROR",
   unhandled_error: "ERROR",
   worker_job_failed: "ERROR",

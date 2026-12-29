@@ -1,3 +1,4 @@
+import { hidesNoOutput } from "@gateway/ai";
 import type { Usage } from "@gateway/ai/values";
 import type { SettlementItem } from "@gateway/billing";
 import {
@@ -131,7 +132,7 @@ export function createRequestValuation(deps: GatewayDeps, ctx: RequestContext): 
   const supplierSnapCache = new Map<DispatchCandidate, CompiledSnapshot | null>();
   const fxSnapshotCache = new Map<CompiledSnapshot | null, string | null>();
   const requestEvalExtrasCache = new Map<CompiledSnapshot, SnapshotEvalExtras>();
-  const usageLimitsByModelId = new Map<string, UsageLimits | null>();
+  const usageLimitsByCandidate = new Map<DispatchCandidate, UsageLimits | null>();
   const baseSummaryCache = new Map<
     DispatchCandidate,
     {
@@ -202,10 +203,17 @@ export function createRequestValuation(deps: GatewayDeps, ctx: RequestContext): 
   };
 
   const getUsageLimits = (candidate: DispatchCandidate): UsageLimits | null => {
-    const modelId = candidate.model.id;
-    if (usageLimitsByModelId.has(modelId)) return usageLimitsByModelId.get(modelId) ?? null;
-    const limits = resolveUsageLimits(admitted, ctx.decoded, candidate.model);
-    usageLimitsByModelId.set(modelId, limits);
+    if (usageLimitsByCandidate.has(candidate)) return usageLimitsByCandidate.get(candidate) ?? null;
+    const allowsHiddenReasoning = !hidesNoOutput(
+      candidate.route.binding,
+      operation,
+      ctx.decoded.isStream,
+      clientBody,
+    );
+    const limits = resolveUsageLimits(admitted, ctx.decoded, candidate.model, {
+      allowsHiddenReasoning,
+    });
+    usageLimitsByCandidate.set(candidate, limits);
     return limits;
   };
 
@@ -260,7 +268,12 @@ export function createRequestValuation(deps: GatewayDeps, ctx: RequestContext): 
   };
 
   const resolveAcceptedUsage = (input: SettleSuccessInput): Usage =>
-    acceptUsage(input.usage, getUsageLimits(input.candidate), input.estimateOutput).usage;
+    acceptUsage(
+      input.usage,
+      getUsageLimits(input.candidate),
+      input.estimateOutput,
+      input.deliveredOutput,
+    ).usage;
 
   const estimateCustomerCostAtoms = (candidate: DispatchCandidate, usage: Usage): bigint => {
     const customerSnap = getCustomerSnapshot(candidate);
@@ -453,6 +466,7 @@ export function createRequestValuation(deps: GatewayDeps, ctx: RequestContext): 
         answer.usage,
         getUsageLimits(answer.candidate),
         answer.estimateOutput,
+        answer.deliveredOutput,
       );
       const input = accepted.usage === answer.usage ? answer : { ...answer, usage: accepted.usage };
       const conflict = accepted.conflict ?? answer.usageConflict?.message;

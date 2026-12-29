@@ -156,6 +156,19 @@ export function createConversationReadableStream(input: ConversationReadableStre
     accounting,
     answer: currentAnswer,
     stop: (failure) => void stopStream(failure),
+    onBackgroundRetry: (failure, attempt) => {
+      reportSystemEvent(deps.db, {
+        service: "gateway",
+        code: "stream_checkpoint_retry",
+        subject: ctx.apiKey.organizationId,
+        error: failure.message,
+        detail: {
+          request_id: requestId,
+          attempt,
+          error_code: failure.code,
+        },
+      });
+    },
   });
 
   const finalizeDetached = (

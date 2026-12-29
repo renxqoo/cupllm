@@ -175,6 +175,11 @@ export const SYSTEM_EVENT_DESCRIPTIONS: Record<
     impact: '该币种组织的费用突增告警没有生效。',
     action: '在「币种与汇率」补充所需汇率。',
   },
+  stream_checkpoint_retry: {
+    title: '流式检查点写入瞬时重试',
+    impact: '预扣覆盖内的流式回答未中断，系统已在后台自动重试检查点写入。',
+    action: '持续出现时检查数据库与 Redis 写入延迟。',
+  },
   stream_settlement_failed: {
     title: '流式请求结算失败',
     impact: '该请求的费用可能没有入账。',

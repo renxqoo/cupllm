@@ -579,12 +579,14 @@ describe("V13 Enterprise Risk Control: multi-dimensional rate limits, TPM refund
     h.mock.statusCode = 200;
     h.mock.promptTokens = 400;
     h.mock.completionTokens = 800;
+    h.mock.completionContent = "word ".repeat(350);
     const rOver = await h.gwChat(h.gateway1Origin, orgOver.rawKey, h.models.tpmPublicId, {
       ip,
       maxTokens: 400,
     });
     expect(rOver.status).toBe(200);
     await rOver.arrayBuffer();
+    h.mock.completionContent = undefined;
     const tpmKeyD = `${h.redisPrefix}:rl:tpm:${orgOver.keyId}:${bucket}`;
     expect(Number((await h.redis.send("GET", [tpmKeyD])) ?? "0")).toBe(1_200);
 

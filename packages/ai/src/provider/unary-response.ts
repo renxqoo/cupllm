@@ -5,7 +5,11 @@ import {
   dropEmptyError,
   normalizeSameProtocolUnaryResponse,
 } from "../protocol/native/unary.ts";
-import { hasGeneratedResponseOutput, isReviewedOperation } from "../protocol/review/response.ts";
+import {
+  hasGeneratedResponseOutput,
+  hasNonTextResponseOutput,
+  isReviewedOperation,
+} from "../protocol/review/response.ts";
 import { CandidateSlots, placeCandidates } from "../protocol/wire/candidates.ts";
 import type { Adaptations, OutputAdaptation } from "../protocol/ir/adaptations.ts";
 import { retainInputEvidence } from "../protocol/usage/input.ts";
@@ -64,6 +68,7 @@ export function createProviderUnaryBody(
   const adaptedBody =
     transforms.length === 0 ? rawBody : applyResponseTransforms(rawBody, transforms);
   let usageConflict: ModelError | undefined;
+  let cachedHasNonText: boolean | undefined;
   const adaptations: Adaptations = new Set();
   function readReportedUsage(): Usage | undefined {
     const usage =
@@ -82,6 +87,12 @@ export function createProviderUnaryBody(
   }
   return {
     adaptedBody,
+    get hasNonTextOutput(): boolean {
+      cachedHasNonText ??= upstreamProtocol
+        ? hasNonTextResponseOutput(adaptedBody, upstreamProtocol, chatReasoningPath)
+        : false;
+      return cachedHasNonText;
+    },
     get adaptations(): ReadonlySet<OutputAdaptation> {
       return adaptations;
     },

@@ -1,10 +1,14 @@
 import { estimateTokensFromPlaintext, type PlaintextStats } from "@gateway/ai";
 import { isConversationalOperation, type Usage } from "@gateway/ai/values";
 import type { CatalogModel } from "../snapshot.ts";
-import type { AdmittedRequest, DecodedInferenceRequest } from "./types.ts";
+import type { AdmittedRequest, DecodedInferenceRequest, DeliveredOutputEvidence } from "./types.ts";
+
+export type { DeliveredOutputEvidence } from "./types.ts";
 
 const DEFAULT_TOOL_CALLS = 100;
 const MAX_QUANTITY = BigInt(Number.MAX_SAFE_INTEGER);
+export const PLAUSIBLE_DELIVERED_MULTIPLIER = 2n;
+export const PLAUSIBLE_DELIVERED_SLACK = 32n;
 const INPUT_DETAILS = [
   "image_input_tokens",
   "audio_input_tokens",
@@ -21,6 +25,8 @@ export type UsageLimits = {
   readonly modelOutput: bigint;
   readonly input: bigint;
   readonly estimatedInput: bigint;
+  readonly hasHostedTools?: boolean | undefined;
+  readonly allowsHiddenReasoning?: boolean | undefined;
 };
 
 export type AcceptedUsage = {
@@ -28,6 +34,14 @@ export type AcceptedUsage = {
   readonly conflict?: string | undefined;
   readonly reported?: Usage | undefined;
 };
+
+function toSafeNonNegativeInt(value: number): number {
+  return Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
+}
+
+function toSafeNonNegativeCeil(value: number): number {
+  return Number.isFinite(value) && value > 0 ? Math.ceil(value) : 0;
+}
 
 function parseQuantity(raw: string | undefined): bigint {
   if (!raw) return 0n;
@@ -60,6 +74,55 @@ export function estimateDeliveredOutput(
   return outputLimit === undefined ? estimated : Math.min(estimated, outputLimit);
 }
 
+export function measureDeliveredOutput(
+  target: PlaintextStats,
+  observed?: PlaintextStats,
+  hasNonTextOutput = false,
+): DeliveredOutputEvidence {
+  const estimated =
+    target.chunks === 0
+      ? 0
+      : toSafeNonNegativeInt(estimateTokensFromPlaintext(target.asciiChars, target.nonAsciiChars));
+  const observedEstimated =
+    observed && observed.chunks > 0
+      ? toSafeNonNegativeInt(
+          estimateTokensFromPlaintext(observed.asciiChars, observed.nonAsciiChars),
+        )
+      : 0;
+  const upperBound = Math.max(
+    estimated,
+    observedEstimated,
+    toSafeNonNegativeCeil(target.reservedTokens),
+    observed ? toSafeNonNegativeCeil(observed.reservedTokens) : 0,
+  );
+  return {
+    estimated,
+    upperBound,
+    ...(hasNonTextOutput ? { hasNonTextOutput: true } : {}),
+  };
+}
+
+export function plausibleDeliveredOutputLimit(upperBound: number): bigint {
+  const safe = BigInt(toSafeNonNegativeInt(upperBound));
+  return safe * PLAUSIBLE_DELIVERED_MULTIPLIER + PLAUSIBLE_DELIVERED_SLACK;
+}
+
+function hasMediaOutputUsage(usage: Usage): boolean {
+  return (
+    parseQuantity(usage.audio_output_tokens) > 0n || parseQuantity(usage.image_output_tokens) > 0n
+  );
+}
+
+function clampOutputUsage(accepted: Usage, estimatedTokens: number, limit: bigint): Usage {
+  const estimated = BigInt(toSafeNonNegativeInt(estimatedTokens));
+  const bounded = estimated < limit ? estimated : limit;
+  const clamped: Usage = { ...accepted, output_tokens: bounded.toString() };
+  delete clamped.audio_output_tokens;
+  delete clamped.image_output_tokens;
+  delete clamped.reasoning_tokens;
+  return clamped;
+}
+
 export function resolveUsageLimits(
   admitted: Pick<AdmittedRequest, "effectiveOutputBound">,
   decoded: Pick<
@@ -67,16 +130,20 @@ export function resolveUsageLimits(
     "operation" | "candidates" | "estimatedInputTokens" | "reservationMeasurement"
   >,
   model: Pick<CatalogModel, "contextWindow" | "maxOutputTokens">,
+  options?: { readonly allowsHiddenReasoning?: boolean | undefined },
 ): UsageLimits | null {
   if (!isConversationalOperation(decoded.operation)) return null;
   const { authorizedHostedTools, maxTotalToolCalls } = decoded.reservationMeasurement;
-  const turns = authorizedHostedTools?.size ? 1 + (maxTotalToolCalls ?? DEFAULT_TOOL_CALLS) : 1;
+  const hasHostedTools = Boolean(authorizedHostedTools?.size);
+  const turns = hasHostedTools ? 1 + (maxTotalToolCalls ?? DEFAULT_TOOL_CALLS) : 1;
   const modelOutput = model.maxOutputTokens * decoded.candidates;
   return {
     requestedOutput: BigInt(requestedOutputLimit(admitted, decoded) ?? modelOutput),
     modelOutput: BigInt(modelOutput),
     input: BigInt(model.contextWindow) * BigInt(turns),
     estimatedInput: BigInt(decoded.estimatedInputTokens),
+    ...(hasHostedTools ? { hasHostedTools: true } : {}),
+    ...(options?.allowsHiddenReasoning ? { allowsHiddenReasoning: true } : {}),
   };
 }
 
@@ -100,6 +167,7 @@ export function acceptUsage(
   usage: Usage,
   limits: UsageLimits | null,
   estimateOutput: (() => number) | undefined,
+  deliveredOutput?: (() => DeliveredOutputEvidence) | undefined,
 ): AcceptedUsage {
   if (!limits) return { usage };
   const conflicts: string[] = [];
@@ -112,14 +180,30 @@ export function acceptUsage(
   const output = parseQuantity(usage.output_tokens);
   if (output > limits.modelOutput) {
     conflicts.push("output exceeds the model limit");
-    const estimated = BigInt(Math.max(0, Math.trunc(estimateOutput?.() ?? 0)));
-    const bounded = estimated < limits.requestedOutput ? estimated : limits.requestedOutput;
-    accepted = { ...accepted, output_tokens: bounded.toString() };
-    delete accepted.audio_output_tokens;
-    delete accepted.image_output_tokens;
-    delete accepted.reasoning_tokens;
+    const delivered = deliveredOutput?.();
+    accepted = delivered
+      ? clampOutputUsage(accepted, delivered.estimated, limits.modelOutput)
+      : clampOutputUsage(accepted, estimateOutput?.() ?? 0, limits.requestedOutput);
   } else if (output > limits.requestedOutput) {
-    conflicts.push("output exceeds the requested limit");
+    const delivered =
+      !limits.hasHostedTools && !hasMediaOutputUsage(usage) ? deliveredOutput?.() : undefined;
+    const reasoning = parseQuantity(usage.reasoning_tokens);
+    const checkedOutput =
+      limits.allowsHiddenReasoning && reasoning > 0n
+        ? output > reasoning
+          ? output - reasoning
+          : 0n
+        : output;
+    if (
+      delivered &&
+      !delivered.hasNonTextOutput &&
+      checkedOutput > plausibleDeliveredOutputLimit(delivered.upperBound)
+    ) {
+      conflicts.push("output exceeds the requested limit and delivered estimate");
+      accepted = clampOutputUsage(accepted, delivered.estimated, limits.modelOutput);
+    } else {
+      conflicts.push("output exceeds the requested limit");
+    }
   }
   if (conflicts.length === 0) return { usage };
   return {

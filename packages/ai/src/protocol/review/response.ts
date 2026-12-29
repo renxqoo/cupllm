@@ -401,6 +401,52 @@ export function hasGeneratedResponseOutput(
   return false;
 }
 
+export function hasNonTextResponseOutput(
+  body: JsonObject,
+  protocol: Protocol,
+  reasoningPath?: readonly string[],
+): boolean {
+  const has = (items: unknown, matches: (item: JsonObject) => boolean) =>
+    Array.isArray(items) && items.some((item) => matches(optionalObject(item)));
+  if (protocol === "chat") {
+    return has(body.choices, (choice) => {
+      const message = optionalObject(choice.message);
+      const data = optionalObject(message.audio).data;
+      return (
+        (typeof data === "string" && data.length > 0) ||
+        readChatImages(message.images).length > 0 ||
+        hasChatMessagePayload(message, reasoningPath)
+      );
+    });
+  }
+  if (protocol === "responses") {
+    return has(body.output, (item) => {
+      const payload = hasResponsesItemPayload(item);
+      return Boolean(
+        isExtendedClientToolCall(item) ||
+        payload?.other ||
+        payload?.image ||
+        payload?.audio ||
+        (item.type === "reasoning" && text(item.encrypted_content).length > 0),
+      );
+    });
+  }
+  if (protocol === "messages") {
+    return has(
+      body.content,
+      (part) =>
+        (part.type === "redacted_thinking" && text(part.data).length > 0) ||
+        hasMessagesBlockPayload(part),
+    );
+  }
+  return has(body.candidates, (candidate) =>
+    has(
+      optionalObject(candidate.content).parts,
+      (part) => Boolean(geminiMediaKind(part)) || hasGeminiPartPayload(part),
+    ),
+  );
+}
+
 function appendResponseText(
   body: JsonObject,
   operation: ReviewedOperation,

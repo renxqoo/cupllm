@@ -16,7 +16,11 @@ import type {
   RequestContext,
   SettleSuccessInput,
 } from "../../types.ts";
-import { estimateDeliveredOutput, requestedOutputLimit } from "../../usage-bounds.ts";
+import {
+  estimateDeliveredOutput,
+  measureDeliveredOutput,
+  requestedOutputLimit,
+} from "../../usage-bounds.ts";
 import {
   endInterruptedRequest,
   endRequest,
@@ -69,6 +73,7 @@ export type StreamAnswer = Pick<
   | "usageConflict"
   | "adaptations"
   | "estimateOutput"
+  | "deliveredOutput"
   | "measuredInput"
   | "reservedOutputTokens"
 >;
@@ -80,6 +85,12 @@ export function readStreamAnswer(
 ): StreamAnswer {
   const estimateOutput = () =>
     estimateDeliveredOutput(providerStream.targetOutput, requestedOutputLimit(admitted, decoded));
+  const deliveredOutput = () =>
+    measureDeliveredOutput(
+      providerStream.targetOutput,
+      providerStream.observedOutput,
+      providerStream.hasNonTextOutput,
+    );
   const usage = resolveStreamUsage({
     providerStream,
     estimatedInputTokens: decoded.estimatedInputTokens,
@@ -91,6 +102,7 @@ export function readStreamAnswer(
     usageConflict: providerStream.usageConflict,
     adaptations: providerStream.adaptations,
     estimateOutput,
+    deliveredOutput,
     reservedOutputTokens: Math.ceil(providerStream.targetOutput.reservedTokens),
     measuredInput: reportsInput(providerStream),
   };

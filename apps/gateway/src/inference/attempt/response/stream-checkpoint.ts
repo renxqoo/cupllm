@@ -1,22 +1,34 @@
 import type { RequestFailure } from "../../../error-response.ts";
-import { BILLING_UNAVAILABLE } from "../../failures.ts";
+import { BILLING_UNAVAILABLE, HOLD_EXHAUSTED } from "../../failures.ts";
 import type { RequestAccounting } from "../../accounting.ts";
 import type { GatewayDeps, SettleSuccessInput } from "../../types.ts";
+
+export const DEFAULT_MAX_BACKGROUND_CHECKPOINT_FAILURES = 3;
 
 export function createStreamCheckpoints(input: {
   readonly deps: GatewayDeps;
   readonly accounting: RequestAccounting;
   readonly answer: () => SettleSuccessInput;
   readonly stop: (failure: RequestFailure) => void;
+  readonly maxBackgroundFailures?: number | undefined;
+  readonly onBackgroundRetry?:
+    ((failure: RequestFailure, consecutiveFailures: number) => void) | undefined;
 }) {
-  const { deps, accounting, answer, stop } = input;
+  const { deps, accounting, answer, stop, onBackgroundRetry } = input;
   const intervalMs = Math.min(10_000, deps.config.holdRenewIntervalMs);
   const minIntervalMs = Math.min(100, intervalMs);
+  const maxBackgroundFailures = Math.max(
+    1,
+    Math.trunc(input.maxBackgroundFailures ?? DEFAULT_MAX_BACKGROUND_CHECKPOINT_FAILURES),
+  );
   let inFlight: Promise<RequestFailure | undefined> | undefined;
   let renewTimer: ReturnType<typeof setTimeout> | undefined;
   let throttleTimer: ReturnType<typeof setTimeout> | undefined;
   let firstNotifyAtMs: number | undefined;
   let lastPersistedAtMs: number | undefined;
+  let lastFailedAtMs: number | undefined;
+  let consecutiveFailures = 0;
+  let saving = 0;
   let dirty = false;
   let closed = false;
   let failed: RequestFailure | undefined;
@@ -63,7 +75,8 @@ export function createStreamCheckpoints(input: {
       if (throttleTimer === undefined) scheduleRenew();
       return;
     }
-    const anchorMs = lastPersistedAtMs ?? firstNotifyAtMs;
+    const anchorMs =
+      consecutiveFailures > 0 ? lastFailedAtMs : (lastPersistedAtMs ?? firstNotifyAtMs);
     if (anchorMs === undefined) {
       startDrain();
       return;
@@ -85,7 +98,7 @@ export function createStreamCheckpoints(input: {
   };
 
   const startDrain = (): void => {
-    if (inFlight || closed || failed || !dirty) return;
+    if (inFlight || closed || failed || !dirty || saving > 0) return;
     let run: Promise<RequestFailure | undefined> | undefined;
     run = (async (): Promise<RequestFailure | undefined> => {
       let stopFailure: RequestFailure | undefined;
@@ -93,11 +106,29 @@ export function createStreamCheckpoints(input: {
         dirty = false;
         clearTimers();
         const err = await write();
+        if (closed) return undefined;
         if (err) {
+          if (err === HOLD_EXHAUSTED) {
+            failed = err;
+            stopFailure = err;
+            return err;
+          }
+          if (saving > 0) return undefined;
+          if (consecutiveFailures + 1 < maxBackgroundFailures) {
+            consecutiveFailures += 1;
+            dirty = true;
+            try {
+              onBackgroundRetry?.(err, consecutiveFailures);
+            } catch {}
+            lastFailedAtMs = Date.now();
+            return undefined;
+          }
           failed = err;
           stopFailure = err;
           return err;
         }
+        consecutiveFailures = 0;
+        lastFailedAtMs = undefined;
         lastPersistedAtMs = Date.now();
         return failed;
       } finally {
@@ -106,7 +137,7 @@ export function createStreamCheckpoints(input: {
           try {
             stop(stopFailure);
           } catch {}
-        } else if (!closed && !failed) {
+        } else if (!closed && !failed && saving === 0) {
           flushOrSchedule();
         }
       }
@@ -131,30 +162,37 @@ export function createStreamCheckpoints(input: {
   const save = async (): Promise<RequestFailure | undefined> => {
     if (failed) return failed;
     if (closed) return BILLING_UNAVAILABLE;
-    dirty = false;
-    clearTimers();
-    while (inFlight) {
-      const prev = await inFlight;
-      if (prev) return prev;
-      if (failed) return failed;
-      if (closed) return BILLING_UNAVAILABLE;
+    saving += 1;
+    try {
       dirty = false;
       clearTimers();
+      while (inFlight) {
+        const prev = await inFlight;
+        if (prev) return prev;
+        if (failed) return failed;
+        if (closed) return BILLING_UNAVAILABLE;
+        dirty = false;
+        clearTimers();
+      }
+      clearTimers();
+      const run = write();
+      inFlight = run;
+      const err = await run;
+      if (inFlight === run) inFlight = undefined;
+      if (err) {
+        failed = err;
+        return err;
+      }
+      consecutiveFailures = 0;
+      lastFailedAtMs = undefined;
+      lastPersistedAtMs = Date.now();
+      return undefined;
+    } finally {
+      saving -= 1;
+      if (!closed && !failed && saving === 0) {
+        flushOrSchedule();
+      }
     }
-    clearTimers();
-    const run = write();
-    inFlight = run;
-    const err = await run;
-    if (inFlight === run) inFlight = undefined;
-    if (err) {
-      failed = err;
-      return err;
-    }
-    lastPersistedAtMs = Date.now();
-    if (!closed) {
-      flushOrSchedule();
-    }
-    return undefined;
   };
 
   const failure = (): RequestFailure | undefined => failed;
