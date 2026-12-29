@@ -2,6 +2,7 @@ import { UpstreamPreDispatchError } from "@gateway/contracts";
 import {
   notDispatched,
   poolOrigin,
+  preDispatchTimeout,
   type ActiveExchange,
   type OutboundReservation,
   type PooledConn,
@@ -188,8 +189,11 @@ export function createBunHttp1PoolState(
     signal?: AbortSignal | null,
     deadline?: number,
   ): OutboundReservation | Promise<OutboundReservation> {
-    if (closed || signal?.aborted || (deadline !== undefined && performance.now() >= deadline)) {
-      throw notDispatched();
+    if (closed || signal?.aborted) {
+      throw notDispatched("Upstream request cancelled before obtaining a connection");
+    }
+    if (deadline !== undefined && performance.now() >= deadline) {
+      throw preDispatchTimeout("wait");
     }
     const origin = poolOrigin(host, port, tls);
     const idle = popIdle(origin);
@@ -214,10 +218,15 @@ export function createBunHttp1PoolState(
         return true;
       };
       const offer = (connection: PooledConn) => {
-        if (signal?.aborted || (deadline !== undefined && performance.now() >= deadline)) {
+        const deadlineExpired = deadline !== undefined && performance.now() >= deadline;
+        if (signal?.aborted || deadlineExpired) {
           remove();
           dialReq.cancel();
-          reject(notDispatched());
+          reject(
+            signal?.aborted
+              ? notDispatched("Upstream request cancelled before obtaining a connection")
+              : preDispatchTimeout("wait"),
+          );
           return false;
         }
         if (!remove()) return false;
@@ -252,10 +261,13 @@ export function createBunHttp1PoolState(
       conn.finishDial?.();
       const ex = conn.exchange;
       if (ex && !ex.finished) {
+        ex.cancelRace?.();
         failExchange(
           conn,
           ex,
-          ex.canHaveDispatched ? new Error("Upstream transport closed") : notDispatched(),
+          ex.canHaveDispatched
+            ? new Error("Upstream transport closed")
+            : notDispatched("Upstream transport closed before dispatch"),
         );
       } else {
         destroyConn(conn);

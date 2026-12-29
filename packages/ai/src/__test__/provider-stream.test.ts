@@ -523,3 +523,96 @@ test.each([65536, 262143, 4 * 1024 * 1024])(
     expect(events.map((event) => event.data)).toEqual([body]);
   },
 );
+
+test("symptom: same-protocol unknown vendor extension stream events are not recognized as target output", () => {
+  const chatStream = open("chat");
+  expect(
+    chatStream.consume(
+      frame({ choices: [{ index: 0, delta: { role: "assistant", obfuscation: "pad" } }] }),
+      false,
+    ).hasTargetContent,
+  ).toBe(false);
+  expect(chatStream.hasTargetOutput).toBe(false);
+  expect(
+    chatStream.consume(
+      frame({ choices: [{ index: 0, delta: { vendor_widget: { ok: true } } }] }),
+      false,
+    ).hasTargetContent,
+  ).toBe(true);
+  expect(chatStream.hasTargetOutput).toBe(true);
+  chatStream.consume(sse("[DONE]"), false);
+  expect(() => chatStream.assertComplete()).not.toThrow();
+
+  const messagesStream = open("messages", { usageDialect: "anthropic" });
+  expect(
+    messagesStream.consume(frame({ type: "message_start", message: { id: "m1" } }), false)
+      .hasTargetContent,
+  ).toBe(false);
+  expect(
+    messagesStream.consume(
+      frame({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+      false,
+    ).hasTargetContent,
+  ).toBe(false);
+  expect(messagesStream.hasTargetOutput).toBe(false);
+  expect(
+    messagesStream.consume(
+      frame({
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "vendor_patch_delta", patch: "+1" },
+      }),
+      false,
+    ).hasTargetContent,
+  ).toBe(true);
+  expect(messagesStream.hasTargetOutput).toBe(true);
+
+  const responsesStream = open("responses");
+  expect(
+    responsesStream.consume(
+      frame({
+        type: "response.created",
+        response: { id: "r1", status: "in_progress", output: [] },
+      }),
+      false,
+    ).hasTargetContent,
+  ).toBe(false);
+  expect(responsesStream.hasTargetOutput).toBe(false);
+  expect(
+    responsesStream.consume(frame({ type: "response.vendor_item.delta", delta: "chunk" }), false)
+      .hasTargetContent,
+  ).toBe(true);
+  expect(responsesStream.hasTargetOutput).toBe(true);
+
+  const responsesItemStream = open("responses");
+  expect(
+    responsesItemStream.consume(
+      frame({
+        type: "response.output_item.done",
+        item: { id: "vi_1", type: "vendor_card", status: "completed", data: { a: 1 } },
+      }),
+      false,
+    ).hasTargetContent,
+  ).toBe(true);
+  expect(responsesItemStream.hasTargetOutput).toBe(true);
+
+  const geminiStream = open("gemini", { usageDialect: "gemini" });
+  expect(
+    geminiStream.consume(
+      frame({ candidates: [{ index: 0, content: { role: "model", parts: [{ text: "" }] } }] }),
+      false,
+    ).hasTargetContent,
+  ).toBe(false);
+  expect(geminiStream.hasTargetOutput).toBe(false);
+  expect(
+    geminiStream.consume(
+      frame({
+        candidates: [
+          { index: 0, content: { role: "model", parts: [{ vendorWidget: { ok: true } }] } },
+        ],
+      }),
+      false,
+    ).hasTargetContent,
+  ).toBe(true);
+  expect(geminiStream.hasTargetOutput).toBe(true);
+});

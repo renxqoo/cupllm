@@ -46,6 +46,9 @@ export class QuotaUnavailableError extends BillingError {
   }
 }
 
+const MAX_SAFE_TPM_LIMIT = 150_119_987_579n;
+const MAX_INT64_ATOMS = 9_223_372_036_854_775_807n;
+
 export const cmpAsc = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 export const minBig = (a: bigint, b: bigint) => (a < b ? a : b);
 export const sha256Hex = (s: string) => new Bun.CryptoHasher("sha256").update(s).digest("hex");
@@ -60,6 +63,40 @@ export const assertNonNegAtoms = (a: bigint, f: string) => {
   if (a < 0n) throw new BillingError("INVALID_ARGUMENT", `${f} must be nonnegative`);
   assertLuaSafeAtoms(a, f);
 };
+export const assertNonNegInt64Atoms = (a: bigint, f: string) => {
+  if (a < 0n) throw new BillingError("INVALID_ARGUMENT", `${f} must be nonnegative`);
+  if (a > MAX_INT64_ATOMS)
+    throw new BillingError("ATOMS_OVERFLOW", `${f} exceeds ${MAX_INT64_ATOMS}`, 422);
+};
+export const assertNonNegFiniteMs = (v: number, f: string): number => {
+  if (!Number.isFinite(v) || v < 0)
+    throw new BillingError("INVALID_ARGUMENT", `${f} must be finite and nonnegative`);
+  return Math.trunc(v);
+};
+export const assertPositiveTtlMs = (v: number, f: string): number => {
+  if (!Number.isFinite(v) || v < 1)
+    throw new BillingError("INVALID_ARGUMENT", `${f} must be a positive finite number`);
+  return Math.trunc(v);
+};
+export const assertNonNegLimit = (v: number | null | undefined, f: string): number => {
+  if (v === undefined || v === null) return 0;
+  if (!Number.isSafeInteger(v) || v < 0)
+    throw new BillingError("INVALID_ARGUMENT", `${f} must be a nonnegative safe integer`);
+  return v;
+};
+export const assertNonNegTpmLimit = (v: bigint | null | undefined, f: string): bigint => {
+  if (v === undefined || v === null) return 0n;
+  if (v < 0n) throw new BillingError("INVALID_ARGUMENT", `${f} must be nonnegative`);
+  if (v > MAX_SAFE_TPM_LIMIT)
+    throw new BillingError("ATOMS_OVERFLOW", `${f} exceeds ${MAX_SAFE_TPM_LIMIT}`, 422);
+  return v;
+};
+export const assertOrgBalance = (b: HydratedOrgBalance) => {
+  assertNoPipe(b.organizationId, "organizationId");
+  assertLuaSafeAtoms(b.exactAvailAtoms, "exactAvailAtoms");
+  assertNonNegFiniteMs(b.hydratedAsOfMs, "hydratedAsOfMs");
+  assertNonNegFiniteMs(b.nextExpiryMs, "nextExpiryMs");
+};
 export const assertKeySpend = (s: HydratedKeySpend) => {
   assertNoPipe(s.apiKeyId, "apiKeyId");
   assertNoPipe(s.windowKey, "windowKey");
@@ -70,6 +107,36 @@ export const assertMemberAllocation = (m: HydratedMemberAllocation) => {
   assertNoPipe(m.userId, "userId");
   assertNonNegAtoms(m.allocatedAtoms, "allocatedAtoms");
   assertNonNegAtoms(m.spentAtoms, "spentAtoms");
+  assertNonNegFiniteMs(m.expiresAtMs, "expiresAtMs");
+};
+export const assertKeepHoldRequest = (req: KeepHoldRequest) => {
+  assertNoPipe(req.organizationId, "organizationId");
+  assertNoPipe(req.requestId, "requestId");
+  assertNoPipe(req.apiKeyId ?? "", "apiKeyId");
+  assertNoPipe(req.spendWindowKey ?? "", "spendWindowKey");
+  assertNoPipe(req.memberUserId ?? "", "memberUserId");
+  assertNonNegAtoms(req.holdAtoms, "holdAtoms");
+  assertNonNegAtoms(req.actualTokens, "actualTokens");
+  assertNonNegFiniteMs(req.ttlMs, "ttlMs");
+};
+export const assertSubsidyRequest = (req: SubsidyBudgetRequest): number => {
+  assertNoPipe(req.budgetKey, "budgetKey");
+  assertNoPipe(req.id, "id");
+  assertNonNegAtoms(req.amountAtoms, "amountAtoms");
+  assertNonNegAtoms(req.maxPerRequestAtoms, "maxPerRequestAtoms");
+  assertNonNegInt64Atoms(req.maxPerHourAtoms, "maxPerHourAtoms");
+  return assertNonNegFiniteMs(req.nowMs, "nowMs");
+};
+export const assertSyncSettleRequest = (req: SyncSettleRequest) => {
+  assertNoPipe(req.organizationId, "organizationId");
+  assertNoPipe(req.requestId, "requestId");
+  assertOrgBalance(req.orgBalance);
+  if (req.actualTokens !== undefined) assertNonNegAtoms(req.actualTokens, "actualTokens");
+  if (req.keySpend) {
+    assertKeySpend(req.keySpend);
+    resolveWindowExpireSec(req.keySpend.windowKey, req.keySpendWindow);
+  }
+  if (req.memberAllocation) assertMemberAllocation(req.memberAllocation);
 };
 export const toBigInt = (raw: unknown, f: string): bigint => {
   if (typeof raw === "bigint") return raw;
@@ -133,8 +200,6 @@ export const resolveWindowExpireSec = (k: string, w?: ApiKeySpendWindow | null) 
   return win ? windowExpireAtEpochSec(win, k) : 0;
 };
 
-const ti = (v?: number | null) => Math.trunc(v ?? 0);
-
 const NO_OVERDRAFT = { gapAtoms: 0n, limitAtoms: 0n };
 
 export function normalizeReserveRequest(
@@ -143,6 +208,7 @@ export function normalizeReserveRequest(
   defGw: string,
   nowMs: number,
 ) {
+  assertNonNegFiniteMs(nowMs, "nowMs");
   const [apiKeyId, gwId, minBal, memberUserId, modelId] = [
     req.apiKeyId ?? "",
     req.gwId ?? defGw,
@@ -169,7 +235,9 @@ export function normalizeReserveRequest(
     assertNoPipe(windowKey, "windowKey");
     [spendLimit, winExpSec] = [req.spendLimitAtoms, windowExpireAtEpochSec(win, windowKey)];
   }
-  const ttlMs = Math.trunc(req.ttlMs ?? defTtl);
+  const ttlMs = assertPositiveTtlMs(req.ttlMs ?? defTtl, "ttlMs");
+  const estTokens = req.estTokens ?? 0n;
+  assertNonNegAtoms(estTokens, "estTokens");
   return {
     orgId: req.organizationId,
     requestId: req.requestId,
@@ -182,19 +250,19 @@ export function normalizeReserveRequest(
     overdraftLimit,
     minBal,
     ttlMs,
-    orgMaxConc: ti(req.orgMaxConcurrency),
-    keyMaxConc: ti(req.keyMaxConcurrency),
-    orgRpmLimit: ti(req.orgRpmLimit),
-    orgTpmLimit: req.orgTpmLimit ?? 0n,
-    rpmLimit: ti(req.rpmLimit),
-    tpmLimit: req.tpmLimit ?? 0n,
-    orgModelMaxConc: ti(req.orgModelMaxConcurrency),
-    orgModelRpmLimit: ti(req.orgModelRpmLimit),
-    orgModelTpmLimit: req.orgModelTpmLimit ?? 0n,
-    keyModelMaxConc: ti(req.keyModelMaxConcurrency),
-    keyModelRpmLimit: ti(req.keyModelRpmLimit),
-    keyModelTpmLimit: req.keyModelTpmLimit ?? 0n,
-    estTokens: req.estTokens ?? 0n,
+    orgMaxConc: assertNonNegLimit(req.orgMaxConcurrency, "orgMaxConcurrency"),
+    keyMaxConc: assertNonNegLimit(req.keyMaxConcurrency, "keyMaxConcurrency"),
+    orgRpmLimit: assertNonNegLimit(req.orgRpmLimit, "orgRpmLimit"),
+    orgTpmLimit: assertNonNegTpmLimit(req.orgTpmLimit, "orgTpmLimit"),
+    rpmLimit: assertNonNegLimit(req.rpmLimit, "rpmLimit"),
+    tpmLimit: assertNonNegTpmLimit(req.tpmLimit, "tpmLimit"),
+    orgModelMaxConc: assertNonNegLimit(req.orgModelMaxConcurrency, "orgModelMaxConcurrency"),
+    orgModelRpmLimit: assertNonNegLimit(req.orgModelRpmLimit, "orgModelRpmLimit"),
+    orgModelTpmLimit: assertNonNegTpmLimit(req.orgModelTpmLimit, "orgModelTpmLimit"),
+    keyModelMaxConc: assertNonNegLimit(req.keyModelMaxConcurrency, "keyModelMaxConcurrency"),
+    keyModelRpmLimit: assertNonNegLimit(req.keyModelRpmLimit, "keyModelRpmLimit"),
+    keyModelTpmLimit: assertNonNegTpmLimit(req.keyModelTpmLimit, "keyModelTpmLimit"),
+    estTokens,
     spendLimit,
     spendWindow,
     explicitWindowKey,
@@ -221,6 +289,82 @@ export function normalizeReserveRequest(
       configEpoch,
     }),
   };
+}
+
+export type OrgSyncState = {
+  ver: bigint;
+  asOf: number;
+  avail: bigint | null;
+  frozen: boolean;
+  nextExp: number;
+};
+
+export function groupValidSyncSettles(reqs: readonly SyncSettleRequest[]): {
+  byOrg: Map<string, { idx: number; req: SyncSettleRequest }[]>;
+  hasError: boolean;
+  firstError: unknown;
+} {
+  const byOrg = new Map<string, { idx: number; req: SyncSettleRequest }[]>();
+  let hasError = false;
+  let firstError: unknown;
+  for (let i = 0; i < reqs.length; i++) {
+    const req = reqs[i]!;
+    try {
+      assertSyncSettleRequest(req);
+    } catch (err) {
+      if (!hasError) {
+        hasError = true;
+        firstError = err;
+      }
+      continue;
+    }
+    const list = byOrg.get(req.organizationId) ?? [];
+    list.push({ idx: i, req });
+    byOrg.set(req.organizationId, list);
+  }
+  return { byOrg, hasError, firstError };
+}
+
+export function selectBestOrgBalance(balances: readonly HydratedOrgBalance[]): HydratedOrgBalance {
+  let best = balances[0]!;
+  for (let i = 1; i < balances.length; i++) {
+    const ob = balances[i]!;
+    if (
+      ob.balanceVersion > best.balanceVersion ||
+      (ob.balanceVersion === best.balanceVersion &&
+        Math.trunc(ob.hydratedAsOfMs) > Math.trunc(best.hydratedAsOfMs))
+    ) {
+      best = ob;
+    }
+  }
+  return best;
+}
+
+export function stepOrgSyncUpdated(
+  state: OrgSyncState,
+  ob: HydratedOrgBalance,
+  orgApplied: boolean,
+): boolean {
+  const asOf = Math.trunc(ob.hydratedAsOfMs);
+  const nextExp = Math.trunc(ob.nextExpiryMs);
+  const changedSameVer =
+    state.avail === null ||
+    ob.exactAvailAtoms !== state.avail ||
+    ob.frozenDebt !== state.frozen ||
+    nextExp !== state.nextExp;
+  const updated =
+    orgApplied &&
+    (state.ver < 0n ||
+      ob.balanceVersion > state.ver ||
+      (ob.balanceVersion === state.ver && asOf > state.asOf && changedSameVer));
+  if (updated) {
+    state.ver = ob.balanceVersion;
+    state.asOf = asOf;
+    state.avail = ob.exactAvailAtoms;
+    state.frozen = ob.frozenDebt;
+    state.nextExp = nextExp;
+  }
+  return updated;
 }
 
 export type HydratedOrgBalance = R<"cashAtoms" | "grantAtoms" | "subscriptionAtoms", bigint> &
@@ -440,16 +584,12 @@ export interface QuotaGuard {
     deltaAtoms: bigint,
     opts?: TopUpHoldOptions,
   ): Promise<TopUpHoldResult>;
-  renewHold(orgId: string, requestId: string, ttlMs?: number): Promise<boolean>;
   renewHoldBatch(items: readonly RenewHoldItem[]): Promise<boolean[]>;
   releaseHold(orgId: string, requestId: string): Promise<boolean>;
   keepHold(req: KeepHoldRequest): Promise<boolean>;
-  syncSettle(req: SyncSettleRequest): Promise<SyncSettleResult>;
   syncSettleBatch(reqs: readonly SyncSettleRequest[]): Promise<SyncSettleResult[]>;
   syncBalance(snapshot: HydratedOrgBalance): Promise<boolean>;
-  hydrateOrg(snapshot: HydratedOrgBalance): Promise<boolean>;
   hydrateKey(snapshot: HydratedKeySpend, window?: ApiKeySpendWindow): Promise<boolean>;
-  hydrateMemberAllocation(snapshot: HydratedMemberAllocation): Promise<boolean>;
   syncMemberAllocation(snapshot: HydratedMemberAllocation): Promise<boolean>;
   heartbeat(gwId: string, ttlSec?: number): Promise<void>;
   sweepOrphanHolds(opts?: { readonly deadGraceMs?: U<number> }): Promise<SweepOrphanHoldsResult>;

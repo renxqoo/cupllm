@@ -163,7 +163,7 @@ test.each([
     const fx = makeGatewayUnitFixture({ upstreamBaseUrl });
     cleanups.push(() => fx.close());
     const member = { ...fx.apiKeyRecord, memberUserId: "01960000-0000-7000-8000-000000000088" };
-    await fx.quotaGuard.hydrateMemberAllocation({
+    await fx.quotaGuard.syncMemberAllocation({
       organizationId: member.organizationId,
       userId: member.memberUserId,
       currency: "USD",
@@ -275,14 +275,9 @@ test.each([false, true])(
     const gate = Promise.withResolvers<SettlementItemResult>();
     let renewCalls = 0;
     const origRenewBatch = fx.quotaGuard.renewHoldBatch.bind(fx.quotaGuard);
-    const origRenew = fx.quotaGuard.renewHold.bind(fx.quotaGuard);
     fx.quotaGuard.renewHoldBatch = async (items) => {
       renewCalls += items.length;
       return origRenewBatch(items);
-    };
-    fx.quotaGuard.renewHold = async (orgId, reqId, ttlMs) => {
-      renewCalls += 1;
-      return origRenew(orgId, reqId, ttlMs);
     };
 
     const settlementBatcher: SettlementBatcher = {

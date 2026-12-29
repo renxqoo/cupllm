@@ -242,6 +242,11 @@ export function decodeGeminiThinking(
   generation: Record<string, unknown>,
   unsupported: RequestDecodeContext["unsupported"],
   onlyKeys?: RequestDecodeContext["onlyKeys"],
+  options?: {
+    allowUnknownLevel?: boolean;
+    onUnknownLevel?: () => void;
+    onThinkingConfig?: (info: { hasExplicitLevel: boolean }) => void;
+  },
 ): GeminiThinkingConfig | undefined {
   const path = geminiThinkingPath;
   const raw = pickAlias(generation, "thinkingConfig", "thinking_config", path, unsupported);
@@ -283,13 +288,6 @@ export function decodeGeminiThinking(
   );
   if (level !== undefined && budget !== undefined) return unsupported(path);
   const normalized: GeminiThinkingConfig = {};
-  if (level !== undefined && level !== "THINKING_LEVEL_UNSPECIFIED") {
-    const match = geminiThinkingLevels.find(
-      (value) => typeof level === "string" && value === level.toUpperCase(),
-    );
-    if (!match) return unsupported(`${path}.thinkingLevel`);
-    normalized.thinkingLevel = match;
-  }
   if (budget !== undefined) {
     const budgetKey = isPresent(config.thinkingBudget) ? "thinkingBudget" : "thinking_budget";
     if (
@@ -306,6 +304,22 @@ export function decodeGeminiThinking(
     if (typeof thoughts !== "boolean") return unsupported(`${path}.includeThoughts`);
     normalized.includeThoughts = thoughts;
   }
+  if (level !== undefined) {
+    if (typeof level !== "string" || level.trim().length === 0)
+      return unsupported(`${path}.thinkingLevel`);
+    const upper = level.trim().toUpperCase();
+    if (upper !== "THINKING_LEVEL_UNSPECIFIED") {
+      const match = geminiThinkingLevels.find((value) => value === upper);
+      if (match) {
+        normalized.thinkingLevel = match;
+      } else if (options?.allowUnknownLevel) {
+        options.onUnknownLevel?.();
+      } else {
+        return unsupported(`${path}.thinkingLevel`);
+      }
+    }
+  }
+  options?.onThinkingConfig?.({ hasExplicitLevel: level !== undefined });
   return normalized;
 }
 
@@ -381,7 +395,8 @@ export function decodeGeminiRequest(source: JsonObject, ctx: RequestDecodeContex
     result.geminiThinking = thinking;
     if (thinking.includeThoughts === false) result.thinkingDisplay = "omitted";
   }
-  readOutputLimit(config.maxOutputTokens ?? config.max_output_tokens, ctx);
+  const maxKey = isPresent(config.maxOutputTokens) ? "maxOutputTokens" : "max_output_tokens";
+  readOutputLimit(config[maxKey], ctx, numberLiteral(config, maxKey));
   decodeSampling(
     config,
     {

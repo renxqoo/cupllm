@@ -85,18 +85,21 @@ async function runWorker(config: GatewayConfig, reusePort: boolean): Promise<voi
     port: config.port,
     async fetch(req, srv) {
       let dispatching = false;
+      let effectiveMaxTimeoutMs = Math.max(
+        config.firstContentTimeoutMs,
+        config.streamIdleTimeoutMs,
+      );
       const response = await gateway.app.fetch(req, {
         peerIp: srv.requestIP(req)?.address,
-        onDispatch: () => {
+        onDispatch: (routeMaxTimeoutMs?: number) => {
           dispatching = true;
+          if (routeMaxTimeoutMs !== undefined && routeMaxTimeoutMs > effectiveMaxTimeoutMs) {
+            effectiveMaxTimeoutMs = routeMaxTimeoutMs;
+          }
           srv.timeout(req, 0);
         },
       });
-      if (
-        dispatching &&
-        Math.max(config.firstContentTimeoutMs, config.streamIdleTimeoutMs) < 255_000
-      )
-        srv.timeout(req, 255);
+      if (dispatching && effectiveMaxTimeoutMs < 255_000) srv.timeout(req, 255);
       return response;
     },
     idleTimeout: 255,

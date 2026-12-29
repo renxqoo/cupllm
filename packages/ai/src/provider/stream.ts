@@ -7,6 +7,7 @@ import { type ToolBindings } from "../protocol/ir/request.ts";
 import {
   hasPositivePromptCache,
   observedOutputUsageFloor,
+  retainInputEvidence,
   streamUsageForSettlement,
   withoutOutputUsage,
 } from "../protocol/usage/input.ts";
@@ -309,17 +310,118 @@ function readNativeBillingEvidence(
   };
 }
 
+function maxTokenFloor(...values: (string | bigint | undefined)[]): bigint {
+  let best = 0n;
+  for (const value of values) {
+    if (value === undefined) continue;
+    const count = typeof value === "bigint" ? value : BigInt(value);
+    if (count > best) best = count;
+  }
+  return best;
+}
+
+type RecoveredAliasedUsage = {
+  usage: Usage | undefined;
+  maxOutput: bigint | undefined;
+  finality: "explicit" | "inline" | undefined;
+};
+
+function updateRecoveredAliases(
+  previous: RecoveredAliasedUsage | undefined,
+  reported: Usage | undefined,
+  frame: {
+    replaceInputUsage?: true;
+    outputUsageBoundary?: "replace" | "ignore";
+    nonTextOutput?: StreamNonTextOutput;
+    finalUsageFrame?: true;
+    inlineChatUsageFrame?: true;
+  },
+): RecoveredAliasedUsage | undefined {
+  if (!previous && !reported) return undefined;
+  let usage = previous?.usage ? { ...previous.usage } : undefined;
+  let maxOutput = previous?.maxOutput;
+  let finality = previous?.finality;
+  if (frame.replaceInputUsage && usage) {
+    delete usage.input_tokens;
+    delete usage.cached_input_tokens;
+  }
+  if (frame.outputUsageBoundary === "replace") {
+    finality = undefined;
+    if (usage) {
+      delete usage.output_tokens;
+      delete usage.reasoning_tokens;
+      clearStreamMediaUsage(usage, frame.nonTextOutput);
+    }
+  }
+  if (reported) {
+    const incoming: Usage = { ...reported };
+    if (frame.outputUsageBoundary === "ignore") {
+      delete incoming.output_tokens;
+      delete incoming.reasoning_tokens;
+    }
+    const output = incoming.output_tokens;
+    if (output !== undefined) {
+      const count = BigInt(output);
+      const regressed = maxOutput !== undefined && count < maxOutput;
+      if (maxOutput === undefined || count > maxOutput) maxOutput = count;
+      if (regressed) {
+        finality = undefined;
+        delete incoming.output_tokens;
+        if (usage) delete usage.output_tokens;
+      } else if (frame.finalUsageFrame) {
+        finality = "explicit";
+      } else if (frame.inlineChatUsageFrame && finality !== "explicit") {
+        finality = "inline";
+      }
+    }
+    if (Object.keys(incoming).length > 0) {
+      usage = { ...usage, ...incoming };
+    }
+  }
+  return { usage, maxOutput, finality };
+}
+
 function readRecoveredBillingEvidence(
   translator: StreamTranslator,
-  aliases: Usage | undefined,
+  aliases: StreamAliasedUsage | undefined,
+  recoveredAliases: RecoveredAliasedUsage | undefined,
 ): StreamBillingEvidence {
-  const usage: Usage = { ...preferReliableUsage(aliases, translator.usage) };
-  if (usage.output_tokens === "0" && translator.observedOutput.chunks > 0)
+  const native = translator.settlementEvidence;
+  const reliable = preferReliableUsage(recoveredAliases?.usage, native.usage);
+  const usage: Usage = reliable ? retainInputEvidence(reliable, { ...reliable }) : {};
+  const unmeteredNonText = translator.hasUnmeteredNonTextOutput(usage);
+  const floor = maxTokenFloor(
+    native.outputTokenFloor,
+    aliases?.lastOutput,
+    recoveredAliases?.maxOutput,
+    observedOutputUsageFloor(usage),
+  );
+  const nativeOutput = native.finality !== undefined ? native.usage?.output_tokens : undefined;
+  const aliasFinal =
+    recoveredAliases?.finality === "explicit" ||
+    (translator.source === "chat" &&
+      translator.protocolComplete &&
+      native.finality !== "explicit" &&
+      recoveredAliases?.finality === "inline");
+  const aliasOutput = aliasFinal ? recoveredAliases?.usage?.output_tokens : undefined;
+  const disagree =
+    nativeOutput !== undefined && aliasOutput !== undefined && nativeOutput !== aliasOutput;
+  const confirmedOutput = disagree ? undefined : (nativeOutput ?? aliasOutput);
+  if (
+    confirmedOutput !== undefined &&
+    BigInt(confirmedOutput) >= floor &&
+    !(confirmedOutput === "0" && (unmeteredNonText || translator.observedOutput.chunks > 0))
+  ) {
+    usage.output_tokens = confirmedOutput;
+  } else {
     delete usage.output_tokens;
+  }
+  const finalOutputUsage = translator.protocolComplete && usage.output_tokens !== undefined;
   return {
     usage,
-    finalOutputUsage: translator.protocolComplete && usage.output_tokens !== undefined,
-    outputTokenFloor: observedOutputUsageFloor(usage).toString(),
+    finalOutputUsage,
+    outputTokenFloor: floor.toString(),
+    ...(unmeteredNonText && !finalOutputUsage ? { requiresReportedOutput: true } : {}),
   };
 }
 
@@ -349,7 +451,7 @@ export function createProviderStream(options: ProviderStreamOptions) {
   const hasUsageAliases = compiledUsageAliases.length > 0;
   let hasTargetOutput = false;
   let aliases: StreamAliasedUsage | undefined;
-  let latestAliases: Usage | undefined;
+  let recoveredAliases: RecoveredAliasedUsage | undefined;
   let failedFrame: Record<string, unknown> | undefined;
 
   function translate(
@@ -369,7 +471,9 @@ export function createProviderStream(options: ProviderStreamOptions) {
         event,
         trackSourceContent,
         parsedBody,
-        aliases?.finalOutputUsage === true,
+        translator.usageConflict
+          ? recoveredAliases?.finality === "explicit"
+          : aliases?.finalOutputUsage === true,
       );
     }
     if (
@@ -388,7 +492,9 @@ export function createProviderStream(options: ProviderStreamOptions) {
         event,
         trackSourceContent,
         parsedBody,
-        aliases?.finalOutputUsage === true,
+        translator.usageConflict
+          ? recoveredAliases?.finality === "explicit"
+          : aliases?.finalOutputUsage === true,
       );
     }
     const providerBody = parsedBody ?? parseProviderSseObject(event);
@@ -430,7 +536,7 @@ export function createProviderStream(options: ProviderStreamOptions) {
     );
     if (aliasConflict) translator.reportUsageConflict(aliasConflict);
     if (hasUsageAliases) {
-      if (reported) latestAliases = { ...latestAliases, ...reported };
+      recoveredAliases = updateRecoveredAliases(recoveredAliases, reported, frame);
       translator.guardUsage(() => {
         aliases = mergeStreamUsageAliases(
           aliases,
@@ -493,7 +599,7 @@ export function createProviderStream(options: ProviderStreamOptions) {
           translator.reportUsageConflict(error);
         }
       }
-      return readRecoveredBillingEvidence(translator, latestAliases);
+      return readRecoveredBillingEvidence(translator, aliases, recoveredAliases);
     },
     get usageConflict(): ModelError | undefined {
       return translator.usageConflict;

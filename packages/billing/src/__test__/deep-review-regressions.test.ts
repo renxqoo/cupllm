@@ -88,7 +88,7 @@ describe("Deep review defect regressions", () => {
       const orgId = nextOrgId();
       let avail = 100_000_000n;
       let ver = 1n;
-      await guards[0]!.hydrateOrg(makeOrgSnap(orgId, avail, ver));
+      await guards[0]!.syncBalance(makeOrgSnap(orgId, avail, ver));
       for (let i = 0; i < instanceCount; i++) {
         const w = await warmUpOrg(guards[i]!, orgId, 24, avail, ver, `g${i}`);
         avail = w.avail;
@@ -137,7 +137,7 @@ describe("Deep review defect regressions", () => {
 
       const singleGuard = guards[0]!;
       const singleOrgId = nextOrgId();
-      await singleGuard.hydrateOrg(makeOrgSnap(singleOrgId, 100_000_000n, 1n));
+      await singleGuard.syncBalance(makeOrgSnap(singleOrgId, 100_000_000n, 1n));
       await warmUpOrg(singleGuard, singleOrgId, 24, 100_000_000n, 1n, "single");
       const leaseInit = await singleGuard.reserve({
         organizationId: singleOrgId,
@@ -189,7 +189,7 @@ describe("Deep review defect regressions", () => {
     });
     try {
       const org1 = nextOrgId();
-      await gw.hydrateOrg(makeOrgSnap(org1, 10_000_000n, 1n));
+      await gw.syncBalance(makeOrgSnap(org1, 10_000_000n, 1n));
       await warmUpOrg(gw, org1, 24, 10_000_000n, 1n, "pin1");
       const r1 = await gw.reserve({
         organizationId: org1,
@@ -212,7 +212,7 @@ describe("Deep review defect regressions", () => {
       ]);
 
       const org2 = nextOrgId();
-      await gw.hydrateOrg(makeOrgSnap(org2, 10_000_000n, 1n));
+      await gw.syncBalance(makeOrgSnap(org2, 10_000_000n, 1n));
       const w2 = await warmUpOrg(gw, org2, 24, 10_000_000n, 1n, "pin2");
       const h1 = await gw.reserve({
         organizationId: org2,
@@ -236,12 +236,14 @@ describe("Deep review defect regressions", () => {
       }, 2_000);
 
       const settleSnap = makeOrgSnap(org2, w2.avail - 200n, w2.ver + 1n);
-      await gw.syncSettle({
-        organizationId: org2,
-        requestId: "inv-1",
-        orgBalance: settleSnap,
-        actualCostAtoms: 200n,
-      });
+      await gw.syncSettleBatch([
+        {
+          organizationId: org2,
+          requestId: "inv-1",
+          orgBalance: settleSnap,
+          actualCostAtoms: 200n,
+        },
+      ]);
 
       const mid = await worker.inspectOrgState(org2);
       expect(mid?.reservedAtoms).toBe(1_000n);
@@ -259,7 +261,7 @@ describe("Deep review defect regressions", () => {
   test("symptom: settlementBatcher TPM adjustment double-counts reasoningTokens already included in outputTokens", async () => {
     let now = 360_000;
     const qg = createMemoryQuotaGuard({ now: () => now, defaultGwId: "gw-tpm" });
-    await qg.hydrateOrg(makeOrgSnap(ORG_A, 1_000_000_000n, 1n, { hydratedAsOfMs: now }));
+    await qg.syncBalance(makeOrgSnap(ORG_A, 1_000_000_000n, 1n, { hydratedAsOfMs: now }));
 
     const reqId = "01960000-0000-7000-8000-000000009101";
     const reserved = await qg.reserve({
@@ -620,7 +622,7 @@ test.each([1, 23, 24, 65])(
     const first = createRedisQuotaGuard(redisUrl, { keyPrefix, defaultGwId: "first" });
     const second = createRedisQuotaGuard(redisUrl, { keyPrefix, defaultGwId: "second" });
     try {
-      await first.hydrateOrg(makeOrgSnap(organizationId, 10_000_000n, 1n));
+      await first.syncBalance(makeOrgSnap(organizationId, 10_000_000n, 1n));
       await warmUpOrg(first, organizationId, count, 10_000_000n, 1n, "shared");
       const request = { organizationId, requestId: "same-request", maxEstAtoms: 100n };
       expect((await first.reserve(request)).status).toBe("OK");

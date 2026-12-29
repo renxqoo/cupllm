@@ -1,3 +1,4 @@
+import { type ConversionMode } from "./protocol/ir/request.ts";
 import { multipartPaths } from "./payload.ts";
 import {
   type DeclarativeProviderConfig,
@@ -40,6 +41,7 @@ export type ProviderBinding = {
   readonly authHeaderValidated: boolean;
   readonly staticEndpoints: Map<string, URL>;
   readonly upstreamProtocols: Map<string, Protocol | null>;
+  readonly conversionMode: ConversionMode;
   readonly requestPolicy: RequestPolicy | undefined;
   readonly payloadPreservesMetering: boolean;
 };
@@ -87,6 +89,7 @@ export function compileProviderBinding(
     streamFraming: getProviderStreamFraming(resolved.config.stream_framing),
     staticEndpoints: new Map(),
     upstreamProtocols: new Map(),
+    conversionMode: policy?.conversion_mode ?? "strict",
     requestPolicy: policy && Object.keys(policy).length > 0 ? policy : undefined,
     payloadPreservesMetering,
   };

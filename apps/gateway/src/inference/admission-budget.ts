@@ -114,7 +114,7 @@ export async function computeAvailableBudgetAtoms(input: {
   let orgState = await deps.quotaGuard.inspectOrgState(apiKey.organizationId);
   if (!orgState) {
     const snap = await hydrateOrgBalance(deps.db, apiKey.organizationId, nowMs);
-    await deps.quotaGuard.hydrateOrg(snap);
+    await deps.quotaGuard.syncBalance(snap);
     orgState = await deps.quotaGuard.inspectOrgState(apiKey.organizationId);
   }
   if (!orgState || orgState.frozenDebt) return 0n;
@@ -151,7 +151,7 @@ export async function computeAvailableBudgetAtoms(input: {
         apiKey.organizationId,
         apiKey.memberUserId,
       );
-      await deps.quotaGuard.hydrateMemberAllocation(snap);
+      await deps.quotaGuard.syncMemberAllocation(snap);
       memState = await deps.quotaGuard.inspectMemberAllocation(
         apiKey.organizationId,
         apiKey.memberUserId,

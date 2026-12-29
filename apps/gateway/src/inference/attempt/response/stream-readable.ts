@@ -10,6 +10,7 @@ import type { RequestFailure } from "../../../error-response.ts";
 import type { DispatchCandidate } from "../../../routing.ts";
 import { GATEWAY_DRAINING, HOLD_EXHAUSTED } from "../../failures.ts";
 import type { GatewayDeps, SettleSuccessInput } from "../../types.ts";
+import { resolveRouteTimeouts } from "../lifecycle.ts";
 import {
   recordAdaptations,
   recordAnswerHealth,
@@ -62,6 +63,7 @@ export function createConversationReadableStream(input: ConversationReadableStre
     headers,
   } = input;
 
+  const timeouts = resolveRouteTimeouts(candidate.route, deps.config);
   const { decoder, providerStream, policy, policyActive, responseId } = pipeline;
   const { requestId, clientSignal, drainSignal } = ctx;
   const { operation } = ctx.decoded;
@@ -320,7 +322,7 @@ export function createConversationReadableStream(input: ConversationReadableStre
       }
       try {
         while (currentPhase() === "streaming") {
-          const readRes = await readGuard.read(deps.config.streamIdleTimeoutMs);
+          const readRes = await readGuard.read(timeouts.streamIdleTimeoutMs);
           if (currentPhase() !== "streaming") {
             await finalizeDetached();
             closeController();

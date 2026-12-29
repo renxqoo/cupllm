@@ -54,7 +54,7 @@ import { createSubsidyBudgetTracker } from "./subsidy.ts";
 export type GatewayHonoEnv = {
   Bindings: {
     peerIp?: string | undefined;
-    onDispatch?: (() => void) | undefined;
+    onDispatch?: ((maxTimeoutMs?: number) => void) | undefined;
   };
 };
 

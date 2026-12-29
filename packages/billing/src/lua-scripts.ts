@@ -24,14 +24,13 @@ const TOP_UP_HOLD_SCRIPT = composeLua(
   LUA_META,
   `local ok, hmk = KEYS[1], KEYS[2]
 local p, oid, rid, delta, mbal, ksl = ARGV[1], ARGV[2], ARGV[3], tonumber(ARGV[4]), tonumber(ARGV[5]), tonumber(ARGV[6])
-local f = redis.call('HMGET', ok, 'avail_atoms', 'reserved_atoms', 'frozen_debt', 'next_expiry_ms')
-if f[1] == false then return {'REJECT', 'ORG_UNHYDRATED'} end
+local f = redis.call('HMGET', ok, 'avail_atoms', 'reserved_atoms', 'frozen_debt', 'next_expiry_ms', 'recheck')
+if f[1] == false or f[5] == '1' then return {'REJECT', 'ORG_UNHYDRATED'} end
 local m = redis.call('HGET', hmk, rid)
 if not m then return {'REJECT', 'HOLD_NOT_FOUND'} end
 local a, k, w, gw, ts, mu, kc, mid, omc, kmc, tb, test, tmask, weight, gap = parse_meta(m)
 if not a or weight == '0' then return {'REJECT', 'HOLD_NOT_FOUND'} end
 local cur = tonumber(a) or 0
-if delta <= 0 then return {'OK', fmt(cur)} end
 local now = now_ms()
 local av, res, frz, nexp = tonumber(f[1] or '0'), tonumber(f[2] or '0'), tonumber(f[3] or '0'), tonumber(f[4] or '0')
 if frz == 1 then return {'REJECT', 'FROZEN_DEBT'} end
@@ -54,6 +53,7 @@ if mu ~= '' then
   local mal, msp, mres, mexp, mrev = tonumber(mf[1] or '0'), tonumber(mf[2] or '0'), tonumber(mf[3] or '0'), tonumber(mf[4] or '0'), tonumber(mf[5] or '0')
   if mrev == 1 or (mexp > 0 and now >= mexp) or (mal - msp - mres) < delta then return {'REJECT', 'MEMBER_ALLOCATION_EXCEEDED'} end
 end
+if delta <= 0 then return {'OK', fmt(cur)} end
 local nh = cur + delta
 redis.call('HSET', hmk, rid, join_meta(fmt(nh), k, w, gw, ts, mu, kc, mid, omc, kmc, tb, test, tmask, weight, gap))
 redis.call('HINCRBY', ok, 'reserved_atoms', fmt(delta))
@@ -82,12 +82,6 @@ decr_h(ok, 'overdraft_atoms', over - left)
 if k ~= '' and w ~= '' then decr_h(p .. ':quota:key:' .. k .. ':' .. w, 'reserved_atoms', covered - target) end
 if mu ~= '' then decr_h(p .. ':quota:member:' .. oid .. ':' .. mu, 'reserved_atoms', covered - target) end
 return {fmt(held), fmt(left)}`,
-);
-
-const RENEW_HOLD_SCRIPT = composeLua(
-  LUA_TIME_FMT,
-  `if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then redis.call('ZADD', KEYS[2], 'GT', now_ms() + tonumber(ARGV[2]), ARGV[1]); return 1 end
-return 0`,
 );
 
 const CHECKPOINT_BATCH_SCRIPT = composeLua(
@@ -148,17 +142,18 @@ for i = 5, #ARGV, 5 do
     local a, mk, mw, _, _, mmu, _, _, _, _, _, _, _, weight = parse_meta(m)
     if a and weight ~= '0' and redis.call('HDEL', hmk, rid) == 1 then
       rel_meta(p, ok, oid, m, atok)
-      if amt > 0 and redis.call('HEXISTS', ok, 'balance_version') == 1 then
+      if amt > 0 then
+        local org_exists = redis.call('HEXISTS', ok, 'balance_version') == 1
         local kqk = (mk ~= '' and mw ~= '') and (p .. ':quota:key:' .. mk .. ':' .. mw) or ''
-        local rw = (kqk ~= '' and redis.call('EXISTS', kqk) == 1) and mw or ''
+        local key_exists = kqk ~= '' and redis.call('EXISTS', kqk) == 1
         local mqk = mmu ~= '' and (p .. ':quota:member:' .. oid .. ':' .. mmu) or ''
-        local rmu = (mqk ~= '' and redis.call('EXISTS', mqk) == 1) and mmu or ''
-        redis.call('HSET', hmk, rid, join_meta(fmt(amt), mk, rw, '', fmt(now), rmu, '0', '', '0', '0', '', '0', '0', '0', '0'))
+        local mem_exists = mqk ~= '' and redis.call('EXISTS', mqk) == 1
+        redis.call('HSET', hmk, rid, join_meta(fmt(amt), mk, mw, '', fmt(now), mmu, '0', '', '0', '0', '', '0', '0', '0', '0'))
         redis.call('ZADD', hek, 'GT', now + ttl, rid)
         redis.call('SADD', aok, oid)
-        redis.call('HINCRBY', ok, 'reserved_atoms', fmt(amt))
-        if rw ~= '' then redis.call('HINCRBY', kqk, 'reserved_atoms', fmt(amt)) end
-        if rmu ~= '' then redis.call('HINCRBY', mqk, 'reserved_atoms', fmt(amt)) end
+        if org_exists then redis.call('HINCRBY', ok, 'reserved_atoms', fmt(amt)) end
+        if key_exists then redis.call('HINCRBY', kqk, 'reserved_atoms', fmt(amt)) end
+        if mem_exists then redis.call('HINCRBY', mqk, 'reserved_atoms', fmt(amt)) end
       else
         redis.call('ZREM', hek, rid)
         if redis.call('HLEN', hmk) == 0 then redis.call('SREM', aok, oid) end
@@ -208,18 +203,24 @@ local p, oid, rid, amt = ARGV[1], ARGV[2], ARGV[3], tonumber(ARGV[4])
 local ttl, atok, k, w, mu = tonumber(ARGV[5]), tonumber(ARGV[6]), ARGV[7], ARGV[8], ARGV[9]
 local m = redis.call('HGET', hmk, rid)
 if m and redis.call('HDEL', hmk, rid) == 1 then rel_meta(p, ok, oid, m, atok) end
-if redis.call('HEXISTS', ok, 'balance_version') == 0 then redis.call('ZREM', hek, rid); return 0 end
+local org_exists = redis.call('HEXISTS', ok, 'balance_version') == 1
+if amt <= 0 and not org_exists then
+  redis.call('ZREM', hek, rid)
+  if redis.call('HLEN', hmk) == 0 then redis.call('SREM', aok, oid) end
+  return 0
+end
 local now = now_ms()
-local kqk, mqk = p .. ':quota:key:' .. k .. ':' .. w, p .. ':quota:member:' .. oid .. ':' .. mu
-if k == '' or w == '' or redis.call('EXISTS', kqk) == 0 then w = '' end
-if mu == '' or redis.call('EXISTS', mqk) == 0 then mu = '' end
+local kqk = (k ~= '' and w ~= '') and (p .. ':quota:key:' .. k .. ':' .. w) or ''
+local key_exists = kqk ~= '' and redis.call('EXISTS', kqk) == 1
+local mqk = mu ~= '' and (p .. ':quota:member:' .. oid .. ':' .. mu) or ''
+local mem_exists = mqk ~= '' and redis.call('EXISTS', mqk) == 1
 redis.call('HSET', hmk, rid, join_meta(fmt(amt), k, w, '', fmt(now), mu, '0', '', '0', '0', '', '0', '0', '0', '0'))
 redis.call('ZADD', hek, now + ttl, rid)
 redis.call('SADD', aok, oid)
 if amt > 0 then
-  redis.call('HINCRBY', ok, 'reserved_atoms', fmt(amt))
-  if w ~= '' then redis.call('HINCRBY', kqk, 'reserved_atoms', fmt(amt)) end
-  if mu ~= '' then redis.call('HINCRBY', mqk, 'reserved_atoms', fmt(amt)) end
+  if org_exists then redis.call('HINCRBY', ok, 'reserved_atoms', fmt(amt)) end
+  if key_exists then redis.call('HINCRBY', kqk, 'reserved_atoms', fmt(amt)) end
+  if mem_exists then redis.call('HINCRBY', mqk, 'reserved_atoms', fmt(amt)) end
 end
 return 1`,
 );
@@ -359,7 +360,7 @@ local remaining = tonumber(redis.call('HGET', amounts, 'remaining'))
 redis.call('HDEL', amounts, 'remaining')
 local granted = math.max(0, math.min(amt, preq, remaining))
 if mode ~= 'UP_TO' and granted < amt then granted = 0 end
-if mode ~= 'CHECK' and (granted > 0 or amt == 0) then
+if mode ~= 'CHECK' and (mode == 'UP_TO' or granted > 0 or amt == 0) then
   if previous then redis.call('HINCRBY', amounts, 'total', '-' .. previous) end
   if granted > 0 then
     redis.call('ZADD', zk, now, id)
@@ -386,7 +387,6 @@ export type BillingLuaScriptName =
   | "RESERVE_MULTI"
   | "TOP_UP_HOLD"
   | "SHRINK_HOLD"
-  | "RENEW_HOLD"
   | "RENEW_HOLD_BATCH"
   | "RELEASE_HOLD"
   | "KEEP_HOLD"
@@ -419,7 +419,6 @@ export const BILLING_LUA_SCRIPTS: Record<BillingLuaScriptName, BillingLuaScriptD
   RESERVE_MULTI: mk("RESERVE_MULTI", RESERVE_MULTI_SCRIPT),
   TOP_UP_HOLD: mk("TOP_UP_HOLD", TOP_UP_HOLD_SCRIPT),
   SHRINK_HOLD: mk("SHRINK_HOLD", SHRINK_HOLD_SCRIPT),
-  RENEW_HOLD: mk("RENEW_HOLD", RENEW_HOLD_SCRIPT),
   RENEW_HOLD_BATCH: mk("RENEW_HOLD_BATCH", RENEW_HOLD_BATCH_SCRIPT),
   KEEP_HOLD: mk("KEEP_HOLD", KEEP_HOLD_SCRIPT),
   RELEASE_HOLD: mk("RELEASE_HOLD", RELEASE_HOLD_SCRIPT),

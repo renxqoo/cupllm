@@ -297,7 +297,7 @@ async function consume(response: Response, run: BackgroundRun): Promise<Response
     const body = await response.text();
     return (body && readResponseFailure(parseProviderJson(body))) || lost;
   }
-  if (!(response.headers.get("content-type") ?? "").includes("text/event-stream")) {
+  if (!(response.headers.get("content-type") ?? "").toLowerCase().includes("text/event-stream")) {
     await response.arrayBuffer();
     return lost;
   }
@@ -394,8 +394,10 @@ export async function startBackgroundResponse(input: {
 
 export function readStartingAfter(raw: string | undefined): number {
   if (raw === undefined) return -1;
+  if (!/^(?:0|[1-9]\d*)$/.test(raw))
+    throw new GatewayError(400, "invalid_request", "starting_after must be a sequence number");
   const value = Number(raw);
-  if (!Number.isSafeInteger(value) || value < 0)
+  if (!Number.isSafeInteger(value))
     throw new GatewayError(400, "invalid_request", "starting_after must be a sequence number");
   return value;
 }

@@ -1,3 +1,8 @@
+import { UpstreamStreamError } from "@gateway/ai";
+import { ModelError } from "@gateway/ai/values";
+import { BillingError, QuotaUnavailableError } from "@gateway/billing";
+import { isPgUnavailable } from "@gateway/db";
+import { DomainError } from "@gateway/kernel";
 import type { RequestFailure } from "../error-response.ts";
 
 export const CLIENT_ABORTED: RequestFailure = {
@@ -31,6 +36,17 @@ const ANSWER_FORMAT_CODES: ReadonlySet<string> = new Set([
   "invalid_upstream_usage",
 ]);
 
+const NON_UPSTREAM_SERVER_CODES: ReadonlySet<string> = new Set([
+  "internal_error",
+  "quota_unavailable",
+  "database_unavailable",
+  "gateway_draining",
+  "billing_unavailable",
+  "settlement_claimed",
+  "QUOTA_HYDRATION_FAILED",
+  "INVALID_STATE",
+]);
+
 export function answerFaultReason(
   code: string,
 ): "invalid_answer" | "upstream_5xx" | "stream_error" {
@@ -40,7 +56,46 @@ export function answerFaultReason(
 
 export const isUpstreamFault = (failure: RequestFailure): boolean =>
   failure.status >= 500 &&
-  failure !== GATEWAY_DRAINING &&
-  failure !== BILLING_UNAVAILABLE &&
+  !NON_UPSTREAM_SERVER_CODES.has(failure.code) &&
   !failure.code.startsWith("moderation_") &&
   !failure.code.startsWith("policy_");
+
+export function isTerminalClientError(error: unknown): boolean {
+  if (error instanceof UpstreamStreamError) {
+    return error.provider.retry_kind === "client_error";
+  }
+  return (
+    error instanceof ModelError &&
+    ((error.status >= 400 && error.status < 500) ||
+      error.code.startsWith("moderation_") ||
+      error.code.startsWith("policy_"))
+  );
+}
+
+function isClientCeilingDomainError(error: unknown): error is DomainError {
+  return (
+    error instanceof DomainError &&
+    (error.code === "billing_ceiling" || error.code === "input_reservation_ceiling")
+  );
+}
+
+export function describeError(error: unknown): RequestFailure {
+  if (error instanceof ModelError) return error;
+  if (error instanceof QuotaUnavailableError)
+    return {
+      status: 503,
+      code: "quota_unavailable",
+      message: "Quota service is temporarily unavailable",
+    };
+  if (isPgUnavailable(error))
+    return {
+      status: 503,
+      code: "database_unavailable",
+      message: "Billing database is temporarily unavailable",
+    };
+  if (error instanceof BillingError)
+    return { status: error.httpStatus, code: error.code, message: error.message };
+  if (isClientCeilingDomainError(error))
+    return { status: 400, code: error.code, message: error.message };
+  return { status: 500, code: "internal_error", message: "Internal gateway error" };
+}

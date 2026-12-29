@@ -73,7 +73,7 @@ async function setup(cashAtoms: bigint) {
     cashAtoms,
     idempotencyKey: `topup-${orgId}`,
   });
-  await quotaGuard.hydrateOrg(await hydrateOrgBalance(infra.db, orgId));
+  await quotaGuard.syncBalance(await hydrateOrgBalance(infra.db, orgId));
   const lease = await quotaGuard.reserve({
     organizationId: orgId,
     requestId: item.requestId,

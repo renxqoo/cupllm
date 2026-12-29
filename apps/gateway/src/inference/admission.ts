@@ -131,6 +131,7 @@ export async function admitInferenceRequest(input: {
     candidates,
     prices: allPricedSnapshots,
     segmentTokens: snapshot.settings.reservationOutputSegmentTokens,
+    moderationBuffered: deps.moderationWebhook !== null,
   });
   let maxEstAtoms = quoteMaxReservationAtoms(
     allPricedSnapshots,

@@ -28,7 +28,7 @@ describe("QuotaGuard key tombstone revocation and clearing", () => {
   test("MemoryQuotaGuard clears persistent and TTL tombstones and allows reserve() again", async () => {
     const now = 1_700_000_000_000;
     const qg = createMemoryQuotaGuard({ now: () => now, defaultGwId: "gw-1" });
-    await qg.hydrateOrg(makeOrgSnap());
+    await qg.syncBalance(makeOrgSnap());
 
     await qg.revokeKeyTombstone("hash-persist");
     await qg.revokeKeyTombstone("hash-ttl", 60);

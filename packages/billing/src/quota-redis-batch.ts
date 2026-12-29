@@ -16,9 +16,9 @@ export function orgBalanceArgs(b: B.HydratedOrgBalance): string[] {
   return [
     `${b.exactAvailAtoms}`,
     `${b.balanceVersion}`,
-    `${Math.trunc(b.hydratedAsOfMs)}`,
+    `${B.assertNonNegFiniteMs(b.hydratedAsOfMs, "hydratedAsOfMs")}`,
     b.frozenDebt ? "1" : "0",
-    `${Math.trunc(b.nextExpiryMs)}`,
+    `${B.assertNonNegFiniteMs(b.nextExpiryMs, "nextExpiryMs")}`,
   ];
 }
 
@@ -27,7 +27,7 @@ export function memberAllocationArgs(m: B.HydratedMemberAllocation): string[] {
     `${m.allocatedAtoms}`,
     `${m.spentAtoms}`,
     `${m.allocationVersion}`,
-    `${Math.trunc(m.expiresAtMs)}`,
+    `${B.assertNonNegFiniteMs(m.expiresAtMs, "expiresAtMs")}`,
     m.revoked ? "1" : "0",
   ];
 }
@@ -60,15 +60,7 @@ export function parseReserveReply(reply: unknown, n: NormalizedReserve): B.Reser
     : { status: "REJECT", reason: det as B.ReserveRejectReason, nowMs, configEpoch };
 }
 
-export function validateSyncSettleRequest(req: B.SyncSettleRequest): void {
-  B.assertNoPipe(req.organizationId, "organizationId");
-  B.assertNoPipe(req.requestId, "requestId");
-  B.assertLuaSafeAtoms(req.orgBalance.exactAvailAtoms, "exactAvailAtoms");
-  if (req.keySpend) B.assertKeySpend(req.keySpend);
-  if (req.memberAllocation) B.assertMemberAllocation(req.memberAllocation);
-}
-
-export function parseSingleSyncReply(raw: unknown, hasMember: boolean): B.SyncSettleResult {
+function parseSingleSyncReply(raw: unknown, hasMember: boolean): B.SyncSettleResult {
   const a = Array.isArray(raw) ? raw : [];
   const base: B.SyncSettleResult = {
     released: B.toNum(a[0] ?? 0, "r") === 1,
@@ -79,7 +71,7 @@ export function parseSingleSyncReply(raw: unknown, hasMember: boolean): B.SyncSe
   return base;
 }
 
-export function buildSingleSyncArgs(prefix: string, req: B.SyncSettleRequest): string[] {
+function buildSingleSyncArgs(prefix: string, req: B.SyncSettleRequest): string[] {
   const ks = req.keySpend ?? null;
   const ma = req.memberAllocation ?? null;
   const ka = ks
@@ -185,25 +177,29 @@ function parseOrgSyncSettleReply(
   reply: readonly unknown[],
   out: Map<number, B.SyncSettleResult>,
 ): void {
-  let curOrgVer = B.toBigInt(reply[0] ?? "-1", "pov");
-  let curOrgAsOf = B.toNum(reply[1] ?? "-1", "poa");
+  const curOrgVer = B.toBigInt(reply[0] ?? "-1", "pov");
+  const orgState: B.OrgSyncState = {
+    ver: curOrgVer,
+    asOf: B.toNum(reply[1] ?? "-1", "poa"),
+    avail:
+      curOrgVer >= 0n && reply[7] !== undefined && String(reply[7]) !== ""
+        ? B.toBigInt(reply[7], "pav")
+        : null,
+    frozen: curOrgVer >= 0n && reply[8] !== undefined ? String(reply[8]) === "1" : false,
+    nextExp:
+      curOrgVer >= 0n && reply[9] !== undefined && String(reply[9]) !== ""
+        ? B.toNum(reply[9], "pnexp")
+        : 0,
+  };
   const relFlags = Array.isArray(reply[2]) ? reply[2] : [];
   const prevKeyVers = (Array.isArray(reply[3]) ? reply[3] : []).map((v) => B.toBigInt(v, "pkv"));
   const prevMemVers = (Array.isArray(reply[4]) ? reply[4] : []).map((v) => B.toBigInt(v, "pmv"));
   const prevMemRevs = (Array.isArray(reply[5]) ? reply[5] : []).map((v) => B.toNum(v, "pmr") === 1);
+  const orgApplied = reply.length >= 7 ? B.toNum(reply[6] ?? 0, "ou") === 1 : true;
 
   for (let i = 0; i < entries.length; i++) {
     const { idx, req } = entries[i]!;
-    const ob = req.orgBalance;
-    const asOf = Math.trunc(ob.hydratedAsOfMs);
-    const orgUpdated =
-      curOrgVer < 0n ||
-      ob.balanceVersion > curOrgVer ||
-      (ob.balanceVersion === curOrgVer && asOf > curOrgAsOf);
-    if (orgUpdated) {
-      curOrgVer = ob.balanceVersion;
-      curOrgAsOf = asOf;
-    }
+    const orgUpdated = B.stepOrgSyncUpdated(orgState, req.orgBalance, orgApplied);
 
     let keyUpdated = false;
     if (req.keySpend) {
@@ -306,12 +302,15 @@ export async function runRenewHoldBatch(
   const byOrg = new Map<string, { idx: number; reqId: string; ttlMs: number }[]>();
   for (let i = 0; i < items.length; i++) {
     const it = items[i]!;
+    B.assertNoPipe(it.orgId, "orgId");
+    B.assertNoPipe(it.requestId, "requestId");
+    const ttlMs = B.assertPositiveTtlMs(it.ttlMs ?? defTtl, "ttlMs");
     let list = byOrg.get(it.orgId);
     if (!list) {
       list = [];
       byOrg.set(it.orgId, list);
     }
-    list.push({ idx: i, reqId: it.requestId, ttlMs: Math.trunc(it.ttlMs ?? defTtl) });
+    list.push({ idx: i, reqId: it.requestId, ttlMs });
   }
   const results = Array.from<boolean>({ length: items.length }).fill(false);
   const tasks: Promise<void>[] = [];

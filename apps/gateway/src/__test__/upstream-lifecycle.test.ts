@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { proxyInferenceRequest } from "../proxy.ts";
 import { makeGatewayUnitFixture, TEST_RAW_KEY } from "./test-fixture.ts";
 
@@ -235,3 +235,235 @@ test.each([true, false])(
     expect(backupCalls).toHaveLength(0);
   },
 );
+
+test("route retry_policy.connect_timeout_ms overrides global connectTimeoutMs in both directions", async () => {
+  const backupCalls: string[] = [];
+  const primaryServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () =>
+      Response.json({
+        id: "chatcmpl-primary",
+        object: "chat.completion",
+        created: 1,
+        model: "gpt-4o",
+        choices: [
+          { index: 0, message: { role: "assistant", content: "primary" }, finish_reason: "stop" },
+        ],
+        usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+      }),
+  });
+  cleanup.push(() => void primaryServer.stop(true));
+  const backupUrl = serve(() => {
+    backupCalls.push("backup");
+    return Response.json({
+      id: "chatcmpl-backup",
+      object: "chat.completion",
+      created: 1,
+      model: "gpt-4o",
+      choices: [
+        { index: 0, message: { role: "assistant", content: "backup" }, finish_reason: "stop" },
+      ],
+      usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+    });
+  });
+
+  const origConnect = Bun.connect;
+  const stallSpy = spyOn(Bun, "connect").mockImplementation(((opts: unknown) => {
+    const target = opts as { port?: number };
+    if (target.port === primaryServer.port) {
+      return new Promise(() => undefined) as ReturnType<typeof Bun.connect>;
+    }
+    return origConnect(opts as Parameters<typeof Bun.connect>[0]);
+  }) as typeof Bun.connect);
+  try {
+    const fxTight = makeGatewayUnitFixture({
+      upstreamBaseUrl: `http://127.0.0.1:${primaryServer.port}/v1`,
+      secondUpstreamBaseUrl: backupUrl,
+      retryPolicy: { connect_timeout_ms: 120 },
+    });
+    cleanup.push(fxTight.close);
+    const t0 = performance.now();
+    const res = await proxyInferenceRequest({
+      deps: { ...fxTight.deps, config: { ...fxTight.deps.config, connectTimeoutMs: 5_000 } },
+      operation: "chat",
+      request: new Request("http://gw.local/v1/chat/completions", {
+        method: "POST",
+        headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "gpt-4o",
+          messages: [{ role: "user", content: "hi" }],
+          stream: false,
+          provider: { sort: "priority" },
+        }),
+      }),
+    });
+    const elapsed = performance.now() - t0;
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("backup");
+    expect(elapsed).toBeLessThan(1_000);
+    expect(backupCalls).toHaveLength(1);
+  } finally {
+    stallSpy.mockRestore();
+  }
+
+  const slowSpy = spyOn(Bun, "connect").mockImplementation(((opts: unknown) => {
+    const target = opts as { port?: number };
+    if (target.port === primaryServer.port) {
+      return Bun.sleep(150).then(() =>
+        origConnect(opts as Parameters<typeof Bun.connect>[0]),
+      ) as ReturnType<typeof Bun.connect>;
+    }
+    return origConnect(opts as Parameters<typeof Bun.connect>[0]);
+  }) as typeof Bun.connect);
+  try {
+    const fxLoose = makeGatewayUnitFixture({
+      upstreamBaseUrl: `http://127.0.0.1:${primaryServer.port}/v1`,
+      secondUpstreamBaseUrl: backupUrl,
+      retryPolicy: { connect_timeout_ms: 500 },
+    });
+    cleanup.push(fxLoose.close);
+    const res = await proxyInferenceRequest({
+      deps: { ...fxLoose.deps, config: { ...fxLoose.deps.config, connectTimeoutMs: 60 } },
+      operation: "chat",
+      request: new Request("http://gw.local/v1/chat/completions", {
+        method: "POST",
+        headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "gpt-4o",
+          messages: [{ role: "user", content: "hi" }],
+          stream: false,
+          provider: { sort: "priority" },
+        }),
+      }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("primary");
+    expect(backupCalls).toHaveLength(1);
+  } finally {
+    slowSpy.mockRestore();
+  }
+});
+
+test("route retry_policy.first_content_timeout_ms and stream_idle_timeout_ms override global config", async () => {
+  const backupCalls: string[] = [];
+  const backupUrl = serve(() => {
+    backupCalls.push("backup");
+    return new Response(new Blob([data("backup", true), "data: [DONE]\n\n"]), { headers });
+  });
+
+  const slowFirstUrl = serve(async () => {
+    await Bun.sleep(400);
+    return new Response(new Blob([data("late", true), "data: [DONE]\n\n"]), { headers });
+  });
+  const fxFirst = makeGatewayUnitFixture({
+    upstreamBaseUrl: slowFirstUrl,
+    secondUpstreamBaseUrl: backupUrl,
+    retryPolicy: { first_content_timeout_ms: 140 },
+  });
+  cleanup.push(fxFirst.close);
+  const t0 = performance.now();
+  const res1 = await proxyInferenceRequest({
+    deps: {
+      ...fxFirst.deps,
+      config: { ...fxFirst.deps.config, firstContentTimeoutMs: 5_000, streamIdleTimeoutMs: 5_000 },
+    },
+    operation: "chat",
+    request: new Request("http://gw.local/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4o",
+        messages: [{ role: "user", content: "hi" }],
+        stream: true,
+        provider: { sort: "priority" },
+      }),
+    }),
+  });
+  expect(res1.status).toBe(200);
+  expect(await res1.text()).toContain("backup");
+  expect(performance.now() - t0).toBeLessThan(1_000);
+  expect(backupCalls).toHaveLength(1);
+
+  const unarySlowUrl = serve(async () => {
+    await Bun.sleep(200);
+    return Response.json({
+      id: "chatcmpl-slow-unary",
+      object: "chat.completion",
+      created: 1,
+      model: "gpt-4o",
+      choices: [
+        { index: 0, message: { role: "assistant", content: "unary-ok" }, finish_reason: "stop" },
+      ],
+      usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+    });
+  });
+  const fxUnary = makeGatewayUnitFixture({
+    upstreamBaseUrl: unarySlowUrl,
+    secondUpstreamBaseUrl: backupUrl,
+    retryPolicy: { first_content_timeout_ms: 600 },
+  });
+  cleanup.push(fxUnary.close);
+  const res2 = await proxyInferenceRequest({
+    deps: { ...fxUnary.deps, config: { ...fxUnary.deps.config, firstContentTimeoutMs: 100 } },
+    operation: "chat",
+    request: new Request("http://gw.local/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4o",
+        messages: [{ role: "user", content: "hi" }],
+        stream: false,
+        provider: { sort: "priority" },
+      }),
+    }),
+  });
+  expect(res2.status).toBe(200);
+  expect(await res2.text()).toContain("unary-ok");
+  expect(backupCalls).toHaveLength(1);
+
+  const idleStallUrl = serve(
+    () =>
+      new Response(
+        new ReadableStream({
+          async start(c) {
+            c.enqueue(data("chunk-1"));
+            await Bun.sleep(450);
+            if (c.desiredSize !== 0) {
+              c.enqueue(data("too-late", true));
+              c.enqueue(encode("data: [DONE]\n\n"));
+              c.close();
+            }
+          },
+        }),
+        { headers },
+      ),
+  );
+  const fxIdle = makeGatewayUnitFixture({
+    upstreamBaseUrl: idleStallUrl,
+    retryPolicy: { stream_idle_timeout_ms: 150 },
+  });
+  cleanup.push(fxIdle.close);
+  const tIdle = performance.now();
+  const res3 = await proxyInferenceRequest({
+    deps: {
+      ...fxIdle.deps,
+      config: { ...fxIdle.deps.config, firstContentTimeoutMs: 5_000, streamIdleTimeoutMs: 5_000 },
+    },
+    operation: "chat",
+    request: new Request("http://gw.local/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4o",
+        messages: [{ role: "user", content: "hi" }],
+        stream: true,
+      }),
+    }),
+  });
+  const body3 = await res3.text();
+  expect(body3).toContain("chunk-1");
+  expect(body3).toContain("stream_idle_timeout");
+  expect(body3).not.toContain("too-late");
+  expect(performance.now() - tIdle).toBeLessThan(1_000);
+});

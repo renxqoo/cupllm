@@ -123,6 +123,11 @@ export interface StreamCodec {
   readonly holdsTerminal: boolean;
   readonly allowsTrailer: boolean;
   readonly repeatsOutput: boolean;
+  hasNativePayload(
+    type: string,
+    body: Record<string, unknown>,
+    reasoningPath?: readonly string[],
+  ): StreamNonTextOutput | undefined;
   createDecoder(ctx: StreamDecoderContext): StreamDecoder;
   createWriter(ctx: StreamWriterContext): StreamWriter;
 }

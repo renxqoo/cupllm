@@ -16,6 +16,7 @@ import {
 } from "@gateway/providers";
 import { visibleToKey, type AuthenticatedApiKey } from "./auth.ts";
 import { resolveChannelUpstream, upstreamAccess } from "./channel-upstream.ts";
+import { isJsonContentType, sanitizeUpstreamContentType } from "./inference/response-headers.ts";
 import type { GatewayDeps } from "./inference/types.ts";
 import type { DispatchCandidate } from "./routing.ts";
 
@@ -72,9 +73,16 @@ async function requestFile(
     privateUpstreamCidrs,
   );
   if (!result.fast) return result.response;
-  return new Response(result.body as BodyInit, {
+  const empty = result.status === 204 || result.status === 205;
+  return new Response(empty ? null : (result.body as BodyInit), {
     status: result.status,
-    headers: { "content-type": result.contentType },
+    headers: {
+      "content-type": sanitizeUpstreamContentType(
+        result.contentType,
+        content ? "application/octet-stream" : "application/json",
+        "application/octet-stream",
+      ),
+    },
   });
 }
 
@@ -93,13 +101,15 @@ async function readDetails(
     typeof body.created_at === "number"
       ? body.created_at
       : Math.floor(Date.parse(String(body.created_at)) / 1000);
+  const rawBytes = Number(body.size_bytes ?? body.bytes ?? 0);
   return {
     id: file.id,
     containerId: file.containerId,
     name: String(body.filename ?? path ?? file.id),
-    bytes: Number(body.size_bytes ?? body.bytes ?? 0),
+    bytes: Number.isSafeInteger(rawBytes) && rawBytes >= 0 ? rawBytes : 0,
     mime: String(body.mime_type ?? "application/octet-stream"),
-    createdAt: Number.isFinite(created) ? created : 0,
+    createdAt:
+      Number.isFinite(created) && Math.abs(created) <= 8_640_000_000_000 ? Math.trunc(created) : 0,
     downloadable: body.downloadable !== false,
     purpose: typeof body.purpose === "string" ? body.purpose : "assistants_output",
   };
@@ -206,12 +216,12 @@ export async function registerResponseFiles(
   };
   const headers = new Headers(response.headers);
   headers.delete("content-length");
-  if (contentType.includes("text/event-stream"))
+  if (contentType.toLowerCase().includes("text/event-stream"))
     return new Response(response.body.pipeThrough(createGeneratedFileStream(register)), {
       status: response.status,
       headers,
     });
-  if (!contentType.includes("json")) return response;
+  if (!isJsonContentType(contentType)) return response;
   return new Response(await registerUnaryFiles(await response.text(), register), {
     status: response.status,
     headers,

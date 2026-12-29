@@ -36,15 +36,20 @@ export function positiveSeconds(raw: unknown): string | undefined {
   return seconds !== undefined && Number(seconds) > 0 ? seconds : undefined;
 }
 
-export function requestedSeconds(body: Record<string, unknown>): string | undefined {
-  const raw = body.seconds ?? body.duration;
+function parseRequestedDurationField(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
   const seconds = positiveSeconds(raw);
-  const numeric =
-    typeof raw === "number" ||
-    (typeof raw === "string" && raw.trim() !== "" && !isNaN(Number(raw)));
-  if (seconds === undefined && numeric)
+  if (seconds === undefined)
     throw new ModelError(400, "invalid_request", "Duration must be a positive decimal in seconds");
   return seconds;
+}
+
+export function requestedSeconds(body: Record<string, unknown>): string | undefined {
+  const seconds = parseRequestedDurationField(body.seconds);
+  const duration = parseRequestedDurationField(body.duration);
+  if (seconds !== undefined && duration !== undefined && seconds !== duration)
+    throw new ModelError(400, "invalid_request", "Conflicting seconds and duration fields");
+  return seconds ?? duration;
 }
 
 function toPosIntBigInt(raw: unknown, max: bigint): bigint | null {
@@ -95,7 +100,7 @@ export function extractRequestPricingMetrics(
   const seconds =
     (operation === "videos"
       ? requestedSeconds(body)
-      : positiveSeconds(body.seconds ?? body.duration)) ?? "0";
+      : (positiveSeconds(body.seconds) ?? positiveSeconds(body.duration))) ?? "0";
 
   return {
     n: rawN.toString(),

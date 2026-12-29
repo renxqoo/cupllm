@@ -28,7 +28,7 @@ import {
   webSearchName,
   type SearchOptions,
 } from "../shared/web-search.ts";
-import { copyExact } from "../wire/json.ts";
+import { copyExact, numberLiteral } from "../wire/json.ts";
 import { object, optionalObject, text } from "../../values/errors.ts";
 
 type JsonObject = Record<string, unknown>;
@@ -183,7 +183,10 @@ function decodeMessages(body: Record<string, unknown>, ctx: RequestDecodeContext
         parts.push(readAnthropicDocument(part));
         continue;
       }
-      if (part.type !== "text") onlyKeys(part, fields[text(part.type)] ?? ["type"], "content");
+      if (part.type !== "text") {
+        const typeName = text(part.type);
+        onlyKeys(part, Object.hasOwn(fields, typeName) ? fields[typeName]! : ["type"], "content");
+      }
       switch (part.type) {
         case "text":
           parts.push({ type: "text", text: readAnthropicText(part) });
@@ -283,7 +286,7 @@ export function decodeMessagesRequest(source: JsonObject, ctx: RequestDecodeCont
   ctx.onlyKeys(outputConfig, ["format", "effort"], "output_config");
   decodeAnthropicThinking(body, ctx);
   decodeMessages(body, ctx);
-  readOutputLimit(body.max_tokens, ctx);
+  readOutputLimit(body.max_tokens, ctx, numberLiteral(body, "max_tokens"));
   decodeSampling(
     body,
     {

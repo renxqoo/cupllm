@@ -31,9 +31,9 @@ describe("adjusting a hold", () => {
         const apiKeyId = nextKeyId(901);
         const memberUserId = nextKeyId(902);
         const windowKey = computeSpendWindowKey("DAILY", Date.now());
-        await qg.hydrateOrg(makeOrgSnap(orgId, 1_000n, 1n));
+        await qg.syncBalance(makeOrgSnap(orgId, 1_000n, 1n));
         await qg.hydrateKey(makeKeySnap(apiKeyId, windowKey, 0n, 1n), "DAILY");
-        await qg.hydrateMemberAllocation({
+        await qg.syncMemberAllocation({
           organizationId: orgId,
           userId: memberUserId,
           currency: "USD",
@@ -90,7 +90,7 @@ describe("adjusting a hold", () => {
         const orgId = nextOrgId();
         const apiKeyId = nextKeyId(911);
         const windowKey = computeSpendWindowKey("DAILY", Date.now());
-        await qg.hydrateOrg(makeOrgSnap(orgId, 1_000n, 1n));
+        await qg.syncBalance(makeOrgSnap(orgId, 1_000n, 1n));
         await qg.hydrateKey(makeKeySnap(apiKeyId, windowKey, 0n, 1n), "DAILY");
         const reserve = (requestId: string, spendLimitAtoms = 10_000n) =>
           qg.reserve({
@@ -155,7 +155,7 @@ describe("adjusting a hold", () => {
           : createMemoryQuotaGuard();
       try {
         const orgId = nextOrgId();
-        await qg.hydrateOrg(makeOrgSnap(orgId, 1_000n, 1n));
+        await qg.syncBalance(makeOrgSnap(orgId, 1_000n, 1n));
         expect(
           (await qg.reserve({ organizationId: orgId, requestId: "kept-1", maxEstAtoms: 200n }))
             .status,
@@ -189,7 +189,10 @@ describe("adjusting a hold", () => {
           ).status,
         ).toBe("CACHE_MISS");
 
-        await qg.hydrateOrg({ ...makeOrgSnap(pendingOrgId, 1_000n, 1n), hasPendingCharges: false });
+        await qg.syncBalance({
+          ...makeOrgSnap(pendingOrgId, 1_000n, 1n),
+          hasPendingCharges: false,
+        });
         expect(
           (
             await qg.reserve({
@@ -201,11 +204,13 @@ describe("adjusting a hold", () => {
         ).toBe("OK");
 
         const settleColdOrgId = nextOrgId();
-        await qg.syncSettle({
-          organizationId: settleColdOrgId,
-          requestId: "cold-1",
-          orgBalance: makeOrgSnap(settleColdOrgId, 900n, 2n),
-        });
+        await qg.syncSettleBatch([
+          {
+            organizationId: settleColdOrgId,
+            requestId: "cold-1",
+            orgBalance: makeOrgSnap(settleColdOrgId, 900n, 2n),
+          },
+        ]);
         expect(
           (
             await qg.reserve({
@@ -215,7 +220,7 @@ describe("adjusting a hold", () => {
             })
           ).status,
         ).toBe("CACHE_MISS");
-        await qg.hydrateOrg(makeOrgSnap(settleColdOrgId, 900n, 2n));
+        await qg.syncBalance(makeOrgSnap(settleColdOrgId, 900n, 2n));
         expect(
           (
             await qg.reserve({

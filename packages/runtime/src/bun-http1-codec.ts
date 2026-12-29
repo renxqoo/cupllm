@@ -75,9 +75,15 @@ export type ChunkState =
   | { phase: "trailers" }
   | { phase: "done" };
 
+export type Http1Target = {
+  readonly hostname: string;
+  readonly port: number;
+};
+
 export type Http1ExchangeOptions = {
   hostname: string;
   port: number;
+  fallbackTargets?: readonly Http1Target[] | undefined;
   path: string;
   method: string;
   headers: Record<string, string>;
@@ -112,6 +118,9 @@ type ExchangeLifecycleFields = {
   dialAbort: AbortController | undefined;
   releaseSlot: () => void;
   slotReleased: boolean;
+  onAttemptReady: ((conn: PooledConn) => boolean) | undefined;
+  onAttemptFail: ((conn: PooledConn, err: unknown) => boolean) | undefined;
+  cancelRace: (() => void) | undefined;
 };
 
 type ExchangeResponseHeaderFields = {
@@ -196,6 +205,9 @@ export function createActiveExchange(
     dialAbort: undefined,
     releaseSlot: options.releaseSlot,
     slotReleased: false,
+    onAttemptReady: undefined,
+    onAttemptFail: undefined,
+    cancelRace: undefined,
     informationalCount: 0,
     headerBuf: null,
     status: 502,
@@ -259,10 +271,37 @@ export function poolOrigin(host: string, port: number, tls?: { serverName?: stri
   return tls ? `tls:${host}:${port}:${tls.serverName ?? ""}` : `${host}:${port}`;
 }
 
-export function notDispatched(): UpstreamPreDispatchError {
-  return new UpstreamPreDispatchError(
-    "upstream_not_dispatched",
-    "Upstream request stopped before obtaining a connection",
+export type PreDispatchTimeoutStage = "wait" | "tcp" | "tls" | "connect";
+
+export function notDispatched(
+  message = "Upstream request stopped before obtaining a connection",
+): UpstreamPreDispatchError {
+  return new UpstreamPreDispatchError("upstream_not_dispatched", message);
+}
+
+export function preDispatchTimeout(stage: PreDispatchTimeoutStage): UpstreamPreDispatchError {
+  switch (stage) {
+    case "wait":
+      return notDispatched("Upstream dial queue wait timed out before dispatch");
+    case "tcp":
+      return notDispatched("Upstream TCP connect timed out before dispatch");
+    case "tls":
+      return notDispatched("Upstream TLS handshake timed out before dispatch");
+    case "connect":
+      return notDispatched("Upstream connection timed out before dispatch");
+  }
+}
+
+export function canTryAnotherAddress(error: unknown): boolean {
+  if (!(error instanceof UpstreamPreDispatchError)) return false;
+  if (error.code === "upstream_connect" || error.code === "upstream_not_dispatched") return true;
+  if (error.code !== "upstream_tls") return false;
+  const cause = error.cause as { code?: string } | undefined;
+  return (
+    !cause ||
+    /^(ECONNRESET|ECONNREFUSED|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ETIMEDOUT|EPIPE)$/.test(
+      cause.code ?? "",
+    )
   );
 }
 

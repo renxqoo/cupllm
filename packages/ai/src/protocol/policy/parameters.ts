@@ -1,4 +1,4 @@
-import { numberLiteral } from "../wire/json.ts";
+import { clearExactProperty, numberLiteral } from "../wire/json.ts";
 import { ModelError } from "../../values/errors.ts";
 import { normalizedNumber } from "../../values/numbers.ts";
 import type {
@@ -110,15 +110,21 @@ export function removeBlockedSampling(
   return samplingFields.filter((field) => {
     const value = body[field];
     if (typeof value !== "number") return false;
+    const literal = numberLiteral(body, field) ?? String(value);
     const blocked = policies.some((policy) => {
       const range = policy.parameter_ranges?.[field];
       return (
         policy.blocked_parameters?.includes(field) ||
-        (range?.minimum !== undefined && value < range.minimum) ||
-        (range?.maximum !== undefined && value > range.maximum)
+        (range !== undefined &&
+          (!Number.isFinite(value) ||
+            (range.minimum !== undefined && compareExactNumber(literal, range.minimum) < 0) ||
+            (range.maximum !== undefined && compareExactNumber(literal, range.maximum) > 0)))
       );
     });
-    if (blocked) delete body[field];
+    if (blocked) {
+      delete body[field];
+      clearExactProperty(body, field);
+    }
     return blocked;
   });
 }

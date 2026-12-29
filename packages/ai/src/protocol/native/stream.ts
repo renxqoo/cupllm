@@ -30,13 +30,17 @@ function restoreOpenAICacheDetail(
   if (!isPlainObject(payload.usage)) return false;
   const key = openAIUsageInputDetails[source];
   const detail = readObject(payload.usage[key]);
-  const writes = readUsageQuantity(detail, "cache_write_tokens", "cache_write_tokens");
-  const cached = readUsageQuantity(detail, "cached_tokens", "cached_input_tokens");
-  const long = readUsageQuantity(
-    readObject(detail.cache_write_tokens_details),
-    "ttl_12h_tokens",
-    "cache_write_12h_tokens",
-  );
+  const parsed = attemptUsage(() => ({
+    writes: readUsageQuantity(detail, "cache_write_tokens", "cache_write_tokens"),
+    cached: readUsageQuantity(detail, "cached_tokens", "cached_input_tokens"),
+    long: readUsageQuantity(
+      readObject(detail.cache_write_tokens_details),
+      "ttl_12h_tokens",
+      "cache_write_12h_tokens",
+    ),
+  }));
+  if (!parsed) return false;
+  const { writes, cached, long } = parsed;
   if (
     writes === usage.cache_write_tokens &&
     cached === usage.cached_input_tokens &&

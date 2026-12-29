@@ -705,7 +705,7 @@ test("symptom: frames exceeding targetAtoms delivered while shrinkHold RPC is in
   const shrinkEntered = Promise.withResolvers<void>();
   const shrinkRelease = Promise.withResolvers<void>();
   cleanups.push(() => shrinkRelease.resolve());
-  const { ask, charges, org, quotaGuard, send } = controlled(chunk("f1", 5, null, 1_000), {
+  const { ask, charges, org, quotaGuard, send } = controlled(chunk("frame-one", 5, null, 1_000), {
     renewMs: 60_000,
   });
   const origShrink = quotaGuard.shrinkHold.bind(quotaGuard);
@@ -719,16 +719,16 @@ test("symptom: frames exceeding targetAtoms delivered while shrinkHold RPC is in
   await withReader(
     ask({ stream: true, max_tokens: 100, messages: slackMessages }),
     async (reader) => {
-      expect(await readNext(reader)).toContain("f1");
+      expect(await readNext(reader)).toContain("frame-one");
       await shrinkEntered.promise;
-      send(chunk("f2", 500, null, 1_000));
+      send(chunk("frame-two", 500, null, 1_000));
       let deliveredWhileShrinking = false;
       const blockedRead = reader.read().then((res) => ((deliveredWhileShrinking = true), res));
       await Bun.sleep(25);
       expect(deliveredWhileShrinking).toBe(false);
       shrinkRelease.resolve();
       const tail = decode((await blockedRead).value);
-      expect(tail).not.toContain("f2");
+      expect(tail).not.toContain("frame-two");
       expect(tail).toContain("insufficient_balance");
       expect((await reader.read()).done).toBe(true);
       expect(costs(charges)).toEqual([4_000_000n]);

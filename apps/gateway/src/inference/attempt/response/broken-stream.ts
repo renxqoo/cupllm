@@ -1,17 +1,15 @@
 import { formatProtocolSseError, UpstreamStreamError } from "@gateway/ai";
 import { ModelError } from "@gateway/ai/values";
-import { BillingError } from "@gateway/billing";
 import type { RequestFailure } from "../../../error-response.ts";
-import { answerFaultReason } from "../../failures.ts";
+import { answerFaultReason, describeError } from "../../failures.ts";
 import type { AttemptRetrySignal, RequestContext } from "../../types.ts";
 import { PolicyBlockError, type StreamResponsePolicy } from "./stream-policy.ts";
 
 export function classifyMidStreamError(error: unknown): RequestFailure {
-  const message = error instanceof Error ? error.message : "Upstream stream error";
-  if (error instanceof BillingError) return { status: error.httpStatus, code: error.code, message };
-  if (error instanceof PolicyBlockError) return { status: error.status, code: error.code, message };
-  if (!(error instanceof ModelError))
-    return { status: 502, code: "upstream_stream_error", message };
+  if (error instanceof PolicyBlockError) {
+    return { status: error.status, code: error.code, message: error.message };
+  }
+  if (!(error instanceof ModelError)) return describeError(error);
   const providerCode =
     error instanceof UpstreamStreamError && typeof error.provider.code === "string"
       ? error.provider.code
@@ -19,7 +17,7 @@ export function classifyMidStreamError(error: unknown): RequestFailure {
   return {
     status: error.code === "stream_idle_timeout" ? 504 : error.status,
     code: providerCode ?? error.code,
-    message,
+    message: error.message,
   };
 }
 

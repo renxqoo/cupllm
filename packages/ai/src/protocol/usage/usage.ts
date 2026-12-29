@@ -2,7 +2,7 @@ import { providerInputs } from "./input.ts";
 import { hasExactLiterals } from "../wire/json.ts";
 import { measureDuration } from "./duration.ts";
 import { assertSingleTurnUsage, geminiOutputTokens } from "./evidence.ts";
-import { agree, partitionQuantity, quantity } from "./quantities.ts";
+import { agree, formatBoundedUsageSum, partitionQuantity, quantity } from "./quantities.ts";
 import type {
   Operation,
   UsageDialect,
@@ -126,7 +126,7 @@ export function extractUsage(
   const geminiTool = toolUse ?? previousGeminiInput?.tool;
   const input =
     kind === "gemini" && geminiPrompt !== undefined && geminiTool !== undefined
-      ? (BigInt(geminiPrompt) + BigInt(geminiTool)).toString()
+      ? formatBoundedUsageSum(BigInt(geminiPrompt) + BigInt(geminiTool))
       : geminiPrompt;
   const output =
     kind === "gemini"
@@ -196,7 +196,9 @@ export function extractUsage(
     input ??
     (previous?.input_tokens !== undefined && kind !== "anthropic"
       ? (priorPartition?.prompt ??
-        (BigInt(previous.input_tokens) + BigInt(previous.cached_input_tokens ?? "0")).toString())
+        formatBoundedUsageSum(
+          BigInt(previous.input_tokens) + BigInt(previous.cached_input_tokens ?? "0"),
+        ))
       : undefined);
   const observedMiss = cacheMiss ?? priorPartition?.miss;
   if (
@@ -209,7 +211,7 @@ export function extractUsage(
     observedCached ?? (priorPartition ? priorPartition.hit : previous?.cached_input_tokens);
   const partitionSum =
     observedMiss !== undefined && partitionHit !== undefined
-      ? (BigInt(observedMiss) + BigInt(partitionHit)).toString()
+      ? formatBoundedUsageSum(BigInt(observedMiss) + BigInt(partitionHit))
       : undefined;
   const openAIInput = input ?? partitionSum ?? (usePreviousTokensForTotal ? totalInput : undefined);
   const openAIOutput = output ?? (usePreviousTokensForTotal ? previous?.output_tokens : undefined);

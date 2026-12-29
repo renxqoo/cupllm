@@ -48,7 +48,7 @@ export function takeStructuredReasoning(message: Record<string, unknown>): {
 
 export function customChatReasoningPath(path?: readonly string[]): readonly string[] | undefined {
   if (!path?.length) return ["reasoning"];
-  if (path.length === 1 && path[0] === "reasoning_content") return undefined;
+  if (path.length === 1 && path[0] === "reasoning_content") return ["reasoning"];
   return path;
 }
 

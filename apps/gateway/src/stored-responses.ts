@@ -24,6 +24,7 @@ import {
   publicConversationId,
   requireConversationSpace,
 } from "./conversations.ts";
+import { isJsonContentType } from "./inference/response-headers.ts";
 import type { GatewayDeps, StoredTurnPlan } from "./inference/types.ts";
 import { createOutageRetry } from "./outage-retry.ts";
 
@@ -251,14 +252,11 @@ async function saveResponse(tx: SQL, input: SaveInput, payload: string): Promise
   const { deps, apiKey, plan, turn } = input;
   const { organizationId } = apiKey;
   const { responseStoreTtlDays } = deps.config;
-  if (plan.ancestorIds.length)
-    await tx`
-      UPDATE public.stored_responses
-      SET expires_at = now() + make_interval(days => ${responseStoreTtlDays})
-      WHERE organization_id = ${organizationId}::uuid
-        AND id = ANY(${tx.array([...plan.ancestorIds], "UUID")}::uuid[])
-    `;
-  const status = turn.response.status === "incomplete" ? "incomplete" : "completed";
+  const rawStatus = turn.response.status;
+  if (rawStatus !== undefined && rawStatus !== "completed" && rawStatus !== "incomplete") {
+    return false;
+  }
+  const status = rawStatus === "incomplete" ? "incomplete" : "completed";
   if (plan.background) {
     const saved = await tx<{ id: string }[]>`
       UPDATE public.stored_responses
@@ -266,9 +264,8 @@ async function saveResponse(tx: SQL, input: SaveInput, payload: string): Promise
       WHERE id = ${plan.id}::uuid AND status IN ('queued', 'in_progress')
       RETURNING id
     `;
-    return saved.length > 0;
-  }
-  if (plan.store)
+    if (saved.length === 0) return false;
+  } else if (plan.store) {
     await tx`
       INSERT INTO public.stored_responses
         (id, organization_id, api_key_id, previous_id, payload, expires_at, status)
@@ -277,6 +274,14 @@ async function saveResponse(tx: SQL, input: SaveInput, payload: string): Promise
         ${plan.previousId}::uuid, ${payload},
         now() + make_interval(days => ${responseStoreTtlDays}), ${status}
       )
+    `;
+  }
+  if (plan.ancestorIds.length)
+    await tx`
+      UPDATE public.stored_responses
+      SET expires_at = now() + make_interval(days => ${responseStoreTtlDays})
+      WHERE organization_id = ${organizationId}::uuid
+        AND id = ANY(${tx.array([...plan.ancestorIds], "UUID")}::uuid[])
     `;
   return true;
 }
@@ -350,18 +355,18 @@ export async function attachStoredTurn(input: {
   };
   const headers = new Headers(response.headers);
   headers.delete("content-length");
-  if (contentType.includes("text/event-stream"))
+  if (contentType.toLowerCase().includes("text/event-stream"))
     return new Response(response.body.pipeThrough(createStoredResponseStream(identity, save)), {
-      status: 200,
+      status: response.status,
       headers,
     });
-  if (!contentType.includes("json")) return response;
+  if (!isJsonContentType(contentType)) return response;
   const body = await storeUnaryResponse(
     object(parseProviderJson(await response.text())),
     identity,
     save,
   );
-  return new Response(stringifyExact(body), { status: 200, headers });
+  return new Response(stringifyExact(body), { status: response.status, headers });
 }
 
 export async function listStoredInputItems(

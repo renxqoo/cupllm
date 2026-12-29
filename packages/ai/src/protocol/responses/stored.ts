@@ -1,4 +1,4 @@
-import { isPlainObject, ModelError, object, optionalObject } from "../../values/errors.ts";
+import { isPlainObject, ModelError, optionalObject, text } from "../../values/errors.ts";
 import { copyExact, parseProviderJson, trackExactChild } from "../wire/json.ts";
 import { encodeSSE, SSEParser } from "../wire/sse.ts";
 
@@ -172,15 +172,15 @@ export function createStoredResponseStream(
   ): Promise<void> {
     const { events, error } = parser.read(bytes, final);
     for (const event of events) {
-      const body = event.data.includes('"response"')
-        ? object(parseProviderJson(event.data))
-        : undefined;
-      if (!body || !body.response || typeof body.response !== "object") {
+      const parsed = event.data.includes('"response"') ? parseProviderJson(event.data) : undefined;
+      const body = isPlainObject(parsed) ? parsed : undefined;
+      if (!body || !isPlainObject(body.response)) {
         controller.enqueue(event.wireBytes ?? encoder.encode(event.wire));
         continue;
       }
-      const response = identify(object(body.response), identity);
-      if (finalEvents.has(String(body.type)) && !(await save(response))) markUnsaved(response);
+      const response = identify(body.response, identity);
+      const eventType = text(body.type, event.event);
+      if (finalEvents.has(eventType) && !(await save(response))) markUnsaved(response);
       const frame = trackExactChild(copyExact(body, { ...body, response }), response);
       controller.enqueue(encodeSSE(frame, event.event === "message" ? undefined : event.event));
     }

@@ -43,6 +43,7 @@ export type PrepareUpstreamOptions = {
   canMutateClientBody?: boolean;
   alreadyValidated?: boolean;
   meteredValidation?: MeteredValidationOptions;
+  relaxSameProtocolProfileValidation?: boolean;
   estimateInputTokens?: boolean;
   includeTokenCount?: boolean;
   tenantId?: string;
@@ -78,7 +79,7 @@ function draftProviderPayload(
     upstreamModel: binding.upstreamModel,
     clientBody: input.clientBody,
     isStream: input.isStream,
-    conversionMode: binding.requestPolicy?.conversion_mode ?? "strict",
+    conversionMode: binding.conversionMode,
     ...(binding.requestPolicy && { requestPolicy: binding.requestPolicy }),
   };
   if (input.canMutateClientBody) payloadOpts.canMutateClientBody = true;
@@ -117,6 +118,7 @@ function validateProviderDraft(
   skipMetering: boolean,
   meteredValidation: MeteredValidationOptions | undefined,
   preservation?: Parameters<typeof validateProviderPayload>[4],
+  relaxStaticProfile = false,
 ): void {
   try {
     validateProviderPayload(
@@ -125,6 +127,7 @@ function validateProviderDraft(
       binding.overrides.modelProfile,
       binding.requestPolicy?.upstream,
       preservation,
+      relaxStaticProfile,
     );
   } catch (error) {
     throw annotateProviderParameterError(
@@ -133,6 +136,9 @@ function validateProviderDraft(
       upstreamProtocol,
       `builtin:${binding.resolved.name}`,
       "outbound_validation",
+      undefined,
+      undefined,
+      binding.conversionMode,
     );
   }
   const validate = skipMetering ? validatePricedOptions : validateMeteredRequest;
@@ -171,6 +177,11 @@ function validatePreparedPayload(
       "The provider adapter changed the authorized image count",
     );
   }
+  const relaxStaticProfile = Boolean(
+    options.relaxSameProtocolProfileValidation &&
+    upstreamProtocol === options.operation &&
+    plan.conversionMode === "compat",
+  );
   validateProviderDraft(
     payload,
     plan,
@@ -183,6 +194,7 @@ function validatePreparedPayload(
     ),
     options.meteredValidation,
     preservation,
+    relaxStaticProfile,
   );
 }
 

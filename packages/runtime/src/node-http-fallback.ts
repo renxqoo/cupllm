@@ -8,7 +8,7 @@ import {
   type CancelRegistrar,
   type UpstreamTimingObserver,
 } from "@gateway/contracts";
-import { notDispatched } from "./bun-http1-codec.ts";
+import { notDispatched, preDispatchTimeout } from "./bun-http1-codec.ts";
 import { connectionFailure } from "./bun-http1-pool-state.ts";
 import { dialTargetKey, type DialPermit, type createDialScheduler } from "./dial-scheduler.ts";
 import { handleNodeIncomingResponse } from "./http-response-decode.ts";
@@ -212,7 +212,11 @@ export function createNodeHttpFallback({
           dispatchDeadline !== undefined &&
           (performance.now() >= dispatchDeadline || signal?.aborted)
         ) {
-          request.destroy(notDispatched());
+          request.destroy(
+            signal?.aborted
+              ? notDispatched("Upstream request cancelled before obtaining a connection")
+              : preDispatchTimeout("connect"),
+          );
           return;
         }
         canHaveDispatched = true;
@@ -265,7 +269,14 @@ export function createNodeHttpFallback({
           socket.once(readyEvent, markConnected);
           if (dispatchDeadline !== undefined && !dispatchTimer) {
             dispatchTimer = setTimeout(
-              () => request.destroy(notDispatched()),
+              () => {
+                const stage = socket.connecting
+                  ? "tcp"
+                  : secureRequest && !(socket as TLSSocket).authorized
+                    ? "tls"
+                    : "connect";
+                request.destroy(preDispatchTimeout(stage));
+              },
               Math.max(0, dispatchDeadline - performance.now()),
             );
           }

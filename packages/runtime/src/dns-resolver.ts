@@ -84,38 +84,47 @@ export function awaitDnsWithCancel(
         clearTimeout(timer);
         timer = undefined;
       }
-      if (signal) signal.removeEventListener("abort", abort);
+      if (signal) signal.removeEventListener("abort", onSignalAbort);
       if (detachCancel) {
         const detach = detachCancel;
         detachCancel = undefined;
         detach();
       }
     };
-    const abort = () => {
+    const abort = (timedOut = false) => {
       if (settled) return;
       settled = true;
       cleanup();
       reject(
         new UpstreamPreDispatchError(
           "upstream_not_dispatched",
-          "Upstream request cancelled before dispatch",
+          timedOut
+            ? "Upstream DNS lookup timed out before dispatch"
+            : "Upstream request cancelled before dispatch",
         ),
       );
     };
-    if (signal) signal.addEventListener("abort", abort, { once: true });
-    if (onCancelRegister) detachCancel = onCancelRegister(abort);
-    if (settled) return;
+    const onSignalAbort = () => abort(false);
+    if (signal) signal.addEventListener("abort", onSignalAbort, { once: true });
+    if (onCancelRegister) {
+      const detach = onCancelRegister(() => abort(false));
+      if (settled) {
+        detach();
+        return;
+      }
+      detachCancel = detach;
+    }
     if (signal?.aborted) {
-      abort();
+      abort(false);
       return;
     }
     if (dispatchDeadline !== undefined) {
       const remaining = dispatchDeadline - performance.now();
       if (!(remaining > 0)) {
-        abort();
+        abort(true);
         return;
       }
-      timer = setTimeout(abort, remaining);
+      timer = setTimeout(() => abort(true), remaining);
     }
     pending.then(
       (addresses) => {

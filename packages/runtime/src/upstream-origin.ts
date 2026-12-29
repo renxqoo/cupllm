@@ -1,6 +1,11 @@
 import { isIP } from "node:net";
 import { UpstreamPreDispatchError, type CancelRegistrar } from "@gateway/contracts";
-import { isValidHttpHeaderName, isValidHttpHeaderValue } from "./bun-http1-codec.ts";
+import {
+  canTryAnotherAddress,
+  isValidHttpHeaderName,
+  isValidHttpHeaderValue,
+  preDispatchTimeout,
+} from "./bun-http1-codec.ts";
 import type { DnsAddress, ResolveDns } from "./dns-resolver.ts";
 import type { PinnedRequestInit } from "./http-pool.ts";
 import { inCidrs, isForbiddenPrivateHostname, isPublicAddress } from "./ip.ts";
@@ -116,7 +121,8 @@ export async function resolveUpstreamOrigin(
     );
   const expired = () =>
     init.dispatchDeadline !== undefined && !(performance.now() < init.dispatchDeadline);
-  if (signal?.aborted || expired()) throw cancelled();
+  if (signal?.aborted) throw cancelled();
+  if (expired()) throw preDispatchTimeout("connect");
   const rawHost = url.hostname;
   const hostname = rawHost.charCodeAt(0) === 91 ? rawHost.slice(1, -1) : rawHost;
   const ipFamily = cachedIpFamily(hostname);
@@ -133,7 +139,15 @@ export async function resolveUpstreamOrigin(
       markUpstream(init.onTiming, "dns_end");
     }
   }
-  if (signal?.aborted || expired()) throw cancelled();
+  if (signal?.aborted) throw cancelled();
+  if (expired()) {
+    throw new UpstreamPreDispatchError(
+      "upstream_not_dispatched",
+      ipFamily
+        ? "Upstream connection timed out before dispatch"
+        : "Upstream DNS lookup timed out before dispatch",
+    );
+  }
   if (
     !addresses.length ||
     addresses.some(
@@ -238,18 +252,7 @@ export function pinnedRequest(origin: UpstreamOrigin, init: FetchInit): PinnedRe
   return sendInit;
 }
 
-export function canTryAnotherAddress(error: unknown) {
-  if (!(error instanceof UpstreamPreDispatchError)) return false;
-  if (error.code === "upstream_connect" || error.code === "upstream_not_dispatched") return true;
-  if (error.code !== "upstream_tls") return false;
-  const cause = error.cause as { code?: string } | undefined;
-  return (
-    !cause ||
-    /^(ECONNRESET|ECONNREFUSED|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ETIMEDOUT|EPIPE)$/.test(
-      cause.code ?? "",
-    )
-  );
-}
+export { canTryAnotherAddress };
 
 function canRetryTransientTlsHandshake(error: unknown, init: PinnedRequestInit): boolean {
   if (!(error instanceof UpstreamPreDispatchError) || error.code !== "upstream_tls") return false;
@@ -320,13 +323,13 @@ export async function useAddresses<T>(
   for (let index = firstIndex; ; index++) {
     const now = performance.now();
     const remaining = addresses.length - index;
+    const remainingMs = deadline - now;
+    const fairShare = remainingMs / (index === firstIndex ? 2 : remaining);
+    const floorMs = remainingMs >= 2_500 ? 1_500 : 0;
     const addressDeadline =
       remaining === 1
         ? deadline
-        : Math.min(
-            now + fallbackBudget,
-            now + (deadline - now) / (index === firstIndex ? 2 : remaining),
-          );
+        : Math.min(now + fallbackBudget, now + Math.max(fairShare, Math.min(remainingMs, floorMs)));
     try {
       return await tryAddress(
         pinAddress(origin, addresses[index]!),

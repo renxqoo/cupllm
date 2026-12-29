@@ -1,17 +1,11 @@
 import { ModelError, type Operation } from "@gateway/ai/values";
-import { BillingError, QuotaUnavailableError } from "@gateway/billing";
 import { GatewayError, type RequestNotice } from "@gateway/contracts";
-import {
-  fastUuidV7,
-  isPgUnavailable,
-  reportSystemEvent,
-  type InferenceLogAttempt,
-} from "@gateway/db";
-import { DomainError } from "@gateway/kernel";
+import { fastUuidV7, reportSystemEvent, type InferenceLogAttempt } from "@gateway/db";
 import { assertIpAllowed, authenticateRequest, type AuthenticatedApiKey } from "./auth.ts";
-import { protocolErrorResponse, type RequestFailure } from "./error-response.ts";
+import { protocolErrorResponse } from "./error-response.ts";
 import { createRequestAccounting } from "./inference/accounting.ts";
 import { admitInferenceRequest } from "./inference/admission.ts";
+import { resolveRouteTimeouts } from "./inference/attempt/lifecycle.ts";
 import {
   candidatesForModel,
   collectCandidateModels,
@@ -22,6 +16,7 @@ import {
 } from "./inference/candidates.ts";
 import { dispatchCountTokens } from "./inference/count-tokens.ts";
 import { dispatchInference } from "./inference/dispatch.ts";
+import { describeError } from "./inference/failures.ts";
 import { decodeCountTokensRequest, decodeInferenceRequest } from "./inference/request.ts";
 import type { GatewayDeps, RecordRequestLogInput, RequestContext } from "./inference/types.ts";
 import { decorateInferenceResponse, launchBackgroundInference } from "./proxy-artifacts.ts";
@@ -49,7 +44,7 @@ function parseRequestTags(headers: Headers, apiKeyTags: readonly string[]): stri
 }
 
 export type ProxyInferenceInput = {
-  readonly onDispatch?: (() => void) | undefined;
+  readonly onDispatch?: ((maxTimeoutMs?: number) => void) | undefined;
   readonly deps: GatewayDeps;
   readonly request: Request;
   readonly operation: Operation;
@@ -118,34 +113,6 @@ export async function authenticateAndGuardClient(input: {
     throw error;
   }
   return { apiKey, clientIp };
-}
-
-function isClientCeilingDomainError(error: unknown): error is DomainError {
-  return (
-    error instanceof DomainError &&
-    (error.code === "billing_ceiling" || error.code === "input_reservation_ceiling")
-  );
-}
-
-function describeError(error: unknown): RequestFailure {
-  if (error instanceof ModelError) return error;
-  if (error instanceof QuotaUnavailableError)
-    return {
-      status: 503,
-      code: "quota_unavailable",
-      message: "Quota service is temporarily unavailable",
-    };
-  if (isPgUnavailable(error))
-    return {
-      status: 503,
-      code: "database_unavailable",
-      message: "Billing database is temporarily unavailable",
-    };
-  if (error instanceof BillingError)
-    return { status: error.httpStatus, code: error.code, message: error.message };
-  if (isClientCeilingDomainError(error))
-    return { status: 400, code: error.code, message: error.message };
-  return { status: 500, code: "internal_error", message: "Internal gateway error" };
 }
 
 function reportUnhandledError(
@@ -316,6 +283,19 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
     });
 
     const candidateModels = collectCandidateModels(candidates);
+    let maxRouteTimeoutMs = Math.max(
+      deps.config.firstContentTimeoutMs,
+      deps.config.streamIdleTimeoutMs,
+    );
+    for (const candidate of candidates) {
+      const timeouts = resolveRouteTimeouts(candidate.route, deps.config);
+      maxRouteTimeoutMs = Math.max(
+        maxRouteTimeoutMs,
+        timeouts.firstContentTimeoutMs,
+        timeouts.streamIdleTimeoutMs,
+      );
+    }
+    input.onDispatch?.(maxRouteTimeoutMs);
     const requestedPrimary = resolveNominalPrimaryCandidate({
       router: deps.router,
       snapshot,

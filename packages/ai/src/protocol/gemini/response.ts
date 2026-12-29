@@ -135,8 +135,8 @@ export const geminiResponseCodec: ResponseCodec = {
       if (typeof part.text === "string") {
         if (part.thought === true) output.reasoning(part.text);
         else output.text(part.text);
-      } else if (part.functionCall) {
-        const call = optionalObject(part.functionCall);
+      } else if (part.functionCall || part.function_call) {
+        const call = optionalObject(part.functionCall ?? part.function_call);
         const id = text(call.id);
         const signature = part.thoughtSignature ?? part.thought_signature;
         output.call(signedGeminiCallId(id, signature) ?? id, call.name, call.args);

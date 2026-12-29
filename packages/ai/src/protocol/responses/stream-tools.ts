@@ -2,9 +2,13 @@ import { ModelError, optionalObject, text } from "../../values/errors.ts";
 import type { Adaptations } from "../ir/adaptations.ts";
 import { reportsError } from "../wire/finish.ts";
 
+const RESPONSES_STREAM_FAILURE_STATUSES = new Set(["failed", "cancelled", "expired"]);
+
 export function responsesStreamError(body: Record<string, unknown>): ModelError | undefined {
   const { status, error } = optionalObject(body.response);
-  if (!reportsError(error) && status !== "failed" && status !== "cancelled") return undefined;
+  const normalizedStatus = typeof status === "string" ? status.trim().toLowerCase() : "";
+  if (!reportsError(error) && !RESPONSES_STREAM_FAILURE_STATUSES.has(normalizedStatus))
+    return undefined;
   return new ModelError(502, "provider_stream_error", "Provider reported a stream error");
 }
 

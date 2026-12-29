@@ -101,7 +101,7 @@ describe("MemoryQuotaGuard", () => {
     const miss = await qg.reserve({ organizationId: ORG_A, requestId: "req-1", maxEstAtoms: 100n });
     expect(miss).toEqual({ status: "CACHE_MISS", nowMs: now, configEpoch: 1 });
 
-    expect(await qg.hydrateOrg(makeOrgSnap({ exactAvailAtoms: 500n, balanceVersion: 2n }))).toBe(
+    expect(await qg.syncBalance(makeOrgSnap({ exactAvailAtoms: 500n, balanceVersion: 2n }))).toBe(
       true,
     );
 
@@ -167,15 +167,19 @@ describe("MemoryQuotaGuard", () => {
   test("renews holds, releases idempotently without underflow, and prunes expired holds on reserve", async () => {
     let now = 1_700_000_000_000;
     const qg = createMemoryQuotaGuard({ now: () => now, defaultHoldTtlMs: 1_000 });
-    await qg.hydrateOrg(makeOrgSnap({ exactAvailAtoms: 1_000n, balanceVersion: 1n }));
+    await qg.syncBalance(makeOrgSnap({ exactAvailAtoms: 1_000n, balanceVersion: 1n }));
 
     const r1 = await qg.reserve({ organizationId: ORG_A, requestId: "h-1", maxEstAtoms: 600n });
     expect(r1.status).toBe("OK");
     expect(await qg.listActiveHoldOrgs()).toEqual([ORG_A]);
 
     now += 800;
-    expect(await qg.renewHold(ORG_A, "h-1", 2_000)).toBe(true);
-    expect(await qg.renewHold(ORG_A, "missing", 2_000)).toBe(false);
+    expect(
+      await qg.renewHoldBatch([
+        { orgId: ORG_A, requestId: "h-1", ttlMs: 2_000 },
+        { orgId: ORG_A, requestId: "missing", ttlMs: 2_000 },
+      ]),
+    ).toEqual([true, false]);
 
     now += 500;
     const r2 = await qg.reserve({ organizationId: ORG_A, requestId: "h-2", maxEstAtoms: 500n });
@@ -201,7 +205,7 @@ describe("MemoryQuotaGuard", () => {
   test("enforces concurrency, RPM, TPM sliding windows, and key spend limits with cross-midnight windowKey binding", async () => {
     let now = Date.UTC(2026, 4, 15, 23, 59, 50);
     const qg = createMemoryQuotaGuard({ now: () => now, defaultGwId: "gw-1" });
-    await qg.hydrateOrg(makeOrgSnap({ exactAvailAtoms: 10_000n, balanceVersion: 1n }));
+    await qg.syncBalance(makeOrgSnap({ exactAvailAtoms: 10_000n, balanceVersion: 1n }));
 
     const keyMiss = await qg.reserve({
       organizationId: ORG_A,
@@ -292,18 +296,20 @@ describe("MemoryQuotaGuard", () => {
     await qg.releaseHold(ORG_A, "k-rpm2");
 
     now = Date.UTC(2026, 4, 16, 0, 0, 5);
-    const settled = await qg.syncSettle({
-      organizationId: ORG_A,
-      requestId: "k-1",
-      orgBalance: makeOrgSnap({
-        exactAvailAtoms: 9_650n,
-        cashAtoms: 9_650n,
-        balanceVersion: 2n,
-        hydratedAsOfMs: now,
-      }),
-      keySpend: makeKeySnap({ windowKey: "2026-05-15", spentAtoms: 350n, spendVersion: 2n }),
-      keySpendWindow: "DAILY",
-    });
+    const [settled] = await qg.syncSettleBatch([
+      {
+        organizationId: ORG_A,
+        requestId: "k-1",
+        orgBalance: makeOrgSnap({
+          exactAvailAtoms: 9_650n,
+          cashAtoms: 9_650n,
+          balanceVersion: 2n,
+          hydratedAsOfMs: now,
+        }),
+        keySpend: makeKeySnap({ windowKey: "2026-05-15", spentAtoms: 350n, spendVersion: 2n }),
+        keySpendWindow: "DAILY",
+      },
+    ]);
     expect(settled).toEqual({ released: true, orgUpdated: true, keyUpdated: true });
     expect(await qg.inspectKeySpend(KEY_1, "2026-05-15")).toEqual({
       apiKeyId: KEY_1,
@@ -330,7 +336,7 @@ describe("MemoryQuotaGuard", () => {
   test("preserves monotonic balanceVersion & hydratedAsOfMs without clobbering active holds", async () => {
     let now = 1_700_000_000_000;
     const qg = createMemoryQuotaGuard({ now: () => now });
-    await qg.hydrateOrg(
+    await qg.syncBalance(
       makeOrgSnap({
         exactAvailAtoms: 1_000n,
         balanceVersion: 5n,
@@ -357,7 +363,7 @@ describe("MemoryQuotaGuard", () => {
     expect(stale).toEqual({ status: "STALE_EXPIRY", nowMs: now, configEpoch: 0 });
 
     expect(
-      await qg.hydrateOrg(
+      await qg.syncBalance(
         makeOrgSnap({
           exactAvailAtoms: 400n,
           balanceVersion: 5n,
@@ -376,7 +382,7 @@ describe("MemoryQuotaGuard", () => {
   test("sweeps dead-gateway and expired holds while sparing live gateways, and rejects unsafe inputs", async () => {
     let now = 1_700_000_000_000;
     const qg = createMemoryQuotaGuard({ now: () => now });
-    await qg.hydrateOrg(makeOrgSnap({ exactAvailAtoms: 1_000n, balanceVersion: 1n }));
+    await qg.syncBalance(makeOrgSnap({ exactAvailAtoms: 1_000n, balanceVersion: 1n }));
     await qg.heartbeat("gw-alive", 15);
 
     expect(
@@ -434,7 +440,7 @@ describe("MemoryQuotaGuard", () => {
     expect((await qg.inspectOrgState(ORG_A))?.reservedAtoms).toBe(0n);
 
     await expect(
-      qg.hydrateOrg(makeOrgSnap({ exactAvailAtoms: MAX_LUA_SAFE_ATOMS + 1n })),
+      qg.syncBalance(makeOrgSnap({ exactAvailAtoms: MAX_LUA_SAFE_ATOMS + 1n })),
     ).rejects.toThrow(BillingError);
     await expect(
       qg.reserve({ organizationId: "bad|org", requestId: "r-bad", maxEstAtoms: 1n }),
@@ -444,7 +450,7 @@ describe("MemoryQuotaGuard", () => {
   test("C2: syncSettleBatch isolates bad item so healthy siblings still release holds", async () => {
     const now = 1_700_000_000_000;
     const qg = createMemoryQuotaGuard({ now: () => now });
-    await qg.hydrateOrg(makeOrgSnap({ exactAvailAtoms: 1_000n, balanceVersion: 1n }));
+    await qg.syncBalance(makeOrgSnap({ exactAvailAtoms: 1_000n, balanceVersion: 1n }));
     expect(
       (await qg.reserve({ organizationId: ORG_A, requestId: "ok-1", maxEstAtoms: 100n })).status,
     ).toBe("OK");
@@ -481,7 +487,7 @@ describe("MemoryQuotaGuard", () => {
   test("M4: MemoryQuotaGuard prunes expired rpm, tpm, keySpend, and revoked entries on sweep", async () => {
     let now = Date.UTC(2026, 4, 15, 12, 0, 0);
     const qg = createMemoryQuotaGuard({ now: () => now });
-    await qg.hydrateOrg(makeOrgSnap({ exactAvailAtoms: 10_000n, balanceVersion: 1n }));
+    await qg.syncBalance(makeOrgSnap({ exactAvailAtoms: 10_000n, balanceVersion: 1n }));
     await qg.hydrateKey(
       makeKeySnap({ windowKey: "2026-05-15", spentAtoms: 10n, spendVersion: 1n }),
     );
@@ -572,7 +578,7 @@ describe("MemoryQuotaGuard", () => {
     let now = 1_700_000_000_000;
     const memberId = "01960000-0000-7000-8000-000000000077";
     const qg = createMemoryQuotaGuard({ now: () => now, defaultGwId: "gw-1" });
-    await qg.hydrateOrg(makeOrgSnap({ exactAvailAtoms: 10_000n, balanceVersion: 1n }));
+    await qg.syncBalance(makeOrgSnap({ exactAvailAtoms: 10_000n, balanceVersion: 1n }));
 
     const miss = await qg.reserve({
       organizationId: ORG_A,
@@ -588,7 +594,7 @@ describe("MemoryQuotaGuard", () => {
     });
 
     expect(
-      await qg.hydrateMemberAllocation({
+      await qg.syncMemberAllocation({
         organizationId: ORG_A,
         userId: memberId,
         currency: "USD",
@@ -617,26 +623,28 @@ describe("MemoryQuotaGuard", () => {
     });
     expect(over.status === "REJECT" && over.reason).toBe("MEMBER_ALLOCATION_EXCEEDED");
 
-    const settled = await qg.syncSettle({
-      organizationId: ORG_A,
-      requestId: "m-1",
-      orgBalance: makeOrgSnap({
-        exactAvailAtoms: 9_940n,
-        cashAtoms: 9_940n,
-        balanceVersion: 2n,
-        hydratedAsOfMs: now,
-      }),
-      memberAllocation: {
+    const [settled] = await qg.syncSettleBatch([
+      {
         organizationId: ORG_A,
-        userId: memberId,
-        currency: "USD",
-        allocatedAtoms: 100n,
-        spentAtoms: 60n,
-        allocationVersion: 2n,
-        expiresAtMs: now + 5_000,
-        revoked: false,
+        requestId: "m-1",
+        orgBalance: makeOrgSnap({
+          exactAvailAtoms: 9_940n,
+          cashAtoms: 9_940n,
+          balanceVersion: 2n,
+          hydratedAsOfMs: now,
+        }),
+        memberAllocation: {
+          organizationId: ORG_A,
+          userId: memberId,
+          currency: "USD",
+          allocatedAtoms: 100n,
+          spentAtoms: 60n,
+          allocationVersion: 2n,
+          expiresAtMs: now + 5_000,
+          revoked: false,
+        },
       },
-    });
+    ]);
     expect(settled).toEqual({
       released: true,
       orgUpdated: true,
@@ -695,7 +703,7 @@ describe("MemoryQuotaGuard", () => {
       reason: "ORG_UNHYDRATED",
     });
 
-    await qg.hydrateOrg(makeOrgSnap({ exactAvailAtoms: 500n, balanceVersion: 1n }));
+    await qg.syncBalance(makeOrgSnap({ exactAvailAtoms: 500n, balanceVersion: 1n }));
     expect(await qg.topUpHold(ORG_A, "req-missing", 50n)).toEqual({
       status: "REJECT",
       reason: "HOLD_NOT_FOUND",
@@ -708,7 +716,7 @@ describe("MemoryQuotaGuard", () => {
       spentAtoms: 0n,
       spendVersion: 1n,
     });
-    await qg.hydrateMemberAllocation({
+    await qg.syncMemberAllocation({
       organizationId: ORG_A,
       userId: memberId,
       currency: "USD",

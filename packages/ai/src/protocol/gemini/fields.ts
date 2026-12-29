@@ -1,5 +1,5 @@
 import type { Loss } from "../ir/loss.ts";
-import { optionalObject } from "../../values/errors.ts";
+import { isPlainObject } from "../../values/errors.ts";
 
 export const isPresent = (value: unknown): boolean => value !== undefined && value !== null;
 
@@ -95,9 +95,16 @@ export function readGeminiGenerationConfig(
   body: Record<string, unknown>,
   unsupported: (field: string) => never,
 ): Record<string, unknown> {
-  return optionalObject(
-    pickAlias(body, "generationConfig", "generation_config", "generationConfig", unsupported),
+  const raw = pickAlias(
+    body,
+    "generationConfig",
+    "generation_config",
+    "generationConfig",
+    unsupported,
   );
+  if (!isPresent(raw)) return {};
+  if (!isPlainObject(raw)) unsupported("generationConfig");
+  return raw;
 }
 
 export function extractGeminiGenerationConfig(
@@ -107,7 +114,9 @@ export function extractGeminiGenerationConfig(
   const config = readGeminiGenerationConfig(body, unsupported);
   for (const key of Object.keys(config)) {
     if (GEMINI_CONFIG_KEYS.has(key) || isDefaultGeminiOption(key, config[key])) continue;
-    const droppable = GEMINI_DROPPABLE_CONFIG[key];
+    const droppable = Object.hasOwn(GEMINI_DROPPABLE_CONFIG, key)
+      ? GEMINI_DROPPABLE_CONFIG[key]
+      : undefined;
     if (mode === "compat" && droppable) {
       recordDrop(`generationConfig.${droppable}`);
       continue;

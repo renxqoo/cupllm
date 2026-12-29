@@ -14,6 +14,7 @@ export { extractRequestPricingMetrics, positiveSeconds } from "./pricing-metrics
 export { isMultipartOperation, type PreparedUpstreamRequest } from "./payload.ts";
 export { readProviderTokenCount } from "./provider/token-count.ts";
 export { createProviderStream, type ProviderStream } from "./provider/stream.ts";
+export { isRelaxableStaticProfileError } from "./parameter-diagnostics.ts";
 export { prepareUpstreamRequest } from "./plan.ts";
 export {
   classifyUpstreamErrorSubcode,

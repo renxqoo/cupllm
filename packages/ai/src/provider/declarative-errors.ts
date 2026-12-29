@@ -71,22 +71,30 @@ export function classifyProviderResponseError(
   if (!isPlainObject(body)) return null;
   const failed = isNamedStreamFailure(event) || isNamedStreamFailure(body.type);
   const reported = reportsError(body.error) ? body.error : undefined;
-  const error = reported ?? (failed ? (optionalObject(body.response).error ?? body) : undefined);
-  if (!isPlainObject(error)) return null;
-  if (
-    classifyUpstreamErrorSubcode(status, error === body.error ? body : { error }) ===
-    "upstream_quota_depleted"
-  )
+  const responseError = optionalObject(body.response).error;
+  const rawError =
+    reported ?? (failed ? (reportsError(responseError) ? responseError : body) : undefined);
+  const error =
+    typeof rawError === "string"
+      ? { message: rawError }
+      : isPlainObject(rawError)
+        ? rawError
+        : undefined;
+  if (!error) return null;
+  const classificationBody = rawError === body.error && isPlainObject(rawError) ? body : { error };
+  if (classifyUpstreamErrorSubcode(status, classificationBody) === "upstream_quota_depleted")
     return { retry_kind: "quota_depleted" };
   const code = typeof error.code === "string" ? error.code : "";
   const kind = typeof error.type === "string" ? error.type : "";
+  const message = typeof error.message === "string" ? error.message : "";
   if (
     status < 300 &&
-    [code, kind].some((value) =>
+    ([code, kind].some((value) =>
       ["invalid_api_key", "authentication_error", "expired_api_key", "permission_error"].includes(
         value,
       ),
-    )
+    ) ||
+      (typeof rawError === "string" && AUTH_FAILURE_PATTERN.test(message)))
   )
     return { retry_kind: "auth_error" };
   if (

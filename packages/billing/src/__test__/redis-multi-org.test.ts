@@ -51,10 +51,10 @@ describe("Cross-org Redis multi-org batching and fast checkpoint matching", () =
 
       await Promise.all(
         orgs.map(async (orgId, i) => {
-          await qg.hydrateOrg(makeOrgSnap(orgId, i === 7 ? 50n : 100_000n, 1n));
+          await qg.syncBalance(makeOrgSnap(orgId, i === 7 ? 50n : 100_000n, 1n));
           await qg.hydrateKey(makeKeySnap(keys[i]!, "LIFETIME", 0n, 1n));
           if (i === 0) {
-            await qg.hydrateMemberAllocation({
+            await qg.syncMemberAllocation({
               organizationId: orgId,
               userId,
               currency: "USD",
@@ -254,7 +254,7 @@ describe("Cross-org Redis multi-org batching and fast checkpoint matching", () =
       pricingSnapshot: { rc: "card-1", sc: "sup-1" },
     });
     try {
-      await qg.hydrateOrg(makeOrgSnap(orgId, 100_000n, 1n));
+      await qg.syncBalance(makeOrgSnap(orgId, 100_000n, 1n));
       await Promise.all([
         qg.reserve({ organizationId: orgId, requestId: reqCompact, maxEstAtoms: 500n }),
         qg.reserve({ organizationId: orgId, requestId: reqLegacy, maxEstAtoms: 500n }),
@@ -312,7 +312,7 @@ describe("Cross-org Redis multi-org batching and fast checkpoint matching", () =
     const qg = createRedisQuotaGuard(redisUrl, { keyPrefix: prefix, defaultGwId: "gw-256" });
     try {
       const orgs = Array.from({ length: 16 }, () => nextOrgId());
-      await Promise.all(orgs.map((orgId) => qg.hydrateOrg(makeOrgSnap(orgId, 1_000_000n, 1n))));
+      await Promise.all(orgs.map((orgId) => qg.syncBalance(makeOrgSnap(orgId, 1_000_000n, 1n))));
       await Promise.all([
         qg.reserve({ organizationId: orgs[0]!, requestId: "w256-0", maxEstAtoms: 1n }),
         qg.reserve({ organizationId: orgs[1]!, requestId: "w256-1", maxEstAtoms: 1n }),
@@ -509,7 +509,7 @@ describe("Cross-org Redis multi-org batching and fast checkpoint matching", () =
       outputTokens,
     });
     try {
-      await qg.hydrateOrg(makeOrgSnap(orgId, 10_000n, 1n));
+      await qg.syncBalance(makeOrgSnap(orgId, 10_000n, 1n));
       await qg.hydrateKey({
         apiKeyId,
         organizationId: orgId,
@@ -518,7 +518,7 @@ describe("Cross-org Redis multi-org batching and fast checkpoint matching", () =
         spentAtoms: 0n,
         spendVersion: 1n,
       });
-      await qg.hydrateMemberAllocation({
+      await qg.syncMemberAllocation({
         organizationId: orgId,
         userId: memberUserId,
         currency: "USD",
@@ -554,12 +554,14 @@ describe("Cross-org Redis multi-org batching and fast checkpoint matching", () =
       ]);
       expect([rPaid.status, rFree.status, rSettled.status]).toEqual(["OK", "OK", "OK"]);
 
-      await qg.syncSettle({
-        organizationId: orgId,
-        requestId: reqSettled,
-        orgBalance: makeOrgSnap(orgId, 9_800n, 2n),
-        actualTokens: 150n,
-      });
+      await qg.syncSettleBatch([
+        {
+          organizationId: orgId,
+          requestId: reqSettled,
+          orgBalance: makeOrgSnap(orgId, 9_800n, 2n),
+          actualTokens: 150n,
+        },
+      ]);
 
       const paidItem = makeItem(reqPaid, 300n, 50n);
       const freeItem = makeItem(reqFree, 0n, 20n);
@@ -598,12 +600,14 @@ describe("Cross-org Redis multi-org batching and fast checkpoint matching", () =
       });
       expect(Number((await rawRedis!.send("GET", [tpmKey])) ?? "0")).toBe(420);
 
-      await qg.syncSettle({
-        organizationId: orgId,
-        requestId: reqPaid,
-        orgBalance: makeOrgSnap(orgId, 9_500n, 3n),
-        actualTokens: 150n,
-      });
+      await qg.syncSettleBatch([
+        {
+          organizationId: orgId,
+          requestId: reqPaid,
+          orgBalance: makeOrgSnap(orgId, 9_500n, 3n),
+          actualTokens: 150n,
+        },
+      ]);
       expect(await qg.inspectOrgState(orgId)).toMatchObject({
         reservedAtoms: 0n,
         inflight: 0,

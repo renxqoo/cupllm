@@ -11,12 +11,19 @@ import {
 import {
   buildBaseResponseHeaders,
   buildCostHeaders,
-} from "../inference/attempt/response/response-headers.ts";
+  isJsonContentType,
+  sanitizeRelayedHeaderValue,
+  sanitizeUpstreamContentType,
+} from "../inference/response-headers.ts";
 import { createStreamCheckpoints } from "../inference/attempt/response/stream-checkpoint.ts";
 import { createStreamReadGuard } from "../inference/attempt/response/stream-idle-wheel.ts";
 import { CLIENT_ABORTED, GATEWAY_DRAINING } from "../inference/failures.ts";
-import { sanitizeUpstreamContentType, type GatewayDeps } from "../inference/types.ts";
-import { readUpstreamHead, type UpstreamHeaders } from "../inference/upstream-result.ts";
+import type { GatewayDeps } from "../inference/types.ts";
+import {
+  readUpstreamHead,
+  readUpstreamHeader,
+  type UpstreamHeaders,
+} from "../inference/upstream-result.ts";
 import { parseJsonBody } from "./call.ts";
 
 const RELAYED_HEADERS = [
@@ -38,32 +45,65 @@ type RelayInput = AttemptScope & {
 };
 
 function answerHeaders({ ctx, candidate }: AttemptScope, upstream: UpstreamHeaders, type: string) {
-  const source = upstream instanceof Headers ? upstream : new Headers(upstream);
   const headers = buildBaseResponseHeaders({
     ctx,
     candidate,
     contentType: sanitizeUpstreamContentType(type),
   });
   for (const name of RELAYED_HEADERS) {
-    const value = source.get(name);
+    const value = sanitizeRelayedHeaderValue(readUpstreamHeader(upstream, name));
     if (value !== null) headers[name] = value;
   }
   return headers;
+}
+
+export class ServiceUpstreamReadError extends Error {
+  constructor(
+    message: string,
+    readonly code: "upstream_read_failed" | "invalid_upstream",
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+  }
 }
 
 export async function relayServiceAnswer(input: RelayInput): Promise<Response> {
   const { deps, ctx, result, attempt, attemptStartedAtMs } = input;
   const { status, headers: upstream, contentType } = readUpstreamHead(result);
   const headers = answerHeaders(input, upstream, contentType);
-  const json = /^application\/(?:[\w.+-]+\+)?json\b/i.test(contentType.trim());
-  if (!result.fast && !json && result.response.body)
-    return streamAnswer(input, result.response.body, status, headers);
+  const responseHeaders = new Headers(headers);
+  const json = isJsonContentType(contentType);
+  const empty = status === 204 || status === 205;
+  if (!result.fast && !json && !empty && result.response.body)
+    return streamAnswer(input, result.response.body, status, responseHeaders);
 
   attempt.detachClient();
   const { maxBodyBytes } = deps.config;
-  const bytes = result.fast
-    ? result.body
-    : await readBounded(result.response.body, maxBodyBytes, attempt.signal);
+  let bytes: Uint8Array;
+  if (result.fast) {
+    if (result.body.byteLength > maxBodyBytes) {
+      throw new ServiceUpstreamReadError(
+        "Upstream response exceeds configured size limit",
+        "invalid_upstream",
+      );
+    }
+    bytes = result.body;
+  } else {
+    try {
+      bytes = await readBounded(result.response.body, maxBodyBytes, attempt.signal);
+    } catch (error) {
+      const tooLarge = error instanceof ModelError && error.code === "body_too_large";
+      throw new ServiceUpstreamReadError(
+        tooLarge
+          ? "Upstream response exceeds configured size limit"
+          : error instanceof Error
+            ? error.message
+            : "Failed to read upstream response",
+        tooLarge ? "invalid_upstream" : "upstream_read_failed",
+        { cause: error },
+      );
+    }
+  }
   const { customerCostAtoms } = await settleAnswer({
     ...input,
     usage: ONE_CALL,
@@ -72,16 +112,17 @@ export async function relayServiceAnswer(input: RelayInput): Promise<Response> {
     latencyMs: performance.now() - attemptStartedAtMs,
     status,
   });
-  Object.assign(headers, buildCostHeaders(ctx, customerCostAtoms));
-  const empty = status === 204 || status === 205;
-  return new Response(empty ? null : (bytes as BodyInit), { status, headers });
+  for (const [key, value] of Object.entries(buildCostHeaders(ctx, customerCostAtoms))) {
+    responseHeaders.set(key, value);
+  }
+  return new Response(empty ? null : (bytes as BodyInit), { status, headers: responseHeaders });
 }
 
 function streamAnswer(
   input: RelayInput,
   body: ReadableStream<Uint8Array>,
   status: number,
-  headers: Record<string, string>,
+  headers: Headers,
 ): Response {
   const { deps, ctx, accounting, candidate, attempt, attemptStartedAtMs } = input;
   attempt.release();
@@ -174,10 +215,10 @@ function streamAnswer(
         if (closing) return;
         if (!done) {
           if (!answered) {
-            answered = true;
             const failure = await checkpoints.save();
             if (closing) return;
             if (failure) return stop(failure);
+            answered = true;
           }
           controller.enqueue(value);
           return;

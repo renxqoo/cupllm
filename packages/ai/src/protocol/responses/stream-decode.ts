@@ -18,7 +18,8 @@ import type { StreamDecoder, StreamDecoderContext, StreamDelta } from "../ir/str
 function endsIncomplete(type: string, body: Record<string, unknown>): boolean {
   if (type !== "response.completed") return type === "response.incomplete";
   const { status } = optionalObject(body.response);
-  return status !== undefined && status !== "completed";
+  const normalized = typeof status === "string" ? status.trim().toLowerCase() : undefined;
+  return status !== undefined && normalized !== "completed";
 }
 
 const noopPushDelta = () => {};
@@ -205,7 +206,7 @@ export function createResponsesStreamDecoder({
         finish: endsIncomplete(rawType, body) ? responsesIncompleteFinish(body) : undefined,
         ...(frameTruncatedTools ? { truncatedTools: frameTruncatedTools } : {}),
         ...(rawType === "response.output_item.done"
-          ? { closedBlock: Number(body.index ?? body.output_index ?? 0) }
+          ? { closedBlock: readIndex(body.index ?? body.output_index) }
           : {}),
       };
     },

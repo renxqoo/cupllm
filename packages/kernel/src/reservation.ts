@@ -53,6 +53,12 @@ export function exceedsVisibleInputCeiling(
   ceiling: string | undefined,
   visibleTokens: number | undefined,
 ): boolean {
+  if (visibleTokens !== undefined && (!Number.isSafeInteger(visibleTokens) || visibleTokens < 0)) {
+    throw new DomainError(
+      "billing_ceiling",
+      "visibleInputTokens must be a nonnegative safe integer",
+    );
+  }
   return (
     ceiling !== undefined && visibleTokens !== undefined && BigInt(visibleTokens) > BigInt(ceiling)
   );

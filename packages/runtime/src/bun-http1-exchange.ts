@@ -49,6 +49,8 @@ export function createHttp1ExchangeHandlers({
 
   const failExchange = (conn: PooledConn, ex: ActiveExchange, err: unknown) => {
     if (ex.finished) return;
+    if (!ex.canHaveDispatched && ex.onAttemptFail?.(conn, err)) return;
+    ex.cancelRace?.();
     ex.finished = true;
     conn.exchange = null;
     cleanupExchange(ex);

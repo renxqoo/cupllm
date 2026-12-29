@@ -106,7 +106,7 @@ function makeCnyAdmissionFixture(opts: {
     orgSettlementCurrency: "CNY",
     orgMinBalanceAtoms: 0n,
   };
-  void fx.quotaGuard.hydrateOrg({
+  void fx.quotaGuard.syncBalance({
     organizationId: apiKey.organizationId,
     currency: "CNY",
     cashAtoms: opts.orgBalanceCnyAtoms,

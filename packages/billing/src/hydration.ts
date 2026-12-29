@@ -242,7 +242,7 @@ export async function admitWithHydration(
     if (res.status === "MEMBER_CACHE_MISS") {
       await runSingleflight(sf.member, `${req.organizationId}:${res.memberUserId}`, () =>
         hydrateMemberAllocation(db, req.organizationId, res.memberUserId).then((s) =>
-          qg.hydrateMemberAllocation(s),
+          qg.syncMemberAllocation(s),
         ),
       );
       continue;
@@ -252,7 +252,7 @@ export async function admitWithHydration(
         hydrateOrgBalance(db, req.organizationId, res.nowMs).then((s) => {
           if (res.status === "CACHE_MISS" && s.hasPendingCharges)
             throw new B.QuotaUnavailableError("Pending charges require wallet recovery");
-          return qg.hydrateOrg(s);
+          return qg.syncBalance(s);
         }),
       ),
     ];
@@ -276,7 +276,7 @@ export async function admitWithHydration(
       tasks.push(
         runSingleflight(sf.member, `${req.organizationId}:${memberUserId}`, () =>
           hydrateMemberAllocation(db, req.organizationId, memberUserId).then((s) =>
-            qg.hydrateMemberAllocation(s),
+            qg.syncMemberAllocation(s),
           ),
         ),
       );

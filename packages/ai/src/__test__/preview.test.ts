@@ -473,6 +473,97 @@ test("symptom: a unary answer without choices is accepted", async () => {
   ).rejects.toMatchObject({ code: "invalid_upstream" });
 });
 
+test("symptom: same-protocol unary Responses extension status or finish-only Chat choice is rejected as 502 invalid_upstream while failures and pending jobs are rejected", async () => {
+  const responsesProvider: DeclarativeProvider = {
+    ...provider,
+    config: {
+      ...provider.config,
+      base_dialect: "openai_responses",
+      endpoints: { responses: { path: "/v1/responses" } },
+    },
+  };
+  const responsesRequest = {
+    resolved: responsesProvider,
+    baseUrl,
+    operation: "responses" as const,
+    upstreamModel,
+    stream: false,
+    clientBody: { model: "gpt-4o", input: "hi" },
+  };
+  const extensionStatus = await answerProviderExchange(responsesRequest, {
+    status: 200,
+    body: {
+      id: "resp_action",
+      status: "requires_action",
+      output: [],
+      usage: { input_tokens: 4, output_tokens: 0 },
+    },
+  });
+  expect(extensionStatus.body).toMatchObject({
+    id: "resp_action",
+    status: "requires_action",
+    output: [],
+  });
+
+  for (const pendingStatus of ["queued", "in_progress"] as const) {
+    await expect(
+      answerProviderExchange(responsesRequest, {
+        status: 200,
+        body: { id: "resp_pending", status: pendingStatus, output: [] },
+      }),
+    ).rejects.toMatchObject({ status: 502, code: "invalid_upstream" });
+  }
+
+  for (const failedStatus of ["failed", "cancelled", "expired"] as const) {
+    await expect(
+      answerProviderExchange(responsesRequest, {
+        status: 200,
+        body: { id: "resp_bad", status: failedStatus, output: [] },
+      }),
+    ).rejects.toMatchObject({ status: 502, code: "provider_failed" });
+  }
+
+  const chatRequest = {
+    resolved: provider,
+    baseUrl,
+    operation: "chat" as const,
+    upstreamModel,
+    stream: false,
+    clientBody,
+  };
+  const filtered = await answerProviderExchange(chatRequest, {
+    status: 200,
+    body: {
+      id: "chat_cf",
+      choices: [{ index: 0, message: {}, finish_reason: "content_filter" }],
+      usage: { prompt_tokens: 4, completion_tokens: 0 },
+    },
+  });
+  expect(filtered.body).toMatchObject({
+    id: "chat_cf",
+    choices: [{ index: 0, message: {}, finish_reason: "content_filter" }],
+  });
+
+  for (const failedReason of ["error", "network_error", "insufficient_system_resource"] as const) {
+    await expect(
+      answerProviderExchange(chatRequest, {
+        status: 200,
+        body: {
+          id: "chat_fail",
+          choices: [{ index: 0, message: {}, finish_reason: failedReason }],
+        },
+      }),
+    ).rejects.toMatchObject({ status: 502, code: "provider_failed" });
+  }
+
+  await expect(
+    answerProviderExchange(chatRequest, {
+      status: 200,
+      body: { id: "chat_empty", choices: [] },
+    }),
+  ).rejects.toMatchObject({ status: 502, code: "invalid_upstream" });
+});
+
 test.each([
   [
     "visible output at zero tokens",

@@ -29,7 +29,13 @@ export function createMemorySubsidyBudget(): (req: SubsidyBudgetRequest) => bigi
     }
     const left = req.maxPerHourAtoms - used;
     const cap = left < req.maxPerRequestAtoms ? left : req.maxPerRequestAtoms;
-    if (cap <= 0n || req.amountAtoms <= 0n) return 0n;
+    if (cap <= 0n || req.amountAtoms <= 0n) {
+      if (req.mode === "UP_TO") {
+        entries.delete(req.id);
+        if (entries.size === 0) budgets.delete(req.budgetKey);
+      }
+      return 0n;
+    }
     if (req.mode !== "UP_TO" && req.amountAtoms > cap) return 0n;
     const granted = req.amountAtoms < cap ? req.amountAtoms : cap;
     if (req.mode !== "CHECK") {

@@ -230,7 +230,7 @@ describe("Refund key-spend sync, usage-monitor, audit log, and async-task cancel
     };
 
     const qg1 = createMemoryQuotaGuard({ now: () => clockMs });
-    await qg1.hydrateOrg(makeOrgSnap(ORG_A, 10_000n, 3n));
+    await qg1.syncBalance(makeOrgSnap(ORG_A, 10_000n, 3n));
     await qg1.hydrateKey(
       {
         apiKeyId: KEY_1,

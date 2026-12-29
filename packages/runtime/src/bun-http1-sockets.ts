@@ -4,6 +4,7 @@ import {
   HEADER_END,
   MAX_HEADER_BYTES,
   notDispatched,
+  preDispatchTimeout,
   type ActiveExchange,
   type PooledConn,
 } from "./bun-http1-codec.ts";
@@ -31,10 +32,13 @@ export function createBunHttp1SocketHandlers({
   feedBody: (conn: PooledConn, ex: ActiveExchange, chunk: Buffer) => void;
   closeBodySink: (ex: ActiveExchange) => void;
 }) {
-  const dispatchAfterReady = (conn: PooledConn) => {
+  const dispatchAfterReady = (conn: PooledConn, reused = false) => {
     const ex = conn.exchange;
     if (!ex || ex.finished) {
       returnToIdle(conn);
+      return;
+    }
+    if (ex.onAttemptReady && !ex.onAttemptReady(conn)) {
       return;
     }
     if (ex.dispatchTimer) {
@@ -43,7 +47,13 @@ export function createBunHttp1SocketHandlers({
     }
     const expired = ex.dispatchDeadline !== undefined && !(performance.now() < ex.dispatchDeadline);
     if (ex.signal?.aborted || expired) {
-      failExchange(conn, ex, notDispatched());
+      failExchange(
+        conn,
+        ex,
+        ex.signal?.aborted
+          ? notDispatched("Upstream request cancelled before obtaining a connection")
+          : preDispatchTimeout(reused ? "wait" : conn.isTls ? "tls" : "connect"),
+      );
       return;
     }
     ex.canHaveDispatched = true;

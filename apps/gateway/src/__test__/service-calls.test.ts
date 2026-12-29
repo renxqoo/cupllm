@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { SettlementBatcher, SettlementItem } from "@gateway/billing";
+import type { FastUpstreamResult } from "@gateway/contracts";
 import { compileRatingPlan, type RateCard } from "@gateway/kernel";
 import { proxyInferenceRequest } from "../proxy.ts";
 import { buildServiceIndex, serviceRoutes } from "../services/catalog.ts";
@@ -15,6 +16,7 @@ type Options = {
   supplier?: Partial<RateCard>;
   doubleBackupPrice?: boolean;
   upstream?: () => Response;
+  fastUpstream?: () => FastUpstreamResult;
   auth?: { scheme: "header"; header_name: string } | { scheme: "query"; param_name: string };
 };
 
@@ -55,6 +57,7 @@ function setup(
     doubleBackupPrice,
     supplier,
     upstream,
+    fastUpstream,
   }: Options = {},
 ) {
   const first = serve(reply);
@@ -185,12 +188,19 @@ function setup(
   const deps = {
     ...fixture.deps,
     snapshotStore: { ...fixture.deps.snapshotStore, get: () => snapshot },
-    transport: upstream
+    transport: fastUpstream
       ? {
           ...fixture.deps.transport,
-          fetchFast: async () => ({ fast: false as const, response: upstream() }),
+          tryPrepareDispatchSync: () => null,
+          fetchFast: async () => fastUpstream(),
         }
-      : fixture.deps.transport,
+      : upstream
+        ? {
+            ...fixture.deps.transport,
+            tryPrepareDispatchSync: () => null,
+            fetchFast: async () => ({ fast: false as const, response: upstream() }),
+          }
+        : fixture.deps.transport,
   };
   const call = (path: string, init: RequestInit = { method: "POST", body: "{}" }) => {
     const url = `http://gw.local/v1/services${path}`;
@@ -677,3 +687,28 @@ test.each([
     expect(await holds()).toBe(0);
   },
 );
+
+test("symptom: non-ASCII relayed headers or content-type on service response crash after settlement", async () => {
+  const { call, charges, holds } = setup(ok, {
+    fastUpstream: () => ({
+      fast: true,
+      status: 200,
+      contentType: 'application/json; name="测试"',
+      headers: {
+        "content-type": 'application/json; name="测试"',
+        "content-disposition": 'attachment; filename="报告.pdf"',
+        "x-vendor-note": "中文备注",
+        etag: '"v1"',
+      },
+      body: new TextEncoder().encode('{"results":[1]}'),
+    }),
+  });
+  const response = await call("/web-data/search");
+  expect(response.status).toBe(200);
+  expect(response.headers.get("content-type")).toBe("application/json");
+  expect(response.headers.get("content-disposition")).toBeNull();
+  expect(response.headers.get("etag")).toBe('"v1"');
+  expect(await response.json()).toEqual({ results: [1] });
+  expect(charges()).toEqual([price]);
+  expect(await holds()).toBe(0);
+});

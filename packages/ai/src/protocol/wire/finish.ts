@@ -1,12 +1,23 @@
 import { optionalObject } from "../../values/errors.ts";
 import type { Protocol, UsageDialect } from "../../values/vocabulary.ts";
+function promptBlockReason(body: Record<string, unknown>): string | undefined {
+  const feedback = optionalObject(body.promptFeedback ?? body.prompt_feedback);
+  const raw = feedback.blockReason ?? feedback.block_reason;
+  if (typeof raw !== "string") return undefined;
+  const normalized = raw.trim().toUpperCase();
+  return normalized.length > 0 && normalized !== "BLOCK_REASON_UNSPECIFIED"
+    ? normalized
+    : undefined;
+}
+
 export function blockedPrompt(body: Record<string, unknown>): boolean {
-  const reason = optionalObject(body.promptFeedback).blockReason;
-  return typeof reason === "string" && reason.length > 0 && reason !== "BLOCK_REASON_UNSPECIFIED";
+  return promptBlockReason(body) !== undefined;
 }
 
 function hasCompletionValue(value: unknown): boolean {
-  return value !== null && value !== undefined && value !== "";
+  return (
+    value !== null && value !== undefined && (typeof value !== "string" || value.trim().length > 0)
+  );
 }
 
 export function reportsError(error: unknown): boolean {
@@ -39,16 +50,20 @@ export function streamFinishMarker(
   if (protocol === "responses") return undefined;
   if (protocol === "messages") {
     const reason = optionalObject(body.delta).stop_reason;
-    return type === "message_delta" && typeof reason === "string" && reason ? reason : undefined;
+    return type === "message_delta" && typeof reason === "string" && reason.trim().length > 0
+      ? reason.trim()
+      : undefined;
   }
-  if (protocol === "gemini" && blockedPrompt(body))
-    return String(optionalObject(body.promptFeedback).blockReason);
+  if (protocol === "gemini") {
+    const blockReason = promptBlockReason(body);
+    if (blockReason) return blockReason;
+  }
   const entries = protocol === "chat" ? body.choices : body.candidates;
   if (!Array.isArray(entries)) return undefined;
   const field = protocol === "chat" ? "finish_reason" : "finishReason";
   for (const raw of entries) {
     const reason = optionalObject(raw)[field];
-    if (typeof reason === "string" && reason) return reason;
+    if (typeof reason === "string" && reason.trim().length > 0) return reason.trim();
   }
 }
 

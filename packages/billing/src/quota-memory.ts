@@ -146,10 +146,38 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
     if (m.size === 0) holdsByOrg.delete(orgId);
     return n;
   };
+  const heldTotals = (
+    orgId: string | undefined,
+    filter?: { readonly apiKeyId?: string; readonly windowKey?: string; readonly userId?: string },
+  ) => {
+    let reserved = 0n;
+    let overdraft = 0n;
+    let inflight = 0;
+    let count = 0;
+    const scan = (m: Map<string, HoldEntry> | undefined) => {
+      if (!m) return;
+      for (const h of m.values()) {
+        if (
+          filter?.apiKeyId &&
+          (h.apiKeyId !== filter.apiKeyId || h.windowKey !== filter.windowKey)
+        )
+          continue;
+        if (filter?.userId && h.memberUserId !== filter.userId) continue;
+        reserved += h.holdAtoms;
+        overdraft += h.overdraftAtoms;
+        if (h.inflight) inflight += 1;
+        count += 1;
+      }
+    };
+    if (orgId) scan(holdsByOrg.get(orgId));
+    else for (const m of holdsByOrg.values()) scan(m);
+    return { reserved, overdraft, inflight, count };
+  };
   const applyOrg = (s: B.HydratedOrgBalance, pending: boolean) => {
-    B.assertLuaSafeAtoms(s.exactAvailAtoms, "exactAvailAtoms");
+    B.assertOrgBalance(s);
     const [asOf, cur] = [Math.trunc(s.hydratedAsOfMs), orgs.get(s.organizationId)];
     if (!cur) {
+      const held = heldTotals(s.organizationId);
       orgs.set(s.organizationId, {
         organizationId: s.organizationId,
         availAtoms: s.exactAvailAtoms,
@@ -157,10 +185,10 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
         hydratedAsOfMs: asOf,
         frozenDebt: s.frozenDebt,
         nextExpiryMs: Math.trunc(s.nextExpiryMs),
-        reservedAtoms: 0n,
-        overdraftAtoms: 0n,
-        inflight: 0,
-        holdsCount: 0,
+        reservedAtoms: held.reserved,
+        overdraftAtoms: held.overdraft,
+        inflight: held.inflight,
+        holdsCount: held.count,
         recheck: pending,
       });
       return true;
@@ -168,15 +196,23 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
     const atLeastCurrent =
       s.balanceVersion > cur.balanceVersion ||
       (s.balanceVersion === cur.balanceVersion && asOf >= cur.hydratedAsOfMs);
-    if (!pending && atLeastCurrent) {
-      cur.recheck = false;
-    }
+    const strictlyNewer =
+      s.balanceVersion > cur.balanceVersion ||
+      (s.balanceVersion === cur.balanceVersion && asOf > cur.hydratedAsOfMs);
+    const needClearRecheck = !pending && cur.recheck && atLeastCurrent;
     if (
-      s.balanceVersion < cur.balanceVersion ||
-      (s.balanceVersion === cur.balanceVersion && asOf <= cur.hydratedAsOfMs)
+      s.balanceVersion === cur.balanceVersion &&
+      cur.availAtoms === s.exactAvailAtoms &&
+      cur.frozenDebt === s.frozenDebt &&
+      cur.nextExpiryMs === Math.trunc(s.nextExpiryMs) &&
+      !needClearRecheck
     ) {
       return false;
     }
+    if (!strictlyNewer && !needClearRecheck) {
+      return false;
+    }
+    if (needClearRecheck) cur.recheck = false;
     cur.availAtoms = s.exactAvailAtoms;
     cur.balanceVersion = s.balanceVersion;
     cur.hydratedAsOfMs = asOf;
@@ -189,11 +225,20 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
     const expMs = B.resolveWindowExpireSec(s.windowKey, win) * 1000;
     const cur = activeKey(s.apiKeyId, s.windowKey, nowMs);
     if (cur && s.spendVersion <= cur.spendVersion) return false;
+    const held = cur
+      ? cur.reservedAtoms
+      : (() => {
+          const t = heldTotals(s.organizationId, {
+            apiKeyId: s.apiKeyId,
+            windowKey: s.windowKey,
+          });
+          return t.reserved + t.overdraft;
+        })();
     keySpend.set(ksKey(s.apiKeyId, s.windowKey), {
       apiKeyId: s.apiKeyId,
       windowKey: s.windowKey,
       spentAtoms: s.spentAtoms,
-      reservedAtoms: cur?.reservedAtoms ?? 0n,
+      reservedAtoms: held,
       spendVersion: s.spendVersion,
       expireAtMs: expMs > 0 ? expMs : (cur?.expireAtMs ?? 0),
     });
@@ -209,12 +254,18 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
         (s.allocationVersion === cur.allocationVersion && !(s.revoked && !cur.revoked)))
     )
       return false;
+    const held = cur
+      ? cur.reservedAtoms
+      : (() => {
+          const t = heldTotals(s.organizationId, { userId: s.userId });
+          return t.reserved + t.overdraft;
+        })();
     memberAllocs.set(key, {
       organizationId: s.organizationId,
       userId: s.userId,
       allocatedAtoms: s.allocatedAtoms,
       spentAtoms: s.spentAtoms,
-      reservedAtoms: cur?.reservedAtoms ?? 0n,
+      reservedAtoms: held,
       allocationVersion: s.allocationVersion,
       expiresAtMs: Math.trunc(s.expiresAtMs),
       revoked: s.revoked,
@@ -252,15 +303,23 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
     return { keys, tightest, rejected };
   };
 
-  const syncBalance = async (s: B.HydratedOrgBalance) => applyOrg(s, Boolean(s.hasPendingCharges));
+  const syncBalance = async (s: B.HydratedOrgBalance) => applyOrg(s, s.hasPendingCharges === true);
   return {
     async countRequest(req) {
-      const nowMs = Math.trunc(req.nowMs ?? clock());
+      const nowMs = B.assertNonNegFiniteMs(req.nowMs ?? clock(), "nowMs");
       if ((++reserveOps & 255) === 0) pruneMaps(nowMs);
       const { keys, rejected } = checkRequests(
         [
-          { scope: "org", lim: req.orgRpmLimit ?? 0, prefix: `org:${req.organizationId}` },
-          { scope: "api_key", lim: req.rpmLimit ?? 0, prefix: `key:${req.apiKeyId}` },
+          {
+            scope: "org",
+            lim: B.assertNonNegLimit(req.orgRpmLimit, "orgRpmLimit"),
+            prefix: `org:${req.organizationId}`,
+          },
+          {
+            scope: "api_key",
+            lim: B.assertNonNegLimit(req.rpmLimit, "rpmLimit"),
+            prefix: `key:${req.apiKeyId}`,
+          },
         ],
         nowMs,
       );
@@ -269,7 +328,7 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
       return { allowed: true };
     },
     async reserve(req: B.ReserveRequest): Promise<B.ReserveResult> {
-      const nowMs = Math.trunc(req.nowMs ?? clock());
+      const nowMs = B.assertNonNegFiniteMs(req.nowMs ?? clock(), "nowMs");
       if ((++reserveOps & 255) === 0) pruneMaps(nowMs);
       const n = B.normalizeReserveRequest(req, defTtl, defGw, nowMs);
       const rej = (reason: B.ReserveRejectReason, rateLimit?: B.RateLimitInfo): B.ReserveResult =>
@@ -334,7 +393,7 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
       let tightTok: B.RateLimitHeaderState | undefined;
       const activeTpmKeys: string[] = [];
       let tpmMask = 0;
-      if (n.estTokens > 0n) {
+      {
         const tpmChecks: readonly {
           scope: B.RateLimitScope;
           lim: bigint;
@@ -361,6 +420,7 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
             bit: 8,
           },
         ];
+        const probe = n.estTokens > 0n ? n.estTokens : 1n;
         let tpmRej: {
           scope: B.RateLimitScope;
           lim: number;
@@ -372,7 +432,7 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
           const ev = evaluateSlidingWindow(
             tpm.get(`${c.prefix}:${b - 1}`) ?? 0n,
             tpm.get(`${c.prefix}:${b}`) ?? 0n,
-            n.estTokens,
+            probe,
             c.lim,
             nowMs,
           );
@@ -388,9 +448,11 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
           } else {
             activeTpmKeys.push(`${c.prefix}:${b}`);
             tpmMask |= c.bit;
+            const remaining =
+              n.estTokens > 0n ? ev.remaining : Math.min(ev.limit, ev.remaining + 1);
             tightTok = pickTightestHeader(tightTok, {
               limit: ev.limit,
-              remaining: ev.remaining,
+              remaining,
               resetMs: ev.resetMs,
             });
           }
@@ -498,12 +560,11 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
       B.assertNonNegAtoms(minBal, "minBalanceAtoms");
       const spendLimit = topUpOpts?.spendLimitAtoms ?? null;
       if (spendLimit !== null) B.assertNonNegAtoms(spendLimit, "spendLimitAtoms");
+      const nowMs = B.assertNonNegFiniteMs(topUpOpts?.nowMs ?? clock(), "nowMs");
       const o = orgs.get(orgId);
-      if (!o) return { status: "REJECT", reason: "ORG_UNHYDRATED" };
+      if (!o || o.recheck) return { status: "REJECT", reason: "ORG_UNHYDRATED" };
       const h = holdsByOrg.get(orgId)?.get(requestId);
       if (!h || !h.inflight) return { status: "REJECT", reason: "HOLD_NOT_FOUND" };
-      if (deltaAtoms === 0n) return { status: "OK", newHoldAtoms: h.holdAtoms };
-      const nowMs = Math.trunc(topUpOpts?.nowMs ?? clock());
       if (o.frozenDebt) return { status: "REJECT", reason: "FROZEN_DEBT" };
       if (o.nextExpiryMs > 0 && nowMs >= o.nextExpiryMs)
         return { status: "REJECT", reason: "STALE_EXPIRY" };
@@ -529,6 +590,7 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
         )
           return { status: "REJECT", reason: "MEMBER_ALLOCATION_EXCEEDED" };
       }
+      if (deltaAtoms === 0n) return { status: "OK", newHoldAtoms: h.holdAtoms };
       h.holdAtoms += deltaAtoms;
       o.reservedAtoms += deltaAtoms;
       if (ke) ke.reservedAtoms += deltaAtoms;
@@ -539,14 +601,16 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
       B.assertNonNegAtoms(targetAtoms, "targetAtoms");
       const o = orgs.get(orgId);
       const h = holdsByOrg.get(orgId)?.get(requestId);
-      if (!o || !h || !h.inflight) return null;
+      if (!h || !h.inflight) return null;
       const coveredAtoms = h.holdAtoms + h.overdraftAtoms;
       const releasedAtoms = coveredAtoms - targetAtoms;
       if (releasedAtoms > 0n) {
         const holdAtoms = h.holdAtoms < targetAtoms ? h.holdAtoms : targetAtoms;
         const overdraftAtoms = targetAtoms - holdAtoms;
-        o.reservedAtoms = sub0(o.reservedAtoms, h.holdAtoms - holdAtoms);
-        o.overdraftAtoms = sub0(o.overdraftAtoms, h.overdraftAtoms - overdraftAtoms);
+        if (o) {
+          o.reservedAtoms = sub0(o.reservedAtoms, h.holdAtoms - holdAtoms);
+          o.overdraftAtoms = sub0(o.overdraftAtoms, h.overdraftAtoms - overdraftAtoms);
+        }
         const key =
           h.apiKeyId && h.windowKey
             ? activeKey(h.apiKeyId, h.windowKey, Math.trunc(clock()))
@@ -559,28 +623,26 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
       }
       return { holdAtoms: h.holdAtoms, overdraftAtoms: h.overdraftAtoms };
     },
-    renewHold: async (orgId, reqId, ttlMs = defTtl) => {
-      const h = holdsByOrg.get(orgId)?.get(reqId);
-      if (!h) return false;
-      h.expiresAtMs = Math.max(h.expiresAtMs, Math.trunc(clock()) + Math.trunc(ttlMs));
-      return true;
-    },
     renewHoldBatch: async (items) => {
       if (!items.length) return [];
       const nowMs = Math.trunc(clock());
       return items.map((item) => {
+        B.assertNoPipe(item.orgId, "orgId");
+        B.assertNoPipe(item.requestId, "requestId");
+        const ttlMs = B.assertPositiveTtlMs(item.ttlMs ?? defTtl, "ttlMs");
         const h = holdsByOrg.get(item.orgId)?.get(item.requestId);
         if (!h) return false;
-        h.expiresAtMs = Math.max(h.expiresAtMs, nowMs + Math.trunc(item.ttlMs ?? defTtl));
+        h.expiresAtMs = Math.max(h.expiresAtMs, nowMs + ttlMs);
         return true;
       });
     },
     releaseHold: async (orgId, reqId) => dropHold(orgId, reqId, 0n) !== null,
     async keepHold(req) {
+      B.assertKeepHoldRequest(req);
       const { organizationId, requestId, holdAtoms } = req;
       dropHold(organizationId, requestId, req.actualTokens);
       const o = orgs.get(organizationId);
-      if (!o) return false;
+      if (holdAtoms <= 0n && !o) return false;
       const nowMs = Math.trunc(clock());
       const ks = keySpend.get(ksKey(req.apiKeyId ?? "", req.spendWindowKey ?? ""));
       const ma = memberAllocs.get(maKey(organizationId, req.memberUserId ?? ""));
@@ -591,8 +653,8 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
         holdAtoms,
         overdraftAtoms: 0n,
         apiKeyId: req.apiKeyId ?? "",
-        windowKey: ks ? (req.spendWindowKey ?? "") : "",
-        memberUserId: ma ? (req.memberUserId ?? "") : "",
+        windowKey: req.spendWindowKey ?? "",
+        memberUserId: req.memberUserId ?? "",
         modelId: "",
         gwId: "",
         createdAtMs: nowMs,
@@ -604,45 +666,59 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
         tpmEst: 0n,
         tpmMask: 0,
       });
-      o.reservedAtoms += holdAtoms;
-      o.holdsCount += 1;
-      if (ks) ks.reservedAtoms += holdAtoms;
-      if (ma) ma.reservedAtoms += holdAtoms;
-      return true;
-    },
-    async syncSettle(req: B.SyncSettleRequest) {
-      const atok = req.actualTokens !== undefined ? req.actualTokens : null;
-      const h = req.requestId ? dropHold(req.organizationId, req.requestId, atok) : null;
-      const orgUpdated = applyOrg(req.orgBalance, true);
-      const apiKeyId = req.keySpend?.apiKeyId || h?.apiKeyId || "";
-      const windowKey = req.keySpend?.windowKey || h?.windowKey || "";
-      const keyUpdated =
-        req.keySpend && apiKeyId && windowKey
-          ? applyKey(
-              { ...req.keySpend, apiKeyId, windowKey },
-              req.keySpendWindow ?? undefined,
-              Math.trunc(clock()),
-            )
-          : false;
-      const result: B.SyncSettleResult = { released: h !== null, orgUpdated, keyUpdated };
-      if (req.memberAllocation) {
-        result.memberUpdated = applyMember(req.memberAllocation);
+      if (o) {
+        o.reservedAtoms += holdAtoms;
+        o.holdsCount += 1;
       }
-      return result;
+      if (ks && holdAtoms > 0n) ks.reservedAtoms += holdAtoms;
+      if (ma && holdAtoms > 0n) ma.reservedAtoms += holdAtoms;
+      return true;
     },
     async syncSettleBatch(reqs) {
       if (!reqs.length) return [];
-      const settled = await Promise.allSettled(
-        reqs.map((r) => Promise.resolve().then(() => this.syncSettle(r))),
-      );
-      const failed = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
-      if (failed) throw failed.reason;
-      return settled.map((r) => (r as PromiseFulfilledResult<B.SyncSettleResult>).value);
+      const { byOrg, hasError, firstError } = B.groupValidSyncSettles(reqs);
+      const nowMs = Math.trunc(clock());
+      const out = Array.from<B.SyncSettleResult>({ length: reqs.length });
+      for (const [orgId, entries] of byOrg) {
+        const bestOrg = B.selectBestOrgBalance(entries.map((e) => e.req.orgBalance));
+        const holds = entries.map(({ req }) =>
+          req.requestId ? dropHold(orgId, req.requestId, req.actualTokens ?? null) : null,
+        );
+        const cur = orgs.get(orgId);
+        const orgState: B.OrgSyncState = cur
+          ? {
+              ver: cur.balanceVersion,
+              asOf: cur.hydratedAsOfMs,
+              avail: cur.availAtoms,
+              frozen: cur.frozenDebt,
+              nextExp: cur.nextExpiryMs,
+            }
+          : { ver: -1n, asOf: -1, avail: null, frozen: false, nextExp: 0 };
+        const orgApplied = applyOrg(bestOrg, true);
+        for (let i = 0; i < entries.length; i++) {
+          const { idx, req } = entries[i]!;
+          const h = holds[i] ?? null;
+          const orgUpdated = B.stepOrgSyncUpdated(orgState, req.orgBalance, orgApplied);
+          const apiKeyId = req.keySpend?.apiKeyId || h?.apiKeyId || "";
+          const windowKey = req.keySpend?.windowKey || h?.windowKey || "";
+          const keyUpdated =
+            req.keySpend && apiKeyId && windowKey
+              ? applyKey(
+                  { ...req.keySpend, apiKeyId, windowKey },
+                  req.keySpendWindow ?? undefined,
+                  nowMs,
+                )
+              : false;
+          const res: B.SyncSettleResult = { released: h !== null, orgUpdated, keyUpdated };
+          if (req.memberAllocation) res.memberUpdated = applyMember(req.memberAllocation);
+          out[idx] = res;
+        }
+      }
+      if (hasError) throw firstError;
+      return out;
     },
     syncBalance,
-    hydrateOrg: syncBalance,
     hydrateKey: async (s, w) => applyKey(s, w, Math.trunc(clock())),
-    hydrateMemberAllocation: async (s) => applyMember(s),
     syncMemberAllocation: async (s) => applyMember(s),
     heartbeat: async (gwId, ttlSec = B.DEFAULT_GATEWAY_HEARTBEAT_TTL_SEC) => {
       B.assertNoPipe(gwId, "gwId");
@@ -671,15 +747,17 @@ export function createMemoryQuotaGuard(options?: MemoryQuotaGuardOptions): B.Quo
       }
       return { orgsScanned: ids.length, holdsSwept };
     },
-    applySubsidy: async (req) => applySubsidy(req),
+    applySubsidy: async (req) => applySubsidy({ ...req, nowMs: B.assertSubsidyRequest(req) }),
     publishConfigEpoch: async () => ++configEpoch,
     getConfigEpoch: async () => configEpoch,
     revokeKeyTombstone: async (h, ttlSec) => {
-      revoked.set(h, ttlSec !== undefined && ttlSec > 0 ? Math.trunc(clock()) + ttlSec * 1000 : 0);
+      if (ttlSec !== undefined && (!Number.isFinite(ttlSec) || ttlSec < 0))
+        throw new B.BillingError("INVALID_ARGUMENT", "ttlSec must be finite and nonnegative");
+      const exp =
+        ttlSec && ttlSec > 0 ? Math.trunc(clock()) + Math.max(1, Math.ceil(ttlSec)) * 1000 : 0;
+      revoked.set(h, exp);
     },
-    clearKeyTombstone: async (h) => {
-      revoked.delete(h);
-    },
+    clearKeyTombstone: async (h) => void revoked.delete(h),
     isKeyRevoked: async (h) => isRevokedAt(h, Math.trunc(clock())),
     inspectOrgState: async (orgId) => {
       const o = orgs.get(orgId);

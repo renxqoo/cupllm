@@ -22,12 +22,16 @@ export function readFinish(
   { finishes, failures }: FinishVocabulary,
   answered: boolean,
 ): Finish | undefined {
-  if (reason === null || reason === undefined || reason === "") return undefined;
-  const name = String(reason);
-  if (failures.has(name) && answered) return "length";
-  if (failures.has(name))
+  if (reason === null || reason === undefined) return undefined;
+  const name = String(reason).trim();
+  if (!name) return undefined;
+  const lower = name.toLowerCase();
+  const upper = name.toUpperCase();
+  const failed = failures.has(name) || failures.has(lower) || failures.has(upper);
+  if (failed && answered) return "length";
+  if (failed)
     throw new ModelError(502, "provider_failed", "Provider ended the response with a failure");
-  return finishes.get(name) ?? "stop";
+  return finishes.get(name) ?? finishes.get(lower) ?? finishes.get(upper) ?? "stop";
 }
 
 export function isIncomplete(finish: Finish): boolean {

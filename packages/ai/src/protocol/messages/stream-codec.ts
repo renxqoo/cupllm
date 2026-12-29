@@ -1,6 +1,57 @@
-import type { StreamCodec } from "../ir/stream.ts";
+import { isPlainObject, text } from "../../values/errors.ts";
+import type { StreamCodec, StreamNonTextOutput } from "../ir/stream.ts";
+import { hasExtraPayload } from "../shared/native-payload.ts";
+import { isServerToolBlock } from "./code-execution.ts";
 import { createMessagesStreamDecoder } from "./stream-decode.ts";
 import { createMessagesStreamWriter } from "./stream-write.ts";
+
+const STANDARD_MESSAGES_DELTA_TYPES = new Set([
+  "text_delta",
+  "thinking_delta",
+  "signature_delta",
+  "input_json_delta",
+  "citations_delta",
+]);
+
+const STANDARD_MESSAGES_BLOCK_TYPES = new Set([
+  "text",
+  "thinking",
+  "redacted_thinking",
+  "tool_use",
+  "mcp_tool_use",
+  "mcp_tool_result",
+  "container_upload",
+]);
+
+const TYPE_META_FIELDS = new Set(["type"]);
+const BLOCK_META_FIELDS = new Set(["type", "id", "status", "index"]);
+
+export function hasMessagesBlockPayload(block: unknown): boolean {
+  if (!isPlainObject(block)) return false;
+  const blockType = text(block.type);
+  return (
+    Boolean(blockType) &&
+    !STANDARD_MESSAGES_BLOCK_TYPES.has(blockType) &&
+    !isServerToolBlock(block) &&
+    hasExtraPayload(block, BLOCK_META_FIELDS)
+  );
+}
+
+function hasMessagesNativePayload(
+  type: string,
+  body: Record<string, unknown>,
+): StreamNonTextOutput | undefined {
+  if (type === "content_block_delta" && isPlainObject(body.delta)) {
+    const deltaType = text(body.delta.type);
+    return !STANDARD_MESSAGES_DELTA_TYPES.has(deltaType) &&
+      hasExtraPayload(body.delta, TYPE_META_FIELDS)
+      ? { other: true }
+      : undefined;
+  }
+  if (type === "content_block_start")
+    return hasMessagesBlockPayload(body.content_block) ? { other: true } : undefined;
+  return undefined;
+}
 
 export const messagesStreamCodec: StreamCodec = {
   delivery: "closed",
@@ -9,6 +60,7 @@ export const messagesStreamCodec: StreamCodec = {
   holdsTerminal: true,
   allowsTrailer: false,
   repeatsOutput: false,
+  hasNativePayload: hasMessagesNativePayload,
   createDecoder: createMessagesStreamDecoder,
   createWriter: createMessagesStreamWriter,
 };

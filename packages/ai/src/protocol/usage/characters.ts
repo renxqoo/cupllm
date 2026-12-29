@@ -147,7 +147,7 @@ export function requestCharacters(
       return contentCharacters(body.input);
     case "transcription":
     case "translation":
-      return textCharacters(body.prompt ?? "");
+      return textCharacters(body.prompt ?? "") ?? sumCharacters(body.prompt, textCharacters);
     case "rerank": {
       const query = textCharacters(body.query ?? "");
       const docs = sumCharacters(body.documents, (entry) => {

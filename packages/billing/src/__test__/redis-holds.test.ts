@@ -105,7 +105,7 @@ describe("Cross-instance Redis holds", () => {
     const qg = createRedisQuotaGuard(redisUrl, { keyPrefix: prefix, defaultGwId: "gw-cold" });
     try {
       const orgId = nextOrgId();
-      await qg.hydrateOrg(makeOrgSnap(orgId, 1_000_000n, 1n));
+      await qg.syncBalance(makeOrgSnap(orgId, 1_000_000n, 1n));
       const res = await Promise.all(
         Array.from({ length: 16 }, (_, i) =>
           qg.reserve({
@@ -141,7 +141,7 @@ describe("Cross-instance Redis holds", () => {
     const observer = createRedisQuotaGuard(redisUrl, { keyPrefix });
     const organizationId = nextOrgId();
     try {
-      await observer.hydrateOrg(makeOrgSnap(organizationId, 1_000n, 1n));
+      await observer.syncBalance(makeOrgSnap(organizationId, 1_000n, 1n));
       const results = Promise.allSettled(
         [1, 2, 3].map((i) =>
           gateway.reserve({ organizationId, requestId: "closing-" + i, maxEstAtoms: 100n }),
@@ -170,7 +170,7 @@ describe("Cross-instance Redis holds", () => {
     try {
       const orgId = nextOrgId();
       const initAvail = 10_000_000n;
-      await qg.hydrateOrg(makeOrgSnap(orgId, initAvail, 1n));
+      await qg.syncBalance(makeOrgSnap(orgId, initAvail, 1n));
       let { avail, ver } = await warmUpOrg(qg, orgId, 24, initAvail);
 
       const beforeEvalSha = await getEvalShaCalls();
@@ -259,7 +259,7 @@ describe("Cross-instance Redis holds", () => {
       const wk = computeSpendWindowKey("DAILY", Date.now());
       const initAvail = 50_000_000n;
       const spendLimit = 10_000_000n;
-      await qg.hydrateOrg(makeOrgSnap(orgId, initAvail, 1n));
+      await qg.syncBalance(makeOrgSnap(orgId, initAvail, 1n));
       await qg.hydrateKey(makeKeySnap(keyId, wk, 0n, 1n), "DAILY");
       let { avail, ver, keySpent, keyVer } = await warmUpOrg(qg, orgId, 24, initAvail, {
         apiKeyId: keyId,
@@ -335,7 +335,7 @@ describe("Cross-instance Redis holds", () => {
     });
     try {
       const orgId = nextOrgId();
-      await gw.hydrateOrg(makeOrgSnap(orgId, 10_000_000n, 1n));
+      await gw.syncBalance(makeOrgSnap(orgId, 10_000_000n, 1n));
       await consoleQg.revokeKeyTombstone("kh-pre-revoked");
 
       await warmUpOrg(gw, orgId, 24, 10_000_000n, { keyHash: "kh-active" });
@@ -408,7 +408,7 @@ describe("Cross-instance Redis holds", () => {
     });
     try {
       const orgId = nextOrgId();
-      await qg.hydrateOrg(makeOrgSnap(orgId, 100_000n, 1n));
+      await qg.syncBalance(makeOrgSnap(orgId, 100_000n, 1n));
       const { ver } = await warmUpOrg(qg, orgId, 24, 100_000n);
 
       await qg.syncBalance(makeOrgSnap(orgId, 10_000n, ver + 1n));
@@ -448,7 +448,7 @@ describe("Cross-instance Redis holds", () => {
       ]);
 
       const org2 = nextOrgId();
-      await qg.hydrateOrg(makeOrgSnap(org2, 200_000n, 1n));
+      await qg.syncBalance(makeOrgSnap(org2, 200_000n, 1n));
       const w2 = await warmUpOrg(qg, org2, 24, 200_000n);
       await qg.syncBalance(makeOrgSnap(org2, 16_000n, w2.ver + 1n));
       const rFirst = await qg.reserve({
@@ -491,7 +491,7 @@ describe("Cross-instance Redis holds", () => {
       const orgId = nextOrgId();
       const keyId = nextKeyId(99);
       const wk = computeSpendWindowKey("DAILY", Date.now());
-      await deadGw.hydrateOrg(makeOrgSnap(orgId, 20_000_000n, 1n));
+      await deadGw.syncBalance(makeOrgSnap(orgId, 20_000_000n, 1n));
       await deadGw.hydrateKey(makeKeySnap(keyId, wk, 0n, 1n), "DAILY");
       await warmUpOrg(deadGw, orgId, 24, 20_000_000n, {
         apiKeyId: keyId,
@@ -551,8 +551,8 @@ describe("Cross-instance Redis holds", () => {
     try {
       const orgA = nextOrgId();
       const orgB = nextOrgId();
-      await consoleQg.hydrateOrg(makeOrgSnap(orgA, 10_000_000n, 1n));
-      await consoleQg.hydrateOrg(makeOrgSnap(orgB, 10_000_000n, 1n));
+      await consoleQg.syncBalance(makeOrgSnap(orgA, 10_000_000n, 1n));
+      await consoleQg.syncBalance(makeOrgSnap(orgB, 10_000_000n, 1n));
       const wA = await warmUpOrg(gw, orgA, 24, 10_000_000n);
       const wB = await warmUpOrg(gw, orgB, 24, 10_000_000n);
 

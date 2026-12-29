@@ -155,7 +155,7 @@ export function createProviderUnaryBody(
         modified = true;
       } else {
         if (isReviewedOperation(operation))
-          assertSuccessfulResponse(adaptedBody, operation, chatReasoningPath);
+          assertSuccessfulResponse(adaptedBody, operation, chatReasoningPath, true);
         const placed = placeCandidates(
           adaptedBody,
           operation,

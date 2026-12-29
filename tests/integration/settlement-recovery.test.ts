@@ -86,7 +86,7 @@ async function setup() {
     cashAtoms: 1_000n,
     idempotencyKey: `topup-${orgId}`,
   });
-  await guard.hydrateOrg(await hydrateOrgBalance(infra.db, orgId));
+  await guard.syncBalance(await hydrateOrgBalance(infra.db, orgId));
   const lease = await guard.reserve({
     organizationId: orgId,
     requestId: item.requestId,

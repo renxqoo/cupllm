@@ -36,6 +36,8 @@ import { prepareStoredTurn } from "../stored-responses.ts";
 import type { DecodedInferenceRequest, GatewayDeps } from "./types.ts";
 
 const outputlessOperations = new Set<Operation>(["embeddings", "rerank", "moderations"]);
+const MULTIPART_ARRAY_FIELDS = new Set(["image", "image[]", "timestamp_granularities[]", "prompt"]);
+const FORBIDDEN_FORM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -76,13 +78,23 @@ async function parseRequestPayload(input: OpenRequestInput): Promise<{
     const entries: [string, string | File][] = [];
     const clientBody: Record<string, unknown> = {};
     for (const [key, value] of form.entries()) {
+      if (FORBIDDEN_FORM_KEYS.has(key)) {
+        throw new GatewayError(400, "invalid_request", `Invalid multipart form field: ${key}`);
+      }
       entries.push([key, value]);
       if (typeof value === "string") {
-        const existing = clientBody[key];
-        if (existing === undefined) {
-          clientBody[key] = value;
-        } else if (key !== "model") {
+        if (Object.hasOwn(clientBody, key)) {
+          if (!MULTIPART_ARRAY_FIELDS.has(key)) {
+            throw new GatewayError(
+              400,
+              "invalid_request",
+              `Duplicate multipart form field: ${key}`,
+            );
+          }
+          const existing = clientBody[key];
           clientBody[key] = Array.isArray(existing) ? [...existing, value] : [existing, value];
+        } else {
+          clientBody[key] = value;
         }
       }
     }

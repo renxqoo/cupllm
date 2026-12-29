@@ -18,6 +18,12 @@ export function quoteCompiledSnapshotReservation(
   if (outputBound !== "ceiling" && (!Number.isSafeInteger(outputBound) || outputBound < 0)) {
     throw new DomainError("billing_ceiling", "outputBound must be a nonnegative safe integer");
   }
+  if (
+    measurement.images !== undefined &&
+    (!Number.isSafeInteger(measurement.images) || measurement.images < 1)
+  ) {
+    throw new DomainError("billing_ceiling", "images must be a positive safe integer");
+  }
   const { candidates = 1 } = measurement;
   if (
     !Number.isSafeInteger(candidates) ||

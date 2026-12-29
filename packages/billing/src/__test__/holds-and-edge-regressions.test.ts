@@ -80,7 +80,7 @@ describe("Redis holds, minBalance, and EdgeIpGuard regressions", () => {
     });
     try {
       const orgId = nextOrgId();
-      await qg.hydrateOrg(makeOrgSnap(orgId, 10_000_000n, 1n));
+      await qg.syncBalance(makeOrgSnap(orgId, 10_000_000n, 1n));
 
       const warmIds = Array.from({ length: 4 }, (_, i) => `ksl-w-${i}`);
       for (const requestId of warmIds) {
@@ -111,7 +111,7 @@ describe("Redis holds, minBalance, and EdgeIpGuard regressions", () => {
       await qg.releaseHold(orgId, "ksl-esc-unbound");
 
       const mem = createMemoryQuotaGuard();
-      await mem.hydrateOrg(makeOrgSnap(orgId, 10_000n, 1n));
+      await mem.syncBalance(makeOrgSnap(orgId, 10_000n, 1n));
       expect(
         (await mem.reserve({ organizationId: orgId, requestId: "mem-unbound", maxEstAtoms: 100n }))
           .status,
@@ -135,7 +135,7 @@ describe("Redis holds, minBalance, and EdgeIpGuard regressions", () => {
     try {
       const checkGuard = async (qg: QuotaGuard, tag: string) => {
         const orgId = nextOrgId();
-        await qg.hydrateOrg(makeOrgSnap(orgId, 500n, 1n));
+        await qg.syncBalance(makeOrgSnap(orgId, 500n, 1n));
 
         const r1 = await qg.reserve({
           organizationId: orgId,
@@ -189,7 +189,7 @@ describe("Redis holds, minBalance, and EdgeIpGuard regressions", () => {
       });
       try {
         const orgId = nextOrgId();
-        await escQg.hydrateOrg(makeOrgSnap(orgId, 100_000n, 1n));
+        await escQg.syncBalance(makeOrgSnap(orgId, 100_000n, 1n));
         const warmIds = Array.from({ length: 4 }, (_, i) => `mbw-${i}`);
         for (const requestId of warmIds) {
           expect(

@@ -78,8 +78,13 @@ export function limitStops(
   return accepted.length ? accepted : undefined;
 }
 
-export function readOutputLimit(value: unknown, { result, unsupported }: RequestDecodeContext) {
+export function readOutputLimit(
+  value: unknown,
+  { result, unsupported }: RequestDecodeContext,
+  literal?: string,
+) {
   if (value === undefined || value === null) return;
-  if (!Number.isSafeInteger(value) || Number(value) <= 0) unsupported("output token limit");
+  if (literal !== undefined || !Number.isSafeInteger(value) || Number(value) <= 0)
+    unsupported("output token limit");
   result.maxTokens = Number(value);
 }

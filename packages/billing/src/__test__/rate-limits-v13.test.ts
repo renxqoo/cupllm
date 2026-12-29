@@ -30,7 +30,7 @@ describe("V13-7, V13-8, V13-9 multi-dimensional sliding-window rate limits & TPM
   test("V13-8a & V13-8b: exact integer sliding-window retry_after_ms and boundary pass at +0ms vs reject at -1ms", async () => {
     let now = 60_000;
     const qg = createMemoryQuotaGuard({ now: () => now, defaultGwId: "gw-1" });
-    await qg.hydrateOrg(snap(1n));
+    await qg.syncBalance(snap(1n));
 
     for (let i = 0; i < 10; i++) {
       const r = await qg.reserve({
@@ -167,7 +167,7 @@ describe("V13-7, V13-8, V13-9 multi-dimensional sliding-window rate limits & TPM
 
   test("V13-8c & V13-8d: reports tightest dimension header on OK and 60000ms single-exceeds on TPM", async () => {
     const qg = createMemoryQuotaGuard({ now: () => 180_000, defaultGwId: "gw-1" });
-    await qg.hydrateOrg(snap(1n));
+    await qg.syncBalance(snap(1n));
 
     const ok = await qg.reserve({
       organizationId: ORG_A,
@@ -213,7 +213,7 @@ describe("V13-7, V13-8, V13-9 multi-dimensional sliding-window rate limits & TPM
 
   test("V13-7a, V13-7b, V13-7c: zero dirty counts on TPM/balance/concurrency reject across all dimensions", async () => {
     const qg = createMemoryQuotaGuard({ now: () => 240_000, defaultGwId: "gw-1" });
-    await qg.hydrateOrg(snap(1n));
+    await qg.syncBalance(snap(1n));
 
     for (let i = 0; i < 5; i++) {
       const r = await qg.reserve({
@@ -252,7 +252,7 @@ describe("V13-7, V13-8, V13-9 multi-dimensional sliding-window rate limits & TPM
       await qg.releaseHold(ORG_A, `clean-after-tpm-${i}`);
     }
 
-    await qg.hydrateOrg(snap(2n, 0n));
+    await qg.syncBalance(snap(2n, 0n));
     for (let i = 0; i < 5; i++) {
       const r = await qg.reserve({
         organizationId: ORG_A,
@@ -264,7 +264,7 @@ describe("V13-7, V13-8, V13-9 multi-dimensional sliding-window rate limits & TPM
       expect(r.status).toBe("REJECT");
       if (r.status === "REJECT") expect(r.reason).toBe("INSUFFICIENT_BALANCE");
     }
-    await qg.hydrateOrg(snap(3n, 1_000_000n));
+    await qg.syncBalance(snap(3n, 1_000_000n));
     for (let i = 0; i < 2; i++) {
       const r = await qg.reserve({
         organizationId: ORG_A,
@@ -308,7 +308,7 @@ describe("V13-7, V13-8, V13-9 multi-dimensional sliding-window rate limits & TPM
   test("V13-9a..d: two-phase TPM refunds unused tokens on short settlement, protects inflight, refunds on release, and adds positive delta", async () => {
     const qg = createMemoryQuotaGuard({ now: () => 300_000, defaultGwId: "gw-1" });
     let ver = 1n;
-    await qg.hydrateOrg(snap(ver));
+    await qg.syncBalance(snap(ver));
 
     for (let i = 0; i < 10; i++) {
       const r = await qg.reserve({
@@ -321,12 +321,14 @@ describe("V13-7, V13-8, V13-9 multi-dimensional sliding-window rate limits & TPM
       });
       expect(r.status).toBe("OK");
       ver += 1n;
-      await qg.syncSettle({
-        organizationId: ORG_A,
-        requestId: `short-${i}`,
-        orgBalance: snap(ver),
-        actualTokens: 150n,
-      });
+      await qg.syncSettleBatch([
+        {
+          organizationId: ORG_A,
+          requestId: `short-${i}`,
+          orgBalance: snap(ver),
+          actualTokens: 150n,
+        },
+      ]);
     }
 
     const inFlight1 = await qg.reserve({
@@ -359,12 +361,14 @@ describe("V13-7, V13-8, V13-9 multi-dimensional sliding-window rate limits & TPM
     });
     expect(pos.status).toBe("OK");
     ver += 1n;
-    await qg.syncSettle({
-      organizationId: ORG_A,
-      requestId: "pos-delta",
-      orgBalance: snap(ver),
-      actualTokens: 1_200n,
-    });
+    await qg.syncSettleBatch([
+      {
+        organizationId: ORG_A,
+        requestId: "pos-delta",
+        orgBalance: snap(ver),
+        actualTokens: 1_200n,
+      },
+    ]);
     const checkRemaining = await qg.reserve({
       organizationId: ORG_A,
       requestId: "pos-delta-check",

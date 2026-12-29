@@ -27,7 +27,7 @@ import {
   type SearchOptions,
 } from "../shared/web-search.ts";
 import { bridgeChatTools } from "./client-tools.ts";
-import { copyExact } from "../wire/json.ts";
+import { copyExact, numberLiteral } from "../wire/json.ts";
 import { isPlainObject, object, optionalObject, text } from "../../values/errors.ts";
 
 type JsonObject = Record<string, unknown>;
@@ -202,7 +202,11 @@ export function decodeChatRequest(source: JsonObject, ctx: RequestDecodeContext)
   decodeMessages(body, ctx);
   if (hasValue(body.max_tokens) && hasValue(body.max_completion_tokens))
     ctx.unsupported("conflicting output token limits");
-  readOutputLimit(body.max_completion_tokens ?? body.max_tokens, ctx);
+  const limitKey =
+    body.max_completion_tokens !== undefined && body.max_completion_tokens !== null
+      ? "max_completion_tokens"
+      : "max_tokens";
+  readOutputLimit(body[limitKey], ctx, numberLiteral(body, limitKey));
   const unlimitedTopK = body.top_k === 0 || body.top_k === -1;
   decodeSampling(
     body,

@@ -278,7 +278,7 @@ export function createRedisEdgeIpGuard(
 
   return {
     async checkBeforeAuth(ip, opts) {
-      const lim = Math.max(0, Math.trunc(opts.ipRpmLimit));
+      const lim = Number.isFinite(opts.ipRpmLimit) ? Math.max(0, Math.trunc(opts.ipRpmLimit)) : 0;
       const nowMs = Date.now();
       if ((++ops & 255) === 0 && blockedUntil.size > 0) {
         for (const [k, exp] of blockedUntil) {
@@ -343,8 +343,10 @@ export function createRedisEdgeIpGuard(
     },
 
     async recordAuthFailure(ip, opts) {
-      const failLimit = Math.trunc(opts.failLimit);
-      const blockSec = Math.max(10, Math.trunc(opts.blockSec));
+      const failLimit = Number.isFinite(opts.failLimit) ? Math.trunc(opts.failLimit) : 0;
+      const blockSec = Number.isFinite(opts.blockSec)
+        ? Math.max(10, Math.trunc(opts.blockSec))
+        : 10;
       if (failLimit <= 0) return { blocked: false, count: 0, retryAfterMs: 0 };
       const bk = `${blockKeyPrefix}${ip}`;
       try {

@@ -563,12 +563,14 @@ describe("v6 billing consistency (PG 17 + Redis)", () => {
     expect(await redis.releaseHold(orgId, deadReq)).toBe(false);
     expect(
       (
-        await redis.syncSettle({
-          organizationId: orgId,
-          requestId: deadReq,
-          orgBalance: await hydrateOrgBalance(db, orgId),
-        })
-      ).released,
+        await redis.syncSettleBatch([
+          {
+            organizationId: orgId,
+            requestId: deadReq,
+            orgBalance: await hydrateOrgBalance(db, orgId),
+          },
+        ])
+      )[0]?.released,
     ).toBe(false);
 
     expect(await redis.releaseHold(orgId, aliveReq)).toBe(true);

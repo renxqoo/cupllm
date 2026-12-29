@@ -5,11 +5,14 @@ import {
   createPooledConn,
   notDispatched,
   poolOrigin,
+  preDispatchTimeout,
   type Http1ExchangeOptions,
+  type Http1Target,
   type OutboundReservation,
   type PooledConn,
 } from "./bun-http1-codec.ts";
 import { createHttp1ExchangeHandlers } from "./bun-http1-exchange.ts";
+import { inspectConnTimeoutStage, startHappyEyeballs } from "./bun-http1-happy-eyeballs.ts";
 import { connectionFailure, createBunHttp1PoolState } from "./bun-http1-pool-state.ts";
 import { createHttp1ResponseHandler } from "./bun-http1-response.ts";
 import { createBunHttp1SocketHandlers } from "./bun-http1-sockets.ts";
@@ -67,6 +70,7 @@ export function createBunHttp1Pool(
     const {
       hostname,
       port,
+      fallbackTargets,
       path,
       method,
       headers,
@@ -85,6 +89,9 @@ export function createBunHttp1Pool(
     const reqBytes = built.byteLength;
     const isTls = tls !== undefined;
     const origin = poolOrigin(hostname, port, tls);
+    const raceTargets: readonly Http1Target[] = fallbackTargets?.length
+      ? [{ hostname, port }, ...fallbackTargets]
+      : [];
     return new Promise<T>((resolve, reject) => {
       const ex = createActiveExchange(
         options,
@@ -100,30 +107,56 @@ export function createBunHttp1Pool(
         reject(notDispatched());
         return;
       }
-      const reused = taken?.idle && !taken.idle.closed ? taken.idle : popIdle(origin);
+      let reused: PooledConn | null =
+        taken?.idle && !taken.idle.closed ? taken.idle : popIdle(origin);
+      if (!reused && fallbackTargets?.length) {
+        for (let i = 0; i < fallbackTargets.length; i++) {
+          const fallback = fallbackTargets[i]!;
+          const candidate = popIdle(poolOrigin(fallback.hostname, fallback.port, tls));
+          if (candidate) {
+            reused = candidate;
+            break;
+          }
+        }
+      }
+      const useHappyEyeballs = !reused && raceTargets.length > 1;
       let conn: PooledConn =
         reused ?? createPooledConn(origin, isTls, isTls ? tls.serverName || hostname : "");
-      conn.exchange = ex;
-      if (!reused) trackConn(conn);
+      if (reused || !useHappyEyeballs) {
+        conn.exchange = ex;
+        if (!reused) trackConn(conn);
+      }
+      let initialDial: DialPermit | undefined = reused ? undefined : (taken?.dial ?? undefined);
+      const releaseInitialDial = () => {
+        if (!initialDial) return;
+        const permit = initialDial;
+        initialDial = undefined;
+        permit.release();
+      };
       if (reused) taken?.dial?.release();
-      const dial = taken?.dial;
-      if (dial && !reused) {
+      if (initialDial && !useHappyEyeballs) {
         const release = ex.releaseSlot;
         ex.releaseSlot = () => {
-          dial.release();
+          releaseInitialDial();
           release();
         };
       }
 
       const triggerAbort = (reason: unknown) => {
+        releaseInitialDial();
+        ex.cancelRace?.();
         const err = !ex.canHaveDispatched
-          ? notDispatched()
+          ? notDispatched("Upstream request cancelled before obtaining a connection")
           : (reason ?? new Error("Upstream request aborted"));
         failExchange(conn, ex, err);
       };
       if (onCancelRegister) {
-        ex.cancelDetach = onCancelRegister(triggerAbort);
-        if (ex.finished) return;
+        const detach = onCancelRegister(triggerAbort);
+        if (ex.finished) {
+          detach();
+          return;
+        }
+        ex.cancelDetach = detach;
       }
       if (signal) {
         const onAbort = () => triggerAbort(signal.reason);
@@ -137,15 +170,19 @@ export function createBunHttp1Pool(
 
       const expired = dispatchDeadline !== undefined && !(performance.now() < dispatchDeadline);
       if (isClosed() || expired) {
+        releaseInitialDial();
+        const err = expired
+          ? preDispatchTimeout("connect")
+          : notDispatched("Upstream transport closed before dispatch");
         if (reused) {
           conn.exchange = null;
           cleanupExchange(ex);
           returnToIdle(conn);
           ex.finished = true;
           ex.settledHeader = true;
-          reject(notDispatched());
+          reject(err);
         } else {
-          failExchange(conn, ex, notDispatched());
+          failExchange(conn, ex, err);
         }
         return;
       }
@@ -163,9 +200,50 @@ export function createBunHttp1Pool(
 
       ex.pendingWrite = reqBuf;
       ex.pendingWriteBytes = reqBytes;
+
+      if (useHappyEyeballs) {
+        const handedDial = initialDial;
+        initialDial = undefined;
+        const race = startHappyEyeballs({
+          targets: raceTargets,
+          ex,
+          tls,
+          reqBytes,
+          initialDial: handedDial,
+          timing,
+          isClosed,
+          trackConn,
+          destroyConn,
+          returnToIdle,
+          reserve,
+          socketHandlers,
+          dispatchAfterReady,
+          failExchange,
+          onWinner: (winnerConn) => {
+            conn = winnerConn;
+          },
+        });
+        if (dispatchDeadline !== undefined && !ex.finished && !ex.canHaveDispatched) {
+          ex.dispatchTimer = setTimeout(
+            () => {
+              if (ex.finished || ex.canHaveDispatched) return;
+              const err = race.getTimeoutError();
+              ex.cancelRace?.();
+              failExchange(conn, ex, err);
+            },
+            Math.max(0, dispatchDeadline - performance.now()),
+          );
+        }
+        return;
+      }
+
       if (dispatchDeadline !== undefined) {
         ex.dispatchTimer = setTimeout(
-          () => failExchange(conn, ex, notDispatched()),
+          () => {
+            if (ex.finished || ex.canHaveDispatched) return;
+            const stage = inspectConnTimeoutStage(conn, ex.dialWaiting);
+            failExchange(conn, ex, preDispatchTimeout(stage));
+          },
           Math.max(0, dispatchDeadline - performance.now()),
         );
       }
@@ -179,7 +257,7 @@ export function createBunHttp1Pool(
         const finished = permit.start();
         if (!finished) {
           permit.release();
-          failExchange(conn, ex, notDispatched());
+          failExchange(conn, ex, notDispatched("Upstream dial cancelled before dispatch"));
           return;
         }
         markUpstream(timing, "dial_start");
@@ -205,7 +283,9 @@ export function createBunHttp1Pool(
           onError(error);
         }
       };
+      const dial = initialDial;
       if (dial) {
+        initialDial = undefined;
         startDial(dial);
         return;
       }
@@ -226,17 +306,15 @@ export function createBunHttp1Pool(
           conn = acquired.idle;
           conn.exchange = ex;
           markUpstream(timing, "connection_reused");
-          dispatchAfterReady(conn);
+          dispatchAfterReady(conn, true);
         } else {
           waitForConnection();
         }
       };
       function waitForConnection() {
         try {
-          if (timing) {
-            ex.dialWaiting = true;
-            markUpstream(timing, "wait_start");
-          }
+          ex.dialWaiting = true;
+          markUpstream(timing, "wait_start");
           const ticket = reserve(
             hostname,
             port,

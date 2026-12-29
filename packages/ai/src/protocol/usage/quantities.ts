@@ -2,6 +2,17 @@ import { ModelError, isPlainObject } from "../../values/errors.ts";
 import { count } from "../../values/numbers.ts";
 import { exactInteger, hasExactLiterals } from "../wire/json.ts";
 
+export function formatBoundedUsageSum(value: bigint): string {
+  const formatted = value.toString();
+  if (value < 0n || formatted.length > 38)
+    throw new ModelError(
+      502,
+      "invalid_upstream_usage",
+      "Provider usage quantity exceeds maximum supported digits",
+    );
+  return formatted;
+}
+
 export function agree(first?: string, second?: string): string | undefined {
   if (first !== undefined && second !== undefined && first !== second)
     throw new ModelError(502, "usage_alias_conflict", "Provider usage aliases disagree");

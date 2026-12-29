@@ -110,8 +110,14 @@ export function createSharedIdleTimeoutWheel(
       return timer !== null;
     },
     register(deadlineMs: number, onTimeout: () => void): IdleTimeoutEntry {
-      const entry: InternalIdleEntry = { deadlineMs, onTimeout, heapIndex: -1 };
-      if (Number.isFinite(deadlineMs)) {
+      const pausedDeadline = deadlineMs === Number.POSITIVE_INFINITY;
+      const normalized = pausedDeadline
+        ? Number.POSITIVE_INFINITY
+        : Number.isFinite(deadlineMs)
+          ? deadlineMs
+          : Number.NEGATIVE_INFINITY;
+      const entry: InternalIdleEntry = { deadlineMs: normalized, onTimeout, heapIndex: -1 };
+      if (!pausedDeadline) {
         entry.heapIndex = heap.length;
         heap.push(entry);
         siftUpIdle(heap, entry.heapIndex);
@@ -128,21 +134,27 @@ export function createSharedIdleTimeoutWheel(
     },
     touch(entry: IdleTimeoutEntry, deadlineMs: number): void {
       const node = entry as InternalIdleEntry;
+      const pausedDeadline = deadlineMs === Number.POSITIVE_INFINITY;
+      const normalized = pausedDeadline
+        ? Number.POSITIVE_INFINITY
+        : Number.isFinite(deadlineMs)
+          ? deadlineMs
+          : Number.NEGATIVE_INFINITY;
       if (node.heapIndex >= 0) {
-        if (!Number.isFinite(deadlineMs)) {
+        if (pausedDeadline) {
           removeIdleNode(heap, node);
-          node.deadlineMs = deadlineMs;
+          node.deadlineMs = normalized;
           paused.add(node);
         } else {
           const prevDeadline = node.deadlineMs;
-          node.deadlineMs = deadlineMs;
-          if (deadlineMs < prevDeadline) siftUpIdle(heap, node.heapIndex);
-          else if (deadlineMs > prevDeadline) siftDownIdle(heap, node.heapIndex);
+          node.deadlineMs = normalized;
+          if (normalized < prevDeadline) siftUpIdle(heap, node.heapIndex);
+          else if (normalized > prevDeadline) siftDownIdle(heap, node.heapIndex);
         }
         return;
       }
-      node.deadlineMs = deadlineMs;
-      if (paused.has(node) && Number.isFinite(deadlineMs)) {
+      node.deadlineMs = normalized;
+      if (paused.has(node) && !pausedDeadline) {
         paused.delete(node);
         node.heapIndex = heap.length;
         heap.push(node);
@@ -237,7 +249,7 @@ export function createStreamReadGuard(input: {
     if (abortError) throw abortError;
     const remaining = deadlineMs - performance.now();
     const expire = first ? onFirstTimeout : onIdleTimeout;
-    if (remaining <= 0) {
+    if (!Number.isFinite(remaining) || remaining <= 0) {
       expire();
       throw abortError;
     }
@@ -256,7 +268,14 @@ export function createStreamReadGuard(input: {
       if (abortError) throw abortError;
       return result;
     } catch (error) {
-      throw abortError ?? error;
+      if (abortError) throw abortError;
+      if (error instanceof ModelError) throw error;
+      throw new ModelError(
+        502,
+        "upstream_stream_error",
+        error instanceof Error ? error.message : "Upstream stream error",
+        { cause: error },
+      );
     } finally {
       if (timer) clearTimeout(timer);
       if (idleEntry !== null) wheel.touch(idleEntry, Number.POSITIVE_INFINITY);

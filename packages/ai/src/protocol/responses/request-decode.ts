@@ -24,7 +24,7 @@ import {
   readUserLocation,
   type SearchOptions,
 } from "../shared/web-search.ts";
-import { copyExact } from "../wire/json.ts";
+import { copyExact, numberLiteral } from "../wire/json.ts";
 import { object, optionalObject, text } from "../../values/errors.ts";
 import { bridgeResponsesTools } from "./tools.ts";
 
@@ -271,7 +271,7 @@ export function decodeResponsesRequest(source: JsonObject, ctx: RequestDecodeCon
   if (bindings) result.toolBindings = bindings;
   decodeReasoning(body, ctx);
   decodeInput(body, ctx);
-  readOutputLimit(body.max_output_tokens, ctx);
+  readOutputLimit(body.max_output_tokens, ctx, numberLiteral(body, "max_output_tokens"));
   decodeSampling(
     body,
     {

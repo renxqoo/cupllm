@@ -3,7 +3,11 @@ import {
   type CancelRegistrar,
   type FastUpstreamResult,
 } from "@gateway/contracts";
-import { isValidHttpHeaderName, isValidHttpHeaderValue } from "./bun-http1-codec.ts";
+import {
+  isValidHttpHeaderName,
+  isValidHttpHeaderValue,
+  type Http1Target,
+} from "./bun-http1-codec.ts";
 import { DEFAULT_DIAL_QUEUE_WAIT_MS, type DialLimits } from "./dial-scheduler.ts";
 import {
   createDnsResolver,
@@ -14,7 +18,6 @@ import {
 import { createHttpPool, type PinnedRequestInit } from "./http-pool.ts";
 import { isForbiddenPrivateHostname } from "./ip.ts";
 import {
-  canTryAnotherAddress,
   getCachedPinnedUrl,
   isPermittedUpstreamAddress,
   pinAddress,
@@ -29,6 +32,25 @@ import {
 } from "./upstream-origin.ts";
 
 export { isValidHttpHeaderName, isValidHttpHeaderValue };
+
+function buildFallbackTargets(
+  addresses: readonly DnsAddress[],
+  port: number,
+  excludeIndex: number,
+  fromIndex = 0,
+): Http1Target[] | undefined {
+  if (addresses.length <= 1) return undefined;
+  const out: Http1Target[] = [];
+  for (let i = fromIndex; i < addresses.length; i++) {
+    if (i === excludeIndex) continue;
+    out.push({ hostname: addresses[i]!.address, port });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function resolveOriginPort(url: URL): number {
+  return url.port ? Number(url.port) : url.protocol === "https:" ? 443 : 80;
+}
 
 const EMPTY_CIDRS: readonly string[] = Object.freeze([]);
 
@@ -188,47 +210,10 @@ export function createTransport(maxConnections = 1024, options: TransportOptions
             () => outbound.release(),
           );
         }
-        const now = performance.now();
-        const deadline = sendInit.dispatchDeadline ?? now + fallbackBudget;
-        const firstDeadline = Math.min(now + fallbackBudget, now + (deadline - now) / 2);
-        const register = sendInit.onCancelRegister;
-        let cancelled = false;
-        const onCancelRegister: CancelRegistrar | undefined = register
-          ? (cancel) =>
-              register((reason) => {
-                cancelled = true;
-                cancel(reason);
-              })
-          : undefined;
+        const fallbackTargets = buildFallbackTargets(ordered, meta.port, selectedIndex);
         sendInit.outbound = outbound;
-        sendInit.dispatchDeadline = firstDeadline;
-        if (onCancelRegister) sendInit.onCancelRegister = onCancelRegister;
-        return pool.sendFast(pinnedUrl, sendInit).catch((error) => {
-          outbound.release();
-          delete sendInit.outbound;
-          if (
-            cancelled ||
-            request.signal?.aborted ||
-            performance.now() >= deadline ||
-            !canTryAnotherAddress(error)
-          ) {
-            throw error;
-          }
-          const remainingAddresses: DnsAddress[] = [];
-          for (let i = 0; i < ordered.length; i++) {
-            if (i !== selectedIndex) remainingAddresses.push(ordered[i]!);
-          }
-          const fallbackOrigin: UpstreamOrigin = {
-            url: meta.url,
-            host: meta.host,
-            addresses: remainingAddresses,
-            tls: meta.tls,
-            ipLiteral: Boolean(meta.ipFamily),
-          };
-          sendInit.dispatchDeadline = deadline;
-          if (register) sendInit.onCancelRegister = register;
-          return useAddresses(fallbackOrigin, sendInit, fallbackBudget, pool.sendFast);
-        });
+        if (fallbackTargets) sendInit.fallbackTargets = fallbackTargets;
+        return pool.sendFast(pinnedUrl, sendInit);
       });
     },
     async prepareDispatch(
@@ -279,10 +264,22 @@ export function createTransport(maxConnections = 1024, options: TransportOptions
           detach?.();
         }
       })();
-      return createPreparedDispatch(outbound, (request) =>
-        useAddresses(
+      return createPreparedDispatch(outbound, (request) => {
+        const sendInit = pinnedRequest(origin, request);
+        const fallbackTargets = buildFallbackTargets(
+          origin.addresses,
+          resolveOriginPort(origin.url),
+          selectedIndex,
+          selectedIndex + 1,
+        );
+        if (fallbackTargets) {
+          sendInit.outbound = outbound;
+          sendInit.fallbackTargets = fallbackTargets;
+          return pool.sendFast(pinAddress(origin, origin.addresses[selectedIndex]!), sendInit);
+        }
+        return useAddresses(
           origin,
-          pinnedRequest(origin, request),
+          sendInit,
           fallbackBudget,
           async (pinned, init, index, retry) => {
             if (retry || index !== selectedIndex) return pool.sendFast(pinned, init);
@@ -293,8 +290,8 @@ export function createTransport(maxConnections = 1024, options: TransportOptions
             }
           },
           selectedIndex,
-        ),
-      );
+        );
+      });
     },
     async fetch(
       url: URL,
@@ -309,7 +306,20 @@ export function createTransport(maxConnections = 1024, options: TransportOptions
         privateCidrs,
         dns.resolve,
       );
-      return useAddresses(origin, pinnedRequest(origin, init), fallbackBudget, pool.send);
+      const sendInit = pinnedRequest(origin, init);
+      if (origin.addresses.length > 1 && !(sendInit.body instanceof ReadableStream)) {
+        const fallbackTargets = buildFallbackTargets(
+          origin.addresses,
+          resolveOriginPort(origin.url),
+          0,
+          1,
+        );
+        if (fallbackTargets) {
+          sendInit.fallbackTargets = fallbackTargets;
+          return pool.send(pinAddress(origin, origin.addresses[0]!), sendInit);
+        }
+      }
+      return useAddresses(origin, sendInit, fallbackBudget, pool.send);
     },
     async fetchFast(
       url: URL,
@@ -324,7 +334,20 @@ export function createTransport(maxConnections = 1024, options: TransportOptions
         privateCidrs,
         dns.resolve,
       );
-      return useAddresses(origin, pinnedRequest(origin, init), fallbackBudget, pool.sendFast);
+      const sendInit = pinnedRequest(origin, init);
+      if (origin.addresses.length > 1 && !(sendInit.body instanceof ReadableStream)) {
+        const fallbackTargets = buildFallbackTargets(
+          origin.addresses,
+          resolveOriginPort(origin.url),
+          0,
+          1,
+        );
+        if (fallbackTargets) {
+          sendInit.fallbackTargets = fallbackTargets;
+          return pool.sendFast(pinAddress(origin, origin.addresses[0]!), sendInit);
+        }
+      }
+      return useAddresses(origin, sendInit, fallbackBudget, pool.sendFast);
     },
     close() {
       dns.clear();

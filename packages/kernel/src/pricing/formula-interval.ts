@@ -1,4 +1,5 @@
 import { dimensions, hostedToolDimensions, type Dimension } from "@gateway/ai/values";
+import { DomainError } from "../errors.ts";
 import type { ReservationOutputBound } from "../reservation.ts";
 import { compareRational, multiplyRational, UNIT_RATIONAL, ZERO_RATIONAL } from "./rational.ts";
 import { isAffineNonDecreasingInTextDims } from "./formula-affine.ts";
@@ -23,8 +24,21 @@ export { isAffineNonDecreasingInTextDims };
 const HOSTED_TOOL_SET = new Set<string>(hostedToolDimensions);
 const DIMENSION_SET = new Set<string>(dimensions);
 
-function countRational(count: number): ExactRational {
-  return { numerator: BigInt(Math.max(0, Math.trunc(count))), denominator: 1n };
+function countRational(count: number, label: string, allowZero = true): ExactRational {
+  if (!Number.isSafeInteger(count) || count < (allowZero ? 0 : 1)) {
+    throw new DomainError("billing_ceiling", `Invalid reservation measurement for ${label}`);
+  }
+  return { numerator: BigInt(count), denominator: 1n };
+}
+
+function assertUnderCeiling(
+  value: ExactRational,
+  ceilingRaw: string | undefined,
+  label: string,
+): void {
+  if (ceilingRaw !== undefined && compareRational(value, parseQtyString(ceilingRaw)) > 0) {
+    throw new DomainError("billing_ceiling", `Requested ${label} exceeds reservation ceiling`);
+  }
 }
 
 function upTo(hi: ExactRational): NumInterval {
@@ -78,18 +92,14 @@ function buildTextDimDomains(
   );
   if (referencedTextDims.length === 0) return [baseDims];
 
-  if (estimatedInputTokens === undefined || estimatedInputTokens <= 0) {
+  if (estimatedInputTokens === undefined || estimatedInputTokens === 0) {
     const fallback = new Map(baseDims);
     for (const d of referencedTextDims) {
       fallback.set(d, { lo: ZERO_RATIONAL, hi: defaultReserveCeiling(d, ceilings) });
     }
     return [fallback];
   }
-
-  const est: ExactRational = {
-    numerator: BigInt(Math.trunc(estimatedInputTokens)),
-    denominator: 1n,
-  };
+  const est = countRational(estimatedInputTokens, "estimatedInputTokens", true);
   const hasAggCacheWrite = referencedTextDims.includes("cache_write_tokens");
   const hasSubCacheWrite =
     referencedTextDims.includes("cache_write_5m_tokens") ||
@@ -128,13 +138,23 @@ export function evaluateFormulaReservationMajor(input: {
     input;
   const activeExpr = formula.reserveExpr ?? formula.expr;
 
+  if (
+    measurement.estimatedInputTokens !== undefined &&
+    (!Number.isSafeInteger(measurement.estimatedInputTokens) ||
+      measurement.estimatedInputTokens < 0)
+  ) {
+    throw new DomainError(
+      "billing_ceiling",
+      "estimatedInputTokens must be a nonnegative safe integer",
+    );
+  }
   const perOutputCap =
     outputBound === "ceiling"
       ? defaultReserveCeiling("output_tokens", ceilings)
-      : countRational(outputBound);
+      : countRational(outputBound, "outputBound", true);
   const outCap = multiplyRational(
     perOutputCap,
-    countRational(measurement.candidates ?? measurement.images ?? 1),
+    countRational(measurement.candidates ?? measurement.images ?? 1, "candidates", false),
   );
   const baseDims = new Map<string, NumInterval>();
   baseDims.set("requests", pointInterval(UNIT_RATIONAL));
@@ -142,7 +162,9 @@ export function evaluateFormulaReservationMajor(input: {
   baseDims.set("reasoning_tokens", { lo: ZERO_RATIONAL, hi: outCap });
 
   if (measurement.inputCharacters !== undefined) {
-    baseDims.set("characters", pointInterval(parseQtyString(measurement.inputCharacters)));
+    const chars = parseQtyString(measurement.inputCharacters);
+    assertUnderCeiling(chars, ceilings.characters, "characters");
+    baseDims.set("characters", pointInterval(chars));
   } else if (activeExpr.referencedDimensions.includes("characters")) {
     baseDims.set("characters", {
       lo: ZERO_RATIONAL,
@@ -151,19 +173,25 @@ export function evaluateFormulaReservationMajor(input: {
   }
 
   if (measurement.images !== undefined) {
-    baseDims.set("images", upTo(countRational(measurement.images)));
+    const imgs = countRational(measurement.images, "images", false);
+    assertUnderCeiling(imgs, ceilings.images, "images");
+    baseDims.set("images", upTo(imgs));
   } else if (activeExpr.referencedDimensions.includes("images")) {
     baseDims.set("images", { lo: ZERO_RATIONAL, hi: defaultReserveCeiling("images", ceilings) });
   }
 
   if (measurement.pages !== undefined) {
-    baseDims.set("pages", upTo(countRational(measurement.pages)));
+    const pgs = countRational(measurement.pages, "pages", false);
+    assertUnderCeiling(pgs, ceilings.pages, "pages");
+    baseDims.set("pages", upTo(pgs));
   } else if (activeExpr.referencedDimensions.includes("pages")) {
     baseDims.set("pages", { lo: ZERO_RATIONAL, hi: defaultReserveCeiling("pages", ceilings) });
   }
 
   if (measurement.searchUnits !== undefined) {
-    baseDims.set("search_units", upTo(countRational(measurement.searchUnits)));
+    const units = countRational(measurement.searchUnits, "search_units", false);
+    assertUnderCeiling(units, ceilings.search_units, "search_units");
+    baseDims.set("search_units", upTo(units));
   } else if (activeExpr.referencedDimensions.includes("search_units")) {
     baseDims.set("search_units", {
       lo: ZERO_RATIONAL,
@@ -174,7 +202,9 @@ export function evaluateFormulaReservationMajor(input: {
   for (const dim of ["audio_seconds", "video_seconds"] as const) {
     const explicit = measurement.durationSeconds?.[dim];
     if (explicit !== undefined) {
-      baseDims.set(dim, upTo(parseQtyString(explicit)));
+      const sec = parseQtyString(explicit);
+      assertUnderCeiling(sec, ceilings[dim], dim);
+      baseDims.set(dim, upTo(sec));
     } else if (activeExpr.referencedDimensions.includes(dim)) {
       baseDims.set(dim, { lo: ZERO_RATIONAL, hi: defaultReserveCeiling(dim, ceilings) });
     }
@@ -182,7 +212,9 @@ export function evaluateFormulaReservationMajor(input: {
   for (const dim of ["audio_ms", "music_ms", "video_ms"] as const) {
     const explicit = measurement.durationMs?.[dim];
     if (explicit !== undefined) {
-      baseDims.set(dim, upTo(countRational(explicit)));
+      const ms = countRational(explicit, dim, true);
+      assertUnderCeiling(ms, ceilings[dim], dim);
+      baseDims.set(dim, upTo(ms));
     } else if (activeExpr.referencedDimensions.includes(dim)) {
       baseDims.set(dim, { lo: ZERO_RATIONAL, hi: defaultReserveCeiling(dim, ceilings) });
     }
@@ -192,13 +224,20 @@ export function evaluateFormulaReservationMajor(input: {
     if (HOSTED_TOOL_SET.has(dim)) {
       const authorized =
         measurement.authorizedHostedTools === undefined ||
-        measurement.authorizedHostedTools === null ||
-        measurement.authorizedHostedTools.has(dim as (typeof hostedToolDimensions)[number]);
+        (measurement.authorizedHostedTools !== null &&
+          measurement.authorizedHostedTools.has(dim as (typeof hostedToolDimensions)[number]));
       if (!authorized) {
         baseDims.set(dim, pointInterval(ZERO_RATIONAL));
       } else {
         const cap = measurement.maxToolCalls?.[dim as (typeof hostedToolDimensions)[number]];
-        const hi = cap !== undefined ? countRational(cap) : defaultReserveCeiling(dim, ceilings);
+        const hi =
+          cap !== undefined
+            ? (() => {
+                const calls = countRational(cap, dim, true);
+                assertUnderCeiling(calls, ceilings[dim as Dimension], dim);
+                return calls;
+              })()
+            : defaultReserveCeiling(dim, ceilings);
         baseDims.set(dim, { lo: ZERO_RATIONAL, hi });
       }
       continue;
@@ -220,12 +259,13 @@ export function evaluateFormulaReservationMajor(input: {
   reqValues.set(
     "est_input_tokens",
     measurement.estimatedInputTokens !== undefined && measurement.estimatedInputTokens > 0
-      ? pointInterval(countRational(measurement.estimatedInputTokens))
+      ? pointInterval(countRational(measurement.estimatedInputTokens, "estimatedInputTokens", true))
       : upTo(defaultReserveCeiling("input_tokens", ceilings)),
   );
   reqValues.set("output_bound", outputBound === "ceiling" ? upTo(outCap) : pointInterval(outCap));
   if (measurement.requestMetrics) {
     for (const [k, v] of Object.entries(measurement.requestMetrics)) {
+      if (k === "output_bound") continue;
       reqValues.set(k, pointInterval(parseQtyString(v)));
     }
   }
@@ -234,6 +274,7 @@ export function evaluateFormulaReservationMajor(input: {
   for (const ext of formula.customExtractors) {
     if (ext.source === "request") {
       const v = parseQtyString(measurement.customMetrics?.[ext.name] ?? ext.default_value);
+      assertUnderCeiling(v, ext.ceiling, ext.name);
       customIntervals.set(ext.name, pointInterval(v));
     } else {
       const ceilVal = parseQtyString(ext.ceiling);

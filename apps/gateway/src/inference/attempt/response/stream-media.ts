@@ -6,10 +6,10 @@ import {
 } from "@gateway/ai";
 import { ModelError, type Usage } from "@gateway/ai/values";
 import { GatewayError } from "@gateway/contracts";
-import { CLIENT_ABORTED } from "../../failures.ts";
+import { CLIENT_ABORTED, isTerminalClientError } from "../../failures.ts";
 import type { AttemptResult } from "../../types.ts";
 import { estimateDeliveredOutput } from "../../usage-bounds.ts";
-import { DISCONNECT_GRACE_MS } from "../lifecycle.ts";
+import { DISCONNECT_GRACE_MS, resolveRouteTimeouts } from "../lifecycle.ts";
 import { settleAnswer } from "../outcome.ts";
 import { brokenStreamFrame, classifyMidStreamError } from "./broken-stream.ts";
 import { createStreamReadGuard } from "./stream-idle-wheel.ts";
@@ -21,7 +21,6 @@ import {
   concatChunks,
   EMPTY_BYTES,
   handlePreFirstByteError,
-  isTerminalClientError,
   type HandleStreamInput,
 } from "./stream-relay.ts";
 
@@ -32,7 +31,8 @@ async function readRelayStreamBytes(input: HandleStreamInput): Promise<{
   readonly abandoned: boolean;
   readonly failure: unknown;
 }> {
-  const { deps, ctx, fastResult, attemptStartedAtMs } = input;
+  const { deps, ctx, candidate, fastResult, attemptStartedAtMs } = input;
+  const timeouts = resolveRouteTimeouts(candidate.route, deps.config);
   if (fastResult.fast) {
     if (fastResult.body.byteLength > deps.config.maxBodyBytes) {
       throw new GatewayError(
@@ -62,8 +62,8 @@ async function readRelayStreamBytes(input: HandleStreamInput): Promise<{
     for (;;) {
       const res =
         totalBytes === 0
-          ? await readGuard.readFirst(attemptStartedAtMs + deps.config.firstContentTimeoutMs)
-          : await readGuard.read(deps.config.streamIdleTimeoutMs);
+          ? await readGuard.readFirst(attemptStartedAtMs + timeouts.firstContentTimeoutMs)
+          : await readGuard.read(timeouts.streamIdleTimeoutMs);
       if (res.done) break;
       totalBytes += res.value.byteLength;
       if (totalBytes > deps.config.maxBodyBytes) {
@@ -185,8 +185,7 @@ export async function handleRelayStream(input: HandleStreamInput): Promise<Attem
       if (!answered || isTerminalClientError(error)) throw error;
       failure = error;
     }
-    if (abandoned && events.length === 0)
-      throw new ModelError(499, "client_aborted", "Client disconnected");
+    if (abandoned && !answered) throw new ModelError(499, "client_aborted", "Client disconnected");
     if (failure === undefined) events.push(...relay.missingEnd());
     const { outChunks, policyError } = await applyRelayStreamPolicy(
       input,

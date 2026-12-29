@@ -281,8 +281,8 @@ describe("Stage 1B perf-10x billing optimizations", () => {
   test("renewHoldBatch works in MemoryQuotaGuard and batches per org via RENEW_HOLD_BATCH in RedisQuotaGuard", async () => {
     let now = 1_700_000_000_000;
     const mem = createMemoryQuotaGuard({ now: () => now, defaultHoldTtlMs: 1_000 });
-    await mem.hydrateOrg(makeSnap({ organizationId: ORG_A, exactAvailAtoms: 1_000n }));
-    await mem.hydrateOrg(makeSnap({ organizationId: ORG_B, exactAvailAtoms: 1_000n }));
+    await mem.syncBalance(makeSnap({ organizationId: ORG_A, exactAvailAtoms: 1_000n }));
+    await mem.syncBalance(makeSnap({ organizationId: ORG_B, exactAvailAtoms: 1_000n }));
     await mem.reserve({ organizationId: ORG_A, requestId: "a1", maxEstAtoms: 100n, ttlMs: 1_000 });
     await mem.reserve({ organizationId: ORG_B, requestId: "b1", maxEstAtoms: 100n, ttlMs: 1_000 });
     now += 800;

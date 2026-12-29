@@ -1,5 +1,6 @@
 import { parseClientJson } from "@gateway/ai";
 import { readGatewayBody, type BodyInput } from "../inference/request-body.ts";
+import { isJsonContentType } from "../inference/response-headers.ts";
 import { GatewayError, publicServicesPath } from "@gateway/contracts";
 import { assertModelAllowed, extractRawApiKey, type AuthenticatedApiKey } from "../auth.ts";
 import type { DecodedInferenceRequest, GatewayDeps } from "../inference/types.ts";
@@ -71,8 +72,7 @@ function withoutGatewayKey(request: Request, search: string): string {
 }
 
 export function parseJsonBody(contentType: string, bytes: Uint8Array): JsonBody | undefined {
-  const mime = contentType.split(";", 1)[0]!.trim().toLowerCase();
-  if (mime !== "application/json" && !mime.endsWith("+json")) return undefined;
+  if (!isJsonContentType(contentType)) return undefined;
   try {
     const value: unknown = parseClientJson(utf8Decoder.decode(bytes));
     return value !== null && typeof value === "object" ? (value as JsonBody) : undefined;

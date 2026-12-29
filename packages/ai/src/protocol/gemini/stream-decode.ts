@@ -73,8 +73,8 @@ export function createGeminiStreamDecoder({
                 ...(logprobs ? { logprobs } : {}),
               });
               if (part.text) logprobs = undefined;
-            } else if (part.functionCall) {
-              const call = optionalObject(part.functionCall);
+            } else if (part.functionCall || part.function_call) {
+              const call = optionalObject(part.functionCall ?? part.function_call);
               const args = stringifyExact(call.args ?? {});
               const known = (calls ??= new Map());
               const nativeId = text(call.id);

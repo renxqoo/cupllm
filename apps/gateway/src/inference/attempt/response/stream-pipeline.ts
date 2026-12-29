@@ -180,6 +180,7 @@ export function createConversationStreamPipeline(
       for (let j = 0; j < chunks.length; j++) {
         const chunk = chunks[j]!;
         if (hold) {
+          onOutputBytes?.(chunk.byteLength);
           terminalChunks.push(chunk);
           continue;
         }

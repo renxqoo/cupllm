@@ -2,7 +2,7 @@ import type { SSEEvent } from "@gateway/ai";
 import { isConversationalOperation, ModelError } from "@gateway/ai/values";
 import { CLIENT_ABORTED } from "../../failures.ts";
 import type { AttemptResult } from "../../types.ts";
-import { DISCONNECT_GRACE_MS } from "../lifecycle.ts";
+import { DISCONNECT_GRACE_MS, resolveRouteTimeouts } from "../lifecycle.ts";
 import { settleAnswer } from "../outcome.ts";
 import { createStreamReadGuard } from "./stream-idle-wheel.ts";
 import { handleRelayStream } from "./stream-media.ts";
@@ -39,6 +39,15 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
   const headers = baseStreamHeaders(ctx, candidate, prepared.droppedFields);
 
   if (fastResult.fast) {
+    if (fastResult.body.byteLength > deps.config.maxBodyBytes) {
+      return {
+        kind: "retry",
+        status: 502,
+        code: "invalid_upstream",
+        message: "Upstream stream exceeds configured size limit",
+        reason: "invalid_answer",
+      };
+    }
     const outChunks: Uint8Array[] = [];
     const policyState: { error: PolicyBlockError | null } = { error: null };
     try {
@@ -104,6 +113,7 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
   });
   const initialOutChunks: Uint8Array[] = [];
   let upstreamDone = false;
+  let sawUpstreamContent = false;
   let sawFirstByte = false;
   let ttftMs = 0;
   let initialBytes = 0;
@@ -120,20 +130,27 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
       allowFallback: !sawFirstByte,
       onOutputBytes: trackInitialBytes,
     });
+    if (!sawUpstreamContent && (hasBillableEvidence(providerStream) || policy.hasPending)) {
+      sawUpstreamContent = true;
+      ttftMs = performance.now() - attemptStartedAtMs;
+    }
     if (
       !sawFirstByte &&
       (initialOutChunks.length > 0 || (!policyActive && terminalChunks.length > 0)) &&
       hasBillableEvidence(providerStream)
     ) {
       sawFirstByte = true;
-      ttftMs = performance.now() - attemptStartedAtMs;
+      if (ttftMs === 0) ttftMs = performance.now() - attemptStartedAtMs;
     }
   };
 
+  const timeouts = resolveRouteTimeouts(candidate.route, deps.config);
   try {
-    const firstByteDeadlineMs = attemptStartedAtMs + deps.config.firstContentTimeoutMs;
+    const firstByteDeadlineMs = attemptStartedAtMs + timeouts.firstContentTimeoutMs;
     while (!sawFirstByte) {
-      const readRes = await readGuard.readFirst(firstByteDeadlineMs);
+      const readRes = sawUpstreamContent
+        ? await readGuard.read(timeouts.streamIdleTimeoutMs)
+        : await readGuard.readFirst(firstByteDeadlineMs);
       if (readRes.done) {
         upstreamDone = true;
         const { events, error } = decoder.read(EMPTY_BYTES, true);

@@ -6,7 +6,13 @@ import {
   type UpstreamTimingObserver,
 } from "@gateway/contracts";
 import { createBunHttp1Pool, type Http1ExchangeOptions } from "./bun-http1.ts";
-import { notDispatched, readUrlParts, type OutboundReservation } from "./bun-http1-codec.ts";
+import {
+  notDispatched,
+  preDispatchTimeout,
+  readUrlParts,
+  type Http1Target,
+  type OutboundReservation,
+} from "./bun-http1-codec.ts";
 import {
   createDialScheduler,
   resolveHttpPoolConfig,
@@ -23,6 +29,7 @@ export interface PinnedRequestInit extends RequestInit {
   onCancelRegister?: CancelRegistrar;
   onTiming?: UpstreamTimingObserver;
   outbound?: PreparedExchange;
+  fallbackTargets?: readonly Http1Target[];
 }
 
 type PreparedExchange = {
@@ -72,7 +79,12 @@ export function createHttpPool(maxConnections: number, poolOptions?: HttpPoolOpt
     init.dispatchDeadline !== undefined && performance.now() >= init.dispatchDeadline;
 
   async function acquireSlot(secureRequest: boolean, init: PinnedRequestInit, bytes: number) {
-    if (closed || init.signal?.aborted || expired(init)) throw notDispatched();
+    if (closed || init.signal?.aborted) {
+      throw notDispatched("Upstream request cancelled while waiting for a connection slot");
+    }
+    if (expired(init)) {
+      throw notDispatched("Upstream connection slot wait timed out before dispatch");
+    }
     const slots = secureRequest ? httpsSlots : httpSlots;
     const release = () => {
       const next = slots.waiting.values().next().value;
@@ -96,26 +108,33 @@ export function createHttpPool(maxConnections: number, poolOptions?: HttpPoolOpt
         let deadline: ReturnType<typeof setTimeout> | undefined;
         let detachCancel: (() => void) | undefined;
         const remove = () => {
-          if (!slots.waiting.delete(abort)) return false;
+          if (!slots.waiting.delete(abortCancel)) return false;
           slotQueueBytes -= bytes;
           clearTimeout(deadline);
-          init.signal?.removeEventListener("abort", abort);
+          init.signal?.removeEventListener("abort", abortCancel);
           detachCancel?.();
           detachCancel = undefined;
           return true;
         };
-        const abort = () => {
-          if (remove()) reject(notDispatched());
+        const abortCancel = () => {
+          if (remove()) {
+            reject(notDispatched("Upstream request cancelled while waiting for a connection slot"));
+          }
         };
-        slots.waiting.set(abort, () => {
+        const abortTimeout = () => {
+          if (remove()) {
+            reject(notDispatched("Upstream connection slot wait timed out before dispatch"));
+          }
+        };
+        slots.waiting.set(abortCancel, () => {
           remove();
           resolve();
         });
         slotQueueBytes += bytes;
-        init.signal?.addEventListener("abort", abort, { once: true });
+        init.signal?.addEventListener("abort", abortCancel, { once: true });
         if (init.onCancelRegister) {
-          detachCancel = init.onCancelRegister(abort);
-          if (!slots.waiting.has(abort)) {
+          detachCancel = init.onCancelRegister(abortCancel);
+          if (!slots.waiting.has(abortCancel)) {
             detachCancel();
             return;
           }
@@ -123,13 +142,14 @@ export function createHttpPool(maxConnections: number, poolOptions?: HttpPoolOpt
         const remaining = (init.dispatchDeadline ?? Infinity) - performance.now();
         deadline = setTimeout(
           () => {
-            if (remaining <= maxSlotQueueWait) abort();
+            if (remaining <= maxSlotQueueWait) abortTimeout();
             else if (remove()) reject(capacity());
           },
           Math.min(maxSlotQueueWait, Math.max(0, remaining)),
         );
         deadline.unref();
-        if (init.signal?.aborted || expired(init)) abort();
+        if (init.signal?.aborted) abortCancel();
+        else if (expired(init)) abortTimeout();
       }).finally(() => markUpstream(init.onTiming, "wait_end"));
     }
 
@@ -143,7 +163,10 @@ export function createHttpPool(maxConnections: number, poolOptions?: HttpPoolOpt
   ): Promise<FastUpstreamResult> {
     if (closed)
       throw new GatewayError(503, "upstream_transport_closed", "Upstream transport is closed");
-    if (init.signal?.aborted || expired(init)) throw notDispatched();
+    if (init.signal?.aborted) {
+      throw notDispatched("Upstream request cancelled before obtaining a connection");
+    }
+    if (expired(init)) throw preDispatchTimeout("connect");
     const parts = readUrlParts(url);
     const secureRequest = parts.secure;
     let release: (() => void) | undefined;
@@ -165,8 +188,10 @@ export function createHttpPool(maxConnections: number, poolOptions?: HttpPoolOpt
 
     let releaseOnClose = false;
     try {
-      if (!init.outbound && (closed || init.signal?.aborted || expired(init)))
-        throw notDispatched();
+      if (!init.outbound && (closed || init.signal?.aborted)) {
+        throw notDispatched("Upstream request cancelled before obtaining a connection");
+      }
+      if (!init.outbound && expired(init)) throw preDispatchTimeout("connect");
       const method = (init.method ?? "GET").toUpperCase();
       const headersValidated =
         Boolean(init.headersValidated) &&
@@ -211,6 +236,7 @@ export function createHttpPool(maxConnections: number, poolOptions?: HttpPoolOpt
         const exchangeOptions: Http1ExchangeOptions = {
           hostname,
           port,
+          ...(init.fallbackTargets?.length ? { fallbackTargets: init.fallbackTargets } : {}),
           path,
           method,
           headers: plainHeaders,

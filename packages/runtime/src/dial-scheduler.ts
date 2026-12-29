@@ -98,6 +98,11 @@ const cancelled = () =>
     "upstream_not_dispatched",
     "Upstream dial cancelled before dispatch",
   );
+const dialQueueTimedOut = () =>
+  new UpstreamPreDispatchError(
+    "upstream_not_dispatched",
+    "Upstream dial queue wait timed out before dispatch",
+  );
 
 export function createDialScheduler(maxQueued: number, limits: DialLimits = {}) {
   const {
@@ -191,8 +196,11 @@ export function createDialScheduler(maxQueued: number, limits: DialLimits = {}) 
     deadline?: number,
   ): { permit: DialPermit } | { promise: Promise<DialPermit>; cancel: () => void } {
     const now = performance.now();
-    if (closed || signal?.aborted || (deadline !== undefined && deadline <= now)) {
+    if (closed || signal?.aborted) {
       throw cancelled();
+    }
+    if (deadline !== undefined && deadline <= now) {
+      throw dialQueueTimedOut();
     }
     let state = destinations.get(target);
     if (!state) {
@@ -208,7 +216,7 @@ export function createDialScheduler(maxQueued: number, limits: DialLimits = {}) 
       const budget = now + maxQueueWaitMs;
       const due = Math.min(budget, deadline ?? Infinity);
       const timedOut = () =>
-        deadline !== undefined && deadline <= budget ? cancelled() : capacity();
+        deadline !== undefined && deadline <= budget ? dialQueueTimedOut() : capacity();
       const cleanup = () => {
         if (!destination.waiting.delete(waiter)) return false;
         queued--;

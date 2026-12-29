@@ -199,16 +199,14 @@ export class StreamTranslator {
     event: Parameters<StreamUsage["consume"]>[1],
   ): ReturnType<StreamUsage["consume"]> {
     if (this.usageConflict) {
-      this.metering.recover(body);
-      return undefined;
+      return this.metering.recover(body, event);
     }
     try {
       return this.metering.consume(body, event);
     } catch (error) {
       if (!isUsageConflict(error)) throw error;
       this.metering.reportUsageConflict(error);
-      this.metering.recover(body);
-      return undefined;
+      return this.metering.recover(body, event);
     }
   }
 
@@ -350,7 +348,12 @@ export class StreamTranslator {
     if (this.codec.endsWithSentinel && (this.lanes.complete || this.endsPartialChat(body)))
       this.metering.completeChat();
     this.hasNamedTool ||= decoded.hasNamedTool === true;
-    const nonTextOutput = decoded.nonTextOutput;
+    const nativePayload = this.native
+      ? this.codec.hasNativePayload(rawType, body, this.options.reasoningPath)
+      : undefined;
+    const nonTextOutput = nativePayload
+      ? { ...decoded.nonTextOutput, ...nativePayload }
+      : decoded.nonTextOutput;
     const hasNewOutput =
       nonTextOutput !== undefined || this.observedOutput.chunks !== previousOutputChunks;
     if (nonTextOutput) Object.assign(this.nonTextOutput, nonTextOutput);
@@ -373,8 +376,8 @@ export class StreamTranslator {
       body,
       rawType,
       this.metering.usage,
-      metering?.finalOutputUsageFrame === true,
-      metering?.inlineChatUsageFrame === true || decoded.terminal,
+      !this.usageConflict && metering?.finalOutputUsageFrame === true,
+      !this.usageConflict && (metering?.inlineChatUsageFrame === true || decoded.terminal),
     );
     if (native?.withheld) return { chunks: [], terminal: decoded.terminal, ...metering };
     let convertedChunks: Uint8Array[] | undefined;
@@ -389,7 +392,6 @@ export class StreamTranslator {
       }
     }
     this.terminal ||= decoded.terminal;
-    const nativePayload = native?.hasPayload === true;
     return {
       chunks: native?.chunks ?? convertedChunks ?? [],
       terminal: this.terminal,
@@ -397,13 +399,10 @@ export class StreamTranslator {
       hasTargetText: this.output ? convertedText : decoded.hasSourceText,
       hasTargetContent: this.output
         ? this.targetOutput.chunks !== previousTargetChunks
-        : decoded.hasSourceText ||
-          nativePayload ||
-          nonTextOutput !== undefined ||
-          (hasNewOutput && (decoded.addsThought || this.hasNamedTool)),
+        : decoded.hasSourceText || hasNewOutput,
       ...(hasNewOutput ? { hasNewOutput: true } : {}),
       ...(nonTextOutput && { nonTextOutput }),
-      ...(nativePayload ||
+      ...(nativePayload !== undefined ||
       (trackSourceContent && (decoded.hasSourceText || decoded.hasChatTool || pushesTool))
         ? { hasSourceContent: true }
         : {}),

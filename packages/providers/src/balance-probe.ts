@@ -1,5 +1,6 @@
 import { UpstreamPreDispatchError } from "@gateway/contracts";
 import { assertSafeRelativePath, sanitizeProviderHeaders } from "@gateway/ai";
+import { hasAsciiControlChar } from "@gateway/ai/values";
 import {
   authenticatesWithKey,
   joinProviderUrl,
@@ -65,14 +66,6 @@ const BUILTIN_BALANCE_ADAPTERS: Readonly<Record<string, BalanceProbeDescriptor>>
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   return value as Record<string, unknown>;
-}
-
-function hasAsciiControlChar(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return true;
-  }
-  return false;
 }
 
 function asAmountString(value: unknown): string | null {

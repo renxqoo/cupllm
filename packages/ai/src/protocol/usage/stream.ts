@@ -11,7 +11,7 @@ import { createGeminiStreamUsage } from "./gemini-stream.ts";
 import { fetchedUrls, hostedItemDimension } from "./hosted-tools.ts";
 import { hasPositivePromptCache, retainInputEvidence, withoutPromptPartition } from "./input.ts";
 import { createOpenAIStreamTotals } from "./openai-totals.ts";
-import { isUsageConflict, recoverUsage } from "./recover.ts";
+import { isUsageConflict, preferReliableUsage, recoverFrameUsage } from "./recover.ts";
 import { createHostedToolHistory } from "./tool-outputs.ts";
 import {
   assertCompleteCacheWriteUsage,
@@ -33,6 +33,7 @@ export class StreamUsage {
   usage: Usage | undefined;
   outputUsageFinality: "explicit" | "inline" | undefined;
   private lastReportedOutput: string | undefined;
+  private maxOutputFloor: bigint | undefined;
   private inlineChatOutputUsage: string | undefined;
   private readonly geminiUsage: ReturnType<typeof createGeminiStreamUsage> | undefined;
   private openAITotals: ReturnType<typeof createOpenAIStreamTotals> | undefined;
@@ -62,10 +63,26 @@ export class StreamUsage {
     return this.geminiUsage?.total ?? this.openAITotals?.total;
   }
 
-  get outputTokenFloor(): string | undefined {
+  private currentNormalOutputFloor(): string | undefined {
     return this.geminiUsage
       ? this.geminiUsage.outputTokenFloor(this.lastReportedOutput, this.usage)
       : this.lastReportedOutput;
+  }
+
+  private recordOutputFloor(value: string | undefined): void {
+    if (value === undefined) return;
+    const count = BigInt(value);
+    if (this.maxOutputFloor === undefined || count > this.maxOutputFloor) {
+      this.maxOutputFloor = count;
+    }
+  }
+
+  get outputTokenFloor(): string | undefined {
+    if (this.conflict) return this.maxOutputFloor?.toString();
+    const current = this.currentNormalOutputFloor();
+    if (this.maxOutputFloor === undefined) return current;
+    if (current === undefined) return this.maxOutputFloor.toString();
+    return BigInt(current) >= this.maxOutputFloor ? current : this.maxOutputFloor.toString();
   }
 
   settlementUsage(usage = this.usage): Usage | undefined {
@@ -111,8 +128,86 @@ export class StreamUsage {
     }
   }
 
-  recover(body: Record<string, unknown>): void {
-    this.usage = recoverUsage(body, this.kind, this.usage, this.options.cachePartition);
+  private classifyFrame(
+    body: Record<string, unknown>,
+    event: { terminal: boolean; messageStopUsage: boolean },
+  ): { finalUsageFrame: boolean; inlineChatUsageFrame: boolean } {
+    const choices = Array.isArray(body.choices) ? body.choices : undefined;
+    const inlineChatUsageFrame = this.chatChoiceFinished && Boolean(choices?.length);
+    const finalUsageFrame =
+      event.terminal ||
+      event.messageStopUsage ||
+      (this.chatChoiceFinished && choices?.length === 0);
+    return { finalUsageFrame, inlineChatUsageFrame };
+  }
+
+  recover(
+    body: Record<string, unknown>,
+    event: {
+      terminal: boolean;
+      messageStopUsage: boolean;
+      ignoreOutputUsage: boolean;
+      outputChunks: number;
+    },
+  ):
+    | {
+        finalUsageFrame?: true;
+        inlineChatUsageFrame?: true;
+      }
+    | undefined {
+    const { finalUsageFrame, inlineChatUsageFrame } = this.classifyFrame(body, event);
+    const frame = finalUsageFrame
+      ? FINAL_USAGE_FRAME
+      : inlineChatUsageFrame
+        ? INLINE_CHAT_USAGE_FRAME
+        : undefined;
+    const priorGeminiReasoning = this.kind === "gemini" ? this.usage?.reasoning_tokens : undefined;
+    const { usage: raw, hasFrameThoughts } = recoverFrameUsage(
+      body,
+      this.kind,
+      this.options.cachePartition,
+      priorGeminiReasoning,
+    );
+    if (!raw) return frame;
+    if (event.ignoreOutputUsage) {
+      delete raw.output_tokens;
+      delete raw.reasoning_tokens;
+    }
+    if (this.geminiUsage && hasFrameThoughts) {
+      this.geminiUsage.observeRecoveredThoughts();
+    }
+    if (raw.output_tokens !== undefined) {
+      const regressed =
+        this.maxOutputFloor !== undefined && BigInt(raw.output_tokens) < this.maxOutputFloor;
+      this.recordOutputFloor(raw.output_tokens);
+      const invalidFinal =
+        regressed ||
+        (raw.output_tokens === "0" && event.outputChunks > 0) ||
+        Boolean(this.geminiUsage?.thoughtUsagePending);
+      if (invalidFinal) {
+        this.outputUsageFinality = undefined;
+        this.inlineChatOutputUsage = undefined;
+        delete raw.output_tokens;
+        if (this.usage) delete this.usage.output_tokens;
+      } else if (finalUsageFrame) {
+        this.outputUsageFinality = "explicit";
+        this.inlineChatOutputUsage = undefined;
+      } else if (inlineChatUsageFrame && !this.outputUsageFinality) {
+        this.inlineChatOutputUsage = raw.output_tokens;
+      }
+    }
+    this.recordOutputFloor(raw.reasoning_tokens);
+    if (this.kind !== "anthropic" && raw.input_tokens !== undefined) {
+      const priorOutput =
+        this.usage?.output_tokens !== undefined &&
+        (this.outputUsageFinality !== undefined || this.inlineChatOutputUsage !== undefined)
+          ? { output_tokens: this.usage.output_tokens }
+          : undefined;
+      this.usage = preferReliableUsage(priorOutput, raw);
+    } else {
+      this.usage = preferReliableUsage(this.usage, raw);
+    }
+    return frame;
   }
 
   assertUsageTotal(usage: Usage | undefined): void {
@@ -152,7 +247,19 @@ export class StreamUsage {
       !hasExplicitAliasedOutput &&
       this.inlineChatOutputUsage !== undefined
     ) {
-      this.guardUsage(() => this.confirmFinalOutput(this.inlineChatOutputUsage!, chunks, "inline"));
+      if (this.conflict) {
+        if (
+          !(this.inlineChatOutputUsage === "0" && chunks > 0) &&
+          (this.maxOutputFloor === undefined ||
+            BigInt(this.inlineChatOutputUsage) >= this.maxOutputFloor)
+        ) {
+          this.outputUsageFinality = "inline";
+        }
+      } else {
+        this.guardUsage(() =>
+          this.confirmFinalOutput(this.inlineChatOutputUsage!, chunks, "inline"),
+        );
+      }
     }
   }
 
@@ -219,12 +326,7 @@ export class StreamUsage {
             event.terminal,
           )
         : body;
-    const choices = Array.isArray(body.choices) ? body.choices : undefined;
-    const inlineChatUsageFrame = this.chatChoiceFinished && Boolean(choices?.length);
-    const finalUsageFrame =
-      event.terminal ||
-      event.messageStopUsage ||
-      (this.chatChoiceFinished && choices?.length === 0);
+    const { finalUsageFrame, inlineChatUsageFrame } = this.classifyFrame(body, event);
     const hasFinalUsage = finalUsageFrame || inlineChatUsageFrame;
     const partitionedChat =
       this.source === "chat" &&
@@ -478,6 +580,9 @@ export class StreamUsage {
       else if (inlineChatFrame) this.inlineChatOutputUsage = freshOutput;
     }
     this.usage = reported;
+    this.recordOutputFloor(this.currentNormalOutputFloor());
+    this.recordOutputFloor(reported.output_tokens);
+    this.recordOutputFloor(reported.reasoning_tokens);
     return finalUsageFrame && freshOutput !== undefined;
   }
 }

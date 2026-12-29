@@ -90,11 +90,13 @@ export function firstHeldOutput(input: {
   readonly candidates: readonly DispatchCandidate[];
   readonly prices: readonly CompiledSnapshot[];
   readonly segmentTokens: number;
+  readonly moderationBuffered?: boolean | undefined;
 }): ReservationOutputBound {
-  const { decoded, candidates, prices, segmentTokens } = input;
+  const { decoded, candidates, prices, segmentTokens, moderationBuffered } = input;
   const { operation, isStream, clientBody, requestedOutputBound, routing } = decoded;
   const segmented =
     segmentTokens > 0 &&
+    !moderationBuffered &&
     isStream &&
     isConversationalOperation(operation) &&
     decoded.candidates === 1 &&

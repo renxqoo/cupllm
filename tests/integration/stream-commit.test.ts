@@ -44,7 +44,7 @@ async function makeGroup(count: number) {
     cashAtoms: 1_000_000n,
     idempotencyKey: orgId,
   });
-  await guard.hydrateOrg(await hydrateOrgBalance(infra.db, orgId));
+  await guard.syncBalance(await hydrateOrgBalance(infra.db, orgId));
   const items = Array.from({ length: count }, (_, i): SettlementItem => ({
     id: fastUuidV7(),
     requestId: fastUuidV7(),

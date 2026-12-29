@@ -3,7 +3,7 @@ import { ModelError } from "@gateway/ai/values";
 import { GatewayError } from "@gateway/contracts";
 import type { DispatchCandidate } from "../../routing.ts";
 import type { AttemptRetrySignal, GatewayDeps, RequestContext } from "../types.ts";
-import type { UpstreamHeaders } from "../upstream-result.ts";
+import { readUpstreamHeader, type UpstreamHeaders } from "../upstream-result.ts";
 
 export const DISCONNECT_GRACE_MS = 60_000;
 
@@ -58,19 +58,8 @@ export function exhaustedError(last: AttemptRetrySignal | undefined): GatewayErr
 
 const utf8LenientDecoder = new TextDecoder("utf-8");
 
-function readHeader(headers: UpstreamHeaders, name: string): string | null {
-  if (headers instanceof Headers) return headers.get(name);
-  const direct = headers[name];
-  if (direct !== undefined) return direct;
-  const lower = name.toLowerCase();
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === lower) return v;
-  }
-  return null;
-}
-
 function parseRetryAfterMs(headers: UpstreamHeaders): number | undefined {
-  const raw = readHeader(headers, "retry-after")?.trim();
+  const raw = readUpstreamHeader(headers, "retry-after")?.trim();
   if (!raw) return undefined;
   const seconds = Number(raw);
   if (Number.isFinite(seconds) && seconds > 0) {
@@ -94,6 +83,42 @@ export function applyRetryHealthEffects(
 }
 
 const DEFAULT_MAX_ATTEMPTS = 3;
+
+export type EffectiveRouteTimeouts = {
+  readonly connectTimeoutMs: number;
+  readonly firstContentTimeoutMs: number;
+  readonly streamIdleTimeoutMs: number;
+};
+
+function positiveTimeoutOrFallback(override: number | undefined, fallback: number): number {
+  return typeof override === "number" && Number.isFinite(override) && override >= 1
+    ? Math.trunc(override)
+    : fallback;
+}
+
+export function resolveRouteTimeouts(
+  route: DispatchCandidate["route"],
+  config: Pick<
+    GatewayDeps["config"],
+    "connectTimeoutMs" | "firstContentTimeoutMs" | "streamIdleTimeoutMs"
+  >,
+): EffectiveRouteTimeouts {
+  const policy = route.retryPolicy;
+  return {
+    connectTimeoutMs: positiveTimeoutOrFallback(
+      policy?.connect_timeout_ms,
+      config.connectTimeoutMs,
+    ),
+    firstContentTimeoutMs: positiveTimeoutOrFallback(
+      policy?.first_content_timeout_ms,
+      config.firstContentTimeoutMs,
+    ),
+    streamIdleTimeoutMs: positiveTimeoutOrFallback(
+      policy?.stream_idle_timeout_ms,
+      config.streamIdleTimeoutMs,
+    ),
+  };
+}
 
 export function reachedAttemptLimit({ route }: DispatchCandidate, attempts: number): boolean {
   return attempts >= (route.retryPolicy?.max_attempts ?? DEFAULT_MAX_ATTEMPTS);
@@ -150,21 +175,44 @@ export function classifyUpstreamRefusal(input: {
   const body = parseErrorBody(input.body);
   const rule = evaluateErrorRules(status, body, input.rules ?? []);
   const subcode = classifyUpstreamErrorSubcode(status, body);
-  if (status === 429 || rule?.retry_kind === "rate_limit")
+  if (rule) {
+    if (rule.retry_kind === "client_error") return undefined;
+    if (rule.retry_kind === "rate_limit")
+      return {
+        kind: "retry",
+        status: 429,
+        code: "rate_limited",
+        message: "Upstream rate limit exceeded",
+        reason: "rate_limit",
+        retryAfterMs: rule.retry_after_ms ?? parseRetryAfterMs(headers),
+      };
+    if (rule.retry_kind === "auth_error" || rule.retry_kind === "quota_depleted")
+      return {
+        kind: "retry",
+        status,
+        code:
+          rule.retry_kind === "quota_depleted"
+            ? "upstream_quota_depleted"
+            : subcode === "auth_error" || subcode === "upstream_quota_depleted"
+              ? subcode
+              : "auth_error",
+        message: "Upstream key authentication or quota error",
+        reason: "auth_error",
+      };
     return {
       kind: "retry",
-      status: 429,
-      code: "rate_limited",
-      message: "Upstream rate limit exceeded",
-      reason: "rate_limit",
-      retryAfterMs: rule?.retry_after_ms ?? parseRetryAfterMs(headers),
+      status,
+      code:
+        rule.retry_kind === "model_unavailable" ? "model_unavailable" : `upstream_http_${status}`,
+      message: `Upstream returned HTTP ${status}`,
+      reason: "upstream_5xx",
+      ...(rule.retry_after_ms !== undefined ? { retryAfterMs: rule.retry_after_ms } : {}),
     };
+  }
   if (
     [401, 402, 403].includes(status) ||
     subcode === "auth_error" ||
-    subcode === "upstream_quota_depleted" ||
-    rule?.retry_kind === "auth_error" ||
-    rule?.retry_kind === "quota_depleted"
+    subcode === "upstream_quota_depleted"
   )
     return {
       kind: "retry",
@@ -173,7 +221,16 @@ export function classifyUpstreamRefusal(input: {
       message: "Upstream key authentication or quota error",
       reason: "auth_error",
     };
-  if (status >= 500 || rule?.retry_kind === "retryable")
+  if (status === 429)
+    return {
+      kind: "retry",
+      status: 429,
+      code: "rate_limited",
+      message: "Upstream rate limit exceeded",
+      reason: "rate_limit",
+      retryAfterMs: parseRetryAfterMs(headers),
+    };
+  if (status >= 500)
     return {
       kind: "retry",
       status,

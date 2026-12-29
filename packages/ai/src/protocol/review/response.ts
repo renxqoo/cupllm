@@ -1,4 +1,9 @@
-import { optionalObject } from "../../values/errors.ts";
+import { optionalObject, text } from "../../values/errors.ts";
+import { readChatImages } from "../chat/images.ts";
+import { hasChatMessagePayload } from "../chat/stream-codec.ts";
+import { hasGeminiPartPayload } from "../gemini/stream-codec.ts";
+import { hasMessagesBlockPayload } from "../messages/stream-codec.ts";
+import { hasResponsesItemPayload } from "../responses/stream-codec.ts";
 import { geminiMediaKind, hasMediaUsage } from "../usage/modalities.ts";
 import { isExtendedClientToolCall } from "../responses/tools.ts";
 import { protocols, type Operation, type Protocol, type Usage } from "../../values/vocabulary.ts";
@@ -183,9 +188,17 @@ function mapChatChoice(
       reasoningEdited ||= replacement !== value;
       return replacement;
     };
-    const withStandardReasoning = mapText(rest, "reasoning_content", mapReasoning);
-    const plainReasoning: JsonObject = customPath
-      ? mapChatReasoning(withStandardReasoning, customPath, mapReasoning)
+    const withStandardReasoning = mapText(
+      mapText(rest, "reasoning_content", mapReasoning),
+      "reasoning",
+      mapReasoning,
+    );
+    const extraPath =
+      customPath && !(customPath.length === 1 && customPath[0] === "reasoning")
+        ? customPath
+        : undefined;
+    const plainReasoning: JsonObject = extraPath
+      ? mapChatReasoning(withStandardReasoning, extraPath, mapReasoning)
       : withStandardReasoning;
     for (const text of texts) if (!reviewedReasoning.includes(text)) mapReasoning(text);
     const withReasoning: JsonObject =
@@ -344,29 +357,44 @@ export function hasGeneratedResponseOutput(
       const data = optionalObject(message.audio).data;
       return (
         named(optionalObject(message.function_call).name) ||
-        has(message.tool_calls, (call) =>
-          named(optionalObject(call.function ?? call.custom).name),
+        has(
+          message.tool_calls,
+          (call) =>
+            named(optionalObject(call.function).name) || named(optionalObject(call.custom).name),
         ) ||
-        Boolean(readChatReasoning(message, reasoningPath)) ||
-        (typeof data === "string" && data.length > 0 && !hasMediaUsage("audio", usage))
+        Boolean(readChatReasoning(message, reasoningPath) || text(message.reasoning)) ||
+        (typeof data === "string" && data.length > 0 && !hasMediaUsage("audio", usage)) ||
+        (readChatImages(message.images).length > 0 && !hasMediaUsage("image", usage)) ||
+        hasChatMessagePayload(message, reasoningPath)
       );
     });
   }
   if (operation === "responses")
-    return has(
-      body.output,
-      (item) =>
-        (item.type === "function_call" && named(item.name)) || isExtendedClientToolCall(item),
-    );
+    return has(body.output, (item) => {
+      const payload = hasResponsesItemPayload(item);
+      return (
+        (item.type === "function_call" && named(item.name)) ||
+        isExtendedClientToolCall(item) ||
+        Boolean(payload?.other || (payload?.image && !hasMediaUsage("image", usage)))
+      );
+    });
   if (operation === "messages")
-    return has(body.content, (part) => part.type === "tool_use" && named(part.name));
+    return has(
+      body.content,
+      (part) =>
+        (part.type === "tool_use" && named(part.name)) ||
+        (part.type === "redacted_thinking" && text(part.data).length > 0) ||
+        (part.type === "server_tool_use" && Object.keys(optionalObject(part.input)).length > 0) ||
+        hasMessagesBlockPayload(part),
+    );
   if (operation === "gemini")
     return has(body.candidates, (candidate) =>
       has(optionalObject(candidate.content).parts, (part) => {
         const media = geminiMediaKind(part);
         return Boolean(
           named(optionalObject(part.functionCall ?? part.function_call).name) ||
-          (media && !hasMediaUsage(media, usage)),
+          (media && !hasMediaUsage(media, usage)) ||
+          hasGeminiPartPayload(part),
         );
       }),
     );

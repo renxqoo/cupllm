@@ -11,6 +11,7 @@ import {
   reachedAttemptLimit,
 } from "../inference/attempt/lifecycle.ts";
 import { endInterruptedRequest, endRequest, recordAttempt } from "../inference/attempt/outcome.ts";
+import { describeError } from "../inference/failures.ts";
 import type { AttemptRetrySignal, GatewayDeps, RequestContext } from "../inference/types.ts";
 import {
   readUpstreamError,
@@ -20,7 +21,7 @@ import {
 import { sendUpstreamFast } from "../inference/upstream-send.ts";
 import type { DispatchCandidate } from "../routing.ts";
 import type { ServiceCall } from "./call.ts";
-import { relayServiceAnswer } from "./relay.ts";
+import { relayServiceAnswer, ServiceUpstreamReadError } from "./relay.ts";
 
 const FORWARDED_HEADERS = [
   "accept",
@@ -90,6 +91,7 @@ export async function dispatchService(input: {
     const attemptStartedAtMs = performance.now();
     const attempt = openAttempt(ctx, deps.config.firstContentTimeoutMs);
     let executed = false;
+    let upstreamResponded = false;
     try {
       const { url, init } = await prepareServiceRequest(deps, ctx, candidate, call, attempt.signal);
       if (ctx.clientSignal.aborted) throw ctx.clientSignal.reason;
@@ -97,45 +99,98 @@ export async function dispatchService(input: {
       executed = true;
       upstreamAttempts++;
       const result = await sendUpstreamFast(deps, url, init);
+      upstreamResponded = true;
       const { status, headers, contentType } = readUpstreamHead(result);
       if (status >= 200 && status < 300)
         return await relayServiceAnswer({ ...scope, deps, result, attempt, attemptStartedAtMs });
 
-      const bytes = await readUpstreamError(result, maxBodyBytes, attempt.signal);
-      const refusal = classifyUpstreamRefusal({ status, headers, body: bytes });
-      if (!refusal) {
-        const redirected = status < 400;
+      if (status < 400) {
+        if (!result.fast) await result.response.body?.cancel().catch(() => undefined);
         return await endRequest(
           scope,
           {
-            status: redirected ? 502 : status,
-            code: redirected ? "upstream_redirect" : `upstream_client_${status}`,
+            status: 502,
+            code: "upstream_redirect",
             message: `Upstream returned HTTP ${status}`,
           },
-          {
-            attemptStartedAtMs,
-            ...(redirected
-              ? {}
-              : {
-                  response: relayUpstreamError({
-                    operation: "services",
-                    requestId: ctx.requestId,
-                    channelName: candidate.route.channel.name,
-                    status,
-                    contentType,
-                    bytes,
-                  }),
-                }),
-          },
+          { attemptStartedAtMs },
         );
+      }
+
+      let bytes: Uint8Array | undefined;
+      let refusal: AttemptRetrySignal | undefined;
+      try {
+        bytes = await readUpstreamError(result, maxBodyBytes, attempt.signal);
+      } catch (error) {
+        if (ctx.clientSignal.aborted || ctx.drainSignal.aborted) throw error;
+        const statusRefusal = classifyUpstreamRefusal({
+          status,
+          headers,
+          body: new Uint8Array(0),
+        });
+        if (!statusRefusal) {
+          throw new ServiceUpstreamReadError(
+            error instanceof Error ? error.message : "Failed to read upstream error response",
+            "upstream_read_failed",
+            { cause: error },
+          );
+        }
+        refusal = statusRefusal;
+      }
+      if (refusal === undefined) {
+        refusal = classifyUpstreamRefusal({ status, headers, body: bytes! });
+        if (!refusal) {
+          return await endRequest(
+            scope,
+            {
+              status,
+              code: `upstream_client_${status}`,
+              message: `Upstream returned HTTP ${status}`,
+            },
+            {
+              attemptStartedAtMs,
+              response: relayUpstreamError({
+                operation: "services",
+                requestId: ctx.requestId,
+                channelName: candidate.route.channel.name,
+                status,
+                contentType,
+                bytes: bytes!,
+              }),
+            },
+          );
+        }
       }
       last = refusal;
     } catch (error) {
       if (accounting.isFinalized) throw error;
       const cancelled = await endInterruptedRequest(scope, attemptStartedAtMs);
       if (cancelled) return cancelled;
+      if (upstreamResponded && !(error instanceof ServiceUpstreamReadError)) {
+        const failure = describeError(error);
+        recordAttempt(ctx, candidate, {
+          status: failure.status,
+          latencyMs: performance.now() - attemptStartedAtMs,
+          errorCode: failure.code,
+        });
+        await accounting.releaseOnFailure({
+          candidate,
+          latencyMs: performance.now() - ctx.decoded.startedAtMs,
+          errorCode: failure.code,
+        });
+        throw error;
+      }
       if (error instanceof UpstreamPreDispatchError) executed = false;
-      last = networkFailure(attempt.signal.aborted ? attempt.signal.reason : error);
+      last =
+        error instanceof ServiceUpstreamReadError && error.code === "invalid_upstream"
+          ? {
+              kind: "retry",
+              status: 502,
+              code: error.code,
+              message: error.message,
+              reason: "invalid_answer",
+            }
+          : networkFailure(attempt.signal.aborted ? attempt.signal.reason : error);
     } finally {
       attempt.release();
     }

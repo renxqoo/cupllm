@@ -1,5 +1,6 @@
 import type { CacheWriteScope, Usage } from "@gateway/ai/values";
 import { gcdBigInt } from "../money.ts";
+import { MAX_ATOMS } from "./rational.ts";
 import type { ReservationOutputBound } from "../reservation.ts";
 import type { CompiledSnapshot } from "./compile-snapshot.ts";
 import {
@@ -303,6 +304,7 @@ export function tryEvaluateFastLinearBreakdown(
     ? rawRates.commonDen
     : rawRates.commonDen * plan.combinedDen;
   const rawAtoms = finalNum === 0n ? 0n : (finalNum + finalDen - 1n) / finalDen;
+  if (rawAtoms > MAX_ATOMS) throw new RangeError("Cost exceeds NUMERIC(38,0)");
   let totalAtoms = rawAtoms;
   let clampedBy: "MIN_CHARGE" | "MAX_CHARGE" | null = null;
   if (plan.minChargeAtoms !== null && totalAtoms < plan.minChargeAtoms) {

@@ -9,7 +9,7 @@ CupLLM accepts OpenAI Chat, OpenAI Responses, Anthropic Messages, and Google Gem
 | `compat` (default) | Adapts what the target cannot express, and lists every lossy change in the `x-gateway-dropped-fields` response header         |
 | `strict`           | Returns `422 conversion_loss` for any lossy change. Set `conversion_mode: "strict"` in the route's `request_policy` to use it |
 
-A request that one route cannot serve moves to the next route without contacting the upstream. If no route can serve it, the client receives the first error.
+A request that one route cannot serve moves to the next route without contacting the upstream. On same-protocol `compat` routes (including token counting), if no statically compatible route serves the request, the gateway falls back to sending the request to the same-protocol route with static model-profile parameter checks relaxed so newly introduced upstream parameters are decided by the upstream itself (`strict` mode, cross-protocol routes, explicit route policies, token budget bounds, and metering/pricing checks remain enforced locally). If no route can serve it, the client receives the first error.
 
 ## Requests
 
@@ -105,7 +105,7 @@ The Gateway releases metered text after the cumulative checkpoint or settlement 
 
 - **Refusals** reach Messages and Gemini clients as text with the `refusal` or `SAFETY` finish reason.
 - **Unknown finish reasons** are treated as a normal stop. A reason that means the provider failed ends the answer with the length reason if it has content. Without content the attempt fails with `provider_failed`.
-- **Unreadable or unknown parts**, such as a new content type, a malformed citation, or a stream event that is not JSON, are left out. The rest is delivered. Same-protocol answers keep fields the gateway does not know.
+- **Unreadable or unknown parts**, such as a new content type, a malformed citation, or a stream event that is not JSON, are left out. The rest is delivered. Same-protocol answers keep fields, unknown non-error/non-pending statuses (never persisted as `completed`), non-failure finish-only choices, and unknown extension stream events the gateway does not know.
 - **Stream events that are not whole JSON** are put back together when nothing is missing: events separated by a single line break, one object spread over several lines or events, unescaped line breaks and tabs inside text, and objects without the `data:` prefix. An object whose remainder never arrives is left out, because its text and counts cannot be trusted.
 - **Unexpected candidate numbers** are renumbered. The first accepted source index keeps its slot across frames, including when only one candidate was requested. Candidates beyond the requested count are left out.
 - **Tool arguments that are not valid JSON**: a non-streaming Messages or Gemini answer omits the call and keeps the text. Messages streams forward the arguments as sent.

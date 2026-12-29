@@ -6,16 +6,15 @@ import {
 } from "@gateway/ai";
 import { ModelError, type Usage } from "@gateway/ai/values";
 import type { FastUpstreamResult } from "@gateway/contracts";
-import { buildRateLimitResponseHeaders } from "../../../rate-limit-headers.ts";
 import type { DispatchCandidate } from "../../../routing.ts";
 import type { RequestAccounting } from "../../accounting.ts";
-import { CLIENT_ABORTED } from "../../failures.ts";
-import {
-  droppedFieldsHeader,
-  type AttemptResult,
-  type GatewayDeps,
-  type RequestContext,
-  type SettleSuccessInput,
+import { CLIENT_ABORTED, isTerminalClientError } from "../../failures.ts";
+import { buildBaseResponseHeaders, formatChannelHeaderValue } from "../../response-headers.ts";
+import type {
+  AttemptResult,
+  GatewayDeps,
+  RequestContext,
+  SettleSuccessInput,
 } from "../../types.ts";
 import { estimateDeliveredOutput, requestedOutputLimit } from "../../usage-bounds.ts";
 import {
@@ -153,28 +152,17 @@ export function baseStreamHeaders(
   droppedFields: readonly string[],
 ): Record<string, string> {
   return {
-    "content-type": ctx.decoded.geminiStreamJsonArray
-      ? "application/json; charset=utf-8"
-      : "text/event-stream; charset=utf-8",
+    ...buildBaseResponseHeaders({
+      ctx,
+      candidate,
+      contentType: ctx.decoded.geminiStreamJsonArray
+        ? "application/json; charset=utf-8"
+        : "text/event-stream; charset=utf-8",
+      droppedFields,
+    }),
     "cache-control": "no-cache, no-store",
     "x-content-type-options": "nosniff",
-    "x-request-id": ctx.requestId,
-    "x-gateway-channel": candidate.route.channel.name,
-    ...droppedFieldsHeader(droppedFields),
-    ...buildRateLimitResponseHeaders(ctx.admitted.rateLimit, false),
   };
-}
-
-export function isTerminalClientError(error: unknown): boolean {
-  if (error instanceof UpstreamStreamError) {
-    return error.provider.retry_kind === "client_error";
-  }
-  return (
-    error instanceof ModelError &&
-    ((error.status >= 400 && error.status < 500) ||
-      error.code.startsWith("moderation_") ||
-      error.code.startsWith("policy_"))
-  );
 }
 
 export function abandonedResponse(): AttemptResult {
@@ -261,12 +249,13 @@ export async function handlePreFirstByteError(
       response: await endRequest(input, { status, code, message }, { attemptStartedAtMs }),
     };
   }
+  if (!(error instanceof ModelError)) throw error;
   const mapped = mapStreamRetryReason(error);
   return {
     kind: "retry",
-    status: error instanceof ModelError ? error.status : 502,
-    code: error instanceof ModelError ? error.code : "upstream_stream_error",
-    message: error instanceof Error ? error.message : fallbackMessage,
+    status: error.status,
+    code: error.code,
+    message: error.message || fallbackMessage,
     reason: mapped.reason,
     retryAfterMs: mapped.retryAfterMs,
   };
@@ -277,6 +266,6 @@ export function blockedAnswer(
   candidate: DispatchCandidate,
   error: PolicyBlockError,
 ): AttemptResult {
-  const headers = { "x-gateway-channel": candidate.route.channel.name };
+  const headers = { "x-gateway-channel": formatChannelHeaderValue(candidate.route.channel.name) };
   return { kind: "response", response: errorResponse(ctx, error, headers) };
 }

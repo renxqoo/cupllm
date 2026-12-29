@@ -130,11 +130,14 @@ export function convertAtomsWithFx(input: {
 }
 
 export function applyCostMultiplierBps(atoms: bigint, costMultiplierBps: number): bigint {
-  if (atoms <= 0n || costMultiplierBps === 10_000) return atoms;
+  if (atoms < 0n) {
+    throw new RangeError("atoms must be nonnegative");
+  }
   if (!Number.isSafeInteger(costMultiplierBps)) {
     throw new RangeError("costMultiplierBps must be a safe integer");
   }
-  if (costMultiplierBps <= 0) return 0n;
+  if (atoms === 0n || costMultiplierBps <= 0) return 0n;
+  if (costMultiplierBps === 10_000) return atoms;
   return (atoms * BigInt(costMultiplierBps) + 9_999n) / 10_000n;
 }
 

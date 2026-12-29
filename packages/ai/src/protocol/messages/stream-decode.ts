@@ -6,7 +6,7 @@ import {
   MessagesCodeRuns,
 } from "./code-execution.ts";
 import { messagesFinishes } from "./finish.ts";
-import type { StreamDecoder, StreamDecoderContext } from "../ir/stream.ts";
+import type { StreamDecoder, StreamDecoderContext, StreamNonTextOutput } from "../ir/stream.ts";
 import { type Completion } from "../ir/response.ts";
 import { messagesTextCitations } from "./search.ts";
 import { characterCount, readSearchQuery, type UrlCitation } from "../shared/citations.ts";
@@ -17,6 +17,11 @@ import { stringifyExact } from "../wire/json.ts";
 import { ModelError, optionalObject, text } from "../../values/errors.ts";
 
 const maxBlockIndex = 1_000_000;
+
+function readBlockIndex(value: unknown): number {
+  const index = Number(value ?? 0);
+  return Number.isSafeInteger(index) && index >= 0 ? index : 0;
+}
 
 export function createMessagesStreamDecoder({
   sink,
@@ -46,9 +51,10 @@ export function createMessagesStreamDecoder({
     decode(_event, body, type, _trackSourceContent, pushDelta) {
       let hasSourceText = false;
       let hasNamedTool = false;
+      let nonTextOutput: StreamNonTextOutput | undefined;
       let addsThought = false;
       let finish: Completion["finish"] | undefined;
-      const index = Number(body.index ?? 0);
+      const index = readBlockIndex(body.index);
       const pushUnknown = (part: Record<string, unknown>) => {
         const value = readUnknownText(part, adaptations);
         if (!value) return;
@@ -89,7 +95,13 @@ export function createMessagesStreamDecoder({
           pushDelta({ type: content.type, index, text: content.value });
         } else if (block.type === "redacted_thinking") {
           const redacted = text(block.data);
-          if (redacted) pushDelta({ type: "reasoning", index, text: "", redacted });
+          if (redacted) {
+            if (!convert) (nonTextOutput ??= {}).other = true;
+            pushDelta({ type: "reasoning", index, text: "", redacted });
+          }
+        } else if (!convert && block.type === "server_tool_use") {
+          const input = optionalObject(block.input);
+          if (Object.keys(input).length > 0) observePlaintext(observed, stringifyExact(input));
         } else if (convert && block.type === "server_tool_use" && block.name === "web_search") {
           const input = optionalObject(block.input);
           searches.set(index, {
@@ -196,12 +208,13 @@ export function createMessagesStreamDecoder({
         terminal: type === "message_stop",
         hasSourceText,
         hasNamedTool,
+        ...(nonTextOutput && { nonTextOutput }),
         addsThought,
         finish,
         ignoreOutputUsage: type === "message_start",
         usageDelta: type === "message_delta",
         ...(type === "content_block_stop"
-          ? { closedBlock: Number(body.index ?? body.output_index ?? 0) }
+          ? { closedBlock: readBlockIndex(body.index ?? body.output_index) }
           : {}),
       };
     },

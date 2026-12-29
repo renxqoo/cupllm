@@ -1,5 +1,6 @@
 import { ModelError } from "../../values/errors.ts";
 import type { UsageDialect } from "../../values/vocabulary.ts";
+import { formatBoundedUsageSum } from "./quantities.ts";
 
 export function assertSingleTurnUsage(kind: UsageDialect, usage: Record<string, unknown>): void {
   const iterations = usage.iterations;
@@ -32,5 +33,5 @@ export function geminiOutputTokens(
     BigInt(input) + count === BigInt(total)
   )
     return candidates;
-  return (count + reasoning).toString();
+  return formatBoundedUsageSum(count + reasoning);
 }

@@ -232,13 +232,22 @@ export function hydrateModifierMatch(
     match.upstream_account_id = raw.upstream_account_id;
   }
   if (raw.attrs && typeof raw.attrs === "object" && !Array.isArray(raw.attrs)) {
-    const attrs: Record<string, AttrValue> = {};
-    for (const [k, v] of Object.entries(raw.attrs as Record<string, unknown>)) {
-      if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
-        attrs[k] = v;
+    const entries = Object.entries(raw.attrs as Record<string, unknown>);
+    if (entries.length > 0) {
+      const attrs: Record<string, AttrValue> = Object.create(null);
+      for (const [k, v] of entries) {
+        if (!k || k === "__proto__" || k === "constructor" || k === "prototype") return null;
+        if (
+          typeof v === "string" ||
+          (typeof v === "number" && Number.isFinite(v)) ||
+          typeof v === "boolean"
+        ) {
+          attrs[k] = v;
+        }
       }
+      if (Object.keys(attrs).length === 0) return null;
+      match.attrs = { ...attrs };
     }
-    if (Object.keys(attrs).length > 0) match.attrs = attrs;
   }
   return match;
 }

@@ -79,6 +79,12 @@ export function createGeminiStreamUsage() {
     get total(): string | undefined {
       return pendingTotal;
     },
+    get thoughtUsagePending(): boolean {
+      return thoughtUsagePending;
+    },
+    observeRecoveredThoughts(): void {
+      thoughtUsagePending = false;
+    },
     outputTokenFloor(count: string | undefined, usage: Usage | undefined): string | undefined {
       const reasoning = usage?.reasoning_tokens;
       const input = promptTokenTotal(usage);

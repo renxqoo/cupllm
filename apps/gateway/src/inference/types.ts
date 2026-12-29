@@ -26,38 +26,6 @@ import type { CatalogModel, GatewaySnapshot, SnapshotStore } from "../snapshot.t
 import type { SessionEvidenceStore } from "../session-evidence.ts";
 import type { SubsidyBudgetTracker } from "../subsidy.ts";
 
-const UNSAFE_UPSTREAM_MIME_TYPES = new Set(["text/html", "application/xhtml+xml", "image/svg+xml"]);
-
-export function sanitizeUpstreamContentType(
-  raw: string | null | undefined,
-  emptyFallback: "application/octet-stream" | "application/json" = "application/octet-stream",
-  unsafeFallback: "application/octet-stream" | "application/json" = "application/octet-stream",
-): string {
-  const trimmed = raw?.trim() ?? "";
-  if (!trimmed) return emptyFallback;
-  const mime = trimmed.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-  if (!mime || UNSAFE_UPSTREAM_MIME_TYPES.has(mime)) {
-    return unsafeFallback;
-  }
-  return trimmed;
-}
-
-function droppedFieldNames(fields: readonly string[]): string {
-  return fields.filter((field) => /^[A-Za-z0-9_.*-]+$/.test(field)).join(",");
-}
-
-export function droppedFieldsHeader(fields: readonly string[]): Record<string, string> {
-  const names = droppedFieldNames(fields);
-  return names ? { "x-gateway-dropped-fields": names } : {};
-}
-
-export function noteDroppedFields({ notices }: RequestContext, fields: readonly string[]): void {
-  const known = notices.findIndex(({ code }) => code === "request_fields_dropped");
-  if (known >= 0) notices.splice(known, 1);
-  if (fields.length > 0)
-    notices.push({ code: "request_fields_dropped", detail: droppedFieldNames(fields) });
-}
-
 export type GatewayTransport = ReturnType<typeof createTransport>;
 
 export type GatewayDeps = {

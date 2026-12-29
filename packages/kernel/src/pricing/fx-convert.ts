@@ -11,6 +11,7 @@ import {
 import type { CompiledRatingPlan } from "./compiler.ts";
 import { parseJsonField } from "./hydration.ts";
 import {
+  MAX_ATOMS,
   UNIT_RATIONAL,
   formatDecimalRational,
   ceilRational,
@@ -214,8 +215,11 @@ export function resolveUsdAtomRate(
 
 export function applyUsdAtomRate(atoms: bigint, rate: ExactRational | null): bigint | null {
   if (!rate) return null;
-  if (rate === UNIT_RATIONAL) return atoms;
   if (atoms < 0n) throw new RangeError("atoms must be nonnegative");
+  if (rate === UNIT_RATIONAL) {
+    if (atoms > MAX_ATOMS) throw new RangeError("Cost exceeds NUMERIC(38,0)");
+    return atoms;
+  }
   return ceilRational({ numerator: atoms * rate.numerator, denominator: rate.denominator });
 }
 

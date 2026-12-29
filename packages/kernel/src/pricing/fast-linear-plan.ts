@@ -1,7 +1,7 @@
 import type { CacheWriteScope, Dimension } from "@gateway/ai/values";
 import { gcdBigInt } from "../money.ts";
 import type { CompiledSnapshot } from "./compile-snapshot.ts";
-import { multiplyRational } from "./rational.ts";
+import { MAX_ATOMS, multiplyRational } from "./rational.ts";
 import { reservableInputDimensions, TEXT_INPUT_DIMENSIONS } from "./text-dimensions.ts";
 import type { ExactRational } from "./types.ts";
 
@@ -120,6 +120,7 @@ export function parseNonNegIntFast(raw: string): bigint | null {
 
 export function clampFastLinearAtoms(num: bigint, den: bigint, plan: FastLinearPlan): bigint {
   let atoms = num === 0n ? 0n : (num + den - 1n) / den;
+  if (atoms > MAX_ATOMS) throw new RangeError("Cost exceeds NUMERIC(38,0)");
   if (plan.minChargeAtoms !== null && atoms < plan.minChargeAtoms) atoms = plan.minChargeAtoms;
   if (plan.maxChargeAtoms !== null && atoms > plan.maxChargeAtoms) atoms = plan.maxChargeAtoms;
   return atoms;

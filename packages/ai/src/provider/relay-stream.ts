@@ -118,7 +118,9 @@ export function createProviderRelayStream(
       let parsed: Record<string, unknown> | undefined;
       if (isStreamEnd(event)) {
         observeResponse?.(undefined, "[DONE]");
-        terminal = true;
+        if (operation !== "completions" || outputStats.chunks > 0 || finished.size > 0) {
+          terminal = true;
+        }
         sawDone = true;
       } else if (event.data && (!namedTerminal || event.data.trimStart().startsWith("{"))) {
         parsed = parseFrame(event);

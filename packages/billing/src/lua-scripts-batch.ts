@@ -156,20 +156,22 @@ export const LUA_UPD_ORG = `local function upd_org(ok, av, ver, asof, frz, nexp,
     else
       redis.call('HSET', ok, 'avail_atoms', av, 'reserved_atoms', held, 'overdraft_atoms', gap, 'balance_version', fmt(ver), 'hydrated_as_of_ms', fmt(asof), 'frozen_debt', frz, 'next_expiry_ms', nexp, 'inflight', count)
     end
-    return 1, '-1', '-1'
+    return 1, '-1', '-1', '', '', ''
   end
-  local p_ov, p_oa = c[1] or '-1', c[2] or '-1'
+  local p_ov, p_oa, p_av, p_frz, p_nexp = c[1] or '-1', c[2] or '-1', c[3] or '', c[4] or '0', c[5] or '0'
   local cv, ca = tonumber(p_ov), tonumber(p_oa)
-  local need_clear_recheck = pending == '0' and c[6] == '1' and (ver > cv or (ver == cv and asof >= ca))
+  local at_least_cur = ver > cv or (ver == cv and asof >= ca)
+  local strictly_newer = ver > cv or (ver == cv and asof > ca)
+  local need_clear_recheck = pending == '0' and c[6] == '1' and at_least_cur
   if ver == cv and c[3] == av and c[4] == frz and c[5] == nexp and not need_clear_recheck then
-    return 0, p_ov, p_oa
+    return 0, p_ov, p_oa, p_av, p_frz, p_nexp
+  end
+  if not strictly_newer and not need_clear_recheck then
+    return 0, p_ov, p_oa, p_av, p_frz, p_nexp
   end
   if need_clear_recheck then redis.call('HDEL', ok, 'recheck') end
-  if ver > cv or (ver == cv and asof > ca) then
-    redis.call('HSET', ok, 'avail_atoms', av, 'balance_version', fmt(ver), 'hydrated_as_of_ms', fmt(asof), 'frozen_debt', frz, 'next_expiry_ms', nexp)
-    return 1, p_ov, p_oa
-  end
-  return 0, p_ov, p_oa
+  redis.call('HSET', ok, 'avail_atoms', av, 'balance_version', fmt(ver), 'hydrated_as_of_ms', fmt(asof), 'frozen_debt', frz, 'next_expiry_ms', nexp)
+  return 1, p_ov, p_oa, p_av, p_frz, p_nexp
 end`;
 
 export const LUA_UPD_KEY = `local function upd_key(kk, sp, ver, exp, hmk, kid, wk)
@@ -352,7 +354,7 @@ local function reserve_org(oid, ok, hmk, hek, count, arg_base, out_base)
         done = true
       end
     end
-    if not done and tok > 0 then
+    if not done then
       local rej_s, rej_l, rej_rt, rej_sg = '', 0, 0, false
       local tchecks = {
         {otpm, p .. ':rl:tpm:org:' .. oid, 'org', 1},
@@ -360,16 +362,18 @@ local function reserve_org(oid, ok, hmk, hek, count, arg_base, out_base)
         {mid ~= '' and omtpm or 0, p .. ':rl:tpm:om:' .. oid .. ':' .. mid, 'org_model', 4},
         {(kid ~= '' and mid ~= '') and kmtpm or 0, p .. ':rl:tpm:km:' .. kid .. ':' .. mid, 'key_model', 8},
       }
+      local probe = tok > 0 and tok or 1
       for c = 1, 4 do
         local lim, kp, sc, bit = tchecks[c][1], tchecks[c][2], tchecks[c][3], tchecks[c][4]
         if lim > 0 then
-          local pass, rem, rst, sg = eval_rl(kp, tok, lim)
+          local pass, rem, rst, sg = eval_rl(kp, probe, lim)
           if not pass then
             if rej_s == '' or rst > rej_rt then rej_s, rej_l, rej_rt, rej_sg = sc, lim, rst, sg end
           else
             tpm_keys[#tpm_keys + 1] = kp
             tmask = tmask + bit
-            tok_l, tok_r, tok_t = pick_tight(tok_l, tok_r, tok_t, lim, rem, rst)
+            local eff_rem = tok > 0 and rem or math.min(lim, rem + 1)
+            tok_l, tok_r, tok_t = pick_tight(tok_l, tok_r, tok_t, lim, eff_rem, rst)
           end
         end
       end
@@ -549,7 +553,7 @@ const LUA_SYNC_ORG = `local function sync_org(p, oid, ok, hmk, hek, aok, pos)
       if redis.call('HLEN', hmk) == 0 then redis.call('SREM', aok, oid) end
     end
   end
-  local _, p_ov, p_oa = upd_org(ok, av, ov, oa, frz, nexp, hmk, '1')
+  local org_upd, p_ov, p_oa, p_av, p_frz, p_nexp = upd_org(ok, av, ov, oa, frz, nexp, hmk, '1')
   local cur_pos = rbase + req_n * 2 + 1
   local key_n = tonumber(ARGV[cur_pos] or '0')
   cur_pos = cur_pos + 1
@@ -571,7 +575,7 @@ const LUA_SYNC_ORG = `local function sync_org(p, oid, ok, hmk, hek, aok, pos)
     local _, pmv, pmr = upd_member(mk, al, sp, mv, mexp, mrev, hmk, uid)
     prev_mv[i], prev_mr[i] = pmv, pmr
   end
-  return {p_ov, p_oa, rel_flags, prev_kv, prev_mv, prev_mr}, cur_pos
+  return {p_ov, p_oa, rel_flags, prev_kv, prev_mv, prev_mr, org_upd, p_av, p_frz, p_nexp}, cur_pos
 end`;
 
 export const SYNC_SETTLE_BATCH_SCRIPT = composeLua(

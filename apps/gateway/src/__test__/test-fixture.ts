@@ -62,6 +62,7 @@ export const TEST_KEY_HASH = verifier(TEST_RAW_KEY, TEST_KEY_PEPPER);
 
 export function makeGatewayUnitFixture(opts: {
   upstreamBaseUrl: string;
+  channelName?: string;
   preset?: string;
   piiMode?: "off" | "redact" | "block";
   moderationUrl?: string;
@@ -74,6 +75,9 @@ export function makeGatewayUnitFixture(opts: {
   operationCap?: string[];
   modelPublicId?: string;
   conversionMode?: "strict" | "compat";
+  requestPolicy?: Parameters<typeof compileProviderBinding>[1]["requestPolicy"];
+  retryPolicy?: CatalogModelRoute["retryPolicy"];
+  secondRetryPolicy?: CatalogModelRoute["retryPolicy"];
   toolRates?: Partial<Record<HostedToolDimension, string>>;
   customerModifiers?: readonly PriceModifier[];
   customerCard?: Partial<RateCard>;
@@ -156,6 +160,7 @@ export function makeGatewayUnitFixture(opts: {
     baseUrl: string,
     priority: number,
     preset = opts.preset ?? "openai",
+    retryPolicy?: CatalogModelRoute["retryPolicy"],
   ) => {
     const resolved = resolveChannelProvider(preset, { base_url: baseUrl })!;
     const key: CatalogChannelKey = {
@@ -187,7 +192,10 @@ export function makeGatewayUnitFixture(opts: {
       keys: [key],
       resolvedProvider: resolved,
     };
-    const requestPolicy = { conversion_mode: opts.conversionMode ?? ("compat" as const) };
+    const requestPolicy = {
+      conversion_mode: opts.conversionMode ?? ("compat" as const),
+      ...opts.requestPolicy,
+    };
     const binding = compileProviderBinding(resolved.provider, {
       baseUrl: channel.baseUrl,
       upstreamModel: model.publicId,
@@ -204,7 +212,7 @@ export function makeGatewayUnitFixture(opts: {
       weight: 100,
       operations: [],
       requestPolicy,
-      retryPolicy: undefined,
+      retryPolicy,
       fallbackSubsidyPolicy: null,
       enabled: true,
       channel,
@@ -216,9 +224,11 @@ export function makeGatewayUnitFixture(opts: {
   const r1 = makeRoute(
     "01960000-0000-7000-8000-000000000011",
     "01960000-0000-7000-8000-000000000021",
-    "ch-primary",
+    opts.channelName ?? "ch-primary",
     opts.upstreamBaseUrl,
     100,
+    opts.preset ?? "openai",
+    opts.retryPolicy,
   );
   const channelsById = new Map<string, CatalogChannel>([[r1.channel.id, r1.channel]]);
   const routes: CatalogModelRoute[] = [r1.route];
@@ -230,6 +240,7 @@ export function makeGatewayUnitFixture(opts: {
       opts.secondUpstreamBaseUrl,
       50,
       opts.secondPreset,
+      opts.secondRetryPolicy,
     );
     channelsById.set(r2.channel.id, r2.channel);
     routes.push(r2.route);
@@ -292,7 +303,7 @@ export function makeGatewayUnitFixture(opts: {
   };
 
   const quotaGuard = createMemoryQuotaGuard({ defaultGwId: "gw-test" });
-  void quotaGuard.hydrateOrg({
+  void quotaGuard.syncBalance({
     organizationId: apiKeyRecord.organizationId,
     currency: "USD",
     cashAtoms: 10_000_000_000n,

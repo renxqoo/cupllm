@@ -24,7 +24,10 @@ function createToolSlots() {
   const open = new Map<number, { slot: number; id: string }>();
   let lastIndex = 0;
   return (call: Record<string, unknown>, name: string): number => {
-    const index = typeof call.index === "number" ? call.index : lastIndex;
+    const index =
+      typeof call.index === "number" && Number.isSafeInteger(call.index) && call.index >= 0
+        ? call.index
+        : lastIndex;
     lastIndex = index;
     const id = text(call.id);
     const known = open.get(index);
@@ -70,11 +73,20 @@ export function createChatStreamDecoder({
             typeof d.content === "string" && d.content.length > 0,
           );
           if (d.audio) {
-            if (text(optionalObject(d.audio).data)) (nonTextOutput ??= {}).audio = true;
+            const sound = optionalObject(d.audio);
+            if (text(sound.data)) (nonTextOutput ??= {}).audio = true;
+            if (!convert && text(sound.transcript)) {
+              hasSourceText = true;
+              observePlaintext(observed, text(sound.transcript));
+            }
+          }
+          if (!convert && readChatImages(d.images).length > 0) {
+            (nonTextOutput ??= {}).image = true;
           }
           if (trackSourceContent && !hasChatTool) hasChatTool = hasChatToolDelta(d);
           reasoningDelta = readChatReasoning(d, reasoningPath, convert ? adaptations : undefined);
-          if (!convert && !reasoningDelta) reasoningDelta = text(d.reasoning_content);
+          if (!convert && !reasoningDelta)
+            reasoningDelta = text(d.reasoning_content) || text(d.reasoning);
           if (reasoningDelta) {
             addsThought = true;
             observePlaintext(observed, reasoningDelta);
@@ -98,7 +110,7 @@ export function createChatStreamDecoder({
               const call = optionalObject(rawCall);
               const fn = optionalObject(call.function);
               const custom = optionalObject(call.custom);
-              hasNamedTool ||= Boolean(text(fn.name ?? custom.name).trim());
+              hasNamedTool ||= Boolean(text(fn.name).trim() || text(custom.name).trim());
               observeToolPlaintext(observed, fn);
               observeToolPlaintext(observed, { name: custom.name, arguments: custom.input });
             }

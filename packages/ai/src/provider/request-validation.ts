@@ -1,14 +1,15 @@
-import { readGeminiGenerationConfig } from "../protocol/gemini/fields.ts";
+import { pickAlias, readGeminiGenerationConfig } from "../protocol/gemini/fields.ts";
 import { decodeGeminiThinking } from "../protocol/gemini/request-decode.ts";
 import {
   validateConditionalParameters,
   validateRequestPolicy,
 } from "../protocol/policy/parameters.ts";
 import { wireReasoningEffort } from "../protocol/policy/reasoning.ts";
+import { geminiThinkingPath } from "../protocol/shared/reasoning.ts";
 import { numberLiteral } from "../protocol/wire/json.ts";
 import { type ProviderModelProfile, type ReasoningProfile, type RequestPolicy } from "./config.ts";
 import { type captureAliasedParameters, validateAliasedParameters } from "./request-aliases.ts";
-import { ModelError, optionalObject } from "../values/errors.ts";
+import { isPlainObject, ModelError, optionalObject } from "../values/errors.ts";
 import { type Protocol } from "../values/vocabulary.ts";
 
 export type ParameterPreservation = {
@@ -16,12 +17,35 @@ export type ParameterPreservation = {
   aliases?: ReturnType<typeof captureAliasedParameters>;
 };
 
+export class StaticProfileValidationError extends ModelError {
+  constructor(error: ModelError) {
+    super(error.status, error.code, error.message, { cause: error });
+  }
+}
+
+function runStaticProfileCheck(fn: () => void): void {
+  try {
+    fn();
+  } catch (error) {
+    if (
+      error instanceof ModelError &&
+      !(error instanceof StaticProfileValidationError) &&
+      error.status === 422 &&
+      error.code === "unsupported_capability"
+    ) {
+      throw new StaticProfileValidationError(error);
+    }
+    throw error;
+  }
+}
+
 export function validateProviderPayload(
   body: Record<string, unknown>,
   protocol: Protocol | null,
   profile?: ProviderModelProfile,
   routePolicies?: RequestPolicy["upstream"],
   preservation?: ParameterPreservation,
+  relaxStaticProfile = false,
 ): void {
   if (!protocol) return;
   const reasoningProfile = profile?.reasoning_by_protocol?.[protocol] ?? profile?.reasoning;
@@ -29,22 +53,34 @@ export function validateProviderPayload(
   if (preservation?.aliases) validateAliasedParameters(body, preservation.aliases);
   const routePolicy = routePolicies?.[protocol];
   if (routePolicy) validateRequestPolicy(body, routePolicy);
-  const policy = profile?.parameters?.[protocol];
-  if (policy) validateRequestPolicy(body, policy);
-  const conditional = profile?.conditional_parameters?.[protocol];
-  if (conditional) validateConditionalParameters(body, conditional);
+
+  let geminiThinking: ReturnType<typeof decodeGeminiThinking>;
+  let geminiHasUnknownLevel = false;
+  let geminiThinkingConfigPresent = false;
+  let geminiHasExplicitLevel = false;
   if (protocol === "gemini") {
     const generation = readGeminiGenerationConfig(body, rejectGeminiField);
-    const thinking = decodeGeminiThinking(generation, rejectGeminiField);
-    const maximum = generation.maxOutputTokens ?? generation.max_output_tokens;
-    const budget = thinking?.thinkingBudget;
-    if (reasoningProfile)
-      validateGeminiReasoning(
-        thinking?.thinkingLevel,
-        budget,
-        thinking?.includeThoughts,
-        reasoningProfile,
-      );
+    const maximum = pickAlias(
+      generation,
+      "maxOutputTokens",
+      "max_output_tokens",
+      "generationConfig.maxOutputTokens",
+      rejectGeminiField,
+    );
+    if (maximum !== undefined && (typeof maximum !== "number" || !Number.isFinite(maximum))) {
+      rejectGeminiField("generationConfig.maxOutputTokens");
+    }
+    geminiThinking = decodeGeminiThinking(generation, rejectGeminiField, undefined, {
+      allowUnknownLevel: true,
+      onUnknownLevel: () => {
+        geminiHasUnknownLevel = true;
+      },
+      onThinkingConfig: ({ hasExplicitLevel }) => {
+        geminiThinkingConfigPresent = true;
+        geminiHasExplicitLevel = hasExplicitLevel;
+      },
+    });
+    const budget = geminiThinking?.thinkingBudget;
     if (
       typeof maximum === "number" &&
       typeof budget === "number" &&
@@ -57,22 +93,98 @@ export function validateProviderPayload(
         "Gemini thinkingBudget must leave room within the output token limit",
       );
     }
-    return;
-  }
-  if (reasoningProfile) validateWireEffort(body, protocol, reasoningProfile);
-  if (protocol === "messages" && body.thinking) {
-    const budget = optionalObject(body.thinking).budget_tokens;
+  } else {
+    if (!isUnset(body.thinking) && !isPlainObject(body.thinking)) {
+      throw new ModelError(422, "unsupported_capability", "thinking must be an object");
+    }
+    if (protocol === "responses" && !isUnset(body.reasoning) && !isPlainObject(body.reasoning)) {
+      throw new ModelError(422, "unsupported_capability", "reasoning must be an object");
+    }
     if (
-      typeof body.max_tokens === "number" &&
-      typeof budget === "number" &&
-      budget > 0 &&
-      budget >= body.max_tokens
+      protocol === "messages" &&
+      !isUnset(body.output_config) &&
+      !isPlainObject(body.output_config)
     ) {
+      throw new ModelError(422, "unsupported_capability", "output_config must be an object");
+    }
+    const effort = wireReasoningEffort(protocol, body);
+    if (!isUnset(effort) && (typeof effort !== "string" || effort.trim().length === 0)) {
+      const effortField =
+        protocol === "chat"
+          ? "reasoning_effort"
+          : protocol === "responses"
+            ? "reasoning.effort"
+            : "output_config.effort";
       throw new ModelError(
         422,
-        "conversion_loss",
-        "Messages thinking.budget_tokens must leave room within the output token limit",
+        "unsupported_capability",
+        `${effortField} must be a non-empty string`,
       );
+    }
+    if (protocol === "messages") {
+      if (
+        !isUnset(body.max_tokens) &&
+        (typeof body.max_tokens !== "number" || !Number.isFinite(body.max_tokens))
+      ) {
+        throw new ModelError(422, "invalid_request", "max_tokens must be a finite number");
+      }
+      if (isPlainObject(body.thinking)) {
+        const mode = body.thinking.type;
+        const budget = body.thinking.budget_tokens;
+        if (mode === "enabled") {
+          if (
+            typeof budget !== "number" ||
+            !Number.isSafeInteger(budget) ||
+            budget < 1 ||
+            numberLiteral(body.thinking, "budget_tokens") !== undefined
+          ) {
+            throw new ModelError(
+              422,
+              "unsupported_capability",
+              "Messages thinking.budget_tokens must be a positive integer",
+            );
+          }
+          if (typeof body.max_tokens === "number" && budget >= body.max_tokens) {
+            throw new ModelError(
+              422,
+              "conversion_loss",
+              "Messages thinking.budget_tokens must leave room within the output token limit",
+            );
+          }
+        } else if ((mode === "disabled" || mode === "adaptive") && !isUnset(budget)) {
+          throw new ModelError(
+            422,
+            "unsupported_capability",
+            "Messages thinking.budget_tokens is only allowed when thinking.type is enabled",
+          );
+        }
+      }
+    }
+  }
+
+  if (!relaxStaticProfile) {
+    const policy = profile?.parameters?.[protocol];
+    if (policy) runStaticProfileCheck(() => validateRequestPolicy(body, policy));
+    const conditional = profile?.conditional_parameters?.[protocol];
+    if (conditional) runStaticProfileCheck(() => validateConditionalParameters(body, conditional));
+    if (protocol === "gemini") {
+      if (geminiHasUnknownLevel) {
+        runStaticProfileCheck(() => rejectGeminiField(`${geminiThinkingPath}.thinkingLevel`));
+      }
+      if (reasoningProfile) {
+        runStaticProfileCheck(() =>
+          validateGeminiReasoning(
+            geminiThinking?.thinkingLevel,
+            geminiThinking?.thinkingBudget,
+            geminiThinking?.includeThoughts,
+            reasoningProfile,
+            geminiThinkingConfigPresent,
+            geminiHasExplicitLevel,
+          ),
+        );
+      }
+    } else if (reasoningProfile) {
+      runStaticProfileCheck(() => validateWireEffort(body, protocol, reasoningProfile));
     }
   }
 }
@@ -135,6 +247,8 @@ function validateGeminiReasoning(
   budget: number | undefined,
   includeThoughts: boolean | undefined,
   profile: ReasoningProfile,
+  thinkingConfigPresent: boolean,
+  hasExplicitLevel: boolean,
 ): void {
   if (
     profile.kind === "level" &&
@@ -146,7 +260,9 @@ function validateGeminiReasoning(
   if (
     (budget === 0 && !supportsExplicitThinkingOff(profile, "gemini")) ||
     (profile.kind === "budget" &&
-      (level !== undefined || (budget !== undefined && budget > 0 && budget < profile.minimum)))
+      (level !== undefined ||
+        hasExplicitLevel ||
+        (budget !== undefined && budget > 0 && budget < profile.minimum)))
   ) {
     throw new ModelError(
       422,
@@ -156,7 +272,10 @@ function validateGeminiReasoning(
   }
   if (
     (profile.kind === "unsupported" || profile.kind === "effort") &&
-    (level !== undefined || budget !== undefined || includeThoughts === true)
+    (thinkingConfigPresent ||
+      level !== undefined ||
+      budget !== undefined ||
+      includeThoughts === true)
   ) {
     throw new ModelError(
       422,

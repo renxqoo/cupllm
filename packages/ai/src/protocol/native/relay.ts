@@ -19,45 +19,6 @@ export interface NativeRelayOptions {
 
 type UnfinishedCandidate = { readonly index: number; readonly called: boolean };
 
-function hasNativePayload(
-  protocol: Protocol,
-  type: string,
-  body: Record<string, unknown>,
-): boolean {
-  if (protocol === "chat") {
-    const choices = body.choices;
-    if (!Array.isArray(choices)) return false;
-    for (let i = 0; i < choices.length; i++) {
-      const choice = choices[i];
-      if (choice === null || typeof choice !== "object" || Array.isArray(choice)) continue;
-      const delta = (choice as Record<string, unknown>).delta;
-      if (delta === null || typeof delta !== "object" || Array.isArray(delta)) continue;
-      const audio = (delta as Record<string, unknown>).audio;
-      if (
-        audio !== null &&
-        typeof audio === "object" &&
-        !Array.isArray(audio) &&
-        text((audio as Record<string, unknown>).transcript)
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (protocol !== "responses") return false;
-  if (type === "response.code_interpreter_call_code.delta") return Boolean(text(body.delta));
-  if (type === "response.code_interpreter_call_code.done") return Boolean(text(body.code));
-  if (type !== "response.output_item.done") return false;
-  const item = body.item;
-  return (
-    item !== null &&
-    typeof item === "object" &&
-    !Array.isArray(item) &&
-    (item as Record<string, unknown>).type === "code_interpreter_call" &&
-    Boolean(text((item as Record<string, unknown>).code))
-  );
-}
-
 export class NativeRelay {
   private created: number | undefined;
   private sequence = 0;
@@ -89,7 +50,7 @@ export class NativeRelay {
     usage: Usage | undefined,
     finalOutputUsage: boolean,
     carriesUsage: boolean,
-  ): { chunks: Uint8Array[]; hasPayload: boolean; withheld: boolean } {
+  ): { chunks: Uint8Array[]; withheld: boolean } {
     const { protocol, dialect, model, includeChatUsage } = this.options;
     this.observeEnd(type, body);
     if (protocol === "chat") {
@@ -98,7 +59,7 @@ export class NativeRelay {
       this.encodeOpts.chatCreated = this.createdAt();
     }
     if (this.usageTail?.observe(event, body, finalOutputUsage))
-      return { chunks: [], hasPayload: false, withheld: true };
+      return { chunks: [], withheld: true };
     const encoded = encodeSameProtocolEvent(
       protocol,
       model,
@@ -110,7 +71,6 @@ export class NativeRelay {
     );
     return {
       chunks: encoded ? [encoded] : [],
-      hasPayload: hasNativePayload(protocol, type, body),
       withheld: false,
     };
   }

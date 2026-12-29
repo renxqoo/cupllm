@@ -3,7 +3,7 @@ import { createMemoryQuotaGuard } from "@gateway/billing";
 import type { SQL } from "bun";
 import { createGatewayApp } from "../app.ts";
 import { loadGatewayConfig } from "../config.ts";
-import { proxyInferenceRequest } from "../proxy.ts";
+import { proxyCountTokensRequest, proxyInferenceRequest } from "../proxy.ts";
 import { buildPublicPricingSummary } from "../public-pricing-summary.ts";
 import {
   makeGatewayUnitFixture,
@@ -248,7 +248,7 @@ describe("Field-trial gateway regressions (P1-2, P2-3, P2-6, P2-7, P3-2, P3-4, P
     const fx = makeGatewayUnitFixture({ upstreamBaseUrl: "http://127.0.0.1:1/v1" });
     const memberUserId = "01960000-0000-7000-8000-000000000088";
     const memberKey = { ...fx.apiKeyRecord, memberUserId };
-    await fx.quotaGuard.hydrateMemberAllocation({
+    await fx.quotaGuard.syncMemberAllocation({
       organizationId: memberKey.organizationId,
       userId: memberUserId,
       currency: "USD",
@@ -500,6 +500,142 @@ describe("Field-trial gateway regressions (P1-2, P2-3, P2-6, P2-7, P3-2, P3-4, P
       expect(deltaJson.usage.output_tokens).toBe(4);
     } finally {
       fx.close();
+      srv.stop(true);
+    }
+  });
+
+  test("symptom: non-ASCII channel name throws invalid x-gateway-channel header on unary, stream, upstream 400, and count_tokens responses", async () => {
+    const encoder = new TextEncoder();
+    const channelName = "DeepSeek 官方 (OpenAI)";
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (req) => {
+        const url = new URL(req.url);
+        if (url.pathname.endsWith("/messages/count_tokens")) {
+          return Response.json({ input_tokens: 77 });
+        }
+        const body = (await req.json()) as { stream?: boolean; messages?: { content: string }[] };
+        if (body.messages?.[0]?.content === "trigger-400") {
+          return Response.json(
+            { error: { message: "bad prompt", type: "invalid_request_error" } },
+            { status: 400 },
+          );
+        }
+        if (body.stream) {
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode(
+                    'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"deepseek-flash","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}\n\n',
+                  ),
+                );
+                controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+                controller.close();
+              },
+            }),
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return Response.json({
+          id: "c2",
+          object: "chat.completion",
+          created: 1,
+          model: "deepseek-flash",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "hello" },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 },
+        });
+      },
+    });
+    const chatFx = makeGatewayUnitFixture({
+      upstreamBaseUrl: `http://127.0.0.1:${srv.port}`,
+      preset: "deepseek",
+      channelName,
+      modelPublicId: "deepseek-flash",
+    });
+    const anthropicFx = makeGatewayUnitFixture({
+      upstreamBaseUrl: `http://127.0.0.1:${srv.port}`,
+      preset: "deepseek_anthropic",
+      channelName: "DeepSeek 官方 (Anthropic)",
+      modelPublicId: "deepseek-flash",
+    });
+    try {
+      const unaryRes = await proxyInferenceRequest({
+        deps: chatFx.deps,
+        operation: "chat",
+        request: new Request("http://gw.local/v1/chat/completions", {
+          method: "POST",
+          headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "deepseek-flash",
+            messages: [{ role: "user", content: "hi" }],
+          }),
+        }),
+      });
+      expect(unaryRes.status).toBe(200);
+      expect(decodeURIComponent(unaryRes.headers.get("x-gateway-channel") ?? "")).toBe(channelName);
+
+      const streamRes = await proxyInferenceRequest({
+        deps: chatFx.deps,
+        operation: "chat",
+        request: new Request("http://gw.local/v1/chat/completions", {
+          method: "POST",
+          headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "deepseek-flash",
+            stream: true,
+            messages: [{ role: "user", content: "hi" }],
+          }),
+        }),
+      });
+      expect(streamRes.status).toBe(200);
+      expect(decodeURIComponent(streamRes.headers.get("x-gateway-channel") ?? "")).toBe(
+        channelName,
+      );
+      expect(await streamRes.text()).toContain('"content":"ok"');
+
+      const errRes = await proxyInferenceRequest({
+        deps: chatFx.deps,
+        operation: "chat",
+        request: new Request("http://gw.local/v1/chat/completions", {
+          method: "POST",
+          headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "deepseek-flash",
+            messages: [{ role: "user", content: "trigger-400" }],
+          }),
+        }),
+      });
+      expect(errRes.status).toBe(400);
+      expect(decodeURIComponent(errRes.headers.get("x-gateway-channel") ?? "")).toBe(channelName);
+
+      const countRes = await proxyCountTokensRequest({
+        deps: anthropicFx.deps,
+        protocol: "messages",
+        request: new Request("http://gw.local/v1/messages/count_tokens", {
+          method: "POST",
+          headers: { "x-api-key": TEST_RAW_KEY, "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "deepseek-flash",
+            messages: [{ role: "user", content: "hi" }],
+          }),
+        }),
+      });
+      expect(countRes.status).toBe(200);
+      expect(decodeURIComponent(countRes.headers.get("x-gateway-channel") ?? "")).toBe(
+        "DeepSeek 官方 (Anthropic)",
+      );
+      expect(await countRes.json()).toEqual({ input_tokens: 77 });
+    } finally {
+      chatFx.close();
+      anthropicFx.close();
       srv.stop(true);
     }
   });

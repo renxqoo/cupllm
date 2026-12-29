@@ -378,7 +378,7 @@ function guardOperations(random: Random) {
     },
     settle: () => {
       const request = settle();
-      return (guard) => guard.syncSettle(request);
+      return (guard) => guard.syncSettleBatch([request]).then((res) => res[0]!);
     },
     settleBatch: () => {
       const batch = random.times(2, 5, settle);
@@ -399,7 +399,7 @@ function guardOperations(random: Random) {
     },
     organization: () => {
       const snapshot = balance();
-      return (guard) => guard.hydrateOrg(snapshot);
+      return (guard) => guard.syncBalance(snapshot);
     },
     key: () => {
       const snapshot = keySpend();
@@ -407,7 +407,7 @@ function guardOperations(random: Random) {
     },
     member: () => {
       const snapshot = allocation();
-      return (guard) => guard.hydrateMemberAllocation(snapshot);
+      return (guard) => guard.syncMemberAllocation(snapshot);
     },
     revoke: () => {
       const hash = random.pick(["h1", "h2"]);
@@ -457,8 +457,8 @@ test("property: the Redis quota guard and the in-memory guard answer and count a
     try {
       const operations = guardOperations(random);
       for (const snapshot of operations.opening()) {
-        await memory.hydrateOrg(snapshot);
-        await remote.hydrateOrg(snapshot);
+        await memory.syncBalance(snapshot);
+        await remote.syncBalance(snapshot);
       }
       const history: string[] = [];
       for (let step = 0; step < 50; step++) {
@@ -485,7 +485,7 @@ test("counted requests and reservations share one rate in both quota guards", as
   });
   try {
     for (const guard of [memory, remote]) {
-      await guard.hydrateOrg({
+      await guard.syncBalance({
         organizationId: "o1",
         currency: "USD",
         cashAtoms: 1000n,

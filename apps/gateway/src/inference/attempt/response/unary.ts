@@ -20,21 +20,22 @@ import {
   type Operation,
   type Usage,
 } from "@gateway/ai/values";
-import { GatewayError, readBounded, type FastUpstreamResult } from "@gateway/contracts";
+import { readBounded, type FastUpstreamResult } from "@gateway/contracts";
 import type { GatewayAsyncTaskRecord } from "../../../async-tasks-store.ts";
 import type { RequestFailure } from "../../../error-response.ts";
 import type { DispatchCandidate } from "../../../routing.ts";
 import type { RequestAccounting } from "../../accounting.ts";
 import { answerFaultReason, CLIENT_ABORTED } from "../../failures.ts";
 import {
+  buildBaseResponseHeaders,
+  buildCostHeaders,
+  isJsonContentType,
   sanitizeUpstreamContentType,
-  type AttemptResult,
-  type GatewayDeps,
-  type RequestContext,
-} from "../../types.ts";
+} from "../../response-headers.ts";
+import type { AttemptResult, GatewayDeps, RequestContext } from "../../types.ts";
+import { relayUpstreamError } from "../../upstream-result.ts";
 import { estimateDeliveredOutput, requestedOutputLimit } from "../../usage-bounds.ts";
 import { endInterruptedRequest, endRequest, errorResponse, settleAnswer } from "../outcome.ts";
-import { buildSettledResponseHeaders } from "./response-headers.ts";
 import { reviewUnaryAnswer } from "./unary-review.ts";
 import {
   finalizeVideoAsyncTask,
@@ -67,11 +68,6 @@ export type HandleUnaryInput = {
   readonly attemptStartedAtMs: number;
   readonly attemptSignal: AbortSignal;
 };
-
-export function isJsonContentType(contentType: string): boolean {
-  const mime = contentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-  return mime === "application/json" || mime.endsWith("+json");
-}
 
 const JSON_ONLY_OPERATIONS: ReadonlySet<Operation> = new Set([
   ...protocols,
@@ -139,14 +135,16 @@ function buildFallbackUsage(
       ...videoFields,
     };
   }
-  const estimatedOut =
-    rawUsage?.output_tokens === undefined
-      ? Math.max(Number(rawUsage?.reasoning_tokens ?? 0), estimateOutput())
-      : 0;
+  let estimatedOut = "0";
+  if (rawUsage?.output_tokens === undefined) {
+    const reasoning = rawUsage?.reasoning_tokens ? BigInt(rawUsage.reasoning_tokens) : 0n;
+    const est = BigInt(Math.max(0, Math.trunc(estimateOutput())));
+    estimatedOut = (reasoning > est ? reasoning : est).toString();
+  }
   return {
     ...rawUsage,
     input_tokens: rawUsage?.input_tokens ?? String(Math.max(0, estimatedInputTokens)),
-    output_tokens: rawUsage?.output_tokens ?? String(estimatedOut),
+    output_tokens: rawUsage?.output_tokens ?? estimatedOut,
     ...(imageCount !== undefined && rawUsage?.images === undefined
       ? { images: String(imageCount) }
       : {}),
@@ -182,43 +180,66 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
   const { decoded } = ctx;
 
   let respBytes: Uint8Array;
-  try {
-    if (fastResult.fast) {
-      if (fastResult.body.byteLength > deps.config.maxBodyBytes) {
-        throw new GatewayError(
-          502,
-          "invalid_upstream",
-          "Upstream response exceeds configured size limit",
-        );
-      }
-      respBytes = fastResult.body;
-    } else {
+  if (fastResult.fast) {
+    if (fastResult.body.byteLength > deps.config.maxBodyBytes) {
+      return {
+        kind: "retry",
+        status: 502,
+        code: "invalid_upstream",
+        message: "Upstream response exceeds configured size limit",
+        reason: "invalid_answer",
+      };
+    }
+    respBytes = fastResult.body;
+  } else {
+    try {
       respBytes = await readBounded(
         fastResult.response.body,
         deps.config.maxBodyBytes,
         attemptSignal,
       );
+    } catch (error) {
+      const interrupted = await endInterruptedRequest(input, attemptStartedAtMs);
+      if (interrupted) return { kind: "response", response: interrupted };
+      if (error instanceof ModelError && error.code === "body_too_large") {
+        return {
+          kind: "retry",
+          status: 502,
+          code: "invalid_upstream",
+          message: "Upstream response exceeds configured size limit",
+          reason: "invalid_answer",
+        };
+      }
+      return {
+        kind: "retry",
+        status: 502,
+        code: "upstream_read_failed",
+        message: error instanceof Error ? error.message : "Failed to read upstream response",
+        reason: "network",
+      };
     }
-  } catch (error) {
-    const interrupted = await endInterruptedRequest(input, attemptStartedAtMs);
-    if (interrupted) return { kind: "response", response: interrupted };
-    return {
-      kind: "retry",
-      status: 502,
-      code: "upstream_read_failed",
-      message: error instanceof Error ? error.message : "Failed to read upstream response",
-      reason: "network",
-    };
   }
 
   const latencyMs = performance.now() - attemptStartedAtMs;
-  const successStatus = upstreamStatus >= 200 && upstreamStatus < 300 ? upstreamStatus : 200;
+  const successStatus = upstreamStatus;
   const isNullBodyStatus = successStatus === 204 || successStatus === 205;
 
   if (
     !answersWithJson(decoded.operation, upstreamContentType) ||
     (isNullBodyStatus && respBytes.byteLength === 0)
   ) {
+    const responseHeaders = new Headers(
+      buildBaseResponseHeaders({
+        ctx,
+        candidate,
+        contentType: sanitizeUpstreamContentType(
+          upstreamContentType,
+          "application/octet-stream",
+          "application/octet-stream",
+        ),
+        droppedFields: prepared.droppedFields,
+      }),
+    );
     const usage: Usage = {
       input_tokens: String(decoded.estimatedInputTokens),
       output_tokens: "0",
@@ -231,22 +252,14 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
       status: successStatus,
       failure: ctx.clientSignal.aborted ? CLIENT_ABORTED : undefined,
     });
-    const headers = buildSettledResponseHeaders({
-      ctx,
-      candidate,
-      contentType: sanitizeUpstreamContentType(
-        upstreamContentType,
-        "application/octet-stream",
-        "application/octet-stream",
-      ),
-      customerCostAtoms: settled.customerCostAtoms,
-      droppedFields: prepared.droppedFields,
-    });
+    for (const [key, value] of Object.entries(buildCostHeaders(ctx, settled.customerCostAtoms))) {
+      responseHeaders.set(key, value);
+    }
     return {
       kind: "response",
       response: new Response(isNullBodyStatus ? null : (respBytes as BodyInit), {
         status: successStatus,
-        headers,
+        headers: responseHeaders,
       }),
     };
   }
@@ -284,9 +297,13 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
         code: "upstream_client_error",
         message: "Upstream rejected the request",
       };
-      const response = new Response(respBytes as BodyInit, {
+      const response = relayUpstreamError({
+        operation: decoded.operation,
+        requestId: ctx.requestId,
+        channelName: candidate.route.channel.name,
         status,
-        headers: { "content-type": "application/json", "x-request-id": ctx.requestId },
+        contentType: upstreamContentType || "application/json",
+        bytes: respBytes,
       });
       return {
         kind: "response",
@@ -401,6 +418,19 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
     }));
   }
   const responseId = resolveUnaryResponseId(taskResponseId, clientJson, rawJson);
+  const baseHeaders = buildBaseResponseHeaders({
+    ctx,
+    candidate,
+    contentType: binaryResponse
+      ? sanitizeUpstreamContentType(
+          binaryResponse.contentType,
+          "application/octet-stream",
+          "application/octet-stream",
+        )
+      : "application/json",
+    droppedFields: prepared.droppedFields,
+  });
+  const responseHeaders = new Headers(baseHeaders);
 
   const settled = await settleAnswer({
     ...input,
@@ -424,28 +454,24 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
     responseModified = true;
   }
 
-  const headers = buildSettledResponseHeaders({
-    ctx,
-    candidate,
-    contentType: binaryResponse
-      ? sanitizeUpstreamContentType(
-          binaryResponse.contentType,
-          "application/octet-stream",
-          "application/octet-stream",
-        )
-      : "application/json",
-    customerCostAtoms: settled.customerCostAtoms,
-    droppedFields: prepared.droppedFields,
-  });
+  const costHeaders = buildCostHeaders(ctx, settled.customerCostAtoms);
+  for (const [key, value] of Object.entries(costHeaders)) {
+    responseHeaders.set(key, value);
+  }
 
-  if (blocked) return { kind: "response", response: errorResponse(ctx, blocked, headers) };
+  if (blocked) {
+    return {
+      kind: "response",
+      response: errorResponse(ctx, blocked, { ...baseHeaders, ...costHeaders }),
+    };
+  }
 
   if (binaryResponse) {
     return {
       kind: "response",
       response: new Response(isNullBodyStatus ? null : (binaryResponse.bytes as BodyInit), {
         status: successStatus,
-        headers,
+        headers: responseHeaders,
       }),
     };
   }
@@ -461,7 +487,7 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
         : responseModified
           ? stringifyExact(clientJson)
           : (respBytes as BodyInit),
-      { status: successStatus, headers },
+      { status: successStatus, headers: responseHeaders },
     ),
   };
 }

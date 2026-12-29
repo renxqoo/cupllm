@@ -179,7 +179,7 @@ function readReqMetric(env: FormulaEvalEnv, key: string): ExactRational {
       : parseQtyString(env.usage.input_tokens);
   }
   if (key === "output_bound") {
-    return env.outputBound !== undefined && env.outputBound > 0
+    return env.outputBound !== undefined && env.outputBound >= 0
       ? { numerator: BigInt(Math.trunc(env.outputBound)), denominator: 1n }
       : parseQtyString(env.usage.output_tokens);
   }

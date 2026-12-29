@@ -406,14 +406,9 @@ describe("Stage 2A: GW-3 Auth cache singleflight, warm rawKey cache, and invalid
 });
 
 describe("Stage 2A: GW-3 SharedHoldRenewer batched renewal", () => {
-  test("dispatches due holds via renewHoldBatch instead of individual renewHold calls", async () => {
-    let singleCalls = 0;
+  test("dispatches due holds in batches via renewHoldBatch", async () => {
     const batchCalls: RenewHoldItem[][] = [];
     const mockGuard = {
-      renewHold: async () => {
-        singleCalls += 1;
-        return true;
-      },
       renewHoldBatch: async (items: readonly RenewHoldItem[]) => {
         batchCalls.push([...items]);
         return items.map(() => true);
@@ -426,7 +421,6 @@ describe("Stage 2A: GW-3 SharedHoldRenewer batched renewal", () => {
         stoppers.push(registerSharedHoldRenewal(mockGuard, `org-${i % 2}`, `req-${i}`, 5_000, 30));
       }
       await Bun.sleep(100);
-      expect(singleCalls).toBe(0);
       expect(batchCalls.length).toBeGreaterThan(0);
       const renewedIds = new Set(batchCalls.flat().map((item) => item.requestId));
       expect(renewedIds.size).toBe(8);

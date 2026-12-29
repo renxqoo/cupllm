@@ -6,14 +6,11 @@ import {
   type SyncSettleEntry,
   buildReserveBatchArgs,
   buildReserveMultiArgs,
-  buildSingleSyncArgs,
   memberAllocationArgs,
   orgBalanceArgs,
   parseReserveReply,
-  parseSingleSyncReply,
   runMultiOrgSyncSettleBatch,
   runRenewHoldBatch,
-  validateSyncSettleRequest,
 } from "./quota-redis-batch.ts";
 import { createRedisSettlementJournal } from "./settlement-journal.ts";
 import { SUBSIDY_WINDOW_MS } from "./subsidy-budget.ts";
@@ -305,7 +302,7 @@ export function createRedisQuotaGuard(
   };
 
   const syncBalance = async (s: B.HydratedOrgBalance) => {
-    B.assertLuaSafeAtoms(s.exactAvailAtoms, "exactAvailAtoms");
+    B.assertOrgBalance(s);
     return ch.luaFlag(
       "HYDRATE_IF_NEWER",
       [`${p}:quota:org:${s.organizationId}`, `${p}:holds:meta:${s.organizationId}`],
@@ -336,9 +333,7 @@ export function createRedisQuotaGuard(
       });
     },
     async keepHold(req) {
-      B.assertNoPipe(req.organizationId, "organizationId");
-      B.assertNoPipe(req.requestId, "requestId");
-      B.assertNonNegAtoms(req.holdAtoms, "holdAtoms");
+      B.assertKeepHoldRequest(req);
       return ch.luaFlag("KEEP_HOLD", orgK(req.organizationId), [
         p,
         req.organizationId,
@@ -362,6 +357,7 @@ export function createRedisQuotaGuard(
       B.assertNonNegAtoms(deltaAtoms, "deltaAtoms");
       const minBal = topUpOpts?.minBalanceAtoms ?? 0n;
       B.assertNonNegAtoms(minBal, "minBalanceAtoms");
+      if (topUpOpts?.nowMs !== undefined) B.assertNonNegFiniteMs(topUpOpts.nowMs, "nowMs");
       const spendLimit = topUpOpts?.spendLimitAtoms ?? null;
       if (spendLimit !== null) B.assertNonNegAtoms(spendLimit, "spendLimitAtoms");
       const reply = await ch.runLua(
@@ -398,31 +394,15 @@ export function createRedisQuotaGuard(
         overdraftAtoms: B.toBigInt(reply[1], "overdraftAtoms"),
       };
     },
-    renewHold: (orgId, reqId, ttlMs = defTtl) => {
-      return ch.luaFlag(
-        "RENEW_HOLD",
-        [`${p}:holds:meta:${orgId}`, `${p}:holds:exp:${orgId}`],
-        [reqId, `${Math.trunc(ttlMs)}`],
-      );
-    },
     renewHoldBatch: (items) => runRenewHoldBatch(ch.runLua, p, items, defTtl),
     releaseHold: (orgId, reqId) => {
       return ch.luaFlag("RELEASE_HOLD", orgK(orgId), [p, orgId, reqId]);
-    },
-    syncSettle: async (req) => {
-      validateSyncSettleRequest(req);
-      const raw = await ch.runLua(
-        "SYNC_SETTLE",
-        orgK(req.organizationId),
-        buildSingleSyncArgs(p, req),
-      );
-      return parseSingleSyncReply(raw, Boolean(req.memberAllocation));
     },
     async syncSettleBatch(reqs) {
       if (!reqs.length) return [];
       if (closed) throw new B.QuotaUnavailableError("Redis quota client is closed");
       for (let i = 0; i < reqs.length; i++) {
-        validateSyncSettleRequest(reqs[i]!);
+        B.assertSyncSettleRequest(reqs[i]!);
       }
       return new Promise<B.SyncSettleResult[]>((resolve, reject) => {
         pendingSyncs.push({ reqs, resolve, reject });
@@ -435,7 +415,6 @@ export function createRedisQuotaGuard(
       });
     },
     syncBalance,
-    hydrateOrg: syncBalance,
     hydrateKey: (s: B.HydratedKeySpend, win?: ApiKeySpendWindow) => {
       B.assertKeySpend(s);
       return ch.luaFlag(
@@ -453,7 +432,6 @@ export function createRedisQuotaGuard(
         ],
       );
     },
-    hydrateMemberAllocation: syncMemberAllocation,
     syncMemberAllocation,
     heartbeat: async (gwId, ttlSec = B.DEFAULT_GATEWAY_HEARTBEAT_TTL_SEC) => {
       B.assertNoPipe(gwId, "gwId");
@@ -500,7 +478,7 @@ export function createRedisQuotaGuard(
     },
     settlementJournal: createRedisSettlementJournal(ch.send, ch.runLua, p),
     applySubsidy: async (req) => {
-      B.assertNonNegAtoms(req.amountAtoms, "amountAtoms");
+      const nowMs = B.assertSubsidyRequest(req);
       const key = `${p}:subsidy:${req.budgetKey}`;
       const granted = await ch.runLua(
         "APPLY_SUBSIDY",
@@ -511,7 +489,7 @@ export function createRedisQuotaGuard(
           `${req.amountAtoms}`,
           `${req.maxPerRequestAtoms}`,
           `${req.maxPerHourAtoms}`,
-          `${Math.trunc(req.nowMs)}`,
+          `${nowMs}`,
           `${SUBSIDY_WINDOW_MS}`,
         ],
       );
@@ -527,18 +505,27 @@ export function createRedisQuotaGuard(
       return r === null || r === undefined ? 0 : B.toNum(r, "ep");
     },
     revokeKeyTombstone: async (h, ttlSec) => {
+      if (ttlSec !== undefined) {
+        if (!Number.isFinite(ttlSec) || ttlSec < 0) {
+          throw new B.BillingError("INVALID_ARGUMENT", "ttlSec must be finite and nonnegative");
+        }
+      }
       await ch.send(
         "SET",
         ttlSec !== undefined && ttlSec > 0
-          ? [`${p}:key:revoked:${h}`, "1", "EX", Math.trunc(ttlSec)]
+          ? [`${p}:key:revoked:${h}`, "1", "EX", Math.max(1, Math.ceil(ttlSec))]
           : [`${p}:key:revoked:${h}`, "1"],
       );
     },
     clearKeyTombstone: async (h) => {
       await ch.send("DEL", [`${p}:key:revoked:${h}`]);
     },
-    async countRequest({ organizationId, apiKeyId, orgRpmLimit, rpmLimit }) {
-      const limits = [orgRpmLimit ?? 0, rpmLimit ?? 0].map((limit) => Math.trunc(limit));
+    async countRequest({ organizationId, apiKeyId, orgRpmLimit, rpmLimit, nowMs }) {
+      if (nowMs !== undefined) B.assertNonNegFiniteMs(nowMs, "nowMs");
+      const limits = [
+        B.assertNonNegLimit(orgRpmLimit, "orgRpmLimit"),
+        B.assertNonNegLimit(rpmLimit, "rpmLimit"),
+      ];
       if (limits.every((limit) => limit <= 0)) return { allowed: true };
       const args = [p, organizationId, apiKeyId, ...limits.map(String)];
       const reply = await ch.runLua("COUNT_REQUEST", [], args);

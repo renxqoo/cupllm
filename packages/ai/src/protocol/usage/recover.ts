@@ -2,6 +2,8 @@ import { ModelError } from "../../values/errors.ts";
 import type { Usage, UsageCachePartition, UsageDialect } from "../../values/vocabulary.ts";
 import { copyExact } from "../wire/json.ts";
 import { asRecord, validateUsageObject } from "./cache.ts";
+import { geminiOutputTokens } from "./evidence.ts";
+import { providerInputs, retainInputEvidence } from "./input.ts";
 import { extractUsage, readUsageQuantity } from "./usage.ts";
 
 const TOTAL_FIELDS = { gemini: "totalTokenCount", openai: "total_tokens" } as const;
@@ -40,24 +42,58 @@ function sumQuantities(
     (field) => attemptUsage(() => readUsageQuantity(raw, field, target)) ?? [],
   );
   if (counts.length === 0) return undefined;
-  return counts.reduce((sum, count) => sum + BigInt(count), 0n).toString();
+  const formatted = counts.reduce((sum, count) => sum + BigInt(count), 0n).toString();
+  return formatted.length <= 38 ? formatted : undefined;
 }
 
-function readComponentTotals(raw: Record<string, unknown>, kind: UsageDialect): Usage | undefined {
+function readComponentTotals(
+  raw: Record<string, unknown>,
+  kind: UsageDialect,
+  priorGeminiReasoning?: string,
+): Usage | undefined {
   const input =
     kind === "gemini"
       ? sumQuantities(raw, ["promptTokenCount", "toolUsePromptTokenCount"], "input_tokens")
       : (sumQuantities(raw, ["input_tokens"], "input_tokens") ??
         sumQuantities(raw, ["prompt_tokens"], "input_tokens"));
-  const output =
-    kind === "gemini"
-      ? sumQuantities(raw, ["candidatesTokenCount", "thoughtsTokenCount"], "output_tokens")
-      : (sumQuantities(raw, ["output_tokens"], "output_tokens") ??
-        sumQuantities(raw, ["completion_tokens"], "output_tokens"));
-  if (input === undefined && output === undefined) return undefined;
+  let output: string | undefined;
+  let reasoning: string | undefined;
+  let hasFrameReasoning = false;
+  if (kind === "gemini") {
+    const candidates = attemptUsage(() =>
+      readUsageQuantity(raw, "candidatesTokenCount", "output_tokens"),
+    );
+    const frameThoughts = attemptUsage(() =>
+      readUsageQuantity(raw, "thoughtsTokenCount", "reasoning_tokens"),
+    );
+    hasFrameReasoning = frameThoughts !== undefined;
+    reasoning = frameThoughts ?? priorGeminiReasoning;
+    const total = attemptUsage(() => readUsageQuantity(raw, "totalTokenCount", "output_tokens"));
+    output =
+      candidates !== undefined
+        ? attemptUsage(() => geminiOutputTokens(candidates, reasoning, input, total))
+        : undefined;
+  } else {
+    output =
+      sumQuantities(raw, ["output_tokens"], "output_tokens") ??
+      sumQuantities(raw, ["completion_tokens"], "output_tokens");
+    if (kind === "openai" && output !== undefined) {
+      const details =
+        asRecord(raw.completion_tokens_details) ?? asRecord(raw.output_tokens_details);
+      const openAIReasoning =
+        details &&
+        attemptUsage(() => readUsageQuantity(details, "reasoning_tokens", "reasoning_tokens"));
+      if (openAIReasoning !== undefined && BigInt(openAIReasoning) <= BigInt(output)) {
+        reasoning = openAIReasoning;
+        hasFrameReasoning = true;
+      }
+    }
+  }
+  if (input === undefined && output === undefined && !hasFrameReasoning) return undefined;
   return {
     ...(input === undefined ? {} : { input_tokens: input }),
     ...(output === undefined ? {} : { output_tokens: output }),
+    ...(reasoning === undefined ? {} : { reasoning_tokens: reasoning }),
   };
 }
 
@@ -78,8 +114,15 @@ function countReasoningAsOutput(raw: Record<string, unknown>): void {
     const input = read(raw, "prompt_tokens") ?? read(raw, "input_tokens");
     const separate =
       input !== undefined && read(raw, TOTAL_FIELDS.openai) === input + output + reasoning;
-    raw[field] = (separate ? output + reasoning : reasoning).toString();
+    const formatted = (separate ? output + reasoning : reasoning).toString();
+    if (formatted.length <= 38) raw[field] = formatted;
   }
+}
+
+function maxDecimal(first: string | undefined, second: string | undefined): string | undefined {
+  if (first === undefined) return second;
+  if (second === undefined) return first;
+  return BigInt(first) >= BigInt(second) ? first : second;
 }
 
 export function preferReliableUsage(
@@ -87,7 +130,45 @@ export function preferReliableUsage(
   reliable: Usage | undefined,
 ): Usage | undefined {
   if (!fallback || !reliable) return reliable ?? fallback;
-  return attemptUsage(() => validateUsageObject({ ...fallback, ...reliable })) ?? reliable;
+  const merged = attemptUsage(() => validateUsageObject({ ...fallback, ...reliable }));
+  if (!merged) return reliable;
+  return retainInputEvidence(providerInputs.has(reliable) ? reliable : fallback, merged);
+}
+
+export function recoverFrameUsage(
+  body: Record<string, unknown>,
+  kind: UsageDialect,
+  cachePartition?: UsageCachePartition,
+  priorGeminiReasoning?: string,
+): { usage: Usage | undefined; hasFrameThoughts: boolean } {
+  if (kind === "custom") return { usage: undefined, hasFrameThoughts: false };
+  const field = kind === "gemini" ? "usageMetadata" : "usage";
+  const container = usageContainer(body, field);
+  if (!container) return { usage: undefined, hasFrameThoughts: false };
+  const raw = asRecord(container[field])!;
+  const components = copyExact(raw, { ...raw });
+  if (kind === "openai") {
+    countReasoningAsOutput(components);
+    delete components[TOTAL_FIELDS.openai];
+  } else if (
+    kind === "gemini" &&
+    !attemptUsage(() => readUsageQuantity(components, TOTAL_FIELDS.gemini, "output_tokens"))
+  ) {
+    delete components[TOTAL_FIELDS.gemini];
+  }
+  const hasFrameThoughts =
+    kind === "gemini" &&
+    attemptUsage(() => readUsageQuantity(components, "thoughtsTokenCount", "reasoning_tokens")) !==
+      undefined;
+  const geminiSeed =
+    kind === "gemini" && priorGeminiReasoning !== undefined
+      ? ({ reasoning_tokens: priorGeminiReasoning } satisfies Usage)
+      : undefined;
+  const usage =
+    attemptUsage(() =>
+      extractUsage({ ...container, [field]: components }, kind, geminiSeed, cachePartition),
+    ) ?? readComponentTotals(components, kind, priorGeminiReasoning);
+  return { usage, hasFrameThoughts };
 }
 
 export function recoverUsage(
@@ -96,23 +177,22 @@ export function recoverUsage(
   previous?: Usage,
   cachePartition?: UsageCachePartition,
 ): Usage | undefined {
-  if (kind === "custom") return previous;
-  const field = kind === "gemini" ? "usageMetadata" : "usage";
-  const container = usageContainer(body, field);
-  if (!container) return previous;
-  const raw = asRecord(container[field])!;
-  const components = copyExact(raw, { ...raw });
-  if (kind === "openai") countReasoningAsOutput(components);
-  if (kind !== "anthropic") delete components[TOTAL_FIELDS[kind]];
-  const current =
-    attemptUsage(() =>
-      extractUsage({ ...container, [field]: components }, kind, undefined, cachePartition),
-    ) ?? readComponentTotals(components, kind);
+  const { usage: current } = recoverFrameUsage(
+    body,
+    kind,
+    cachePartition,
+    kind === "gemini" ? previous?.reasoning_tokens : undefined,
+  );
   if (!current) return previous;
-  if (kind !== "anthropic" && current.input_tokens !== undefined)
+  const maxOutput = maxDecimal(previous?.output_tokens, current.output_tokens);
+  const monotonicCurrent =
+    maxOutput !== undefined && current.output_tokens !== maxOutput
+      ? retainInputEvidence(current, { ...current, output_tokens: maxOutput })
+      : current;
+  if (kind !== "anthropic" && monotonicCurrent.input_tokens !== undefined)
     return preferReliableUsage(
       previous?.output_tokens === undefined ? undefined : { output_tokens: previous.output_tokens },
-      current,
+      monotonicCurrent,
     );
-  return preferReliableUsage(previous, current);
+  return preferReliableUsage(previous, monotonicCurrent);
 }
