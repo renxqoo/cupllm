@@ -53,6 +53,23 @@ function hasMessagesNativePayload(
   return undefined;
 }
 
+const NON_TEXT_MESSAGES_BLOCK_TYPES = new Set([
+  "image",
+  "audio",
+  "document",
+  "code_execution_tool_result",
+  "bash_code_execution_tool_result",
+  "text_editor_code_execution_tool_result",
+]);
+
+function hasMessagesNonTextOutput(type: string, body: Record<string, unknown>): boolean {
+  if (type !== "content_block_start" || !isPlainObject(body.content_block)) return false;
+  const block = body.content_block;
+  const blockType = text(block.type);
+  if (blockType === "redacted_thinking") return text(block.data).length > 0;
+  return NON_TEXT_MESSAGES_BLOCK_TYPES.has(blockType);
+}
+
 export const messagesStreamCodec: StreamCodec = {
   delivery: "closed",
   signsReasoning: true,
@@ -61,6 +78,7 @@ export const messagesStreamCodec: StreamCodec = {
   allowsTrailer: false,
   repeatsOutput: false,
   hasNativePayload: hasMessagesNativePayload,
+  hasNonTextOutput: hasMessagesNonTextOutput,
   createDecoder: createMessagesStreamDecoder,
   createWriter: createMessagesStreamWriter,
 };

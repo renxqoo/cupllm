@@ -96,6 +96,7 @@ export type MemWalletTx = {
   kind: string;
   cash_delta_atoms: bigint;
   sub_delta_atoms: bigint;
+  created_at?: string | undefined;
 };
 
 export type MemDbState = {
@@ -478,6 +479,73 @@ export function createInMemoryPaymentsDb(initial?: Partial<MemDbState>): {
       return found ? [{ id: found.id }] : [];
     }
 
+    if (
+      q.includes("subscription_id::text") &&
+      q.includes("sub_delta_atoms::text") &&
+      q.includes("FROM public.wallet_transactions")
+    ) {
+      const found = [...state.walletTxs]
+        .reverse()
+        .find(
+          (t) =>
+            t.reference_type === "payment_order" &&
+            t.reference_id === String(params[1]) &&
+            t.subscription_id !== null &&
+            t.subscription_id !== undefined,
+        );
+      return found?.subscription_id
+        ? [
+            {
+              id: found.id,
+              subscription_id: found.subscription_id,
+              sub_delta_atoms: found.sub_delta_atoms.toString(),
+              created_at: found.created_at ?? "2026-12-24T12:00:00.000000Z",
+            },
+          ]
+        : [];
+    }
+
+    if (
+      q.includes("AS next_at") &&
+      q.includes("kind = 'SUBSCRIPTION_RESET'") &&
+      q.includes("FROM public.wallet_transactions")
+    ) {
+      const subId = String(params[1]);
+      const afterIso = String(params[2]);
+      const afterId = String(params[4]);
+      const matches = state.walletTxs
+        .filter((t) => {
+          if (t.subscription_id !== subId || t.kind !== "SUBSCRIPTION_RESET") return false;
+          const ts = t.created_at ?? "2026-12-24T12:00:00.000000Z";
+          return ts > afterIso || (ts === afterIso && t.id > afterId);
+        })
+        .map((t) => t.created_at ?? "2026-12-24T12:00:00.000000Z")
+        .sort();
+      return [{ next_at: matches[0] ?? null }];
+    }
+
+    if (
+      q.includes("SELECT coalesce(-sum(sub_delta_atoms), 0)::text AS atoms") &&
+      q.includes("FROM public.wallet_transactions")
+    ) {
+      const subId = String(params[1]);
+      const startIso = params[2] ? String(params[2]) : null;
+      const startId = params[5] ? String(params[5]) : null;
+      const endIso = params[7] ? String(params[7]) : null;
+      let expired = 0n;
+      for (const t of state.walletTxs) {
+        if (t.subscription_id !== subId || t.kind !== "SUBSCRIPTION_EXPIRE") continue;
+        const ts = t.created_at ?? "2026-12-24T12:00:01.000000Z";
+        if (startIso !== null) {
+          if (ts < startIso) continue;
+          if (ts === startIso && startId !== null && t.id <= startId) continue;
+        }
+        if (endIso !== null && ts > endIso) continue;
+        expired += -t.sub_delta_atoms;
+      }
+      return [{ atoms: expired.toString() }];
+    }
+
     if (q.startsWith("INSERT INTO public.wallet_transactions")) {
       state.walletTxs.push({
         id: String(params[0]),
@@ -577,15 +645,35 @@ export function createInMemoryPaymentsDb(initial?: Partial<MemDbState>): {
     }
 
     if (
-      q.includes("FROM public.subscriptions WHERE organization_id =") &&
+      q.includes("FROM public.subscriptions") &&
+      (q.includes("WHERE id = $1::uuid") || q.includes("WHERE id = $?::uuid")) &&
+      q.includes("FOR UPDATE")
+    ) {
+      const sub = state.subs.get(String(params[0]));
+      return sub
+        ? [
+            {
+              id: sub.id,
+              status: sub.status,
+              allowance_atoms: sub.allowance_atoms.toString(),
+              remaining_atoms: sub.remaining_atoms.toString(),
+            },
+          ]
+        : [];
+    }
+
+    if (
+      q.includes("FROM public.subscriptions") &&
+      q.includes("organization_id =") &&
       q.includes("plan_id =")
     ) {
-      const sub = [...state.subs.values()].find(
-        (s) =>
-          s.organization_id === String(params[0]) &&
-          s.plan_id === String(params[1]) &&
-          (s.status === "ACTIVE" || s.status === "PAST_DUE"),
+      const candidates = [...state.subs.values()].filter(
+        (s) => s.organization_id === String(params[0]) && s.plan_id === String(params[1]),
       );
+      const sub =
+        candidates.find((s) => s.status === "ACTIVE") ??
+        candidates.find((s) => s.status === "PAST_DUE") ??
+        candidates.at(-1);
       return sub
         ? [
             {

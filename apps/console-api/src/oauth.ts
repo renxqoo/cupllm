@@ -227,7 +227,7 @@ export function registerOAuthRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): v
         };
       });
 
-      if (outcome.revokedKeyHashes.length > 0) {
+      if (outcome.revokedKeyHashes.length > 0 || outcome.sanitizedClaimedAccount) {
         await deps.invalidator.revokeApiKeyHashes(outcome.revokedKeyHashes);
       }
       await syncSignupBonusBalanceBestEffort(deps.db, deps.quotaGuard, outcome.signupBonusSnapshot);

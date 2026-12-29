@@ -7,7 +7,8 @@ type TextPart = Extract<Part, { type: "text" }>;
 
 const pdf = "application/pdf";
 const base64Data = /^[A-Za-z0-9+/]+={0,2}$/;
-const dataUrl = /^data:([^;,]+)(?:;[^;,]+)*;base64,([\s\S]*)$/;
+const dataUrl = /^data:([^;,]+)(?:;[^;,]+)*;base64,([\s\S]*)$/i;
+const inlineTextDataUrl = /^data:([^;,]+)(?:;([^,]*))?,([\s\S]*)$/i;
 const extensionTypes: Readonly<Record<string, string>> = {
   "3gp": "video/3gpp",
   avi: "video/avi",
@@ -40,12 +41,19 @@ export function isProviderFileUri(url: string): boolean {
   return !isRemoteUrl(url) || /\/v\d+(?:alpha|beta)?\d*\/files\//.test(url);
 }
 
+function normalizeMediaType(mime: string): string {
+  return mime.trim().toLowerCase().split(";", 1)[0]!.trim();
+}
+
 export function isDocumentMediaType(mime: unknown): mime is string {
-  return typeof mime === "string" && (mime === pdf || isTextMediaType(mime));
+  if (typeof mime !== "string") return false;
+  const normalized = normalizeMediaType(mime);
+  return normalized === pdf || isTextMediaType(normalized);
 }
 
 function isTextMediaType(mime: string): boolean {
-  return /^text\/[a-z0-9.+-]+$/.test(mime) || mime === "application/json";
+  const normalized = normalizeMediaType(mime);
+  return /^text\/[a-z0-9.+-]+$/.test(normalized) || normalized === "application/json";
 }
 
 function readLabels({ title, context }: DocumentLabels) {
@@ -64,9 +72,10 @@ export function textDocument(text: string, labels: DocumentLabels = {}): TextPar
 }
 
 function decodeTextData(data: string): string | undefined {
-  if (!base64Data.test(data)) return undefined;
+  const compact = data.replace(/\s+/g, "");
+  if (!compact || !base64Data.test(compact)) return undefined;
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(data, "base64"));
+    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(compact, "base64"));
   } catch {
     return undefined;
   }
@@ -75,16 +84,29 @@ function decodeTextData(data: string): string | undefined {
 export function readInlineText(
   value: unknown,
   mediaType?: unknown,
-): { prefix: string; text: string } | undefined {
+): { prefix: string; text: string; base64: boolean } | undefined {
   if (typeof value !== "string") return undefined;
-  const url = dataUrl.exec(value);
-  const mime = url ? url[1] : mediaType;
-  if (typeof mime !== "string" || !isTextMediaType(mime)) return undefined;
-  const data = url ? url[2]! : value;
-  const text = decodeTextData(data);
-  return text === undefined
-    ? undefined
-    : { prefix: value.slice(0, value.length - data.length), text };
+  const url = inlineTextDataUrl.exec(value);
+  if (url) {
+    const mime = url[1] ?? "";
+    if (!isTextMediaType(mime)) return undefined;
+    const params = (url[2] ?? "").toLowerCase().split(";");
+    const isBase64 = params.includes("base64");
+    const data = url[3]!;
+    const prefix = value.slice(0, value.length - data.length);
+    if (isBase64) {
+      const text = decodeTextData(data);
+      return text === undefined ? undefined : { prefix, text, base64: true };
+    }
+    try {
+      return { prefix, text: decodeURIComponent(data), base64: false };
+    } catch {
+      return { prefix, text: data, base64: false };
+    }
+  }
+  if (typeof mediaType !== "string" || !isTextMediaType(mediaType)) return undefined;
+  const text = decodeTextData(value);
+  return text === undefined ? undefined : { prefix: "", text, base64: true };
 }
 
 export function inlineDocument(

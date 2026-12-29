@@ -91,7 +91,7 @@ export function createBunHttp1PoolState(
   };
 
   const returnToIdle = (conn: PooledConn) => {
-    if (closed || conn.closed || !conn.socket || maxIdle === 0) {
+    if (closed || conn.closed || !conn.socket || conn.writeBuf !== null || maxIdle === 0) {
       destroyConn(conn);
       return;
     }

@@ -1,6 +1,7 @@
 import { isPlainObject, text } from "../../values/errors.ts";
 import type { StreamCodec, StreamNonTextOutput } from "../ir/stream.ts";
 import { hasExtraPayload } from "../shared/native-payload.ts";
+import { geminiMediaKind } from "../usage/modalities.ts";
 import { createGeminiStreamDecoder } from "./stream-decode.ts";
 import { createGeminiStreamWriter } from "./stream-write.ts";
 
@@ -48,6 +49,25 @@ function hasGeminiNativePayload(
   return undefined;
 }
 
+function hasGeminiNonTextOutput(_type: string, body: Record<string, unknown>): boolean {
+  const candidates = body.candidates;
+  if (!Array.isArray(candidates)) return false;
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    if (!isPlainObject(candidate) || !isPlainObject(candidate.content)) continue;
+    const parts = candidate.content.parts;
+    if (!Array.isArray(parts)) continue;
+    for (let j = 0; j < parts.length; j++) {
+      const part = parts[j];
+      if (!isPlainObject(part)) continue;
+      if (geminiMediaKind(part)) return true;
+      const exec = part.executableCode ?? part.executable_code;
+      if (isPlainObject(exec) && text(exec.code).length > 0) return true;
+    }
+  }
+  return false;
+}
+
 export const geminiStreamCodec: StreamCodec = {
   delivery: "whole",
   signsReasoning: false,
@@ -56,6 +76,7 @@ export const geminiStreamCodec: StreamCodec = {
   allowsTrailer: true,
   repeatsOutput: false,
   hasNativePayload: hasGeminiNativePayload,
+  hasNonTextOutput: hasGeminiNonTextOutput,
   createDecoder: createGeminiStreamDecoder,
   createWriter: createGeminiStreamWriter,
 };

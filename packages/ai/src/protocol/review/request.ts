@@ -9,8 +9,27 @@ type MapValue = (value: unknown) => Promise<unknown>;
 export type TextTransform = (text: string) => Promise<{ blocked: boolean; text: string }>;
 
 const blocked = Symbol("blocked");
-const textFields = ["text", "refusal", "stdout", "stderr", "logs", "title", "context", "filename"];
-const contentFields = ["content", "output", "outputs", "parts", "summary"];
+const textFields = [
+  "text",
+  "refusal",
+  "stdout",
+  "stderr",
+  "logs",
+  "title",
+  "context",
+  "filename",
+  "code",
+  "transcript",
+];
+const contentFields = [
+  "content",
+  "output",
+  "outputs",
+  "parts",
+  "summary",
+  "thinking_blocks",
+  "reasoning_details",
+];
 const conversationFields = [
   "system",
   "instructions",
@@ -77,8 +96,10 @@ function createReviewer(transform: TextTransform) {
     if (!inline) return owner;
     const approved = await reviewText(inline.text);
     if (approved === inline.text) return owner;
-    const data = inline.prefix + Buffer.from(String(approved)).toString("base64");
-    return copyExact(owner, { ...owner, [field]: data });
+    const encoded = inline.base64
+      ? Buffer.from(String(approved)).toString("base64")
+      : encodeURIComponent(String(approved));
+    return copyExact(owner, { ...owner, [field]: inline.prefix + encoded });
   }
 
   const reviewSource: MapValue = async (value) => {
@@ -103,7 +124,18 @@ function createReviewer(transform: TextTransform) {
       part = await mapFields(part, ["thinking"], reviewText);
     part = await mapFields(part, ["reasoning", "reasoning_content"], reviewText);
     part = await mapFields(part, contentFields, reviewContent);
-    part = await mapFields(part, ["codeExecutionResult", "code_execution_result"], reviewContent);
+    part = await mapFields(
+      part,
+      [
+        "codeExecutionResult",
+        "code_execution_result",
+        "executableCode",
+        "executable_code",
+        "audio",
+        "input_audio",
+      ],
+      reviewContent,
+    );
     part = await mapFields(part, ["source"], reviewSource);
     part = await mapFields(part, ["inlineData", "inline_data"], reviewMedia);
     part = await mapFields(part, ["file"], async (file) =>

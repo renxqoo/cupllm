@@ -77,11 +77,23 @@ describe("usage-bounds deterministic acceptance rules", () => {
         { input_tokens: "10", output_tokens: "4000", audio_output_tokens: "3980" },
         standardLimit,
         () => 17,
-        () => measured,
+        () => ({ ...measured, hasNonTextOutput: true }),
       ),
     ).toEqual({
       usage: { input_tokens: "10", output_tokens: "4000", audio_output_tokens: "3980" },
       conflict: "output exceeds the requested limit",
+    });
+    expect(
+      acceptUsage(
+        { input_tokens: "10", output_tokens: "4000", audio_output_tokens: "1" },
+        standardLimit,
+        () => 17,
+        () => measured,
+      ),
+    ).toEqual({
+      usage: { input_tokens: "10", output_tokens: "17" },
+      conflict: "output exceeds the requested limit and delivered estimate",
+      reported: { input_tokens: "10", output_tokens: "4000", audio_output_tokens: "1" },
     });
     expect(
       acceptUsage(

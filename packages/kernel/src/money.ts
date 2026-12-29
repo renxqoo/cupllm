@@ -14,6 +14,7 @@ export const DEFAULT_CURRENCY_DECIMALS: CurrencyDecimalsMap & {
 
 export const SERVICE_POINTS: SettlementCurrency = "POINTS";
 export const MAX_LUA_SAFE_ATOMS = (1n << 52n) - 1n;
+export const MAX_SAFE_TPM_LIMIT = 150_119_987_579n;
 
 const CURRENCY_CODE_PATTERN = /^[A-Z]{3,8}$/;
 const MAX_ATOMS = 10n ** 38n - 1n;

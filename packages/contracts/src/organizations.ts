@@ -1,6 +1,12 @@
 import { z } from "zod";
 import { normalizedEmailSchema } from "./auth.ts";
-import { atomsSchema, settlementCurrencySchema, signedAtomsSchema } from "./billing.ts";
+import {
+  atomsSchema,
+  luaSafeAtomsSchema,
+  MAX_SAFE_TPM_LIMIT_NUMBER,
+  settlementCurrencySchema,
+  signedAtomsSchema,
+} from "./billing.ts";
 import {
   ipCidrListSchema,
   orgOptionalRpmLimitSchema,
@@ -34,7 +40,7 @@ export const updateOrganizationInputSchema = z
     name: z.string().trim().min(1).max(120).optional(),
     settlement_currency: settlementCurrencySchema.optional(),
     customer_group_id: z.string().trim().min(1).max(64).nullable().optional(),
-    min_balance_atoms: signedAtomsSchema.optional(),
+    min_balance_atoms: luaSafeAtomsSchema.optional(),
     max_concurrency: z.number().int().min(1).max(100_000).optional(),
     allowed_ip_cidrs: ipCidrListSchema.optional(),
     enforce_ip_allowlist_on_console: z.boolean().optional(),
@@ -58,7 +64,7 @@ export const adminCreateOrganizationInputSchema = z
     owner_password: z.string().min(8).max(128).optional(),
     send_activation_email: z.boolean().optional(),
     customer_group_id: z.string().trim().min(1).max(64).nullable().optional(),
-    min_balance_atoms: signedAtomsSchema.optional(),
+    min_balance_atoms: luaSafeAtomsSchema.optional(),
     max_concurrency: z.number().int().min(1).max(100_000).optional(),
     allowed_ip_cidrs: ipCidrListSchema.optional(),
     enforce_ip_allowlist_on_console: z.boolean().optional(),
@@ -189,9 +195,9 @@ export const createApiKeyInputSchema = z
     allowed_ip_cidrs: ipCidrListSchema.optional(),
     tags: apiKeyTagsSchema.optional(),
     rpm_limit: z.number().int().min(1).max(1_000_000).nullable().optional(),
-    tpm_limit: z.number().int().min(1).max(9_007_199_254_740_991).nullable().optional(),
+    tpm_limit: z.number().int().min(1).max(MAX_SAFE_TPM_LIMIT_NUMBER).nullable().optional(),
     max_concurrency: z.number().int().min(1).max(100_000).nullable().optional(),
-    spend_limit_atoms: atomsSchema.nullable().optional(),
+    spend_limit_atoms: luaSafeAtomsSchema.nullable().optional(),
     spend_limit_window: apiKeySpendWindowSchema.nullable().optional(),
     expires_at: z.iso.datetime({ offset: true }).nullable().optional(),
   })
@@ -220,9 +226,9 @@ export const updateApiKeyInputSchema = z
     allowed_ip_cidrs: ipCidrListSchema.optional(),
     tags: apiKeyTagsSchema.optional(),
     rpm_limit: z.number().int().min(1).max(1_000_000).nullable().optional(),
-    tpm_limit: z.number().int().min(1).max(9_007_199_254_740_991).nullable().optional(),
+    tpm_limit: z.number().int().min(1).max(MAX_SAFE_TPM_LIMIT_NUMBER).nullable().optional(),
     max_concurrency: z.number().int().min(1).max(100_000).nullable().optional(),
-    spend_limit_atoms: atomsSchema.nullable().optional(),
+    spend_limit_atoms: luaSafeAtomsSchema.nullable().optional(),
     spend_limit_window: apiKeySpendWindowSchema.nullable().optional(),
     enabled: z.boolean().optional(),
     expires_at: z.iso.datetime({ offset: true }).nullable().optional(),

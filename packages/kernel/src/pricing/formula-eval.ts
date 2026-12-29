@@ -36,6 +36,18 @@ type ScalarValue = ExactRational | boolean | string;
 
 const EMPTY_LOCALS: readonly ScalarValue[] = Object.freeze([]);
 const EMPTY_TERMS: readonly FormulaTermValue[] = Object.freeze([]);
+const MAX_FORMULA_RATIONAL_COMPONENT = 1n << 1024n;
+
+export function assertFormulaRationalBound(r: ExactRational): ExactRational {
+  const absNum = r.numerator < 0n ? -r.numerator : r.numerator;
+  if (absNum > MAX_FORMULA_RATIONAL_COMPONENT || r.denominator > MAX_FORMULA_RATIONAL_COMPONENT) {
+    throw new DomainError(
+      "invalid_formula",
+      "Formula intermediate value exceeds safe numeric bounds",
+    );
+  }
+  return r;
+}
 const POW10_TABLE: readonly bigint[] = Array.from({ length: 19 }, (_, i) => 10n ** BigInt(i));
 const POW10_TO_ATOMS: readonly ExactRational[] = POW10_TABLE.map((scale) => ({
   numerator: scale,
@@ -249,10 +261,16 @@ function evalScalarExpr(
       }
       const l = evalScalarExpr(expr.left, locals, env);
       const r = evalScalarExpr(expr.right, locals, env);
-      if (expr.op === "+") return addRational(l as ExactRational, r as ExactRational);
-      if (expr.op === "-") return subRational(l as ExactRational, r as ExactRational);
-      if (expr.op === "*") return multiplyRational(l as ExactRational, r as ExactRational);
-      if (expr.op === "/") return divRationalByPositive(l as ExactRational, expr.constantDivisor!);
+      if (expr.op === "+")
+        return assertFormulaRationalBound(addRational(l as ExactRational, r as ExactRational));
+      if (expr.op === "-")
+        return assertFormulaRationalBound(subRational(l as ExactRational, r as ExactRational));
+      if (expr.op === "*")
+        return assertFormulaRationalBound(multiplyRational(l as ExactRational, r as ExactRational));
+      if (expr.op === "/")
+        return assertFormulaRationalBound(
+          divRationalByPositive(l as ExactRational, expr.constantDivisor!),
+        );
       if (expr.op === "==" || expr.op === "!=") {
         const eq =
           expr.left.type === "number"

@@ -1,8 +1,11 @@
 import { operations } from "@gateway/ai/values";
+import { MAX_LUA_SAFE_ATOMS, MAX_SAFE_TPM_LIMIT } from "@gateway/kernel";
 import { z } from "zod";
 
 const MAX_BIGINT = 9_223_372_036_854_775_807n;
 const MIN_BIGINT = -9_223_372_036_854_775_808n;
+
+export const MAX_SAFE_TPM_LIMIT_NUMBER = Number(MAX_SAFE_TPM_LIMIT);
 
 export const currencySchema = z.string().regex(/^[A-Z]{3,8}$/);
 export const settlementCurrencySchema = currencySchema;
@@ -31,6 +34,18 @@ export const nonZeroSignedAtomsSchema = z
     const n = BigInt(v);
     return n >= MIN_BIGINT && n <= MAX_BIGINT;
   }, "Value must be a non-zero signed 64-bit integer");
+export const luaSafeAtomsSchema = atomsSchema.refine(
+  (v) => BigInt(v) <= MAX_LUA_SAFE_ATOMS,
+  `Value exceeds safe quota maximum (${MAX_LUA_SAFE_ATOMS})`,
+);
+export const luaSafePositiveAtomsSchema = positiveAtomsSchema.refine(
+  (v) => BigInt(v) <= MAX_LUA_SAFE_ATOMS,
+  `Value exceeds safe quota maximum (${MAX_LUA_SAFE_ATOMS})`,
+);
+export const luaSafeNonZeroSignedAtomsSchema = nonZeroSignedAtomsSchema.refine((v) => {
+  const n = BigInt(v);
+  return n >= -MAX_LUA_SAFE_ATOMS && n <= MAX_LUA_SAFE_ATOMS;
+}, `Value exceeds safe quota bounds (${MAX_LUA_SAFE_ATOMS})`);
 export const quantityStringSchema = z.string().regex(/^(0|[1-9][0-9]{0,37})(\.[0-9]{1,18})?$/);
 export const queryBooleanSchema = z.preprocess((value) => {
   if (typeof value === "boolean") return value;

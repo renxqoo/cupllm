@@ -128,6 +128,7 @@ export interface StreamCodec {
     body: Record<string, unknown>,
     reasoningPath?: readonly string[],
   ): StreamNonTextOutput | undefined;
+  hasNonTextOutput?(type: string, body: Record<string, unknown>): boolean;
   createDecoder(ctx: StreamDecoderContext): StreamDecoder;
   createWriter(ctx: StreamWriterContext): StreamWriter;
 }

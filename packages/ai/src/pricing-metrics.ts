@@ -1,4 +1,4 @@
-import type { Operation } from "./values/vocabulary.ts";
+import { isImageOperation, type Operation } from "./values/vocabulary.ts";
 import { ModelError } from "./values/errors.ts";
 
 export type RequestPricingMetrics = {
@@ -64,6 +64,19 @@ function toPosIntBigInt(raw: unknown, max: bigint): bigint | null {
   return null;
 }
 
+function parseOptionalPosIntBigInt(raw: unknown, max: bigint, field: string): bigint | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const parsed = toPosIntBigInt(raw, max);
+  if (parsed === null) {
+    throw new ModelError(
+      400,
+      "invalid_request",
+      `${field} must be a positive integer between 1 and ${max.toString()}`,
+    );
+  }
+  return parsed;
+}
+
 function computeExactMegapixels(width: bigint, height: bigint): string {
   const pixels = width * height;
   if (pixels <= 0n) return "0";
@@ -80,23 +93,67 @@ export function extractRequestPricingMetrics(
   operation: Operation,
   body: Record<string, unknown>,
 ): RequestPricingMetrics {
-  const rawN = toPosIntBigInt(body.n, 1000n) ?? 1n;
-  let width = toPosIntBigInt(body.width, 65_536n) ?? 0n;
-  let height = toPosIntBigInt(body.height, 65_536n) ?? 0n;
+  const rawN = parseOptionalPosIntBigInt(body.n, 1000n, "n") ?? 1n;
+  const parsedWidth = parseOptionalPosIntBigInt(body.width, 65_536n, "width");
+  const parsedHeight = parseOptionalPosIntBigInt(body.height, 65_536n, "height");
+  let width = parsedWidth ?? 0n;
+  let height = parsedHeight ?? 0n;
 
-  if ((width === 0n || height === 0n) && typeof body.size === "string") {
-    const match = SIZE_PAIR_RE.exec(body.size.trim());
+  if (typeof body.size === "string") {
+    const trimmedSize = body.size.trim();
+    const match = SIZE_PAIR_RE.exec(trimmedSize);
     if (match) {
-      width = BigInt(match[1]!);
-      height = BigInt(match[2]!);
+      const sizeW = BigInt(match[1]!);
+      const sizeH = BigInt(match[2]!);
+      if (sizeW > 65_536n || sizeH > 65_536n) {
+        throw new ModelError(
+          400,
+          "invalid_request",
+          "size dimensions must be positive integers between 1 and 65536",
+        );
+      }
+      if (
+        (parsedWidth !== undefined && parsedWidth !== sizeW) ||
+        (parsedHeight !== undefined && parsedHeight !== sizeH)
+      ) {
+        throw new ModelError(400, "invalid_request", "Conflicting size and width/height fields");
+      }
+      if (width === 0n || height === 0n) {
+        width = sizeW;
+        height = sizeH;
+      }
+    } else if (
+      trimmedSize.toLowerCase() !== "auto" &&
+      (isImageOperation(operation) || operation === "videos")
+    ) {
+      throw new ModelError(400, "invalid_request", "size must be WxH dimensions or auto");
     }
+  } else if (
+    body.size !== undefined &&
+    body.size !== null &&
+    (isImageOperation(operation) || operation === "videos")
+  ) {
+    throw new ModelError(400, "invalid_request", "size must be WxH dimensions or auto");
   }
   const megapixels = width > 0n && height > 0n ? computeExactMegapixels(width, height) : "0";
 
-  const steps = toPosIntBigInt(body.steps ?? body.num_inference_steps, 10_000n)?.toString() ?? "0";
+  const parsedSteps = parseOptionalPosIntBigInt(body.steps, 10_000n, "steps");
+  const parsedNumSteps = parseOptionalPosIntBigInt(
+    body.num_inference_steps,
+    10_000n,
+    "num_inference_steps",
+  );
+  if (parsedSteps !== undefined && parsedNumSteps !== undefined && parsedSteps !== parsedNumSteps) {
+    throw new ModelError(
+      400,
+      "invalid_request",
+      "Conflicting steps and num_inference_steps fields",
+    );
+  }
+  const steps = (parsedSteps ?? parsedNumSteps ?? 0n).toString();
   const documents =
     operation === "rerank" && Array.isArray(body.documents) ? String(body.documents.length) : "0";
-  const fps = toPosIntBigInt(body.fps, 240n)?.toString() ?? "0";
+  const fps = (parseOptionalPosIntBigInt(body.fps, 240n, "fps") ?? 0n).toString();
   const seconds =
     (operation === "videos"
       ? requestedSeconds(body)

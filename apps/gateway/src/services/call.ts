@@ -97,7 +97,19 @@ export async function decodeServiceRequest(
   const { publicId } = endpoint.model;
   assertModelAllowed(apiKey, publicId);
   const body = await readGatewayBody(input);
-  const parsed = parseJsonBody(request.headers.get("content-type") ?? "", body);
+  const contentType = request.headers.get("content-type") ?? "";
+  const contentEncoding = request.headers.get("content-encoding")?.trim();
+  if (contentEncoding && contentEncoding.toLowerCase() !== "identity") {
+    throw new GatewayError(
+      415,
+      "unsupported_content_encoding",
+      "Compressed request bodies are not supported for custom services",
+    );
+  }
+  const parsed = parseJsonBody(contentType, body);
+  if (isJsonContentType(contentType) && body.byteLength > 0 && parsed === undefined) {
+    throw new GatewayError(400, "invalid_json", "Request body must be valid JSON");
+  }
   const clientBody = parsed && !Array.isArray(parsed) ? { ...parsed } : {};
   const routing = parseRoutingExtensions(
     publicId,
@@ -124,7 +136,7 @@ export async function decodeServiceRequest(
     requestedOutputBound: 0,
     candidates: 1,
     requiredOutputTokens: 0,
-    reservationMeasurement: { requestBody: clientBody },
+    reservationMeasurement: { requestBody: parsed ?? {} },
     startedAtMs,
   };
 }

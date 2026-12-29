@@ -86,6 +86,13 @@ export type ChargeColumnArrays = {
 
 const zeroIfMissing = (value?: bigint) => (value ?? 0n).toString();
 
+function sanitizePgText(value: string | null | undefined, maxLen: number): string | null {
+  if (!value) return null;
+  const cleaned = value.replaceAll("\0", "").toWellFormed();
+  if (!cleaned) return null;
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen).toWellFormed() : cleaned;
+}
+
 export function createChargeColumnArrays(): ChargeColumnArrays {
   return {
     id: [],
@@ -177,12 +184,12 @@ export function pushChargeColumnRow(
   cols.pricingSnapshotId.push(pricingSnapshotId !== null ? `${pricingSnapshotId}` : null);
   cols.memberUserId.push(item.memberUserId ?? null);
   cols.spendWindowKey.push(item.spendWindowKey ?? null);
-  cols.responseId.push(item.responseId ?? null);
+  cols.responseId.push(sanitizePgText(item.responseId, 256));
   cols.latencyMs.push(Math.trunc(item.latencyMs ?? 0));
   cols.ttftMs.push(
     item.ttftMs !== null && item.ttftMs !== undefined ? `${Math.trunc(item.ttftMs)}` : null,
   );
-  cols.errorCode.push(item.errorCode ?? null);
+  cols.errorCode.push(sanitizePgText(item.errorCode, 128));
 }
 
 export async function insertUsageChargesInTx(

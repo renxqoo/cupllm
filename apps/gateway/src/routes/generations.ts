@@ -31,21 +31,14 @@ type GenerationRow = {
 
 function sanitizeCustomerPricingSnapshot(
   raw: PricingSnapshotSummary | string | null,
-): Omit<
-  PricingSnapshotSummary,
-  "sc" | "sc_error" | "rc_error" | "usage_conflict" | "reported_usage"
-> | null {
+): Record<string, unknown> | null {
   const parsed = readJsonObject(raw) as PricingSnapshotSummary | null;
   if (!parsed) return null;
-  const {
-    sc: _supplierRateCardId,
-    sc_error: _supplierPriceError,
-    rc_error: _customerPriceError,
-    usage_conflict: _usageConflict,
-    reported_usage: _reportedUsage,
-    ...customerFields
-  } = parsed;
-  return customerFields;
+  const out: Record<string, unknown> = {};
+  for (const key of ["rc", "cc", "mods", "fx", "tier"] as const) {
+    if (parsed[key] !== undefined) out[key] = parsed[key];
+  }
+  return out;
 }
 
 export function registerGenerationRoutes(app: Hono<GatewayHonoEnv>, deps: GatewayDeps): void {

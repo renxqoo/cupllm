@@ -399,7 +399,11 @@ export class SSEParser {
     this.buffer = start === 0 ? buf : start >= len ? "" : buf.slice(start);
     this.trailingBytes = this.buffer.length === 0 ? 0 : utf8Bytes(this.buffer);
     if (this.bufferedBytes > this.maxBytes) return this.fail(events, "SSE event exceeds limit");
-    if (flush && this.incomplete) events.push(...this.read(EVENT_END).events);
+    if (flush && this.incomplete) {
+      const flushed = this.read(EVENT_END);
+      events.push(...flushed.events);
+      if (flushed.error) return { events, error: flushed.error };
+    }
     return { events };
   }
 

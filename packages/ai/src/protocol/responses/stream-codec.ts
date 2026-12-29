@@ -71,6 +71,9 @@ function hasResponsesNonStandardPartPayload(part: unknown): boolean {
 export function hasResponsesItemPayload(item: unknown): StreamNonTextOutput | undefined {
   if (!isPlainObject(item)) return undefined;
   const itemType = text(item.type);
+  if (itemType === "reasoning") {
+    return text(item.encrypted_content).length > 0 ? { other: true } : undefined;
+  }
   if (itemType === "code_interpreter_call") {
     return Boolean(text(item.code)) || hasNonEmptyValue(item.outputs) ? { other: true } : undefined;
   }
@@ -130,6 +133,36 @@ function hasResponsesNativePayload(
   return undefined;
 }
 
+function isResponsesNonTextItem(item: unknown): boolean {
+  if (!isPlainObject(item)) return false;
+  const itemType = text(item.type);
+  if (itemType === "reasoning") return text(item.encrypted_content).length > 0;
+  if (itemType === "code_interpreter_call") {
+    return Boolean(text(item.code)) || hasNonEmptyValue(item.outputs);
+  }
+  if (itemType === "image_generation_call") {
+    return hasExtraPayload(item, RESPONSES_ITEM_META_FIELDS);
+  }
+  return false;
+}
+
+function hasResponsesNonTextOutput(type: string, body: Record<string, unknown>): boolean {
+  if (type === "response.code_interpreter_call_code.delta") return Boolean(text(body.delta));
+  if (type === "response.code_interpreter_call_code.done") return Boolean(text(body.code));
+  if (type === "response.image_generation_call.partial_image") {
+    return hasExtraPayload(body, RESPONSES_DELTA_META_FIELDS);
+  }
+  if (type === "response.output_item.added" || type === "response.output_item.done") {
+    return isResponsesNonTextItem(body.item);
+  }
+  if (type === "response.completed" || type === "response.incomplete") {
+    const response = isPlainObject(body.response) ? body.response : undefined;
+    const output = response?.output;
+    return Array.isArray(output) && output.some(isResponsesNonTextItem);
+  }
+  return false;
+}
+
 export const responsesStreamCodec: StreamCodec = {
   delivery: "closed",
   signsReasoning: false,
@@ -138,6 +171,7 @@ export const responsesStreamCodec: StreamCodec = {
   allowsTrailer: false,
   repeatsOutput: true,
   hasNativePayload: hasResponsesNativePayload,
+  hasNonTextOutput: hasResponsesNonTextOutput,
   createDecoder: createResponsesStreamDecoder,
   createWriter: createResponsesStreamWriter,
 };

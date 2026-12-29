@@ -162,7 +162,7 @@ export function inspectMeteredRequestSignals(
   const maxUses = new Map<HostedToolDimension, number>();
   const uncapped = new Set<HostedToolDimension>();
   let hasUnknownServerTool = false;
-  if (hasValue(body.web_search_options) && !toolsDisabled) {
+  if (hasValue(body.web_search_options)) {
     hostedTools.add("web_search_calls");
   }
   const toolLists =
@@ -243,11 +243,19 @@ export function inspectMeteredRequestSignals(
     copyStringAttr("response_format");
     copyStringAttr("voice");
   } else if (isConversationalOperation(operation)) {
-    if (typeof body.reasoning_effort === "string" && body.reasoning_effort.length > 0) {
+    if (
+      typeof body.reasoning_effort === "string" &&
+      body.reasoning_effort.length > 0 &&
+      body.reasoning_effort.length <= 120
+    ) {
       attrs.reasoning_effort = body.reasoning_effort;
     } else {
       const reasoningObj = optionalObject(body.reasoning);
-      if (typeof reasoningObj.effort === "string" && reasoningObj.effort.length > 0) {
+      if (
+        typeof reasoningObj.effort === "string" &&
+        reasoningObj.effort.length > 0 &&
+        reasoningObj.effort.length <= 120
+      ) {
         attrs.reasoning_effort = reasoningObj.effort;
       }
     }

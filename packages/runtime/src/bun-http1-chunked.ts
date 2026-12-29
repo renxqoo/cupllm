@@ -3,12 +3,27 @@ import {
   CRLF,
   EMPTY_BUF,
   HEADER_END,
+  isValidHttpHeaderName,
+  isValidHttpHeaderValue,
   MAX_HEADER_BYTES,
   type ActiveExchange,
   type PooledConn,
 } from "./bun-http1-codec.ts";
 
 const MAX_CHUNK_SIZE_LINE_BYTES = 4096;
+
+function areValidChunkedTrailers(block: string): boolean {
+  const lines = block.split("\r\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (line.length === 0) return false;
+    const colon = line.indexOf(":");
+    if (colon <= 0) return false;
+    if (!isValidHttpHeaderName(line.slice(0, colon))) return false;
+    if (!isValidHttpHeaderValue(line.slice(colon + 1))) return false;
+  }
+  return true;
+}
 
 export type ParsedChunkSizeLine =
   | { readonly kind: "need_more" }
@@ -214,6 +229,10 @@ export function createChunkedBodyFeeder({
         }
         if (end - offset > MAX_HEADER_BYTES) {
           failChunked("Upstream chunked trailers too large");
+          return;
+        }
+        if (!areValidChunkedTrailers(buf.toString("latin1", offset, end))) {
+          failChunked("Malformed chunked trailer");
           return;
         }
         completeChunked(end + 4);

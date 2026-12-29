@@ -19,48 +19,42 @@ export type ResolvedOAuthAccount = {
   readonly userId: string;
   readonly revokedKeyHashes: readonly string[];
   readonly emailNewlyVerified: boolean;
+  readonly sanitizedClaimedAccount: boolean;
 };
 
-async function claimUnverifiedAccountTx(
+export async function sanitizeClaimedUnverifiedAccountTx(
   tx: SQL,
-  byEmail: UserLockRow,
-  profile: VerifiedOAuthProfile,
-  referralCode: string | null,
+  params: {
+    readonly userId: string;
+    readonly email: string;
+    readonly nowIso: string;
+    readonly supersedeReason: string;
+  },
 ): Promise<readonly string[]> {
-  const nowIso = new Date().toISOString();
   const revokedKeyHashes: string[] = [];
 
-  await tx`
-    UPDATE public.users
-    SET
-      password_hash = NULL,
-      email_verified = true,
-      name = ${profile.name},
-      avatar_url = ${profile.avatarUrl}
-    WHERE id = ${byEmail.id}::uuid
-  `;
-  await tx`DELETE FROM public.sessions WHERE user_id = ${byEmail.id}::uuid`;
+  await tx`DELETE FROM public.sessions WHERE user_id = ${params.userId}::uuid`;
   await tx`
     UPDATE public.mail_jobs
     SET
       payload = (payload - 'reset_token' - 'reset_url' - 'verify_token' - 'verify_url')
-        || ${tx.json({ used_at: nowIso, superseded: true })},
+        || ${tx.json({ used_at: params.nowIso, superseded: true })},
       status = CASE WHEN status = 'PENDING' THEN 'FAILED' ELSE status END,
-      last_error = CASE WHEN status = 'PENDING' THEN 'superseded_by_oauth_claim' ELSE last_error END
+      last_error = CASE WHEN status = 'PENDING' THEN ${params.supersedeReason} ELSE last_error END
     WHERE template IN ('PASSWORD_RESET', 'ACCOUNT_ACTIVATION', 'EMAIL_VERIFY')
-      AND recipient_email = ${byEmail.email}
+      AND recipient_email = ${params.email}
       AND payload->>'used_at' IS NULL
   `;
   const revokedKeys = await tx<{ key_hash: string }[]>`
     UPDATE public.api_keys
     SET enabled = false, revoked_at = COALESCE(revoked_at, now())
-    WHERE member_user_id = ${byEmail.id}::uuid
-      OR created_by_user_id = ${byEmail.id}::uuid
+    WHERE member_user_id = ${params.userId}::uuid
+      OR created_by_user_id = ${params.userId}::uuid
       OR organization_id IN (
         SELECT o.id
         FROM public.organizations o
         JOIN public.org_members m ON m.organization_id = o.id
-        WHERE m.user_id = ${byEmail.id}::uuid
+        WHERE m.user_id = ${params.userId}::uuid
           AND o.kind = 'PERSONAL'
           AND m.role = 'OWNER'
       )
@@ -71,12 +65,12 @@ async function claimUnverifiedAccountTx(
     DELETE FROM public.org_invitations
     WHERE accepted_at IS NULL
       AND (
-        invited_by_user_id = ${byEmail.id}::uuid
+        invited_by_user_id = ${params.userId}::uuid
         OR organization_id IN (
           SELECT o.id
           FROM public.organizations o
           JOIN public.org_members m ON m.organization_id = o.id
-          WHERE m.user_id = ${byEmail.id}::uuid
+          WHERE m.user_id = ${params.userId}::uuid
             AND o.kind = 'PERSONAL'
             AND m.role = 'OWNER'
         )
@@ -84,12 +78,12 @@ async function claimUnverifiedAccountTx(
   `;
   const removedMemberships = await tx<{ organization_id: string }[]>`
     DELETE FROM public.org_members
-    WHERE user_id = ${byEmail.id}::uuid
+    WHERE user_id = ${params.userId}::uuid
       AND organization_id NOT IN (
         SELECT o.id
         FROM public.organizations o
         JOIN public.org_members m ON m.organization_id = o.id
-        WHERE m.user_id = ${byEmail.id}::uuid
+        WHERE m.user_id = ${params.userId}::uuid
           AND o.kind = 'PERSONAL'
           AND m.role = 'OWNER'
       )
@@ -97,12 +91,12 @@ async function claimUnverifiedAccountTx(
   `;
   await tx`
     DELETE FROM public.org_members
-    WHERE user_id <> ${byEmail.id}::uuid
+    WHERE user_id <> ${params.userId}::uuid
       AND organization_id IN (
         SELECT o.id
         FROM public.organizations o
         JOIN public.org_members m ON m.organization_id = o.id
-        WHERE m.user_id = ${byEmail.id}::uuid
+        WHERE m.user_id = ${params.userId}::uuid
           AND o.kind = 'PERSONAL'
           AND m.role = 'OWNER'
       )
@@ -122,6 +116,99 @@ async function claimUnverifiedAccountTx(
         )
     `;
   }
+  await tx`
+    DELETE FROM public.alert_rules
+    WHERE organization_id IN (
+      SELECT o.id
+      FROM public.organizations o
+      JOIN public.org_members m ON m.organization_id = o.id
+      WHERE m.user_id = ${params.userId}::uuid
+        AND o.kind = 'PERSONAL'
+        AND m.role = 'OWNER'
+    )
+  `;
+  await tx`
+    UPDATE public.org_routing_preferences
+    SET
+      default_provider_sort = 'default',
+      allowed_providers = '{}'::text[],
+      ignored_providers = '{}'::text[],
+      fallback_models = '{}'::text[],
+      zdr_only = false,
+      playground_presets = '{}'::jsonb,
+      updated_at = now()
+    WHERE organization_id IN (
+      SELECT o.id
+      FROM public.organizations o
+      JOIN public.org_members m ON m.organization_id = o.id
+      WHERE m.user_id = ${params.userId}::uuid
+        AND o.kind = 'PERSONAL'
+        AND m.role = 'OWNER'
+    )
+  `;
+  await tx`
+    UPDATE public.org_billing_profiles
+    SET
+      legal_name = '',
+      tax_id = NULL,
+      billing_email = NULL,
+      address_line1 = NULL,
+      city = NULL,
+      country = NULL,
+      updated_at = now()
+    WHERE organization_id IN (
+      SELECT o.id
+      FROM public.organizations o
+      JOIN public.org_members m ON m.organization_id = o.id
+      WHERE m.user_id = ${params.userId}::uuid
+        AND o.kind = 'PERSONAL'
+        AND m.role = 'OWNER'
+    )
+  `;
+  await tx`
+    UPDATE public.organizations
+    SET
+      allowed_ip_cidrs = '{}'::text[],
+      enforce_ip_allowlist_on_console = false,
+      rpm_limit = NULL,
+      tpm_limit = NULL,
+      allow_member_key_creation = true,
+      referred_by_org_id = NULL
+    WHERE id IN (
+      SELECT o.id
+      FROM public.organizations o
+      JOIN public.org_members m ON m.organization_id = o.id
+      WHERE m.user_id = ${params.userId}::uuid
+        AND o.kind = 'PERSONAL'
+        AND m.role = 'OWNER'
+    )
+  `;
+  return revokedKeyHashes;
+}
+
+async function claimUnverifiedAccountTx(
+  tx: SQL,
+  byEmail: UserLockRow,
+  profile: VerifiedOAuthProfile,
+  referralCode: string | null,
+): Promise<readonly string[]> {
+  const nowIso = new Date().toISOString();
+
+  await tx`
+    UPDATE public.users
+    SET
+      password_hash = NULL,
+      email_verified = true,
+      name = ${profile.name},
+      avatar_url = ${profile.avatarUrl}
+    WHERE id = ${byEmail.id}::uuid
+  `;
+  const revokedKeyHashes = await sanitizeClaimedUnverifiedAccountTx(tx, {
+    userId: byEmail.id,
+    email: byEmail.email,
+    nowIso,
+    supersedeReason: "superseded_by_oauth_claim",
+  });
 
   let validRefOrgId: string | null = null;
   if (referralCode) {
@@ -191,7 +278,12 @@ export async function resolveOAuthAccountTx(
         avatar_url = COALESCE(avatar_url, ${profile.avatarUrl})
       WHERE id = ${existingUser.id}::uuid
     `;
-    return { userId: existingUser.id, revokedKeyHashes: [], emailNewlyVerified: false };
+    return {
+      userId: existingUser.id,
+      revokedKeyHashes: [],
+      emailNewlyVerified: false,
+      sanitizedClaimedAccount: false,
+    };
   }
 
   const [byEmail] = await tx<UserLockRow[]>`
@@ -220,7 +312,12 @@ export async function resolveOAuthAccountTx(
       INSERT INTO public.oauth_accounts (user_id, provider, provider_account_id, email)
       VALUES (${byEmail.id}::uuid, ${profile.provider}, ${profile.providerAccountId}, ${profile.email})
     `;
-    return { userId: byEmail.id, revokedKeyHashes, emailNewlyVerified: !byEmail.email_verified };
+    return {
+      userId: byEmail.id,
+      revokedKeyHashes,
+      emailNewlyVerified: !byEmail.email_verified,
+      sanitizedClaimedAccount: !byEmail.email_verified,
+    };
   }
 
   const [created] = await tx<{ id: string }[]>`
@@ -242,5 +339,10 @@ export async function resolveOAuthAccountTx(
     INSERT INTO public.oauth_accounts (user_id, provider, provider_account_id, email)
     VALUES (${userId}::uuid, ${profile.provider}, ${profile.providerAccountId}, ${profile.email})
   `;
-  return { userId, revokedKeyHashes: [], emailNewlyVerified: true };
+  return {
+    userId,
+    revokedKeyHashes: [],
+    emailNewlyVerified: true,
+    sanitizedClaimedAccount: false,
+  };
 }

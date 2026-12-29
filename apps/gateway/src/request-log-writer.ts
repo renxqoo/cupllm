@@ -72,11 +72,15 @@ function clampStatus(status: number): number {
   return truncated;
 }
 
+function cleanPgText(raw: string): string {
+  return raw.replaceAll("\0", "").toWellFormed();
+}
+
 function truncateText(raw: string | null | undefined, maxLen: number): string | null {
   if (!raw) return null;
-  const trimmed = raw.trim();
+  const trimmed = cleanPgText(raw).trim();
   if (trimmed.length === 0) return null;
-  return trimmed.length <= maxLen ? trimmed : trimmed.slice(0, maxLen);
+  return trimmed.length <= maxLen ? trimmed : trimmed.slice(0, maxLen).toWellFormed();
 }
 
 function sanitizeTags(tags: readonly string[]): string[] {
@@ -84,9 +88,9 @@ function sanitizeTags(tags: readonly string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const tag of tags) {
-    const trimmed = tag.trim();
+    const trimmed = cleanPgText(tag).trim();
     if (!trimmed) continue;
-    const bounded = trimmed.length <= 64 ? trimmed : trimmed.slice(0, 64);
+    const bounded = trimmed.length <= 64 ? trimmed : trimmed.slice(0, 64).toWellFormed();
     if (seen.has(bounded)) continue;
     seen.add(bounded);
     out.push(bounded);
@@ -97,13 +101,13 @@ function sanitizeTags(tags: readonly string[]): string[] {
 
 function normalizeEntry(entry: InferenceRequestLogEntry): InferenceRequestLogEntry {
   return {
-    request_id: entry.request_id,
+    request_id: cleanPgText(entry.request_id),
     started_at: entry.started_at,
     charge_id: entry.charge_id,
     organization_id: entry.organization_id,
     api_key_id: entry.api_key_id,
-    operation: entry.operation.slice(0, 64),
-    model_public_id: entry.model_public_id.slice(0, 150) || "unknown",
+    operation: truncateText(entry.operation, 64) ?? "unknown",
+    model_public_id: truncateText(entry.model_public_id, 150) ?? "unknown",
     channel_id: entry.channel_id,
     http_status: clampStatus(entry.http_status),
     duration_ms: Math.max(0, Math.trunc(entry.duration_ms)),
@@ -117,7 +121,7 @@ function normalizeEntry(entry: InferenceRequestLogEntry): InferenceRequestLogEnt
     attempts: entry.attempts.map((a) => ({
       channel_id: a.channel_id,
       channel_key_hint: truncateText(a.channel_key_hint, 64),
-      upstream_model: a.upstream_model.slice(0, 200),
+      upstream_model: truncateText(a.upstream_model, 200) ?? "unknown",
       status: clampStatus(a.status),
       latency_ms: Math.max(0, Math.trunc(a.latency_ms)),
       ttft_ms:
@@ -126,7 +130,7 @@ function normalizeEntry(entry: InferenceRequestLogEntry): InferenceRequestLogEnt
       error_code: truncateText(a.error_code, 128),
     })),
     notices: entry.notices.map(({ code, detail }) => {
-      const text = truncateText(detail?.replaceAll("\0", "").toWellFormed(), 500)?.toWellFormed();
+      const text = truncateText(detail, 500);
       return text ? { code, detail: text } : { code };
     }),
   };

@@ -111,7 +111,12 @@ export async function resolveUpstreamOrigin(
   resolveDns: ResolveDns,
 ): Promise<UpstreamOrigin> {
   url = new URL(url);
-  if (url.username || url.password || (url.protocol !== "https:" && url.protocol !== "http:"))
+  if (
+    url.username ||
+    url.password ||
+    url.port === "0" ||
+    (url.protocol !== "https:" && url.protocol !== "http:")
+  )
     throw new UpstreamPreDispatchError("unsafe_upstream", "Unsafe upstream URL");
   const signal = init.signal;
   const cancelled = () =>

@@ -80,11 +80,12 @@ function formatSseEvent(eventType: string, data: string): SSEEvent {
 }
 
 class BedrockEventStreamDecoder {
-  private buffer = new Uint8Array(0);
+  private chunks: Uint8Array[] = [];
+  private bufferedLength = 0;
   private error: ModelError | undefined;
 
   get incomplete(): boolean {
-    return this.buffer.length > 0;
+    return this.bufferedLength > 0;
   }
 
   feed(chunk: Uint8Array): SSEEvent[] {
@@ -93,12 +94,43 @@ class BedrockEventStreamDecoder {
     return events;
   }
 
+  private compact(): Uint8Array {
+    if (this.chunks.length === 0) return new Uint8Array(0);
+    if (this.chunks.length === 1) return this.chunks[0]!;
+    const merged = new Uint8Array(this.bufferedLength);
+    let pos = 0;
+    for (let i = 0; i < this.chunks.length; i++) {
+      const part = this.chunks[i]!;
+      merged.set(part, pos);
+      pos += part.length;
+    }
+    this.chunks = [merged];
+    return merged;
+  }
+
   read(chunk: Uint8Array): StreamFrames {
     if (this.error) return { events: [], error: this.error };
     if (chunk.length === 0) return { events: [] };
-    const merged = new Uint8Array(this.buffer.length + chunk.length);
-    merged.set(this.buffer, 0);
-    merged.set(chunk, this.buffer.length);
+    this.chunks.push(chunk);
+    this.bufferedLength += chunk.length;
+    if (this.bufferedLength < 12) return { events: [] };
+
+    const head = this.chunks[0]!;
+    if (head.length >= 12) {
+      const headView = new DataView(head.buffer, head.byteOffset, 12);
+      const nextTotalLen = headView.getUint32(0, false);
+      const nextHeadersLen = headView.getUint32(4, false);
+      if (
+        nextTotalLen < 16 ||
+        nextTotalLen > MAX_SSE_EVENT_BYTES ||
+        nextHeadersLen > nextTotalLen - 16
+      ) {
+        return this.fail([], "Invalid Bedrock event stream frame");
+      }
+      if (this.bufferedLength < nextTotalLen) return { events: [] };
+    }
+
+    const merged = this.compact();
     let offset = 0;
     const events: SSEEvent[] = [];
 
@@ -122,63 +154,95 @@ class BedrockEventStreamDecoder {
       const headerBytes = merged.subarray(headersStart, payloadStart);
       const payloadBytes = merged.subarray(payloadStart, payloadEnd);
       offset += totalLen;
+      let headers: Map<string, string> | null;
       try {
-        const headers = headersLen > 0 ? parseEventStreamHeaders(headerBytes) : null;
-        const messageType = headers?.get(":message-type");
-        const payloadText = decoder.decode(payloadBytes);
-        if (messageType === "exception" || messageType === "error") {
-          const parsedError = payloadText
-            ? (JSON.parse(payloadText) as Record<string, unknown>)
-            : {};
-          const errorType =
-            headers?.get(":exception-type") ?? headers?.get(":error-code") ?? "bedrock_exception";
-          const message =
-            typeof parsedError.message === "string"
-              ? parsedError.message
-              : (headers?.get(":error-message") ?? "Bedrock stream exception");
-          events.push(
-            formatSseEvent(
-              "error",
-              JSON.stringify({
-                type: "error",
-                error: { ...parsedError, type: errorType, message },
-              }),
-            ),
-          );
-          continue;
-        }
-        const wrapper = JSON.parse(payloadText) as Record<string, unknown>;
-        if (typeof wrapper.bytes === "string") {
-          if (wrapper.bytes.length % 4 !== 0 || !base64Pattern.test(wrapper.bytes)) {
-            throw new Error("Invalid Bedrock base64 payload");
-          }
-          const decoded = decoder.decode(Buffer.from(wrapper.bytes, "base64"));
-          const parsed = JSON.parse(decoded) as { type?: string };
-          const eventType = typeof parsed.type === "string" ? parsed.type : "message";
-          events.push(formatSseEvent(eventType, decoded));
-        } else {
-          events.push(
-            formatSseEvent(
-              "error",
-              JSON.stringify({
-                type: "error",
-                error: wrapper,
-              }),
-            ),
-          );
-        }
+        headers = headersLen > 0 ? parseEventStreamHeaders(headerBytes) : null;
       } catch {
+        return this.fail(events, "Invalid Bedrock event stream headers");
+      }
+      const messageType = headers?.get(":message-type");
+      const payloadText = decoder.decode(payloadBytes);
+      if (messageType === "exception" || messageType === "error") {
+        let parsedError: Record<string, unknown> = {};
+        if (payloadText) {
+          try {
+            const parsed: unknown = JSON.parse(payloadText);
+            if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+              parsedError = parsed as Record<string, unknown>;
+            }
+          } catch {}
+        }
+        const errorType =
+          headers?.get(":exception-type") ?? headers?.get(":error-code") ?? "bedrock_exception";
+        const message =
+          typeof parsedError.message === "string"
+            ? parsedError.message
+            : (headers?.get(":error-message") ??
+              (payloadText.trim() || "Bedrock stream exception"));
+        events.push(
+          formatSseEvent(
+            "error",
+            JSON.stringify({
+              type: "error",
+              error: { ...parsedError, type: errorType, message },
+            }),
+          ),
+        );
         continue;
+      }
+      let wrapper: Record<string, unknown>;
+      try {
+        const parsed: unknown = JSON.parse(payloadText);
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return this.fail(events, "Invalid Bedrock event stream payload");
+        }
+        wrapper = parsed as Record<string, unknown>;
+      } catch {
+        return this.fail(events, "Invalid Bedrock event stream payload");
+      }
+      if (typeof wrapper.bytes === "string") {
+        if (wrapper.bytes.length % 4 !== 0 || !base64Pattern.test(wrapper.bytes)) {
+          return this.fail(events, "Invalid Bedrock base64 payload");
+        }
+        let decoded: string;
+        let parsed: { type?: string };
+        try {
+          decoded = decoder.decode(Buffer.from(wrapper.bytes, "base64"));
+          const raw: unknown = JSON.parse(decoded);
+          if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+            return this.fail(events, "Invalid Bedrock inner event payload");
+          }
+          parsed = raw as { type?: string };
+        } catch {
+          return this.fail(events, "Invalid Bedrock inner event payload");
+        }
+        const eventType = typeof parsed.type === "string" ? parsed.type : "message";
+        events.push(formatSseEvent(eventType, decoded));
+      } else {
+        events.push(
+          formatSseEvent(
+            "error",
+            JSON.stringify({
+              type: "error",
+              error: wrapper,
+            }),
+          ),
+        );
       }
     }
 
-    this.buffer = merged.slice(offset);
+    if (offset > 0) {
+      const remaining = merged.slice(offset);
+      this.chunks = remaining.length > 0 ? [remaining] : [];
+      this.bufferedLength = remaining.length;
+    }
     return { events };
   }
 
   private fail(events: SSEEvent[], message: string): StreamFrames {
     this.error = new ModelError(502, "invalid_upstream", message);
-    this.buffer = new Uint8Array(0);
+    this.chunks = [];
+    this.bufferedLength = 0;
     return { events, error: this.error };
   }
 }

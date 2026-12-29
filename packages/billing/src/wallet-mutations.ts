@@ -100,6 +100,19 @@ export function creditTopup(db: SQL, quotaGuard: QuotaGuard | null, input: Credi
   assertNonNegAtoms(bonusAtoms, "bonusAtoms");
   return runOrgMutation(db, quotaGuard, input, async (tx, wallet, existingTx) => {
     if (existingTx) {
+      const existingCash = toBigInt(existingTx.cash_delta_atoms, "cash_delta_atoms");
+      const existingGrant = toBigInt(existingTx.grant_delta_atoms, "grant_delta_atoms");
+      if (
+        existingTx.kind !== "TOPUP" ||
+        existingCash !== input.cashAtoms ||
+        existingGrant !== bonusAtoms
+      ) {
+        failBilling(
+          "IDEMPOTENCY_KEY_CONFLICT",
+          "Idempotency key already used with different topup parameters",
+          409,
+        );
+      }
       return { transactionId: existingTx.id, bonusGrantId: firstGrantId(existingTx) };
     }
     const bonusGrantId =
@@ -141,6 +154,16 @@ export async function grantCreditInTx(tx: SQL, input: GrantCreditInput) {
         : "GRANT_CREDIT");
   const wallet = (await lockWalletsAsc(tx, [input.organizationId])).get(input.organizationId)!;
   const existingTx = await readNonUsageIdempotency(tx, input.organizationId, input.idempotencyKey);
+  if (existingTx) {
+    const existingGrant = toBigInt(existingTx.grant_delta_atoms, "grant_delta_atoms");
+    if (existingTx.kind !== kind || existingGrant !== input.amountAtoms) {
+      failBilling(
+        "IDEMPOTENCY_KEY_CONFLICT",
+        "Idempotency key already used with different grant parameters",
+        409,
+      );
+    }
+  }
   const grantId = existingTx
     ? firstGrantId(existingTx)
     : await createWalletGrantInTx(
@@ -461,7 +484,17 @@ export function adminAdjustWallet(
     quotaGuard,
     input,
     async (tx, wallet, existingTx) => {
-      if (existingTx) return { transactionId: existingTx.id, auditLogId: null };
+      if (existingTx) {
+        const existingCash = toBigInt(existingTx.cash_delta_atoms, "cash_delta_atoms");
+        if (existingTx.kind !== "ADMIN_ADJUST" || existingCash !== input.cashDeltaAtoms) {
+          failBilling(
+            "IDEMPOTENCY_KEY_CONFLICT",
+            "Idempotency key already used with different adjustment parameters",
+            409,
+          );
+        }
+        return { transactionId: existingTx.id, auditLogId: null };
+      }
       const reason = input.reason.trim();
       const transactionId = await applyWalletDeltaInTx(
         tx,

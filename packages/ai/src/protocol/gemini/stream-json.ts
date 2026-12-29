@@ -23,11 +23,13 @@ function createJsonArrayFramer() {
 
   return {
     push(chunk: Uint8Array): Uint8Array[] {
-      const { events } = parser.read(chunk, false);
+      const { events, error } = parser.read(chunk, false);
+      if (error) throw error;
       return formatEvents(events);
     },
     finish(): Uint8Array[] {
-      const { events } = parser.read(EMPTY_BYTES, true);
+      const { events, error } = parser.read(EMPTY_BYTES, true);
+      if (error) throw error;
       const out = formatEvents(events);
       if (!started) {
         started = true;

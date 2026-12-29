@@ -635,11 +635,13 @@ test.each([false, true])(
     const outcome = await requestPromise;
     if (stream) {
       expect(outcome.status).toBe(200);
-      expect(outcome.text).toContain("PG_UNAVAILABLE");
+      expect(outcome.text).toContain("billing_unavailable");
+      expect(outcome.text).not.toContain("PG_UNAVAILABLE");
       expect(outcome.text).not.toContain("data: [DONE]");
     } else {
       expect(outcome.status).toBe(503);
-      expect(outcome.text).toContain("PG_UNAVAILABLE");
+      expect(outcome.text).toContain("billing_unavailable");
+      expect(outcome.text).not.toContain("PG_UNAVAILABLE");
       expect(outcome.text).not.toContain("Hello");
     }
     expect((await fx.quotaGuard.inspectOrgState(fx.apiKeyRecord.organizationId))?.holdsCount).toBe(

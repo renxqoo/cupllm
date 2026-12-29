@@ -148,9 +148,9 @@ describe("Module 5A: rate-limiter, OAuth hardening, password reset, and auth acc
   });
 
   test("OAuth start is rate-limited, unverified claim cancels mail_jobs and disables orphaned TEAM orgs, and cross-origin redirectUri redirects to clientOrigin", async () => {
-    const executedSqls: string[] = [];
-    const db = createMockSql((q) => {
-      executedSqls.push(q);
+    const executedQueries: { sql: string; vals: readonly unknown[] }[] = [];
+    const db = createMockSql((q, vals) => {
+      executedQueries.push({ sql: q, vals });
       if (q.includes("FROM public.oauth_accounts")) return [];
       if (q.includes("FROM public.users WHERE email =")) {
         return [
@@ -233,17 +233,25 @@ describe("Module 5A: rate-limiter, OAuth hardening, password reset, and auth acc
     expect(callbackRes.status).toBe(302);
     expect(callbackRes.headers.get("location")).toBe(`${TEST_CLIENT_ORIGIN}/billing`);
     expect(
-      executedSqls.some(
-        (q) => q.includes("UPDATE public.mail_jobs") && q.includes("superseded_by_oauth_claim"),
+      executedQueries.some(
+        ({ sql, vals }) =>
+          sql.includes("UPDATE public.mail_jobs") &&
+          (sql.includes("superseded_by_oauth_claim") || vals.includes("superseded_by_oauth_claim")),
       ),
     ).toBe(true);
     expect(
-      executedSqls.some(
-        (q) =>
-          q.includes("UPDATE public.organizations o SET disabled = true") &&
-          q.includes("m.suspended = false"),
+      executedQueries.some(
+        ({ sql }) =>
+          sql.includes("UPDATE public.organizations o SET disabled = true") &&
+          sql.includes("m.suspended = false"),
       ),
     ).toBe(true);
+    expect(executedQueries.some(({ sql }) => sql.includes("DELETE FROM public.alert_rules"))).toBe(
+      true,
+    );
+    expect(executedQueries.some(({ sql }) => sql.includes("allowed_ip_cidrs = '{}'::text[]"))).toBe(
+      true,
+    );
 
     for (let i = 0; i < 29; i++) {
       const okRes = await apps.clientApp.fetch(

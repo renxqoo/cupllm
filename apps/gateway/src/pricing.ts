@@ -84,7 +84,22 @@ function buildPricingScopeKey(
     input.costMultiplierBps !== undefined && cache.hasNonUsdSupplierCards
       ? serializeDecimalsCacheKey(input.currencyDecimals)
       : "";
-  return `${input.modelPublicId}\x1f${input.operation}\x1f${input.currency ?? ""}\x1f${orgKey}\x1f${groupKey}\x1f${channelKey}\x1f${execModeKey}\x1f${tierKey}\x1f${regionKey}\x1f${upstreamAcctKey}\x1f${attrsKey}\x1f${input.costMultiplierBps ?? ""}\x1f${decKey}\x1f${timeKey}`;
+  return JSON.stringify([
+    input.modelPublicId,
+    input.operation,
+    input.currency ?? "",
+    orgKey,
+    groupKey,
+    channelKey,
+    execModeKey,
+    tierKey,
+    regionKey,
+    upstreamAcctKey,
+    attrsKey,
+    input.costMultiplierBps ?? "",
+    decKey,
+    timeKey,
+  ]);
 }
 
 export type ModelPricingMeta = {
@@ -283,11 +298,11 @@ export function evaluateSupplierCost(input: {
   return { supplierCurrency, supplierCostAtoms, supplierCostUsdAtoms };
 }
 
-export type RequestMeasurement = SnapshotReservationMeasurement & {
-  readonly requestBody?: Record<string, unknown> | undefined;
-};
-
 export type JsonBody = Readonly<Record<string, unknown>> | readonly unknown[];
+
+export type RequestMeasurement = SnapshotReservationMeasurement & {
+  readonly requestBody?: JsonBody | undefined;
+};
 
 export function readCustomMetrics(
   { card }: CompiledSnapshot,

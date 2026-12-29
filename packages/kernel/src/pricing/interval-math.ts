@@ -3,6 +3,7 @@ import { DomainError } from "../errors.ts";
 import { addRational, compareRational, multiplyRational, ZERO_RATIONAL } from "./rational.ts";
 import type { FormulaExpr } from "./formula-ast.ts";
 import {
+  assertFormulaRationalBound,
   ceilExactRational,
   ceilStepRational,
   divRationalByPositive,
@@ -37,10 +38,10 @@ export function pointInterval(v: ExactRational): NumInterval {
 }
 
 export function mulIntervals(a: NumInterval, b: NumInterval): NumInterval {
-  const p1 = multiplyRational(a.lo, b.lo);
-  const p2 = multiplyRational(a.lo, b.hi);
-  const p3 = multiplyRational(a.hi, b.lo);
-  const p4 = multiplyRational(a.hi, b.hi);
+  const p1 = assertFormulaRationalBound(multiplyRational(a.lo, b.lo));
+  const p2 = assertFormulaRationalBound(multiplyRational(a.lo, b.hi));
+  const p3 = assertFormulaRationalBound(multiplyRational(a.hi, b.lo));
+  const p4 = assertFormulaRationalBound(multiplyRational(a.hi, b.hi));
   return {
     lo: minR(minR(p1, p2), minR(p3, p4)),
     hi: maxR(maxR(p1, p2), maxR(p3, p4)),
@@ -194,21 +195,27 @@ export function evalIntervalExpr(
       if (expr.op === "+") {
         return {
           kind: "num",
-          range: { lo: addRational(lr.lo, rr.lo), hi: addRational(lr.hi, rr.hi) },
+          range: {
+            lo: assertFormulaRationalBound(addRational(lr.lo, rr.lo)),
+            hi: assertFormulaRationalBound(addRational(lr.hi, rr.hi)),
+          },
         };
       }
       if (expr.op === "-") {
         return {
           kind: "num",
-          range: { lo: subRational(lr.lo, rr.hi), hi: subRational(lr.hi, rr.lo) },
+          range: {
+            lo: assertFormulaRationalBound(subRational(lr.lo, rr.hi)),
+            hi: assertFormulaRationalBound(subRational(lr.hi, rr.lo)),
+          },
         };
       }
       if (expr.op === "*") return { kind: "num", range: mulIntervals(lr, rr) };
       return {
         kind: "num",
         range: {
-          lo: divRationalByPositive(lr.lo, expr.constantDivisor!),
-          hi: divRationalByPositive(lr.hi, expr.constantDivisor!),
+          lo: assertFormulaRationalBound(divRationalByPositive(lr.lo, expr.constantDivisor!)),
+          hi: assertFormulaRationalBound(divRationalByPositive(lr.hi, expr.constantDivisor!)),
         },
       };
     }

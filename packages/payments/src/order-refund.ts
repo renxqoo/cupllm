@@ -43,9 +43,11 @@ type OrderProbeRow = {
 type ExecuteOrderRefundOptions = {
   orderId?: string | undefined;
   externalOrderId?: string | undefined;
+  fallbackExternalOrderIds?: readonly string[] | undefined;
   externalRefundId?: string | undefined;
   provider?: PaymentProvider | undefined;
   fiatCents: number;
+  cumulativeRefundFiatCents?: number | undefined;
   fiatCurrency?: FiatCurrency | undefined;
   kind: PaymentRefundKind;
   idempotencyKey: string;
@@ -191,7 +193,10 @@ export function deserializeRefundCompensation(rawPayload: string): PendingRefund
 
 async function probeOrderForRefund(
   db: SQL,
-  options: Pick<ExecuteOrderRefundOptions, "orderId" | "externalOrderId" | "provider">,
+  options: Pick<
+    ExecuteOrderRefundOptions,
+    "orderId" | "externalOrderId" | "fallbackExternalOrderIds" | "provider"
+  >,
 ): Promise<OrderProbeRow> {
   let probe: OrderProbeRow | undefined;
   if (options.orderId && UUID_PATTERN.test(options.orderId)) {
@@ -200,11 +205,18 @@ async function probeOrderForRefund(
       [options.orderId],
     );
   }
-  if (!probe && options.externalOrderId && options.provider) {
-    [probe] = await db.unsafe<OrderProbeRow[]>(
-      `${ORDER_PROBE_SQL} WHERE o.provider = $1 AND o.external_id = $2 GROUP BY o.id`,
-      [options.provider, options.externalOrderId],
-    );
+  if (!probe && options.provider) {
+    const candidates = [
+      ...(options.externalOrderId ? [options.externalOrderId] : []),
+      ...(options.fallbackExternalOrderIds ?? []),
+    ];
+    for (const candidate of candidates) {
+      [probe] = await db.unsafe<OrderProbeRow[]>(
+        `${ORDER_PROBE_SQL} WHERE o.provider = $1 AND o.external_id = $2 GROUP BY o.id`,
+        [options.provider, candidate],
+      );
+      if (probe) break;
+    }
   }
   if (!probe) failPayment("ORDER_NOT_FOUND", "Payment order not found", 404);
   return probe;
@@ -273,10 +285,18 @@ async function executeOrderRefund(
       const awaitingProviderId =
         existingRefund.status === "PENDING" &&
         existingRefund.external_refund_id === existingRefund.request_key;
+      const cumulativeMatchesExisting =
+        options.fromWebhook &&
+        options.cumulativeRefundFiatCents !== undefined &&
+        options.cumulativeRefundFiatCents >= existingRefund.fiat_cents &&
+        options.cumulativeRefundFiatCents <= order.fiat_amount_cents &&
+        (existingRefund.status === "SUCCEEDED"
+          ? options.cumulativeRefundFiatCents <= order.refunded_fiat_cents
+          : options.cumulativeRefundFiatCents === order.refunded_fiat_cents);
       if (
         matches.length !== 1 ||
         existingRefund.payment_order_id !== order.id ||
-        existingRefund.fiat_cents !== options.fiatCents ||
+        (existingRefund.fiat_cents !== options.fiatCents && !cumulativeMatchesExisting) ||
         existingRefund.kind !== options.kind ||
         ((options.externalRefundId || options.fromWebhook) &&
           existingRefund.external_refund_id !== externalId &&
@@ -313,6 +333,28 @@ async function executeOrderRefund(
       failPayment("REFUND_IN_PROGRESS", "Another refund is already in progress", 409);
     }
 
+    let effectiveFiatCents = options.fiatCents;
+    if (options.fromWebhook && options.cumulativeRefundFiatCents !== undefined) {
+      if (options.cumulativeRefundFiatCents > order.fiat_amount_cents) {
+        failPayment("REFUND_EXCEEDS_ORDER", "Refund exceeds order", 409);
+      }
+      effectiveFiatCents = options.cumulativeRefundFiatCents - order.refunded_fiat_cents;
+      if (effectiveFiatCents <= 0) {
+        return buildNoopOutcome(false);
+      }
+    }
+
+    if (
+      !options.fromWebhook &&
+      options.kind === "CHARGEBACK" &&
+      !options.externalRefundId?.trim()
+    ) {
+      failPayment(
+        "EXTERNAL_REFUND_ID_REQUIRED",
+        "external_refund_id is required when recording a chargeback",
+        400,
+      );
+    }
     if (order.status !== "PAID" && order.status !== "PARTIALLY_REFUNDED") {
       failPayment("ORDER_NOT_REFUNDABLE", "Order not refundable", 409);
     }
@@ -325,7 +367,7 @@ async function executeOrderRefund(
     if (options.reserveForPsp && !order.external_id) {
       failPayment("MISSING_EXTERNAL_ID", "Order missing external_id", 409);
     }
-    if (order.refunded_fiat_cents + options.fiatCents > order.fiat_amount_cents) {
+    if (order.refunded_fiat_cents + effectiveFiatCents > order.fiat_amount_cents) {
       failPayment("REFUND_EXCEEDS_ORDER", "Refund exceeds order", 409);
     }
 
@@ -358,7 +400,7 @@ async function executeOrderRefund(
     if (order.kind === "TOPUP") {
       const topupResult = await applyTopupRefundInTx(tx, {
         order,
-        fiatCents: options.fiatCents,
+        fiatCents: effectiveFiatCents,
         kind: options.kind,
         requireFunds,
         transactionKey,
@@ -378,7 +420,7 @@ async function executeOrderRefund(
     } else {
       const subResult = await applySubscriptionRefundInTx(tx, {
         order,
-        fiatCents: options.fiatCents,
+        fiatCents: effectiveFiatCents,
         kind: options.kind,
         requireFunds,
         transactionKey,
@@ -389,7 +431,7 @@ async function executeOrderRefund(
       subscriptionRevertState = subResult.subscriptionRevertState;
     }
 
-    const nextRefundedFiatCents = order.refunded_fiat_cents + options.fiatCents;
+    const nextRefundedFiatCents = order.refunded_fiat_cents + effectiveFiatCents;
     const isFullyRefunded =
       nextRefundedFiatCents === order.fiat_amount_cents &&
       (order.kind === "SUBSCRIPTION" ||
@@ -418,7 +460,7 @@ async function executeOrderRefund(
             fiat_currency: order.fiat_currency,
             fiat_amount_cents: order.fiat_amount_cents,
           },
-          fiatCents: options.fiatCents,
+          fiatCents: effectiveFiatCents,
           kind: options.kind,
           idempotencyKey: options.idempotencyKey,
           creditAtoms,
@@ -435,7 +477,7 @@ async function executeOrderRefund(
         credit_atoms, bonus_clawback_atoms, status, dispatch_payload, request_key
       ) VALUES (
         ${refundId}::uuid, ${order.id}::uuid, ${order.provider}, ${externalId},
-        ${options.kind}, ${options.fiatCents}, ${String(creditAtoms)}::bigint,
+        ${options.kind}, ${effectiveFiatCents}, ${String(creditAtoms)}::bigint,
         ${String(bonusClawbackAtoms)}::bigint, ${refundStatus}, ${payload}::text::jsonb, ${requestKey ?? null}
       )
     `;
@@ -497,7 +539,7 @@ export async function initiateOrderRefund(
   const rawKey = input.idempotencyKey ?? input.refundRequestId ?? input.externalRefundId;
   const idempotencyKey = (rawKey ?? crypto.randomUUID()).trim();
   if (!idempotencyKey) failPayment("INVALID_ARGUMENT", "idempotencyKey must be non-empty");
-  const requiresPspCall = !input.externalRefundId;
+  const requiresPspCall = input.kind === "REFUND" && !input.externalRefundId;
   const result = await executeOrderRefund(db, quotaGuard, {
     orderId: input.paymentOrderId,
     externalRefundId: input.externalRefundId,
@@ -592,8 +634,10 @@ export async function applyWebhookOrderRefund(
     executeOrderRefund(db, quotaGuard, {
       orderId: event.orderId,
       externalOrderId: event.externalOrderId,
+      fallbackExternalOrderIds: event.fallbackExternalOrderIds,
       provider: event.provider,
       fiatCents: item.fiatCents,
+      cumulativeRefundFiatCents: event.cumulativeRefundFiatCents,
       fiatCurrency: event.fiatCurrency,
       kind,
       idempotencyKey: item.externalRefundId,

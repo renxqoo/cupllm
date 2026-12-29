@@ -1,6 +1,6 @@
 import { routePath } from "hono/route";
 import { BillingError } from "@gateway/billing";
-import { GatewayError } from "@gateway/contracts";
+import { GatewayError, readBounded } from "@gateway/contracts";
 import { reportSystemEvent, fastUuidV7, extractPgCode } from "@gateway/db";
 import { DomainError } from "@gateway/kernel";
 import { PaymentError } from "@gateway/payments";
@@ -192,10 +192,34 @@ export function handleConsoleError(c: Context, error: unknown, db: SQL): Respons
   return errorJson(c, 500, "internal_error", "Internal server error");
 }
 
-export async function readRawJsonObject(c: Context): Promise<Record<string, unknown>> {
+const MAX_CONSOLE_JSON_BODY_BYTES = 262_144;
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+
+async function readBoundedTextBody(
+  c: Context,
+  maxBytes = MAX_CONSOLE_JSON_BODY_BYTES,
+): Promise<string> {
+  const declared = Number(c.req.header("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await c.req.raw.body?.cancel().catch(() => undefined);
+    throw new GatewayError(413, "body_too_large", "Request body exceeds maximum allowed size");
+  }
+  const bytes = await readBounded(c.req.raw.body, maxBytes, c.req.raw.signal);
+  try {
+    return utf8Decoder.decode(bytes);
+  } catch {
+    throw new GatewayError(400, "invalid_json", "Request body must be valid UTF-8 JSON");
+  }
+}
+
+export async function readRawJsonObject(
+  c: Context,
+  maxBytes = MAX_CONSOLE_JSON_BODY_BYTES,
+): Promise<Record<string, unknown>> {
+  const text = await readBoundedTextBody(c, maxBytes);
   let raw: unknown;
   try {
-    raw = await c.req.json();
+    raw = JSON.parse(text);
   } catch {
     throw new GatewayError(400, "invalid_json", "Request body must be valid JSON");
   }
@@ -205,10 +229,15 @@ export async function readRawJsonObject(c: Context): Promise<Record<string, unkn
   return raw as Record<string, unknown>;
 }
 
-export async function parseJsonBody<T>(c: Context, schema: z.ZodType<T>): Promise<T> {
+export async function parseJsonBody<T>(
+  c: Context,
+  schema: z.ZodType<T>,
+  maxBytes = MAX_CONSOLE_JSON_BODY_BYTES,
+): Promise<T> {
+  const text = await readBoundedTextBody(c, maxBytes);
   let raw: unknown;
   try {
-    raw = await c.req.json();
+    raw = JSON.parse(text);
   } catch {
     throw new GatewayError(400, "invalid_json", "Request body must be valid JSON");
   }
@@ -219,8 +248,9 @@ export async function parseOptionalJsonBody<T>(
   c: Context,
   schema: z.ZodType<T>,
   emptyFallback: unknown = {},
+  maxBytes = MAX_CONSOLE_JSON_BODY_BYTES,
 ): Promise<T> {
-  const text = await c.req.text();
+  const text = await readBoundedTextBody(c, maxBytes);
   if (!text.trim()) {
     return schema.parse(emptyFallback);
   }

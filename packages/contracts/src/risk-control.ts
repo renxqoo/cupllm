@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MAX_SAFE_TPM_LIMIT_NUMBER } from "./billing.ts";
 
 const IPV4_OCTET_RE = /^(?:0|[1-9][0-9]{0,2})$/;
 const IPV6_HEXTET_RE = /^[0-9a-fA-F]{1,4}$/;
@@ -79,14 +80,14 @@ export const orgOptionalTpmLimitSchema = z
   .number()
   .int()
   .min(0)
-  .max(9_007_199_254_740_991)
+  .max(MAX_SAFE_TPM_LIMIT_NUMBER)
   .nullable();
 export const modelDefaultRpmLimitSchema = z.number().int().min(1).max(1_000_000).nullable();
 export const modelDefaultTpmLimitSchema = z
   .number()
   .int()
   .min(1)
-  .max(9_007_199_254_740_991)
+  .max(MAX_SAFE_TPM_LIMIT_NUMBER)
   .nullable();
 export const modelDefaultMaxConcurrencySchema = z.number().int().min(1).max(100_000).nullable();
 
@@ -96,7 +97,7 @@ export const upsertRateLimitOverrideInputSchema = z
     scope_id: z.uuid(),
     model_id: z.uuid(),
     rpm_limit: z.number().int().min(0).max(1_000_000).nullable().optional(),
-    tpm_limit: z.number().int().min(0).max(9_007_199_254_740_991).nullable().optional(),
+    tpm_limit: z.number().int().min(0).max(MAX_SAFE_TPM_LIMIT_NUMBER).nullable().optional(),
     max_concurrency: z.number().int().min(0).max(100_000).nullable().optional(),
   })
   .strict()
@@ -142,7 +143,7 @@ export type UpsertRateLimitOverrideInput = z.infer<typeof upsertRateLimitOverrid
 export const upsertKeyModelLimitInputSchema = z
   .object({
     rpm_limit: z.number().int().min(1).max(1_000_000).nullable().optional(),
-    tpm_limit: z.number().int().min(1).max(9_007_199_254_740_991).nullable().optional(),
+    tpm_limit: z.number().int().min(1).max(MAX_SAFE_TPM_LIMIT_NUMBER).nullable().optional(),
     max_concurrency: z.number().int().min(1).max(100_000).nullable().optional(),
   })
   .strict()

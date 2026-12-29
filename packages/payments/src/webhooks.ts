@@ -34,6 +34,7 @@ import {
   type PaymentAdapter,
   type VerifiedWebhookEvent,
   type WebhookProcessResult,
+  PaymentError,
   failPayment,
 } from "./types.ts";
 
@@ -129,13 +130,30 @@ async function fulfillTopupInTx(
   }
   const settings = await readCommerceSettings(tx);
   const referrerWallet = lockedWallets.get(referrerOrgId)!;
-  const rewardAtoms = await convertReferralRewardAtomsWithFx(tx, {
-    baseAtoms: creditAtoms,
-    srcCur: order.credit_currency,
-    dstCur: referrerWallet.currency,
-    rateBps: settings.referralRateBps,
-    pointsPerUsd: settings.pointsPerUsd,
-  });
+  let rewardAtoms: bigint;
+  try {
+    rewardAtoms = await convertReferralRewardAtomsWithFx(tx, {
+      baseAtoms: creditAtoms,
+      srcCur: order.credit_currency,
+      dstCur: referrerWallet.currency,
+      rateBps: settings.referralRateBps,
+      pointsPerUsd: settings.pointsPerUsd,
+    });
+  } catch (error) {
+    if (error instanceof PaymentError && error.code === "FX_RATE_UNAVAILABLE") {
+      console.error(
+        JSON.stringify({
+          event: "referral_reward_fx_unavailable",
+          order_id: order.id,
+          referrer_org_id: referrerOrgId,
+          src_currency: order.credit_currency,
+          dst_currency: referrerWallet.currency,
+        }),
+      );
+      return null;
+    }
+    throw error;
+  }
   if (rewardAtoms <= 0n) return null;
   const [existingReward]: { id: string }[] =
     await tx`SELECT id FROM public.referral_rewards WHERE trigger_id = ${order.id} AND trigger_type IN ('FIRST_TOPUP', 'TOPUP') LIMIT 1`;
@@ -342,21 +360,13 @@ async function processSubscriptionRenewed(
         toBigInt(currentSub.remaining_atoms, "remaining_atoms"),
         `${idempotencyKey}:expire`,
       );
-      await tx`UPDATE public.subscriptions SET status = 'ACTIVE', allowance_atoms = ${`${allowanceAtoms}`}::bigint, remaining_atoms = ${`${allowanceAtoms}`}::bigint, period_start = ${event.periodStart}::timestamptz, period_end = ${event.periodEnd}::timestamptz, next_allowance_reset_at = ${nextResetIso}::timestamptz, updated_at = now() WHERE id = ${currentSub.id}::uuid`;
-      await applyWalletDeltaInTx(
-        tx,
-        wallet,
-        idempotencyKey,
-        "SUBSCRIPTION_RESET",
-        [allowanceAtoms, 0n, 0n],
-        { subscriptionId: currentSub.id, reference: ["subscription", currentSub.id] },
-      );
       let renewalOrderId: string | undefined;
       let invoiceId: string | null = null;
       if (currentSub.price_fiat_cents > 0) {
         const candidateOrderId = crypto.randomUUID();
+        const renewalExternalId = event.externalPaymentId ?? event.externalInvoiceId;
         const [insertedOrder]: { id: string; yyyymm: string }[] =
-          await tx`INSERT INTO public.payment_orders (id, organization_id, kind, plan_id, provider, external_id, fiat_currency, fiat_amount_cents, credit_currency, credit_atoms, bonus_atoms, status, paid_at) VALUES (${candidateOrderId}::uuid, ${wallet.organizationId}::uuid, 'SUBSCRIPTION', ${currentSub.plan_id}::uuid, ${event.provider}, ${event.externalInvoiceId}, ${currentSub.price_fiat_currency}, ${currentSub.price_fiat_cents}, ${wallet.currency}, 0, 0, 'PAID', now()) ON CONFLICT (provider, external_id) WHERE external_id IS NOT NULL DO NOTHING RETURNING id, to_char(paid_at AT TIME ZONE 'UTC', 'YYYYMM') AS yyyymm`;
+          await tx`INSERT INTO public.payment_orders (id, organization_id, kind, plan_id, provider, external_id, fiat_currency, fiat_amount_cents, credit_currency, credit_atoms, bonus_atoms, status, paid_at) VALUES (${candidateOrderId}::uuid, ${wallet.organizationId}::uuid, 'SUBSCRIPTION', ${currentSub.plan_id}::uuid, ${event.provider}, ${renewalExternalId}, ${currentSub.price_fiat_currency}, ${currentSub.price_fiat_cents}, ${wallet.currency}, 0, 0, 'PAID', now()) ON CONFLICT (provider, external_id) WHERE external_id IS NOT NULL DO NOTHING RETURNING id, to_char(paid_at AT TIME ZONE 'UTC', 'YYYYMM') AS yyyymm`;
         if (insertedOrder) {
           renewalOrderId = insertedOrder.id;
           invoiceId = await issueInvoiceInTx(
@@ -373,7 +383,7 @@ async function processSubscriptionRenewed(
           );
         } else {
           const [existingOrder]: { id: string }[] =
-            await tx`SELECT id FROM public.payment_orders WHERE provider = ${event.provider} AND external_id = ${event.externalInvoiceId}`;
+            await tx`SELECT id FROM public.payment_orders WHERE provider = ${event.provider} AND external_id = ${renewalExternalId}`;
           if (existingOrder) {
             renewalOrderId = existingOrder.id;
             const safePdfUrl = sanitizeHttpUrl(event.externalInvoicePdfUrl);
@@ -386,6 +396,20 @@ async function processSubscriptionRenewed(
           }
         }
       }
+      await tx`UPDATE public.subscriptions SET status = 'ACTIVE', allowance_atoms = ${`${allowanceAtoms}`}::bigint, remaining_atoms = ${`${allowanceAtoms}`}::bigint, period_start = ${event.periodStart}::timestamptz, period_end = ${event.periodEnd}::timestamptz, next_allowance_reset_at = ${nextResetIso}::timestamptz, updated_at = now() WHERE id = ${currentSub.id}::uuid`;
+      await applyWalletDeltaInTx(
+        tx,
+        wallet,
+        idempotencyKey,
+        "SUBSCRIPTION_RESET",
+        [allowanceAtoms, 0n, 0n],
+        {
+          subscriptionId: currentSub.id,
+          reference: renewalOrderId
+            ? ["payment_order", renewalOrderId]
+            : ["subscription", currentSub.id],
+        },
+      );
       return {
         value: {
           applied: true,

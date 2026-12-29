@@ -56,12 +56,16 @@ function storableText(text: string): string {
 }
 
 function storableDetail(detail: Record<string, unknown>): Record<string, unknown> {
-  return JSON.parse(
-    JSON.stringify(detail, (_key, value) => {
-      if (typeof value === "bigint") return value.toString();
-      return typeof value === "string" ? storableText(value) : value;
-    }),
-  ) as Record<string, unknown>;
+  try {
+    return JSON.parse(
+      JSON.stringify(detail, (_key, value) => {
+        if (typeof value === "bigint") return value.toString();
+        return typeof value === "string" ? storableText(value) : value;
+      }),
+    ) as Record<string, unknown>;
+  } catch {
+    return { serialization_error: true };
+  }
 }
 
 function add(recorder: Recorder, event: PendingEvent): void {
@@ -141,15 +145,54 @@ export async function restoreSystemEvents(db: SQL): Promise<void> {
   for (;;) {
     const entries = await spool.peek(RESTORE_BATCH);
     if (entries.length === 0) return;
-    const events = entries.map((entry) => JSON.parse(entry) as PendingEvent);
+    const validEntries: string[] = [];
+    const validEvents: PendingEvent[] = [];
+    const malformedEntries: string[] = [];
+    for (const entry of entries) {
+      try {
+        const parsed: unknown = JSON.parse(entry);
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          validEntries.push(entry);
+          validEvents.push(parsed as PendingEvent);
+        } else {
+          malformedEntries.push(entry);
+        }
+      } catch (error) {
+        reportWriteFailure(1, error);
+        malformedEntries.push(entry);
+      }
+    }
+    if (malformedEntries.length > 0) {
+      await spool.acknowledge(malformedEntries);
+    }
+    if (validEvents.length === 0) continue;
+    let batchWritten = false;
     try {
-      await write(db, events);
+      await write(db, validEvents);
+      batchWritten = true;
     } catch (error) {
       if (isPgUnavailable(error) || isPgContention(error)) return;
-      reportWriteFailure(events.length, error);
-      return;
+      reportWriteFailure(validEvents.length, error);
     }
-    await spool.acknowledge(entries);
+    if (batchWritten) {
+      await spool.acknowledge(validEntries);
+      continue;
+    }
+    const handled: string[] = [];
+    for (let i = 0; i < validEvents.length; i++) {
+      try {
+        await write(db, [validEvents[i]!]);
+        handled.push(validEntries[i]!);
+      } catch (error) {
+        if (isPgUnavailable(error) || isPgContention(error)) {
+          if (handled.length > 0) await spool.acknowledge(handled);
+          return;
+        }
+        reportWriteFailure(1, error);
+        handled.push(validEntries[i]!);
+      }
+    }
+    if (handled.length > 0) await spool.acknowledge(handled);
   }
 }
 

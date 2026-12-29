@@ -106,9 +106,11 @@ export type VerifiedWebhookEvent =
       provider: PaymentProvider;
       orderId?: string | undefined;
       externalOrderId?: string | undefined;
+      fallbackExternalOrderIds?: readonly string[] | undefined;
       externalRefundId: string;
       refundRequestId?: string | undefined;
       fiatCents: number;
+      cumulativeRefundFiatCents?: number | undefined;
       fiatCurrency: FiatCurrency;
       refundItems?:
         | readonly {
@@ -123,6 +125,7 @@ export type VerifiedWebhookEvent =
       provider: PaymentProvider;
       externalSubscriptionId: string;
       externalInvoiceId: string;
+      externalPaymentId?: string | undefined;
       periodStart: string;
       periodEnd: string;
       externalInvoicePdfUrl?: string | undefined;

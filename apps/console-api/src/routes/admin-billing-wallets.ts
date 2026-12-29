@@ -1,11 +1,11 @@
 import { adminAdjustWallet, grantCredit, refundUsageCharge } from "@gateway/billing";
 import {
   GatewayError,
-  nonZeroSignedAtomsSchema,
+  luaSafeNonZeroSignedAtomsSchema,
+  luaSafePositiveAtomsSchema,
   paymentOrderStatusSchema,
   paymentProviderSchema,
   paymentRefundKindSchema,
-  positiveAtomsSchema,
   type PaymentOrderView,
 } from "@gateway/contracts";
 import type { PaymentProvider } from "@gateway/db";
@@ -46,12 +46,16 @@ const adminOrderRefundBodySchema = z
     idempotency_key: z.string().trim().min(8).max(128),
     external_refund_id: z.string().trim().min(1).max(256).optional(),
   })
-  .strict();
+  .strict()
+  .refine((v) => v.kind !== "CHARGEBACK" || Boolean(v.external_refund_id), {
+    path: ["external_refund_id"],
+    message: "external_refund_id is required when recording a chargeback",
+  });
 
 const adminChargeRefundBodySchema = z
   .object({
     charge_id: z.uuid().optional(),
-    amount_atoms: positiveAtomsSchema,
+    amount_atoms: luaSafePositiveAtomsSchema,
     reason: z.string().trim().min(1).max(500),
     idempotency_key: z.string().trim().min(8).max(128),
   })
@@ -60,7 +64,7 @@ const adminChargeRefundBodySchema = z
 const adminWalletAdjustBodySchema = z
   .object({
     organization_id: z.uuid().optional(),
-    cash_delta_atoms: nonZeroSignedAtomsSchema,
+    cash_delta_atoms: luaSafeNonZeroSignedAtomsSchema,
     reason: z.string().trim().min(1).max(500),
     idempotency_key: z.string().trim().min(8).max(128),
   })
@@ -69,7 +73,7 @@ const adminWalletAdjustBodySchema = z
 const adminWalletGrantBodySchema = z
   .object({
     organization_id: z.uuid().optional(),
-    amount_atoms: positiveAtomsSchema,
+    amount_atoms: luaSafePositiveAtomsSchema,
     expires_at: z.iso.datetime({ offset: true }).nullable().optional(),
     reason: z.string().trim().min(1).max(500),
     idempotency_key: z.string().trim().min(8).max(128),

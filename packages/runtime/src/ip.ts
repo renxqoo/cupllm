@@ -3,6 +3,11 @@ import { GatewayError } from "@gateway/contracts";
 
 const IPV4_MAPPED_PREFIX = 0xffffn;
 
+function strictIpFamily(address: string): 0 | 4 | 6 {
+  if (address.includes("%")) return 0;
+  return isIP(address) as 0 | 4 | 6;
+}
+
 function parseIpv4ToBigInt(address: string): bigint {
   let out = 0n;
   for (const part of address.split(".")) {
@@ -39,7 +44,7 @@ function formatIpv4FromBigInt(value: bigint): string {
 
 export function normalizeAddress(address: string): string {
   const trimmed = address.trim();
-  if (trimmed.includes("%") || isIP(trimmed) !== 6) return trimmed;
+  if (strictIpFamily(trimmed) !== 6) return trimmed;
   const value = parseIpv6ToBigInt(trimmed);
   if (value >> 32n === IPV4_MAPPED_PREFIX) {
     return formatIpv4FromBigInt(value);
@@ -49,27 +54,33 @@ export function normalizeAddress(address: string): string {
 
 export function addressBlock(address: string): string {
   const normalized = normalizeAddress(address);
-  if (normalized.includes("%") || isIP(normalized) !== 6) return normalized;
+  if (strictIpFamily(normalized) !== 6) return normalized;
   return `${(parseIpv6ToBigInt(normalized) >> 64n).toString(16)}::/64`;
 }
 
 export function validateCidr(value: string): string {
   const trimmed = value.trim();
   const parts = trimmed.split("/");
-  const address = normalizeAddress(parts[0] ?? "");
-  const family = isIP(address);
-  const bits = family === 4 ? 32 : 128;
-  const prefix = parts[1] === undefined ? bits : Number(parts[1]);
+  const rawAddress = (parts[0] ?? "").trim();
+  const rawFamily = strictIpFamily(rawAddress);
+  const rawBits = rawFamily === 4 ? 32 : 128;
+  const rawPrefix = parts[1] === undefined ? rawBits : Number(parts[1]);
   if (
-    !family ||
+    !rawFamily ||
     parts.length > 2 ||
-    !Number.isInteger(prefix) ||
-    prefix < 0 ||
-    prefix > bits ||
+    !Number.isInteger(rawPrefix) ||
+    rawPrefix < 0 ||
+    rawPrefix > rawBits ||
     (parts[1] !== undefined && !/^\d{1,3}$/.test(parts[1]))
   )
     throw new GatewayError(400, "invalid_cidr", "IP ranges require valid IPv4 or IPv6 CIDRs");
-  return `${address}/${prefix}`;
+  if (rawFamily === 6) {
+    const parsed = parseIpv6ToBigInt(rawAddress);
+    if (parsed >> 32n === IPV4_MAPPED_PREFIX && rawPrefix >= 96) {
+      return `${formatIpv4FromBigInt(parsed)}/${rawPrefix - 96}`;
+    }
+  }
+  return `${rawAddress}/${rawPrefix}`;
 }
 export function normalizeCidrList(values: readonly string[], maxEntries = 128): string[] {
   const seen = new Set<string>();
@@ -96,7 +107,8 @@ type RangeMatcherEntry = {
   readonly frozen: boolean;
   readonly snapshot: readonly string[] | null;
 };
-const familyOf = (address: string): AddressFamily => (isIP(address) === 4 ? "ipv4" : "ipv6");
+const familyOf = (address: string): AddressFamily =>
+  strictIpFamily(address) === 4 ? "ipv4" : "ipv6";
 const matchers = new Map<string, CidrMatcher>();
 const rangeMatchers = new WeakMap<readonly string[], RangeMatcherEntry>();
 
@@ -145,9 +157,9 @@ export function inCidrs(address: string, ranges: readonly string[]): boolean {
     len > 0 && (address.charCodeAt(0) <= 32 || address.charCodeAt(len - 1) <= 32)
       ? address.trim()
       : address;
-  let fam = isIP(normalized);
+  let fam = strictIpFamily(normalized);
   if (fam === 0) return false;
-  if (fam === 6 && !normalized.includes("%")) {
+  if (fam === 6) {
     const value = parseIpv6ToBigInt(normalized);
     if (value >> 32n === IPV4_MAPPED_PREFIX) {
       normalized = formatIpv4FromBigInt(value);
@@ -167,7 +179,7 @@ export function clientAddress(
 ): string | undefined {
   if (!peer) return undefined;
   peer = normalizeAddress(peer);
-  if (!isIP(peer)) return undefined;
+  if (!strictIpFamily(peer)) return undefined;
   if (!trusted.length || !inCidrs(peer, trusted)) return peer;
   if (forwarded && forwarded.trim().length > 0) {
     const parts = forwarded.split(",");
@@ -180,7 +192,7 @@ export function clientAddress(
         throw new GatewayError(400, "invalid_forwarded_ip", "Invalid trusted proxy address chain");
       }
       const hop = normalizeAddress(parts[i]!);
-      if (!isIP(hop)) {
+      if (!strictIpFamily(hop)) {
         throw new GatewayError(400, "invalid_forwarded_ip", "Invalid trusted proxy address chain");
       }
       current = hop;
@@ -189,7 +201,7 @@ export function clientAddress(
   }
   if (realIp && realIp.trim().length > 0) {
     const candidate = normalizeAddress(realIp);
-    if (!isIP(candidate)) {
+    if (!strictIpFamily(candidate)) {
       throw new GatewayError(400, "invalid_forwarded_ip", "Invalid trusted proxy address chain");
     }
     return candidate;
@@ -239,7 +251,7 @@ function parseCidrBounds(cidr: string): {
   readonly value: bigint;
 } {
   const [address, prefixStr] = validateCidr(cidr).split("/");
-  const family = isIP(address!) === 4 ? 4 : 6;
+  const family = strictIpFamily(address!) === 4 ? 4 : 6;
   const bits = family === 4 ? 32 : 128;
   const prefix = Number(prefixStr);
   const value = family === 4 ? parseIpv4ToBigInt(address!) : parseIpv6ToBigInt(address!);
@@ -291,7 +303,7 @@ export function isForbiddenPrivateHostname(hostname: string): boolean {
 }
 
 export function isPublicAddress(address: string): boolean {
-  const fam = isIP(address);
+  const fam = strictIpFamily(address);
   if (fam === 4) return !blocked.check(address, "ipv4");
   return fam === 6 && globalV6.check(address, "ipv6") && !blockedV6.check(address, "ipv6");
 }

@@ -93,7 +93,7 @@ function baseMessage(overrides?: Partial<MailMessage>): MailMessage {
 }
 
 describe("SMTP client hardening", () => {
-  test("loadSmtpConfig fails closed to pass=null when smtp_pass is v1 ciphertext without keyring", async () => {
+  test("symptom: loadSmtpConfig throws instead of degrading to unauthenticated pass=null when smtp_pass ciphertext cannot be decrypted", async () => {
     const keyring = parseEncryptionKeyring(
       "v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     );
@@ -113,9 +113,7 @@ describe("SMTP client hardening", () => {
       { key: "smtp_secure", value: false },
     ]) as unknown as SQL;
 
-    const withoutKeyring = await loadSmtpConfig(mockDb, null);
-    expect(withoutKeyring).not.toBeNull();
-    expect(withoutKeyring?.pass).toBeNull();
+    await expect(loadSmtpConfig(mockDb, null)).rejects.toThrow("smtp_pass_decrypt_failed");
 
     const withKeyring = await loadSmtpConfig(mockDb, keyring);
     expect(withKeyring?.pass).toBe("super-secret-pass");

@@ -14,6 +14,7 @@ const codeMessages: Record<string, string> = {
   member_key_creation_disabled:
     '当前组织已禁止普通成员自行创建 API Key，请联系组织管理员',
   member_suspended: '您在当前组织的访问权限已被暂停，请联系组织管理员',
+  invalid_redirect_url: '回调跳转地址不在允许的域名范围内',
 }
 
 const helpers = createApiErrorHelpers(codeMessages)
