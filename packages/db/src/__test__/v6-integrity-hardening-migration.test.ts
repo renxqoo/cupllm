@@ -10,6 +10,7 @@ import {
   asyncTasks,
   checkDbReadiness,
   createDbPool,
+  extractPgCode,
   createDrizzle,
   currencies,
   fastUuidV7,
@@ -56,19 +57,6 @@ function addUtcMonths(month: string, offset: number): string {
   const [yearPart, monthPart] = month.split("-");
   const date = new Date(Date.UTC(Number(yearPart), Number(monthPart) - 1 + offset, 1));
   return `${String(date.getUTCFullYear()).padStart(4, "0")}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
-}
-
-function extractPgCode(error: unknown): string | undefined {
-  if (!error || typeof error !== "object") return undefined;
-  const record = error as { errno?: unknown; code?: unknown; cause?: unknown };
-  if (typeof record.errno === "string") return record.errno;
-  if (typeof record.code === "string") return record.code;
-  if (record.cause && typeof record.cause === "object") {
-    const cause = record.cause as { errno?: unknown; code?: unknown };
-    if (typeof cause.errno === "string") return cause.errno;
-    if (typeof cause.code === "string") return cause.code;
-  }
-  return undefined;
 }
 
 async function expectPgError(operation: () => Promise<unknown>, expectedCode: string) {

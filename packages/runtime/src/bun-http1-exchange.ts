@@ -43,7 +43,7 @@ export function createHttp1ExchangeHandlers({
     ex.finished = true;
     conn.exchange = null;
     cleanupExchange(ex);
-    if (reuse && !ex.connectionClose && !conn.closed) returnToIdle(conn);
+    if (reuse && !ex.connectionClose && !conn.closed && conn.writeBuf === null) returnToIdle(conn);
     else destroyConn(conn);
   };
 

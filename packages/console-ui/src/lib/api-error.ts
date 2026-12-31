@@ -66,6 +66,7 @@ export const BASE_CODE_MESSAGES: Readonly<Record<string, string>> = {
   rate_limit_exceeded: '请求过于频繁，请稍后重试',
   conflict: '资源已存在或状态冲突，请刷新后重试',
   invalid_input: '请求参数格式或取值范围无效',
+  body_too_large: '请求体过大，超过服务端允许的最大长度',
   invalid_json: '请求体 JSON 格式无效',
   invalid_uuid: '标识 UUID 格式无效',
   reference_error: '引用的关联资源不存在',

@@ -221,7 +221,7 @@ export function createResponsesStreamReview<D extends TextReviewDecision>(
       const key = address(output, content, kind);
       let lane = lanes.get(key);
       if (!lane) {
-        if ([...lanes.values()].filter((open) => !open.result).length >= MAX_OPEN_PARTS) {
+        if (lanes.size >= MAX_OPEN_PARTS) {
           throw new ModelError(502, "stream_interrupted", "Moderated response exceeds part limit");
         }
         lane = { output, content, session: openSession(), item: parsed, text: "", source: "" };

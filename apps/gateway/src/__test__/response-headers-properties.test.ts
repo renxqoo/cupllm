@@ -214,7 +214,13 @@ describe("Gateway response header, channel encoding, MIME, and file fast-path pr
     }
   });
 
-  test("symptom: provider-files fast upstream response with non-ASCII or unsafe content-type throws in new Response", async () => {
+  test.each([
+    'application/json; filename="报告.json"',
+    "application/json; name=🙂",
+    "text/html",
+    "image/svg+xml",
+    "application/json\r\nX-Extra: bad",
+  ])("property: file metadata survives unsafe upstream content type %j", async (contentType) => {
     const fx = makeGatewayUnitFixture({ upstreamBaseUrl: "http://127.0.0.1:1/v1" });
     const route = fx.snapshot.routesByModelId.get(fx.model.id)![0]!;
     const fileRow = {
@@ -236,8 +242,8 @@ describe("Gateway response header, channel encoding, MIME, and file fast-path pr
         fetchFast: async () => ({
           fast: true as const,
           status: 200,
-          contentType: 'application/json; filename="报告.json"',
-          headers: { "content-type": 'application/json; filename="报告.json"' },
+          contentType,
+          headers: { "content-type": contentType },
           body: new TextEncoder().encode(
             JSON.stringify({
               id: "file_nonascii",

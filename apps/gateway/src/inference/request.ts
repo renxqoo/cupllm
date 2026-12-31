@@ -25,6 +25,7 @@ import { assertModelAllowed, type AuthenticatedApiKey } from "../auth.ts";
 import type { RequestMeasurement } from "../pricing.ts";
 import { planUsesCharacterPricing } from "../pricing-cache.ts";
 import {
+  ROUTING_EXTENSION_KEYS,
   parseRoutingExtensions,
   requiresZeroRetention,
   resolveModelSuffix,
@@ -37,6 +38,7 @@ import type { DecodedInferenceRequest, GatewayDeps } from "./types.ts";
 
 const outputlessOperations = new Set<Operation>(["embeddings", "rerank", "moderations"]);
 const MULTIPART_ARRAY_FIELDS = new Set(["image", "image[]", "timestamp_granularities[]", "prompt"]);
+const MULTIPART_BINARY_FIELDS = new Set(["image", "image[]", "mask", "file"]);
 const FORBIDDEN_FORM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
@@ -77,20 +79,21 @@ async function parseRequestPayload(input: OpenRequestInput): Promise<{
     }
     const entries: [string, string | File][] = [];
     const clientBody: Record<string, unknown> = {};
+    const seenKeys = new Set<string>();
     for (const [key, value] of form.entries()) {
       if (FORBIDDEN_FORM_KEYS.has(key)) {
         throw new GatewayError(400, "invalid_request", `Invalid multipart form field: ${key}`);
       }
+      if (typeof value !== "string" && !MULTIPART_BINARY_FIELDS.has(key)) {
+        throw new GatewayError(400, "invalid_request", `Unexpected file upload for field: ${key}`);
+      }
+      if (seenKeys.has(key) && !MULTIPART_ARRAY_FIELDS.has(key)) {
+        throw new GatewayError(400, "invalid_request", `Duplicate multipart form field: ${key}`);
+      }
+      seenKeys.add(key);
       entries.push([key, value]);
       if (typeof value === "string") {
         if (Object.hasOwn(clientBody, key)) {
-          if (!MULTIPART_ARRAY_FIELDS.has(key)) {
-            throw new GatewayError(
-              400,
-              "invalid_request",
-              `Duplicate multipart form field: ${key}`,
-            );
-          }
           const existing = clientBody[key];
           clientBody[key] = Array.isArray(existing) ? [...existing, value] : [existing, value];
         } else {
@@ -271,18 +274,20 @@ export async function decodeInferenceRequest(
   let syncedMultipartEntries: [string, string | File][] | undefined;
   if (multipartEntries) {
     const arrayCursors = new Map<string, number>();
-    syncedMultipartEntries = multipartEntries.map(([key, value]): [string, string | File] => {
-      if (typeof value !== "string") return [key, value];
-      const updated = clientBody[key];
-      if (typeof updated === "string") return [key, updated];
-      if (Array.isArray(updated)) {
-        const idx = arrayCursors.get(key) ?? 0;
-        arrayCursors.set(key, idx + 1);
-        const item = updated[idx];
-        return [key, typeof item === "string" ? item : value];
-      }
-      return [key, value];
-    });
+    syncedMultipartEntries = multipartEntries
+      .filter(([key]) => !ROUTING_EXTENSION_KEYS.has(key))
+      .map(([key, value]): [string, string | File] => {
+        if (typeof value !== "string") return [key, value];
+        const updated = clientBody[key];
+        if (typeof updated === "string") return [key, updated];
+        if (Array.isArray(updated)) {
+          const idx = arrayCursors.get(key) ?? 0;
+          arrayCursors.set(key, idx + 1);
+          const item = updated[idx];
+          return [key, typeof item === "string" ? item : value];
+        }
+        return [key, value];
+      });
   }
 
   const isStream =

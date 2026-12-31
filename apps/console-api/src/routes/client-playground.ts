@@ -306,12 +306,14 @@ async function requireOrgApiKey(
   }
 }
 
+const MAX_PLAYGROUND_JSON_BODY_BYTES = 16 * 1024 * 1024;
+
 export function registerClientPlaygroundRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
   app.post("/api/v1/orgs/:orgId/playground/proxy", requireClientAuth, async (c) => {
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     await requireOrgRole(c, deps.db, orgId, auth.user.id);
-    const input = await parseJsonBody(c, playgroundProxyBodySchema);
+    const input = await parseJsonBody(c, playgroundProxyBodySchema, MAX_PLAYGROUND_JSON_BODY_BYTES);
 
     await requireOrgApiKey(c, deps, orgId, input.api_key);
     return forwardPlaygroundToGateway(
@@ -324,7 +326,11 @@ export function registerClientPlaygroundRoutes(app: Hono<ConsoleEnv>, deps: Cons
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     await requireOrgRole(c, deps.db, orgId, auth.user.id);
-    const input = await parseJsonBody(c, apiServiceTrialInputSchema);
+    const input = await parseJsonBody(
+      c,
+      apiServiceTrialInputSchema,
+      MAX_PLAYGROUND_JSON_BODY_BYTES,
+    );
     await requireOrgApiKey(c, deps, orgId, input.api_key);
     return forwardPlaygroundToGateway(
       c,
@@ -336,7 +342,7 @@ export function registerClientPlaygroundRoutes(app: Hono<ConsoleEnv>, deps: Cons
 
 export function registerAdminPlaygroundRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): void {
   app.post("/admin/v1/playground/completions", requireAdminAuth, async (c) => {
-    const input = await parseJsonBody(c, playgroundProxyBodySchema);
+    const input = await parseJsonBody(c, playgroundProxyBodySchema, MAX_PLAYGROUND_JSON_BODY_BYTES);
     return forwardPlaygroundToGateway(
       c,
       deps,
@@ -344,7 +350,11 @@ export function registerAdminPlaygroundRoutes(app: Hono<ConsoleEnv>, deps: Conso
     );
   });
   app.post("/admin/v1/playground/services", requireAdminAuth, async (c) => {
-    const input = await parseJsonBody(c, apiServiceTrialInputSchema);
+    const input = await parseJsonBody(
+      c,
+      apiServiceTrialInputSchema,
+      MAX_PLAYGROUND_JSON_BODY_BYTES,
+    );
     return forwardPlaygroundToGateway(
       c,
       deps,

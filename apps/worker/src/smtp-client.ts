@@ -109,13 +109,12 @@ export async function loadSmtpConfig(
     null;
   if (pass && pass.startsWith("v1:")) {
     if (!keyring) {
-      pass = null;
-    } else {
-      try {
-        pass = decryptWithKeyring(pass, keyring, "platform_setting:smtp_pass");
-      } catch {
-        pass = null;
-      }
+      throw new Error("smtp_pass_decrypt_failed");
+    }
+    try {
+      pass = decryptWithKeyring(pass, keyring, "platform_setting:smtp_pass");
+    } catch (error) {
+      throw new Error("smtp_pass_decrypt_failed", { cause: error });
     }
   }
   const from =
@@ -300,10 +299,10 @@ export async function sendViaSmtp(
         await upgradeToTls();
         await sendCmd("EHLO stg.local", "250");
       }
+      if (!isTls && !isLoopbackHost(cfg.host)) {
+        throw new Error("smtp_starttls_required");
+      }
       if (cfg.user && cfg.pass) {
-        if (!isTls && !isLoopbackHost(cfg.host)) {
-          throw new Error("smtp_starttls_required");
-        }
         const authPayload = Buffer.from(`\0${cfg.user}\0${cfg.pass}`, "utf8").toString("base64");
         await sendCmd(`AUTH PLAIN ${authPayload}`, "235");
       }

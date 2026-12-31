@@ -1,4 +1,4 @@
-import { isPlainObject, text } from "../../values/errors.ts";
+import { ModelError, isPlainObject, text } from "../../values/errors.ts";
 import { codeOutputType } from "./generated-files.ts";
 
 export interface FileReference {
@@ -28,17 +28,36 @@ const opaqueFields = new Set([
 const toolCalls = new Set(["tool_use", "server_tool_use", "mcp_tool_use"]);
 const storedFilePath = /^(?:.*\/v\d+(?:alpha|beta)?\d*)?\/files\/([^/?#:]+)/i;
 
+const MAX_FILE_URI_BYTES = 8192;
+const MAX_DECODE_PASSES = 4;
+
 function decodePath(path: string): string {
-  try {
-    const decoded = decodeURIComponent(path);
-    return decoded === path ? path : decodePath(decoded);
-  } catch {
-    return path;
+  let current = path;
+  for (let i = 0; i < MAX_DECODE_PASSES; i++) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(current);
+    } catch {
+      return current;
+    }
+    if (decoded === current) return current;
+    current = decoded;
   }
+  if (/%[a-f\d]{2}/i.test(current))
+    throw new ModelError(400, "invalid_request", "File URI encoding is too deep");
+  return current;
 }
 
 function readStoredFileUri(uri: string): string | undefined {
-  const url = URL.parse(uri.trim(), "relative:///");
+  const trimmed = uri.trim();
+  if (!trimmed) return undefined;
+  if (
+    trimmed.length > MAX_FILE_URI_BYTES ||
+    new TextEncoder().encode(trimmed).length > MAX_FILE_URI_BYTES
+  ) {
+    throw new ModelError(400, "invalid_request", "File URI exceeds 8192 bytes");
+  }
+  const url = URL.parse(trimmed, "relative:///");
   if (!url || url.protocol === "gs:") return undefined;
   const path = `/${decodePath(url.pathname).replaceAll("\\", "/")}`.replace(/\/+/g, "/");
   const [, name] = storedFilePath.exec(path) ?? [];

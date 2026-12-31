@@ -1,6 +1,6 @@
 import { parseClientJson } from "@gateway/ai";
 import { object } from "@gateway/ai/values";
-import { GatewayError, readBounded } from "@gateway/contracts";
+import { GatewayError } from "@gateway/contracts";
 import type { Hono } from "hono";
 import type { GatewayHonoEnv } from "./app.ts";
 import {
@@ -15,6 +15,7 @@ import {
 } from "./conversations.ts";
 import type { AuthenticatedApiKey } from "./auth.ts";
 import { mapRejectReason } from "./inference/admission-budget.ts";
+import { readGatewayBody } from "./inference/request-body.ts";
 import { resolveOrgRpmLimit } from "./rate-limit-headers.ts";
 import { requiresZeroRetention } from "./routing.ts";
 import type { GatewayDeps } from "./inference/types.ts";
@@ -28,19 +29,30 @@ export function registerConversationRoutes(app: Hono<GatewayHonoEnv>, deps: Gate
   const itemId = (c: StorageContext) => c.req.param("itemId") ?? "";
 
   async function readBody(c: StorageContext): Promise<Record<string, unknown>> {
-    const { raw } = c.req;
-    const bytes = await readBounded(raw.body, deps.config.maxBodyBytes, raw.signal);
-    if (bytes.byteLength === 0) return {};
-    let body: unknown;
+    const releaseInFlight = deps.lifecycle.enter();
+    const bodyLease = deps.bodyBudget.open();
     try {
-      body = parseClientJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    } catch {
-      throw new GatewayError(400, "invalid_json", "Request body must be valid JSON");
-    }
-    try {
-      return object(body);
-    } catch {
-      throw new GatewayError(400, "invalid_request", "Request body must be a JSON object");
+      const bytes = await readGatewayBody({
+        request: c.req.raw,
+        deps,
+        onBodyBytes: bodyLease.track,
+        drainSignal: deps.lifecycle.drainSignal,
+      });
+      if (bytes.byteLength === 0) return {};
+      let body: unknown;
+      try {
+        body = parseClientJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+      } catch {
+        throw new GatewayError(400, "invalid_json", "Request body must be valid JSON");
+      }
+      try {
+        return object(body);
+      } catch {
+        throw new GatewayError(400, "invalid_request", "Request body must be a JSON object");
+      }
+    } finally {
+      bodyLease.release();
+      releaseInFlight();
     }
   }
 

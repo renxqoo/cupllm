@@ -170,7 +170,7 @@ function reserveTextTokens(text: string): number {
 }
 
 function readDataUrl(data: string): { mime: string | undefined; base64: string } {
-  if (!data.startsWith("data:")) return { mime: undefined, base64: data };
+  if (data.slice(0, 5).toLowerCase() !== "data:") return { mime: undefined, base64: data };
   const comma = data.indexOf(",");
   return { mime: data.slice(5, comma).split(";", 1)[0], base64: data.slice(comma + 1) };
 }

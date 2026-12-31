@@ -1,9 +1,9 @@
 import { optionalObject, text } from "../../values/errors.ts";
 import { readChatImages } from "../chat/images.ts";
-import { hasChatMessagePayload } from "../chat/stream-codec.ts";
-import { hasGeminiPartPayload } from "../gemini/stream-codec.ts";
-import { hasMessagesBlockPayload } from "../messages/stream-codec.ts";
-import { hasResponsesItemPayload } from "../responses/stream-codec.ts";
+import { hasChatMessagePayload, hasChatNonTextMessage } from "../chat/stream-codec.ts";
+import { hasGeminiNonTextOutput, hasGeminiPartPayload } from "../gemini/stream-codec.ts";
+import { hasMessagesBlockPayload, hasMessagesNonTextBlock } from "../messages/stream-codec.ts";
+import { hasResponsesItemPayload, isResponsesNonTextItem } from "../responses/stream-codec.ts";
 import { geminiMediaKind, hasMediaUsage } from "../usage/modalities.ts";
 import { isExtendedClientToolCall } from "../responses/tools.ts";
 import { protocols, type Operation, type Protocol, type Usage } from "../../values/vocabulary.ts";
@@ -170,6 +170,23 @@ function mapText(source: JsonObject, field: string, map: MapText): JsonObject {
     : source;
 }
 
+function mapChatAnnotations(annotations: unknown, map: MapText): unknown {
+  return mapObjects(annotations, (entry) => {
+    let updated = mapText(entry, "title", map);
+    if (
+      updated.url_citation &&
+      typeof updated.url_citation === "object" &&
+      !Array.isArray(updated.url_citation)
+    ) {
+      const citation = mapText(updated.url_citation as JsonObject, "title", map);
+      if (citation !== updated.url_citation) {
+        updated = copyExact(updated, { ...updated, url_citation: citation });
+      }
+    }
+    return updated;
+  });
+}
+
 function mapChatChoice(
   choice: JsonObject,
   { reasoning, answer: map }: MapTexts,
@@ -217,8 +234,15 @@ function mapChatChoice(
           content: mapObjects(withReasoning.content, (part) => mapText(part, "text", mapContent)),
         })
       : mapText(withReasoning, "content", mapContent);
-    if (edited) delete content.annotations;
-    const spoken = mapText(content, "refusal", map);
+    let withAnnotations = content;
+    if (Array.isArray(withAnnotations.annotations)) {
+      withAnnotations = copyExact(withAnnotations, {
+        ...withAnnotations,
+        annotations: mapChatAnnotations(withAnnotations.annotations, map),
+      });
+    }
+    if (edited) delete withAnnotations.annotations;
+    const spoken = mapText(withAnnotations, "refusal", map);
     const [audio] = mapObjects([spoken.audio], (sound) => {
       const transcribed = mapText(sound, "transcript", map);
       return typeof sound.data === "string"
@@ -257,9 +281,30 @@ function mapGeminiCandidate(candidate: JsonObject, { reasoning, answer }: MapTex
   const content = optionalObject(candidate.content);
   if (Array.isArray(content.parts)) {
     const parts = mapObjects(content.parts, (part) => {
-      if (part.thought !== true) return mapText(part, "text", answer);
-      const thought = mapText(part, "text", reasoning);
-      return thought.text === part.text ? thought : takeThoughtSignature(thought).rest;
+      if (part.thought === true) {
+        const thought = mapText(part, "text", reasoning);
+        return thought.text === part.text ? thought : takeThoughtSignature(thought).rest;
+      }
+      let updated = mapText(part, "text", answer);
+      for (const codeKey of ["executableCode", "executable_code"] as const) {
+        const codeObj = updated[codeKey];
+        if (codeObj && typeof codeObj === "object" && !Array.isArray(codeObj)) {
+          const mappedCode = mapText(codeObj as JsonObject, "code", answer);
+          if (mappedCode !== codeObj) {
+            updated = copyExact(updated, { ...updated, [codeKey]: mappedCode });
+          }
+        }
+      }
+      for (const resKey of ["codeExecutionResult", "code_execution_result"] as const) {
+        const resObj = updated[resKey];
+        if (resObj && typeof resObj === "object" && !Array.isArray(resObj)) {
+          const mappedRes = mapText(resObj as JsonObject, "output", answer);
+          if (mappedRes !== resObj) {
+            updated = copyExact(updated, { ...updated, [resKey]: mappedRes });
+          }
+        }
+      }
+      return updated;
     });
     result.content = copyExact(content, { ...content, parts });
   }
@@ -270,21 +315,37 @@ function mapResponsesBody(body: JsonObject, { reasoning, answer }: MapTexts): Js
   let source = "";
   let approved = "";
   const mapPart = (part: JsonObject, map: MapText) => {
-    const result = mapText(mapText(part, "text", map), "refusal", map);
+    let result = mapText(mapText(part, "text", map), "refusal", map);
     if (part.type === "output_text" && typeof part.text === "string") {
       source += part.text;
       approved += String(result.text);
-      if (result.text !== part.text && Array.isArray(part.annotations)) result.annotations = [];
+      if (Array.isArray(result.annotations)) {
+        const annotations = mapObjects(result.annotations, (entry) => mapText(entry, "title", map));
+        result = copyExact(result, {
+          ...result,
+          annotations: result.text === part.text ? annotations : [],
+        });
+      }
     }
     return withoutTokenScores(copyExact(result, { ...result }));
   };
   const output = mapObjects(body.output, (item) => {
-    const result: JsonObject = copyExact(item, { ...item });
+    let result: JsonObject = copyExact(item, { ...item });
     const map = item.type === "reasoning" ? reasoning : answer;
     for (const field of ["summary", "content"])
       if (Array.isArray(item[field]))
         result[field] = mapObjects(item[field], (part) => mapPart(part, map));
-    return mapText(result, "text", map);
+    result = mapText(result, "text", map);
+    if (item.type === "code_interpreter_call") {
+      result = mapText(result, "code", answer);
+      if (Array.isArray(result.outputs)) {
+        result = copyExact(result, {
+          ...result,
+          outputs: mapObjects(result.outputs, (entry) => mapText(entry, "logs", answer)),
+        });
+      }
+    }
+    return result;
   });
   const result: JsonObject = copyExact(body, { ...body, output });
   return body.output_text === source
@@ -401,50 +462,17 @@ export function hasGeneratedResponseOutput(
   return false;
 }
 
-export function hasNonTextResponseOutput(
-  body: JsonObject,
-  protocol: Protocol,
-  reasoningPath?: readonly string[],
-): boolean {
-  const has = (items: unknown, matches: (item: JsonObject) => boolean) =>
-    Array.isArray(items) && items.some((item) => matches(optionalObject(item)));
-  if (protocol === "chat") {
-    return has(body.choices, (choice) => {
-      const message = optionalObject(choice.message);
-      const data = optionalObject(message.audio).data;
-      return (
-        (typeof data === "string" && data.length > 0) ||
-        readChatImages(message.images).length > 0 ||
-        hasChatMessagePayload(message, reasoningPath)
-      );
-    });
-  }
-  if (protocol === "responses") {
-    return has(body.output, (item) => {
-      const payload = hasResponsesItemPayload(item);
-      return Boolean(
-        isExtendedClientToolCall(item) ||
-        payload?.other ||
-        payload?.image ||
-        payload?.audio ||
-        (item.type === "reasoning" && text(item.encrypted_content).length > 0),
-      );
-    });
-  }
-  if (protocol === "messages") {
-    return has(
-      body.content,
-      (part) =>
-        (part.type === "redacted_thinking" && text(part.data).length > 0) ||
-        hasMessagesBlockPayload(part),
+export function hasNonTextResponseOutput(body: JsonObject, protocol: Protocol): boolean {
+  if (protocol === "chat")
+    return (
+      Array.isArray(body.choices) &&
+      body.choices.some((choice) => hasChatNonTextMessage(optionalObject(choice).message))
     );
-  }
-  return has(body.candidates, (candidate) =>
-    has(
-      optionalObject(candidate.content).parts,
-      (part) => Boolean(geminiMediaKind(part)) || hasGeminiPartPayload(part),
-    ),
-  );
+  if (protocol === "responses")
+    return Array.isArray(body.output) && body.output.some(isResponsesNonTextItem);
+  if (protocol === "messages")
+    return Array.isArray(body.content) && body.content.some(hasMessagesNonTextBlock);
+  return hasGeminiNonTextOutput(body);
 }
 
 function appendResponseText(

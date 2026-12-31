@@ -213,36 +213,41 @@ describe("an upstream answer whose usage numbers disagree", () => {
   });
 });
 
-test.each([
-  { ephemeral_5m_input_tokens: 300 },
-  { ephemeral_1h_input_tokens: 200 },
-  { ephemeral_5m_input_tokens: 300, ephemeral_1h_input_tokens: 200 },
-])("Messages cache write totals must survive partial TTL reports %j", async (cache_creation) => {
-  const { send, settled } = setup(
-    () =>
-      Response.json({
-        id: "msg_1",
-        type: "message",
-        role: "assistant",
-        model: "m",
-        content: [{ type: "text", text: answer }],
-        stop_reason: "end_turn",
-        stop_sequence: null,
-        usage: {
-          input_tokens: 10,
-          output_tokens: 5,
-          cache_creation_input_tokens: 500,
-          cache_creation,
-        },
-      }),
-    "anthropic",
-  );
-  const result = await send("messages", "/v1/messages", { messages, max_tokens: 64 });
-  expect(result.status, await result.text()).toBe(200);
-  expect(settled).toHaveLength(1);
-  expect(settled[0]).toMatchObject({
-    cacheWrite5mTokens: 300n,
-    cacheWrite1hTokens: 200n,
-    customerCostAtoms: 1040000n,
-  });
-});
+for (const total of [1, 2, 7, 500]) {
+  for (const short of new Set([0, 1, Math.floor((total * 3) / 5), total - 1, total])) {
+    const long = total - short;
+    test.each([
+      { ephemeral_5m_input_tokens: short },
+      { ephemeral_1h_input_tokens: long },
+      { ephemeral_5m_input_tokens: short, ephemeral_1h_input_tokens: long },
+    ])(`property: cache writes add to ${total} for TTL partition %j`, async (cache_creation) => {
+      const { send, settled } = setup(
+        () =>
+          Response.json({
+            id: "msg_1",
+            type: "message",
+            role: "assistant",
+            model: "m",
+            content: [{ type: "text", text: answer }],
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            usage: {
+              input_tokens: 10,
+              output_tokens: 5,
+              cache_creation_input_tokens: total,
+              cache_creation,
+            },
+          }),
+        "anthropic",
+      );
+      const result = await send("messages", "/v1/messages", { messages, max_tokens: 64 });
+      expect(result.status, await result.text()).toBe(200);
+      expect(settled).toHaveLength(1);
+      expect(settled[0]).toMatchObject({
+        cacheWrite5mTokens: BigInt(short),
+        cacheWrite1hTokens: BigInt(long),
+        customerCostAtoms: 40_000n + BigInt(total) * 2_000n,
+      });
+    });
+  }
+}

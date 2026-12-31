@@ -8,7 +8,7 @@ import { BillingError } from "@gateway/billing";
 import { reportSystemEvent } from "@gateway/db";
 import type { RequestFailure } from "../../../error-response.ts";
 import type { DispatchCandidate } from "../../../routing.ts";
-import { GATEWAY_DRAINING, HOLD_EXHAUSTED } from "../../failures.ts";
+import { BILLING_UNAVAILABLE, GATEWAY_DRAINING, HOLD_EXHAUSTED } from "../../failures.ts";
 import type { GatewayDeps, SettleSuccessInput } from "../../types.ts";
 import { resolveRouteTimeouts } from "../lifecycle.ts";
 import {
@@ -112,11 +112,17 @@ export function createConversationReadableStream(input: ConversationReadableStre
 
   const closeOnSettlementError = (): boolean => {
     if (!settlementError) return false;
-    emitErrorFrame({
-      status: settlementError instanceof BillingError ? settlementError.httpStatus : 503,
-      code: settlementError instanceof BillingError ? settlementError.code : "settlement_failed",
-      message: settlementError instanceof Error ? settlementError.message : "Settlement failed",
-    });
+    emitErrorFrame(
+      settlementError instanceof BillingError &&
+        (settlementError.code === BILLING_UNAVAILABLE.code ||
+          settlementError.code === HOLD_EXHAUSTED.code)
+        ? {
+            status: settlementError.httpStatus,
+            code: settlementError.code,
+            message: settlementError.message,
+          }
+        : BILLING_UNAVAILABLE,
+    );
     closeController();
     return true;
   };

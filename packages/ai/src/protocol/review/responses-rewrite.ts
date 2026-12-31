@@ -153,6 +153,9 @@ function snapshotTexts(parsed: ParsedFrame): SnapshotText[] {
     for (const parts of [item.summary, item.content]) {
       if (Array.isArray(parts)) for (const [i, part] of parts.entries()) addPart(part, index, i);
     }
+    if (typeof item.text === "string" && item.text) {
+      add(index, 0, item.type === "reasoning" ? reasoningText : outputText, item.text);
+    }
   };
   if (doneTexts[kind]) {
     add(output, contentIndex(parsed), doneTexts[kind], body.text ?? body.refusal);
@@ -270,6 +273,14 @@ export function rewriteResponsesBody<D extends TextReviewDecision>(
     }
     if (Array.isArray(value.summary)) {
       result.summary = value.summary.map((part, i) => replacePart(part, output, i));
+    }
+    if (typeof value.text === "string") {
+      result.text = approved(
+        output,
+        0,
+        value.type === "reasoning" ? reasoningText : outputText,
+        value.text,
+      );
     }
     return result;
   };

@@ -116,12 +116,51 @@ export function createRedisEdgeIpGuard(
         })
       : (redisUrlOrClient as RedisClient);
   const blockedUntil = new Map<string, number>();
+  const fallbackRpm = new Map<string, { count: number; resetAtMs: number }>();
+  const fallbackAuthFails = new Map<string, { count: number; resetAtMs: number }>();
   let closed = false;
   let connP: Promise<void> | null = null;
   let subClient: RedisClient | null = null;
   let subConnectP: Promise<boolean> | null = null;
   let subReady = false;
+  let localCacheIncomplete = false;
+  let lastErrorLogMs = 0;
   let ops = 0;
+
+  const reportRedisError = (op: string, error: unknown) => {
+    const nowMs = Date.now();
+    if (nowMs - lastErrorLogMs < 30_000) return;
+    lastErrorLogMs = nowMs;
+    console.error(
+      JSON.stringify({
+        event: "edge_ip_guard_redis_error",
+        op,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+  };
+
+  const bumpFallbackCounter = (
+    map: Map<string, { count: number; resetAtMs: number }>,
+    ip: string,
+    windowMs: number,
+    nowMs: number,
+  ): { readonly count: number; readonly resetAtMs: number } => {
+    const existing = map.get(ip);
+    if (existing && existing.resetAtMs > nowMs) {
+      existing.count += 1;
+      return existing;
+    }
+    if (map.size >= MAX_MEMORY_ENTRIES) {
+      for (const [k, entry] of map) {
+        if (entry.resetAtMs <= nowMs) map.delete(k);
+      }
+      if (map.size >= MAX_MEMORY_ENTRIES) map.clear();
+    }
+    const created = { count: 1, resetAtMs: nowMs + windowMs };
+    map.set(ip, created);
+    return created;
+  };
 
   const discardSubClient = (sub: RedisClient | null) => {
     if (!sub) return;
@@ -132,18 +171,23 @@ export function createRedisEdgeIpGuard(
     } catch {}
   };
 
-  const rememberBlock = (ip: string, ttlMs: number) => {
-    if (!ip || ttlMs <= 0) return;
-    const nowMs = Date.now();
+  const rememberBlock = (ip: string, ttlMs: number, nowMs = Date.now()): boolean => {
+    if (!ip || ttlMs <= 0) return false;
+    let evicted = false;
     if (blockedUntil.size >= MAX_MEMORY_ENTRIES) {
       for (const [k, exp] of blockedUntil) {
         if (exp <= nowMs) blockedUntil.delete(k);
       }
-      if (blockedUntil.size >= MAX_MEMORY_ENTRIES) blockedUntil.clear();
+      if (blockedUntil.size >= MAX_MEMORY_ENTRIES) {
+        blockedUntil.clear();
+        localCacheIncomplete = true;
+        evicted = true;
+      }
     }
     const nextExp = nowMs + ttlMs;
     const prev = blockedUntil.get(ip) ?? 0;
     if (nextExp > prev) blockedUntil.set(ip, nextExp);
+    return evicted;
   };
 
   const ensureConnected = async (): Promise<void> => {
@@ -184,6 +228,7 @@ export function createRedisEdgeIpGuard(
       "WITHSCORES",
     ]);
     if (!Array.isArray(reply) || closed) return;
+    let overflowed = false;
     if (reply.length > 0 && Array.isArray(reply[0])) {
       for (const pair of reply) {
         if (!Array.isArray(pair) || pair.length < 2) continue;
@@ -191,9 +236,10 @@ export function createRedisEdgeIpGuard(
         const blockUntilMs = Number(pair[1]);
         if (ip && Number.isFinite(blockUntilMs)) {
           const ttlMs = blockUntilMs - redisNowMs;
-          if (ttlMs > 0) rememberBlock(ip, ttlMs);
+          if (ttlMs > 0 && rememberBlock(ip, ttlMs)) overflowed = true;
         }
       }
+      localCacheIncomplete = overflowed;
       return;
     }
     for (let i = 0; i + 1 < reply.length; i += 2) {
@@ -201,9 +247,10 @@ export function createRedisEdgeIpGuard(
       const blockUntilMs = Number(reply[i + 1]);
       if (ip && Number.isFinite(blockUntilMs)) {
         const ttlMs = blockUntilMs - redisNowMs;
-        if (ttlMs > 0) rememberBlock(ip, ttlMs);
+        if (ttlMs > 0 && rememberBlock(ip, ttlMs)) overflowed = true;
       }
     }
+    localCacheIncomplete = overflowed;
   };
 
   const onBlockedMessage = (message: string) => {
@@ -279,7 +326,7 @@ export function createRedisEdgeIpGuard(
   return {
     async checkBeforeAuth(ip, opts) {
       const lim = Number.isFinite(opts.ipRpmLimit) ? Math.max(0, Math.trunc(opts.ipRpmLimit)) : 0;
-      const nowMs = Date.now();
+      const nowMs = opts.nowMs ?? Date.now();
       if ((++ops & 255) === 0 && blockedUntil.size > 0) {
         for (const [k, exp] of blockedUntil) {
           if (exp <= nowMs) blockedUntil.delete(k);
@@ -297,7 +344,7 @@ export function createRedisEdgeIpGuard(
         blockedUntil.delete(ip);
       }
       if (lim === 0) {
-        if (subReady) return { allowed: true };
+        if (subReady && !localCacheIncomplete) return { allowed: true };
         void ensureSubReady();
         const bk = `${blockKeyPrefix}${ip}`;
         try {
@@ -305,11 +352,12 @@ export function createRedisEdgeIpGuard(
           if (closed) return { allowed: true };
           const pttl = Number((await client.send("PTTL", [bk])) ?? 0);
           if (pttl > 0) {
-            rememberBlock(ip, pttl);
+            rememberBlock(ip, pttl, nowMs);
             return { allowed: false, reason: "ip_auth_blocked", retryAfterMs: pttl };
           }
           return { allowed: true };
-        } catch {
+        } catch (error) {
+          reportRedisError("checkBeforeAuth:pttl", error);
           return { allowed: true };
         }
       }
@@ -329,7 +377,7 @@ export function createRedisEdgeIpGuard(
             ? ("ip_rate_limit_exceeded" as const)
             : ("ip_auth_blocked" as const);
         const retryAfterMs = Math.max(1, Number(raw[2]));
-        if (reason === "ip_auth_blocked") rememberBlock(ip, retryAfterMs);
+        if (reason === "ip_auth_blocked") rememberBlock(ip, retryAfterMs, nowMs);
         const rLim = Number(raw[3]);
         return {
           allowed: false,
@@ -337,8 +385,26 @@ export function createRedisEdgeIpGuard(
           retryAfterMs,
           ...(rLim > 0 ? { limit: rLim, remaining: 0 as const, resetMs: Number(raw[5]) } : {}),
         };
-      } catch {
-        return { allowed: true };
+      } catch (error) {
+        reportRedisError("checkBeforeAuth:lua", error);
+        const entry = bumpFallbackCounter(fallbackRpm, ip, 60_000, nowMs);
+        const resetMs = Math.max(1, entry.resetAtMs - nowMs);
+        if (entry.count > lim) {
+          return {
+            allowed: false,
+            reason: "ip_rate_limit_exceeded",
+            retryAfterMs: resetMs,
+            limit: lim,
+            remaining: 0,
+            resetMs,
+          };
+        }
+        return {
+          allowed: true,
+          limit: lim,
+          remaining: Math.max(0, lim - entry.count),
+          resetMs,
+        };
       }
     },
 
@@ -361,21 +427,33 @@ export function createRedisEdgeIpGuard(
         }
         const blocked = Number(raw[0]) === 1;
         const retryAfterMs = Number(raw[2]);
-        if (blocked && retryAfterMs > 0) rememberBlock(ip, retryAfterMs);
+        if (blocked && retryAfterMs > 0) rememberBlock(ip, retryAfterMs, opts.nowMs);
         return {
           blocked,
           count: Number(raw[1]),
           retryAfterMs,
         };
-      } catch {
-        return { blocked: false, count: 0, retryAfterMs: 0 };
+      } catch (error) {
+        reportRedisError("recordAuthFailure", error);
+        const nowMs = opts.nowMs ?? Date.now();
+        const entry = bumpFallbackCounter(fallbackAuthFails, ip, 60_000, nowMs);
+        if (entry.count >= failLimit) {
+          const retryAfterMs = blockSec * 1000;
+          rememberBlock(ip, retryAfterMs, nowMs);
+          fallbackAuthFails.delete(ip);
+          return { blocked: true, count: entry.count, retryAfterMs };
+        }
+        return { blocked: false, count: entry.count, retryAfterMs: 0 };
       }
     },
 
     async close() {
       closed = true;
       subReady = false;
+      localCacheIncomplete = false;
       blockedUntil.clear();
+      fallbackRpm.clear();
+      fallbackAuthFails.clear();
       discardSubClient(subClient);
       if (owns) client.close();
     },

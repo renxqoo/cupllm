@@ -421,7 +421,8 @@ export async function fetchCommunityPricingCatalog(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error("pricing_sync_timeout")), timeoutMs);
   const onAbort = () => controller.abort(options.signal?.reason);
-  options.signal?.addEventListener("abort", onAbort, { once: true });
+  if (options.signal?.aborted) controller.abort(options.signal.reason);
+  else options.signal?.addEventListener("abort", onAbort, { once: true });
   try {
     const response = await safeFetch(
       url,

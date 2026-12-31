@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   atomsSchema,
   fiatCurrencySchema,
+  luaSafePositiveAtomsSchema,
   positiveAtomsSchema,
   settlementCurrencySchema,
 } from "./billing.ts";
@@ -34,7 +35,7 @@ export const createPlanInputSchema = z
     billing_cycle: planBillingCycleSchema,
     price_fiat_cents: z.number().int().min(0).max(1_000_000_000),
     price_fiat_currency: fiatCurrencySchema,
-    allowance_atoms: positiveAtomsSchema,
+    allowance_atoms: luaSafePositiveAtomsSchema,
     reset_interval: planResetIntervalSchema,
     stripe_price_id: z.string().trim().min(1).max(128).nullable().optional(),
     enabled: z.boolean().default(true),
@@ -47,7 +48,7 @@ export const updatePlanInputSchema = z
   .object({
     name: z.string().trim().min(1).max(120).optional(),
     price_fiat_cents: z.number().int().min(0).max(1_000_000_000).optional(),
-    allowance_atoms: positiveAtomsSchema.optional(),
+    allowance_atoms: luaSafePositiveAtomsSchema.optional(),
     reset_interval: planResetIntervalSchema.optional(),
     stripe_price_id: z.string().trim().min(1).max(128).nullable().optional(),
     enabled: z.boolean().optional(),
@@ -63,7 +64,7 @@ export const planSchema = z
     billing_cycle: planBillingCycleSchema,
     price_fiat_cents: z.number().int().min(0),
     price_fiat_currency: fiatCurrencySchema,
-    allowance_atoms: positiveAtomsSchema,
+    allowance_atoms: luaSafePositiveAtomsSchema,
     reset_interval: planResetIntervalSchema,
     stripe_price_id: z.string().nullable(),
     enabled: z.boolean(),
@@ -231,7 +232,7 @@ export const createRedeemCodeInputSchema = z
   .object({
     code: z.string().trim().min(6).max(64).optional(),
     currency: settlementCurrencySchema,
-    grant_atoms: positiveAtomsSchema,
+    grant_atoms: luaSafePositiveAtomsSchema,
     expires_at: z.iso.datetime({ offset: true }).nullable().optional(),
     max_uses: z.number().int().min(1).max(1_000_000).default(1),
   })

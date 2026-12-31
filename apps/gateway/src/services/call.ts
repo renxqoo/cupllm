@@ -71,12 +71,17 @@ function withoutGatewayKey(request: Request, search: string): string {
   return kept.length > 0 ? `?${new URLSearchParams(kept)}` : "";
 }
 
-export function parseJsonBody(contentType: string, bytes: Uint8Array): JsonBody | undefined {
-  if (!isJsonContentType(contentType)) return undefined;
+export function parseJsonBody(
+  contentType: string,
+  bytes: Uint8Array,
+  strict = false,
+): JsonBody | undefined {
+  if (!bytes.length || !isJsonContentType(contentType)) return undefined;
   try {
     const value: unknown = parseClientJson(utf8Decoder.decode(bytes));
     return value !== null && typeof value === "object" ? (value as JsonBody) : undefined;
   } catch {
+    if (strict) throw new GatewayError(400, "invalid_json", "Request body must be valid JSON");
     return undefined;
   }
 }
@@ -97,7 +102,16 @@ export async function decodeServiceRequest(
   const { publicId } = endpoint.model;
   assertModelAllowed(apiKey, publicId);
   const body = await readGatewayBody(input);
-  const parsed = parseJsonBody(request.headers.get("content-type") ?? "", body);
+  const contentType = request.headers.get("content-type") ?? "";
+  const contentEncoding = request.headers.get("content-encoding")?.trim();
+  if (contentEncoding && contentEncoding.toLowerCase() !== "identity") {
+    throw new GatewayError(
+      415,
+      "unsupported_content_encoding",
+      "Compressed request bodies are not supported for custom services",
+    );
+  }
+  const parsed = parseJsonBody(contentType, body, true);
   const clientBody = parsed && !Array.isArray(parsed) ? { ...parsed } : {};
   const routing = parseRoutingExtensions(
     publicId,
@@ -124,7 +138,7 @@ export async function decodeServiceRequest(
     requestedOutputBound: 0,
     candidates: 1,
     requiredOutputTokens: 0,
-    reservationMeasurement: { requestBody: clientBody },
+    reservationMeasurement: { requestBody: parsed ?? {} },
     startedAtMs,
   };
 }

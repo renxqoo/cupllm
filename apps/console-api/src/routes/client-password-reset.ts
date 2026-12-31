@@ -17,6 +17,7 @@ import {
 } from "../http.ts";
 import { generateOpaqueToken, hashPassword, hashSessionToken } from "../security.ts";
 import { requireClientAuth } from "../middleware/org-guard.ts";
+import { isUnverifiedSignup, sanitizeClaimedUnverifiedAccountTx } from "../account-claim.ts";
 import { awardSignupBonusInTx, syncSignupBonusBalanceBestEffort } from "../signup-bonus.ts";
 
 const PASSWORD_RESET_TTL_MS = 30 * 60_000;
@@ -94,7 +95,10 @@ export async function enqueuePasswordResetInTx(
 
   await tx`
     UPDATE public.mail_jobs
-    SET payload = (payload - 'reset_token' - 'reset_url') || ${tx.json({ used_at: nowIso, superseded: true })}
+    SET
+      payload = (payload - 'reset_token' - 'reset_url') || ${tx.json({ used_at: nowIso, superseded: true })},
+      status = CASE WHEN status = 'PENDING' THEN 'FAILED' ELSE status END,
+      last_error = CASE WHEN status = 'PENDING' THEN 'superseded' ELSE last_error END
     WHERE template IN ('PASSWORD_RESET', 'ACCOUNT_ACTIVATION')
       AND recipient_email = ${params.email}
       AND payload->>'used_at' IS NULL
@@ -219,7 +223,7 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
 
     const newPasswordHash = await hashPassword(input.new_password);
 
-    const bonusSnapshot = await deps.db.begin("isolation level read committed", async (tx) => {
+    const outcome = await deps.db.begin("isolation level read committed", async (tx) => {
       const [mailRow] = await tx<TokenMailRow[]>`
         SELECT id, template, recipient_email, payload
         FROM public.mail_jobs
@@ -231,8 +235,10 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
       `;
       const validated = assertValidResetMailRow(mailRow, Date.now());
 
-      const [user] = await tx<{ id: string; disabled: boolean; email_verified: boolean }[]>`
-        SELECT id, disabled, email_verified
+      const [user] = await tx<
+        { id: string; disabled: boolean; email_verified: boolean; has_password: boolean }[]
+      >`
+        SELECT id, disabled, email_verified, password_hash IS NOT NULL AS has_password
         FROM public.users
         WHERE id = ${validated.userId}::uuid
         FOR UPDATE
@@ -244,6 +250,9 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
         throw new GatewayError(403, "account_disabled", "User account is disabled");
       }
 
+      const claimedUnverified =
+        validated.mailRow.template === "PASSWORD_RESET" && isUnverifiedSignup(user);
+
       await tx`
         UPDATE public.users
         SET password_hash = ${newPasswordHash}, email_verified = true
@@ -252,8 +261,15 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
 
       await tx`
         UPDATE public.mail_jobs
-        SET payload = (payload - 'reset_token' - 'reset_url') || ${tx.json({ used_at: nowIso })}
-        WHERE template IN ('PASSWORD_RESET', 'ACCOUNT_ACTIVATION')
+        SET
+          payload = (payload - 'reset_token' - 'reset_url' - 'verify_token' - 'verify_url') || ${tx.json({ used_at: nowIso })},
+          status = CASE WHEN status = 'PENDING' THEN 'FAILED' ELSE status END,
+          last_error = CASE
+            WHEN status = 'PENDING' THEN
+              CASE WHEN id = ${validated.mailRow.id}::uuid THEN 'already_used' ELSE 'superseded' END
+            ELSE last_error
+          END
+        WHERE template IN ('PASSWORD_RESET', 'ACCOUNT_ACTIVATION', 'EMAIL_VERIFY')
           AND recipient_email = ${validated.mailRow.recipient_email}
           AND (id = ${validated.mailRow.id}::uuid OR payload->>'used_at' IS NULL)
       `;
@@ -264,6 +280,10 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
         RETURNING id
       `;
 
+      const revokedKeyHashes = claimedUnverified
+        ? await sanitizeClaimedUnverifiedAccountTx(tx, user.id)
+        : [];
+
       await writeAuditLog(tx, {
         actorUserId: user.id,
         action: "auth.password_reset_confirm",
@@ -272,15 +292,25 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
         payload: {
           mail_job_id: validated.mailRow.id,
           revoked_sessions_count: revokedSessions.length,
+          ...(claimedUnverified
+            ? {
+                claimed_unverified_account: true,
+                revoked_api_keys_count: revokedKeyHashes.length,
+              }
+            : {}),
         },
         ip,
       });
 
-      return validated.mailRow.template === "PASSWORD_RESET" && !user.email_verified
-        ? awardSignupBonusInTx(tx, { userId: user.id, ip })
+      const bonusSnapshot = claimedUnverified
+        ? await awardSignupBonusInTx(tx, { userId: user.id, ip })
         : null;
+      return { bonusSnapshot, claimedUnverified, revokedKeyHashes };
     });
-    await syncSignupBonusBalanceBestEffort(deps.db, deps.quotaGuard, bonusSnapshot);
+    if (outcome.claimedUnverified || outcome.revokedKeyHashes.length > 0) {
+      await deps.invalidator.revokeApiKeyHashes(outcome.revokedKeyHashes);
+    }
+    await syncSignupBonusBalanceBestEffort(deps.db, deps.quotaGuard, outcome.bonusSnapshot);
 
     return c.json({ reset: true });
   });
@@ -325,7 +355,10 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
 
       await tx`
         UPDATE public.mail_jobs
-        SET payload = (payload - 'verify_token' - 'verify_url') || ${tx.json({ used_at: nowIso, superseded: true })}
+        SET
+          payload = (payload - 'verify_token' - 'verify_url') || ${tx.json({ used_at: nowIso, superseded: true })},
+          status = CASE WHEN status = 'PENDING' THEN 'FAILED' ELSE status END,
+          last_error = CASE WHEN status = 'PENDING' THEN 'superseded' ELSE last_error END
         WHERE template = 'EMAIL_VERIFY'
           AND recipient_email = ${user.email}
           AND payload->>'used_at' IS NULL
@@ -449,7 +482,14 @@ export function registerClientPasswordResetRoutes(app: Hono<ConsoleEnv>, deps: C
 
       await tx`
         UPDATE public.mail_jobs
-        SET payload = (payload - 'verify_token' - 'verify_url') || ${tx.json({ used_at: nowIso })}
+        SET
+          payload = (payload - 'verify_token' - 'verify_url') || ${tx.json({ used_at: nowIso })},
+          status = CASE WHEN status = 'PENDING' THEN 'FAILED' ELSE status END,
+          last_error = CASE
+            WHEN status = 'PENDING' THEN
+              CASE WHEN id = ${mailRow.id}::uuid THEN 'already_used' ELSE 'superseded' END
+            ELSE last_error
+          END
         WHERE template = 'EMAIL_VERIFY'
           AND recipient_email = ${mailRow.recipient_email}
           AND (id = ${mailRow.id}::uuid OR payload->>'used_at' IS NULL)

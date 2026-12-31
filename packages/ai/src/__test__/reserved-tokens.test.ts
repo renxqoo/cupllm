@@ -80,18 +80,44 @@ describe("input tokens reserved before the upstream counts them", () => {
       undefined,
       312_500,
     ],
-    [
-      "symptom: a plain text document was reserved as 256 tokens whatever its length",
-      {
-        type: "document",
-        source: { type: "text", media_type: "text/plain", data: "7".repeat(4_000) },
-      },
-      undefined,
-      4_000,
-    ],
   ])("%s", (_name, part, maxTokensPerImage, tokens) => {
     expect(
       reserveAttachment(part, maxTokensPerImage === undefined ? undefined : { maxTokensPerImage }),
     ).toBe(tokens);
   });
+  test.each([1, 2, 255, 256, 257, 264, 265, 4000, 8193])(
+    "property: %i characters preserve text reservation inside a document",
+    (length) => {
+      for (const [unit, weight] of [
+        ["7", 1],
+        ["中", 2],
+        ["🧿", 4],
+      ] as const) {
+        const data = unit.repeat(length);
+        const counted = reserveAttachment({
+          type: "document",
+          source: { type: "text", media_type: "text/plain", data },
+        });
+        const payload = length * weight;
+        expect(reserveText(data), unit).toBe(payload + MESSAGE_OVERHEAD);
+        expect(counted, unit).toBeGreaterThanOrEqual(payload);
+        expect(counted, unit).toBeLessThanOrEqual(payload + 8);
+        if (length >= 264) expect(counted, unit).toBe(payload);
+      }
+    },
+  );
+  test.each([1, 27, 28, 29, 55, 56, 57, 1024])(
+    "property: PNG and JPEG widths %i use identical patch counts and obey model caps",
+    (width) => {
+      for (const height of [28, 29, 56, 57, 1024, 8192]) {
+        const expected = Math.ceil(width / 28) * Math.ceil(height / 28);
+        for (const data of [png(width, height), jpeg(width, height, 60_000)]) {
+          expect(reserveAttachment(image(data))).toBe(Math.max(256, expected));
+          expect(reserveAttachment(image(data), { maxTokensPerImage: 300 })).toBe(
+            Math.min(300, Math.max(256, expected)),
+          );
+        }
+      }
+    },
+  );
 });

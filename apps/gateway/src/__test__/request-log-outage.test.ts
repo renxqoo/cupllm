@@ -67,19 +67,27 @@ function setup(spoolLimit = 10) {
   return { writer, written, outage, log, stored, dropped: () => dropped };
 }
 
-test("symptom: request logs written during a database outage waited in gateway memory", async () => {
-  const { writer, written, outage, log, stored, dropped } = setup();
-  for (const id of ["a", "b", "c"]) log(id);
-  await writer.flush();
-  expect(written).toEqual([]);
-  expect(writer.pendingCount()).toBe(0);
-  expect(stored).toHaveLength(3);
-  outage.code = null;
-  await writer.flush();
-  expect(written.flat().sort()).toEqual(["a", "b", "c"]);
-  expect(stored).toEqual([]);
-  expect(dropped()).toBe(0);
-});
+test.each([1, 2, 3])(
+  "property: recover %i buffered logs across the two-entry flush boundary",
+  async (size) => {
+    const { writer, written, outage, log, stored, dropped } = setup();
+    const ids = ["a", "b", "c"].slice(0, size);
+    try {
+      for (const id of ids) log(id);
+      await writer.flush();
+      expect(written).toEqual([]);
+      expect(writer.pendingCount()).toBe(0);
+      expect(stored).toHaveLength(size);
+      outage.code = null;
+      await writer.flush();
+      expect(written.flat().sort()).toEqual(ids);
+      expect(stored).toEqual([]);
+      expect(dropped()).toBe(0);
+    } finally {
+      await writer.close();
+    }
+  },
+);
 
 test("request logs are dropped and counted if Redis cannot take them either", async () => {
   const { writer, written, log, dropped } = setup(0);

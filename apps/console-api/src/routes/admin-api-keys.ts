@@ -1,8 +1,9 @@
 import {
   apiKeySpendWindowSchema,
-  atomsSchema,
   GatewayError,
   ipCidrListSchema,
+  luaSafeAtomsSchema,
+  MAX_SAFE_TPM_LIMIT_NUMBER,
 } from "@gateway/contracts";
 import { normalizeCidrList } from "@gateway/runtime";
 import type { Hono } from "hono";
@@ -53,9 +54,9 @@ const adminUpdateApiKeySchema = z
     allowed_models: z.array(z.string().trim().min(1).max(150)).max(200).nullable().optional(),
     allowed_ip_cidrs: ipCidrListSchema.optional(),
     rpm_limit: z.number().int().min(1).max(1_000_000).nullable().optional(),
-    tpm_limit: z.number().int().min(1).max(9_007_199_254_740_991).nullable().optional(),
+    tpm_limit: z.number().int().min(1).max(MAX_SAFE_TPM_LIMIT_NUMBER).nullable().optional(),
     max_concurrency: z.number().int().min(1).max(100_000).nullable().optional(),
-    spend_limit_atoms: atomsSchema.nullable().optional(),
+    spend_limit_atoms: luaSafeAtomsSchema.nullable().optional(),
     spend_limit_window: apiKeySpendWindowSchema.nullable().optional(),
     expires_at: z.iso.datetime({ offset: true }).nullable().optional(),
     tags: z.array(z.string().trim().min(1).max(64)).max(32).optional(),

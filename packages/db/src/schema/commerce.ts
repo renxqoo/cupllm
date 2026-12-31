@@ -185,6 +185,22 @@ export const paymentOrders = pgTable(
   ],
 );
 
+export const paymentRefundReceipts = pgTable(
+  "payment_refund_receipts",
+  {
+    provider: text("provider").$type<PaymentProvider>().notNull(),
+    externalRefundId: text("external_refund_id").notNull(),
+    paymentOrderId: uuid("payment_order_id")
+      .notNull()
+      .references(() => paymentOrders.id, { onDelete: "restrict" }),
+    cumulativeFiatCents: integer("cumulative_fiat_cents").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.provider, t.externalRefundId] }),
+    check("payment_refund_receipts_cumulative_fiat_cents_check", sql`${t.cumulativeFiatCents} > 0`),
+  ],
+);
+
 export const paymentRefunds = pgTable(
   "payment_refunds",
   {

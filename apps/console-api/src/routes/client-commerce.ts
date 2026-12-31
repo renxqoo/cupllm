@@ -25,6 +25,7 @@ import {
   parseJsonBody,
   parseOptionalJsonBody,
   parseQuery,
+  RateLimitExceededError,
   requireUuid,
   sliceCursorPage,
   toStatusCode,
@@ -33,6 +34,27 @@ import {
   writeAuditLog,
 } from "../http.ts";
 import { requireClientAuth, requireOrgRole } from "../middleware/org-guard.ts";
+
+function assertAllowedCheckoutRedirectUrl(
+  rawUrl: string | undefined,
+  allowedOrigins: readonly string[],
+  field: "return_url" | "cancel_url",
+): void {
+  if (!rawUrl) return;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new GatewayError(400, "invalid_redirect_url", `${field} must be a valid URL`);
+  }
+  if (parsed.username || parsed.password || !allowedOrigins.includes(parsed.origin)) {
+    throw new GatewayError(
+      400,
+      "invalid_redirect_url",
+      `${field} origin is not in the allowed client origins`,
+    );
+  }
+}
 
 const ordersListQuerySchema = z
   .object({
@@ -229,6 +251,8 @@ export function registerClientCommerceRoutes(app: Hono<ConsoleEnv>, deps: Consol
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const input = await parseJsonBody(c, createTopupOrderInputSchema);
+    assertAllowedCheckoutRedirectUrl(input.return_url, deps.config.clientOrigins, "return_url");
+    assertAllowedCheckoutRedirectUrl(input.cancel_url, deps.config.clientOrigins, "cancel_url");
     const created = await deps.payments.createTopupOrder(input.provider, {
       organizationId: orgId,
       fiatCurrency: input.fiat_currency,
@@ -244,6 +268,8 @@ export function registerClientCommerceRoutes(app: Hono<ConsoleEnv>, deps: Consol
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
     const input = await parseJsonBody(c, createSubscriptionCheckoutInputSchema);
+    assertAllowedCheckoutRedirectUrl(input.return_url, deps.config.clientOrigins, "return_url");
+    assertAllowedCheckoutRedirectUrl(input.cancel_url, deps.config.clientOrigins, "cancel_url");
     const created = await deps.payments.createSubscriptionOrder(input.provider, {
       organizationId: orgId,
       planId: input.plan_id,
@@ -350,6 +376,32 @@ export function registerClientCommerceRoutes(app: Hono<ConsoleEnv>, deps: Consol
     const auth = c.get("auth")!;
     const orgId = requireUuid(c.req.param("orgId"), "orgId");
     await requireOrgRole(c, deps.db, orgId, auth.user.id, ["OWNER", "ADMIN"]);
+    const ip = getClientIp(c) ?? "unknown";
+    const [ipDecision, orgDecision] = await Promise.all([
+      deps.authRateLimiter.checkAndConsumeIpAttempt({
+        scope: "client",
+        ip,
+        bucket: "redeem",
+        maxAttempts: 20,
+        windowSec: 900,
+      }),
+      deps.authRateLimiter.checkAndConsumeIpAttempt({
+        scope: "client",
+        ip: orgId,
+        bucket: "redeem-org",
+        maxAttempts: 10,
+        windowSec: 900,
+      }),
+    ]);
+    if (!ipDecision.allowed || !orgDecision.allowed) {
+      throw new RateLimitExceededError(
+        "Too many redeem code attempts; please try again later",
+        Math.max(
+          !ipDecision.allowed ? ipDecision.retryAfterSec : 0,
+          !orgDecision.allowed ? orgDecision.retryAfterSec : 0,
+        ),
+      );
+    }
     const input = await parseJsonBody(c, claimRedeemCodeInputSchema);
     const claimed = await deps.payments.claimRedeemCode({
       organizationId: orgId,

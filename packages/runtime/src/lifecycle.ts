@@ -46,7 +46,11 @@ export class Lifecycle {
     if (!this.drainController.signal.aborted) {
       this.drainController.abort(new Error("gateway_draining"));
     }
-    for (const handler of this.handlers) handler();
+    for (const handler of this.handlers) {
+      try {
+        handler();
+      } catch {}
+    }
     const cleanupUntil = Date.now() + cleanupMs;
     while ((this.active.size || this.size) && Date.now() < cleanupUntil) await Bun.sleep(20);
     return this.active.size === 0 && this.size === 0;

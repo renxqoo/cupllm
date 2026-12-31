@@ -55,7 +55,7 @@ export type DispatchCandidate = {
   readonly channelKey: CatalogChannelKey;
 };
 
-const OPENROUTER_EXTENSION_KEYS = [
+export const ROUTING_EXTENSION_KEYS: ReadonlySet<string> = new Set([
   "models",
   "route",
   "provider",
@@ -67,7 +67,7 @@ const OPENROUTER_EXTENSION_KEYS = [
   "plugins",
   "context_window_fallbacks",
   "content_policy_fallbacks",
-] as const;
+]);
 
 function stringList(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
@@ -259,7 +259,7 @@ export function stripRoutingExtensions(
 ): Record<string, unknown> {
   let needsCopy = enableThinking;
   if (!needsCopy) {
-    for (const key of OPENROUTER_EXTENSION_KEYS) {
+    for (const key of ROUTING_EXTENSION_KEYS) {
       if (key in clientBody) {
         needsCopy = true;
         break;
@@ -269,7 +269,7 @@ export function stripRoutingExtensions(
   const thinkingFields = enableThinking ? defaultReasoningFields(clientBody, operation) : {};
   if (!needsCopy && clientBody.model === targetModel) return clientBody;
   const copy: Record<string, unknown> = { ...clientBody, ...thinkingFields };
-  for (const key of OPENROUTER_EXTENSION_KEYS) delete copy[key];
+  for (const key of ROUTING_EXTENSION_KEYS) delete copy[key];
   if (operation !== "files" && operation !== "batches") {
     copy.model = targetModel;
   }

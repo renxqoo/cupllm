@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { normalizedEmailSchema } from "./auth.ts";
-import { positiveAtomsSchema, settlementCurrencySchema, signedAtomsSchema } from "./billing.ts";
+import {
+  luaSafeAtomsSchema,
+  luaSafePositiveAtomsSchema,
+  settlementCurrencySchema,
+} from "./billing.ts";
 import { organizationSlugSchema } from "./organizations.ts";
 import { orgOptionalRpmLimitSchema, orgOptionalTpmLimitSchema } from "./risk-control.ts";
 
@@ -31,11 +35,11 @@ export const approveEnterpriseApplicationInputSchema = z
   .object({
     settlement_currency: settlementCurrencySchema.optional(),
     customer_group_id: z.string().trim().min(1).max(64).nullable().optional(),
-    min_balance_atoms: signedAtomsSchema.optional(),
+    min_balance_atoms: luaSafeAtomsSchema.optional(),
     max_concurrency: z.number().int().min(1).max(100_000).optional(),
     rpm_limit: orgOptionalRpmLimitSchema.optional(),
     tpm_limit: orgOptionalTpmLimitSchema.optional(),
-    initial_grant_atoms: positiveAtomsSchema.optional(),
+    initial_grant_atoms: luaSafePositiveAtomsSchema.optional(),
     grant_expires_at: z.iso.datetime({ offset: true }).nullable().optional(),
     review_note: z.string().trim().max(500).nullable().optional(),
   })

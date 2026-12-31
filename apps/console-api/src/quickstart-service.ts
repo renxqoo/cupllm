@@ -1,8 +1,8 @@
 import { timingSafeEqual } from "node:crypto";
 import { grantCreditInTx, type HydratedOrgBalance } from "@gateway/billing";
 import {
-  atomsSchema,
   GatewayError,
+  luaSafeAtomsSchema,
   normalizedEmailSchema,
   quickstartBootstrapInputSchema,
   type AuthUserView,
@@ -56,7 +56,7 @@ export const quickstartBootstrapExtendedSchema = quickstartBootstrapInputSchema
     admin_email: normalizedEmailSchema.optional(),
     admin_password: z.string().min(8).max(128).optional(),
     admin_name: z.string().trim().min(1).max(120).optional(),
-    initial_grant_atoms: atomsSchema.optional(),
+    initial_grant_atoms: luaSafeAtomsSchema.optional(),
     allow_negative_margin: z.boolean().optional(),
   })
   .strict();

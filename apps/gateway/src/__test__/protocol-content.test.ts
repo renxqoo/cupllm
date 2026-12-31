@@ -318,35 +318,40 @@ test("symptom: redacted reasoning leaks through thinking_blocks", async () => {
   }
 });
 
-test("symptom: personal data in text documents and search results skips redaction", async () => {
-  const { bodies, send } = setup(chatReply, { preset: "openai", piiMode: "redact" });
-  const note = `Contact ${email} first`;
-  const response = await send("messages", "/v1/messages", {
-    max_tokens: 16,
-    messages: [
-      {
-        role: "user",
-        content: [
-          { type: "document", source: { type: "text", media_type: "text/plain", data: note } },
-          {
-            type: "document",
-            source: { type: "content", content: [{ type: "text", text: note }] },
-          },
-          {
-            type: "search_result",
-            source: "https://a.example",
-            title: note,
-            content: [{ type: "text", text: note }],
-          },
-        ],
-      },
-    ],
-  });
-  expect(response.status).toBe(200);
-  const sent = JSON.stringify(bodies[0]);
-  expect(sent.split("Contact")).toHaveLength(5);
-  expect(sent).not.toContain(email);
-});
+test.each(Array.from({ length: 7 }, (_, i) => i + 1))(
+  "property: document and search subset %i redacts each address and preserves its neighbors",
+  async (mask) => {
+    const { bodies, send } = setup(chatReply, { preset: "openai", piiMode: "redact" });
+    const note = `Contact ${email} first`;
+    const response = await send("messages", "/v1/messages", {
+      max_tokens: 16,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "document", source: { type: "text", media_type: "text/plain", data: note } },
+            {
+              type: "document",
+              source: { type: "content", content: [{ type: "text", text: note }] },
+            },
+            {
+              type: "search_result",
+              source: "https://a.example",
+              title: note,
+              content: [{ type: "text", text: note }],
+            },
+          ].filter((_, i) => mask & (1 << i)),
+        },
+      ],
+    });
+    expect(response.status).toBe(200);
+    const sent = JSON.stringify(bodies[0]);
+    const fields = (mask & 1) + ((mask >> 1) & 1) + 2 * ((mask >> 2) & 1);
+    expect(sent.split("Contact")).toHaveLength(fields + 1);
+    expect(sent.split("first")).toHaveLength(fields + 1);
+    expect(sent).not.toContain(email);
+  },
+);
 
 test("symptom: a background stream that cannot be opened keeps its reservation", async () => {
   const { bodies, send, holds } = setup(chatReply, { preset: "openai" });

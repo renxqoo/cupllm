@@ -92,28 +92,35 @@ const dummySigner = {
 };
 
 describe("AI protocol, validation, streaming, and usage boundary hardening", () => {
-  test("symptom: prototype keys in Messages block types or Gemini generationConfig crash or bypass validation", () => {
-    expect(() =>
-      decodeRequest(
-        {
-          model: "claude-test",
-          max_tokens: 100,
-          messages: [{ role: "user", content: [{ type: "toString", value: 1 }] }],
-        },
-        "messages",
-      ),
-    ).toThrow(expect.objectContaining({ status: 422, code: "conversion_loss" }));
-
-    expect(() =>
-      decodeRequest(
-        {
-          contents: [{ role: "user", parts: [{ text: "hi" }] }],
-          generationConfig: [],
-        },
-        "gemini",
-      ),
-    ).toThrow(expect.objectContaining({ status: 422, code: "conversion_loss" }));
-  });
+  test.each(Object.getOwnPropertyNames(Object.prototype))(
+    "property: inherited name %s cannot become a Messages block type",
+    (type) => {
+      expect(() =>
+        decodeRequest(
+          {
+            model: "claude-test",
+            max_tokens: 100,
+            messages: [{ role: "user", content: [{ type, value: 1 }] }],
+          },
+          "messages",
+        ),
+      ).toThrow(expect.objectContaining({ status: 422, code: "conversion_loss" }));
+    },
+  );
+  test.each([[], [{}], true, 5, "config"].map((generationConfig) => ({ generationConfig })))(
+    "property: non-object Gemini generationConfig %j fails validation",
+    ({ generationConfig }) => {
+      expect(() =>
+        decodeRequest(
+          {
+            contents: [{ role: "user", parts: [{ text: "hi" }] }],
+            generationConfig,
+          },
+          "gemini",
+        ),
+      ).toThrow(expect.objectContaining({ status: 422, code: "conversion_loss" }));
+    },
+  );
 
   test("symptom: malformed structural reasoning, dual output caps, and empty thinkingLevel leak into StaticProfileValidationError relaxation", async () => {
     const geminiBinding = makeBinding("gemini");
@@ -220,62 +227,83 @@ describe("AI protocol, validation, streaming, and usage boundary hardening", () 
     expect(defaulted.reasoning_effort).toBe("medium");
   });
 
-  test("symptom: case/whitespace finish reasons, snake_case prompt_feedback, and non-string Responses status bypass failure checks", () => {
-    expect(
-      isProviderFailureResponse(
-        { choices: [{ index: 0, message: {}, finish_reason: " ERROR " }] },
-        "chat",
-      ),
-    ).toBe(true);
-    expect(
-      isProviderFailureResponse(
-        { candidates: [{ index: 0, finishReason: " malformed_function_call " }] },
-        "gemini",
-      ),
-    ).toBe(true);
-    expect(isProviderFailureResponse({ status: " EXPIRED ", output: [] }, "responses")).toBe(true);
+  test("property: finish errors and prompt blocks survive spelling, case and surrounding whitespace", () => {
+    for (const gap of ["", " ", "\n\t"]) {
+      for (const transform of [
+        (s: string) => s.toUpperCase(),
+        (s: string) => s.toLowerCase(),
+        (s: string) => s[0]!.toLowerCase() + s.slice(1).toUpperCase(),
+      ]) {
+        const token = (value: string) => gap + transform(value) + gap;
+        expect(
+          isProviderFailureResponse(
+            { choices: [{ index: 0, message: {}, finish_reason: token("error") }] },
+            "chat",
+          ),
+        ).toBe(true);
+        expect(
+          isProviderFailureResponse(
+            { candidates: [{ index: 0, finishReason: token("malformed_function_call") }] },
+            "gemini",
+          ),
+        ).toBe(true);
+        expect(
+          isProviderFailureResponse({ status: token("expired"), output: [] }, "responses"),
+        ).toBe(true);
 
-    expect(() =>
-      assertSuccessfulResponse({ status: " QUEUED ", output: [] }, "responses", undefined, true),
-    ).toThrow(expect.objectContaining({ status: 502, code: "invalid_upstream" }));
-    expect(() =>
-      assertSuccessfulResponse({ status: 123, output: [] }, "responses", undefined, true),
-    ).toThrow(expect.objectContaining({ status: 502, code: "invalid_upstream" }));
-    expect(() =>
-      assertSuccessfulResponse({ status: "   ", output: [] }, "responses", undefined, true),
-    ).toThrow(expect.objectContaining({ status: 502, code: "invalid_upstream" }));
+        expect(() =>
+          assertSuccessfulResponse(
+            { status: token("queued"), output: [] },
+            "responses",
+            undefined,
+            true,
+          ),
+        ).toThrow(expect.objectContaining({ status: 502, code: "invalid_upstream" }));
+        for (const invalid of [123, true, {}, []])
+          expect(() =>
+            assertSuccessfulResponse({ status: invalid, output: [] }, "responses", undefined, true),
+          ).toThrow(expect.objectContaining({ status: 502, code: "invalid_upstream" }));
+        expect(() =>
+          assertSuccessfulResponse({ status: "   ", output: [] }, "responses", undefined, true),
+        ).toThrow(expect.objectContaining({ status: 502, code: "invalid_upstream" }));
 
-    expect(blockedPrompt({ prompt_feedback: { block_reason: "safety" } })).toBe(true);
-    expect(blockedPrompt({ prompt_feedback: { block_reason: "block_reason_unspecified" } })).toBe(
-      false,
-    );
-    expect(() =>
-      assertSuccessfulResponse(
-        {
-          prompt_feedback: { block_reason: "SAFETY" },
-          error: { message: "quota exceeded" },
-        },
-        "gemini",
-        undefined,
-        true,
-      ),
-    ).toThrow(expect.objectContaining({ status: 502, code: "provider_failed" }));
+        for (const key of ["promptFeedback", "prompt_feedback"])
+          for (const field of ["blockReason", "block_reason"]) {
+            expect(blockedPrompt({ [key]: { [field]: token("safety") } })).toBe(true);
+            expect(blockedPrompt({ [key]: { [field]: token("block_reason_unspecified") } })).toBe(
+              false,
+            );
+          }
 
-    const expStream = createProviderStream({
-      source: "responses",
-      target: "responses",
-      usageDialect: "openai",
-      model: "m",
-      overrides: emptyOverrides,
-      upstreamStatus: 200,
-      includeChatUsage: false,
-    });
-    expect(() =>
-      expStream.consume(
-        frame({ type: "response.completed", response: { id: "r1", status: " EXPIRED " } }),
-        false,
-      ),
-    ).toThrow(expect.objectContaining({ status: 502, code: "provider_stream_error" }));
+        expect(() =>
+          assertSuccessfulResponse(
+            {
+              prompt_feedback: { block_reason: "SAFETY" },
+              error: { message: "quota exceeded" },
+            },
+            "gemini",
+            undefined,
+            true,
+          ),
+        ).toThrow(expect.objectContaining({ status: 502, code: "provider_failed" }));
+
+        const expStream = createProviderStream({
+          source: "responses",
+          target: "responses",
+          usageDialect: "openai",
+          model: "m",
+          overrides: emptyOverrides,
+          upstreamStatus: 200,
+          includeChatUsage: false,
+        });
+        expect(() =>
+          expStream.consume(
+            frame({ type: "response.completed", response: { id: "r1", status: token("expired") } }),
+            false,
+          ),
+        ).toThrow(expect.objectContaining({ status: 502, code: "provider_stream_error" }));
+      }
+    }
   });
 
   test("symptom: hasGeneratedResponseOutput, classifyProviderResponseError, and createStoredResponseStream miss valid outputs or misclassify shapes", async () => {
@@ -505,25 +533,34 @@ describe("AI protocol, validation, streaming, and usage boundary hardening", () 
     );
     expect(recovered?.output_tokens).toBe("500");
 
-    const max38 = "9".repeat(38);
-    expect(() =>
-      extractFinalUsage(
-        { usageMetadata: { promptTokenCount: max38, toolUsePromptTokenCount: "1" } },
+    const limit = 10n ** 38n - 1n;
+    for (const part of [1n, 2n, 10n ** 19n, limit / 2n]) {
+      const max38 = String(limit + 1n - part);
+      const fitting = String(limit - part);
+      const sum = extractFinalUsage(
+        { usageMetadata: { promptTokenCount: fitting, toolUsePromptTokenCount: String(part) } },
         "gemini",
-      ),
-    ).toThrow(expect.objectContaining({ status: 502, code: "invalid_upstream_usage" }));
-    expect(() =>
-      extractFinalUsage(
-        {
-          usageMetadata: {
-            promptTokenCount: "1",
-            candidatesTokenCount: max38,
-            thoughtsTokenCount: "1",
+      );
+      expect(sum?.input_tokens).toBe(String(limit));
+      expect(() =>
+        extractFinalUsage(
+          { usageMetadata: { promptTokenCount: max38, toolUsePromptTokenCount: String(part) } },
+          "gemini",
+        ),
+      ).toThrow(expect.objectContaining({ status: 502, code: "invalid_upstream_usage" }));
+      expect(() =>
+        extractFinalUsage(
+          {
+            usageMetadata: {
+              promptTokenCount: "1",
+              candidatesTokenCount: max38,
+              thoughtsTokenCount: String(part),
+            },
           },
-        },
-        "gemini",
-      ),
-    ).toThrow(expect.objectContaining({ status: 502, code: "invalid_upstream_usage" }));
+          "gemini",
+        ),
+      ).toThrow(expect.objectContaining({ status: 502, code: "invalid_upstream_usage" }));
+    }
 
     expect(() => extractRequestPricingMetrics("videos", { seconds: "", duration: 10 })).toThrow(
       expect.objectContaining({ status: 400, code: "invalid_request" }),

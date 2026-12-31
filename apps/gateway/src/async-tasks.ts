@@ -50,8 +50,19 @@ export function registerAsyncTaskRoutes(app: Hono<GatewayHonoEnv>, deps: Gateway
       const limit = Number.isFinite(rawLimit)
         ? Math.min(100, Math.max(1, Math.trunc(rawLimit)))
         : 20;
-      const rawOffset = Number(c.req.query("offset") ?? "0");
-      const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0;
+      const rawOffsetParam = c.req.query("offset");
+      let offset = 0;
+      if (rawOffsetParam !== undefined) {
+        const trimmedOffset = rawOffsetParam.trim();
+        if (!/^\d+$/.test(trimmedOffset)) {
+          throw new GatewayError(400, "invalid_request", "Invalid offset parameter");
+        }
+        const parsedOffset = Number(trimmedOffset);
+        if (!Number.isSafeInteger(parsedOffset) || parsedOffset < 0 || parsedOffset > 1_000_000) {
+          throw new GatewayError(400, "invalid_request", "offset must be between 0 and 1000000");
+        }
+        offset = parsedOffset;
+      }
 
       if (apiKey.allowedModels !== null && apiKey.allowedModels.length === 0) {
         return c.json({ object: "list", data: [], total: 0 });

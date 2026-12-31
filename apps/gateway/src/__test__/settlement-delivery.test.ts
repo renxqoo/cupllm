@@ -44,37 +44,43 @@ function chat(fields: object = {}): Request {
   });
 }
 
-test("symptom: a Redis outage answered with two different error codes", async () => {
-  const fx = makeGatewayUnitFixture({ upstreamBaseUrl: serve(json) });
-  cleanups.push(() => fx.close());
-  const down = async () => {
-    throw new QuotaUnavailableError("connect ECONNREFUSED 10.0.0.7:6379");
-  };
-  const quotaGuard = new Proxy(fx.quotaGuard, {
-    get: (target, key) =>
-      key === "reserve" || key === "isKeyRevoked" ? down : Reflect.get(target, key),
-  });
-  const deps = { ...fx.deps, quotaGuard };
-  const answers = [
-    await proxyInferenceRequest({ deps, operation: "chat", request: chat() }),
-    await proxyCountTokensRequest({
-      deps,
-      protocol: "messages",
-      request: new Request("http://gw.local/v1/messages/count_tokens", {
-        method: "POST",
-        headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
-        body: JSON.stringify({ model: "gpt-4o", messages: [{ role: "user", content: "hi" }] }),
-      }),
-    }),
-  ];
-  for (const answer of answers) {
+test.each(["reserve", "isKeyRevoked", "countRequest"] as const)(
+  "property: a Redis outage at %s fails admission with the same public error",
+  async (operation) => {
+    const fx = makeGatewayUnitFixture({ upstreamBaseUrl: serve(json) });
+    cleanups.push(() => fx.close());
+    const down = async () => {
+      throw new QuotaUnavailableError("connect ECONNREFUSED 10.0.0.7:6379");
+    };
+    const quotaGuard = new Proxy(fx.quotaGuard, {
+      get: (target, key) => (key === operation ? down : Reflect.get(target, key)),
+    });
+    const deps = { ...fx.deps, quotaGuard };
+    const answer =
+      operation === "reserve"
+        ? await proxyInferenceRequest({ deps, operation: "chat", request: chat() })
+        : await proxyCountTokensRequest({
+            deps,
+            protocol: "messages",
+            request: new Request("http://gw.local/v1/messages/count_tokens", {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${TEST_RAW_KEY}`,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify({
+                model: "gpt-4o",
+                messages: [{ role: "user", content: "hi" }],
+              }),
+            }),
+          });
     const body = await answer.text();
     expect(answer.status, body).toBe(503);
     expect(body).toContain("quota_unavailable");
     expect(body).toContain("Quota service is temporarily unavailable");
     expect(body).not.toContain("10.0.0.7");
-  }
-});
+  },
+);
 
 test("symptom: requests were still answered while the billing database was down", async () => {
   let calls = 0;
@@ -586,6 +592,40 @@ test("symptom: background settlement rejection throwing an error preserves journ
 });
 
 test.each([false, true])(
+  "property: Redis-only recovery retains the hold without confirming success (async %p)",
+  async (asyncDelivery) => {
+    const fx = makeGatewayUnitFixture({ upstreamBaseUrl: serve(json) });
+    cleanups.push(() => fx.close());
+    const settlementBatcher: SettlementBatcher = {
+      ...fx.deps.settlementBatcher,
+      acceptsAsyncDelivery: () => asyncDelivery,
+      async submit(item) {
+        return {
+          requestId: item.requestId,
+          organizationId: item.organizationId,
+          chargeId: null,
+          status: "ERROR",
+          recoveryPending: true,
+          subDeductedAtoms: 0n,
+          grantDeductedAtoms: 0n,
+          cashDeductedAtoms: 0n,
+        };
+      },
+    };
+    const response = await proxyInferenceRequest({
+      deps: { ...fx.deps, settlementBatcher },
+      operation: "chat",
+      request: chat(),
+    });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: { code: "billing_unavailable" } });
+    expect((await fx.quotaGuard.inspectOrgState(fx.apiKeyRecord.organizationId))?.holdsCount).toBe(
+      1,
+    );
+  },
+);
+
+test.each([false, true])(
   "when acceptsAsyncDelivery returns false, settlement falls back to synchronous backpressure and refuses failures with 503 (stream %p)",
   async (stream) => {
     const fx = makeGatewayUnitFixture({
@@ -635,11 +675,13 @@ test.each([false, true])(
     const outcome = await requestPromise;
     if (stream) {
       expect(outcome.status).toBe(200);
-      expect(outcome.text).toContain("PG_UNAVAILABLE");
+      expect(outcome.text).toContain("billing_unavailable");
+      expect(outcome.text).not.toContain("PG_UNAVAILABLE");
       expect(outcome.text).not.toContain("data: [DONE]");
     } else {
       expect(outcome.status).toBe(503);
-      expect(outcome.text).toContain("PG_UNAVAILABLE");
+      expect(outcome.text).toContain("billing_unavailable");
+      expect(outcome.text).not.toContain("PG_UNAVAILABLE");
       expect(outcome.text).not.toContain("Hello");
     }
     expect((await fx.quotaGuard.inspectOrgState(fx.apiKeyRecord.organizationId))?.holdsCount).toBe(

@@ -48,8 +48,73 @@ const SECRET_PARAMS = new Set([
   "x-amz-security-token",
 ]);
 
-export function redactUpstreamMessage(message: string, url: URL, secret: string): string {
-  const secrets = new Set([secret, url.password]);
+const SECRET_JSON_KEYS = new Set([
+  "apikey",
+  "api_key",
+  "secretaccesskey",
+  "secret_access_key",
+  "sessiontoken",
+  "session_token",
+  "access_token",
+  "accesstoken",
+  "private_key",
+  "privatekey",
+  "secretkey",
+  "secret_key",
+  "client_secret",
+  "clientsecret",
+  "refresh_token",
+  "refreshtoken",
+  "token",
+  "password",
+]);
+
+const SECRET_HEADERS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "api-key",
+  "x-api-key",
+  "x-goog-api-key",
+  "x-amz-security-token",
+]);
+
+function collectSecretValues(secret: string, headers?: Headers, authHeaderName?: string): string[] {
+  const out = [secret];
+  const trimmed = secret.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof v === "string" && SECRET_JSON_KEYS.has(k.toLowerCase())) {
+            out.push(v);
+          }
+        }
+      }
+    } catch {}
+  }
+  if (headers) {
+    const extraHeader = authHeaderName?.toLowerCase();
+    headers.forEach((value, name) => {
+      const lower = name.toLowerCase();
+      if (!SECRET_HEADERS.has(lower) && lower !== extraHeader) return;
+      out.push(value);
+      const space = value.indexOf(" ");
+      if (space > 0 && space + 1 < value.length) {
+        out.push(value.slice(space + 1).trim());
+      }
+    });
+  }
+  return out;
+}
+
+export function redactUpstreamMessage(
+  message: string,
+  url: URL,
+  secret: string,
+  extraSecrets?: readonly string[],
+): string {
+  const secrets = new Set([secret, url.password, ...(extraSecrets ?? [])]);
   for (const [name, value] of url.searchParams)
     if (SECRET_PARAMS.has(name.toLowerCase()) || value === secret) secrets.add(value);
   const spellings = [...secrets]
@@ -110,6 +175,8 @@ export async function sendProbe(
   const { url, method, body, auth } = request;
   const signal = AbortSignal.timeout(input.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const startedAt = performance.now();
+  const headers = new Headers(request.headers);
+  const authHeaderName = auth.scheme === "header" ? auth.header_name : undefined;
   const answer = (
     httpStatus: number | null,
     payload: unknown,
@@ -120,10 +187,14 @@ export async function sendProbe(
     payload,
     error: error && {
       code: error.code,
-      message: redactUpstreamMessage(error.message, url, input.secret).slice(0, MAX_MESSAGE_LENGTH),
+      message: redactUpstreamMessage(
+        error.message,
+        url,
+        input.secret,
+        collectSecretValues(input.secret, headers, authHeaderName),
+      ).slice(0, MAX_MESSAGE_LENGTH),
     },
   });
-  const headers = new Headers(request.headers);
   try {
     await applyAuthToRequest({
       auth,

@@ -52,12 +52,15 @@ function buildStripeRefundEvent(
     fiatCents: number;
     refundRequestId?: string | undefined;
   }[],
+  fallbackExternalOrderIds?: readonly string[],
 ): P.VerifiedWebhookEvent {
+  const fallbacks = fallbackExternalOrderIds?.filter((id) => id && id !== externalOrderId);
   return {
     type: eventType,
     provider: "stripe",
     orderId,
     externalOrderId,
+    ...(fallbacks?.length ? { fallbackExternalOrderIds: fallbacks } : {}),
     externalRefundId,
     fiatCents,
     fiatCurrency,
@@ -66,11 +69,12 @@ function buildStripeRefundEvent(
   };
 }
 
-function handleCheckoutCompletedEvent(
+async function handleCheckoutCompletedEvent(
   type: "checkout.session.completed" | "checkout.session.async_payment_succeeded",
   obj: Record<string, unknown>,
   orderId: string | undefined,
-): P.VerifiedWebhookEvent | null {
+  getJson: JsonFetcher,
+): Promise<P.VerifiedWebhookEvent | null> {
   if (type === "checkout.session.completed" && obj.payment_status !== "paid") return null;
   if (
     type === "checkout.session.async_payment_succeeded" &&
@@ -79,11 +83,21 @@ function handleCheckoutCompletedEvent(
   ) {
     return null;
   }
+  let resolvedExternalId = idOf(obj.payment_intent);
+  if (!resolvedExternalId) {
+    const expandedInv = rec(obj.invoice);
+    resolvedExternalId = idOf(expandedInv?.payment_intent) ?? idOf(expandedInv?.charge);
+    const invId = !resolvedExternalId ? idOf(obj.invoice) : undefined;
+    if (invId) {
+      const inv = await getJson(`/v1/invoices/${enc(invId)}`, "invoice");
+      resolvedExternalId = idOf(inv.payment_intent) ?? idOf(inv.charge);
+    }
+  }
   return {
     type: "order.paid",
     provider: "stripe",
     orderId: reqStr(orderId ?? str(obj.client_reference_id), "order_id"),
-    externalId: idOf(obj.payment_intent) ?? reqStr(obj.id, "session.id"),
+    externalId: resolvedExternalId ?? reqStr(obj.id, "session.id"),
     fiatCurrency: fiat(obj.currency),
     fiatAmountCents: posInt(obj.amount_total, "amount_total"),
     externalSubscriptionId: str(obj.subscription),
@@ -119,11 +133,13 @@ function handleInvoicePaidEvent(obj: Record<string, unknown>): P.VerifiedWebhook
     unixIso(period?.end ?? obj.period_end, "period.end"),
   ];
   if (periodEnd <= periodStart) fail("INVALID_WEBHOOK_PAYLOAD", "Invalid invoice period");
+  const externalPaymentId = idOf(obj.payment_intent) ?? idOf(obj.charge);
   return {
     type: "subscription.renewed",
     provider: "stripe",
     externalSubscriptionId,
     externalInvoiceId: reqStr(obj.id, "invoice.id"),
+    ...(externalPaymentId ? { externalPaymentId } : {}),
     periodStart,
     periodEnd,
     externalInvoicePdfUrl: invUrl(obj),
@@ -155,14 +171,20 @@ function handleRefundOrDisputeEvent(
   if (!isDispute && obj.status !== "succeeded") return null;
   const label = isDispute ? "dispute" : "refund";
   const refundRequestId = isDispute ? undefined : str(rec(obj.metadata)?.refund_request_id);
+  const primaryExternalId = idOf(obj.payment_intent) ?? idOf(obj.charge);
+  const fallbacks = [idOf(obj.charge), idOf(obj.invoice)].filter((v): v is string =>
+    Boolean(v && v !== primaryExternalId),
+  );
   return buildStripeRefundEvent(
     isDispute ? "order.chargeback" : "order.refunded",
     orderId,
-    idOf(obj.payment_intent) ?? idOf(obj.charge),
+    primaryExternalId,
     reqStr(obj.id, `${label}.id`),
     posInt(obj.amount, `${label}.amount`),
     fiat(obj.currency),
     refundRequestId,
+    undefined,
+    fallbacks,
   );
 }
 
@@ -214,6 +236,9 @@ async function handleChargeRefundedEvent(
     };
   });
   const latest = items.at(-1)!;
+  const fallbacks = [str(obj.id), idOf(obj.invoice)].filter((v): v is string =>
+    Boolean(v && v !== externalOrderId),
+  );
   return buildStripeRefundEvent(
     "order.refunded",
     orderId,
@@ -223,6 +248,7 @@ async function handleChargeRefundedEvent(
     currency,
     latest.refundRequestId,
     items,
+    fallbacks,
   );
 }
 
@@ -321,7 +347,7 @@ export function createStripeAdapter(cfg: P.StripeAdapterConfig): P.PaymentAdapte
       switch (type) {
         case "checkout.session.completed":
         case "checkout.session.async_payment_succeeded":
-          return handleCheckoutCompletedEvent(type, obj, orderId);
+          return handleCheckoutCompletedEvent(type, obj, orderId, getJson);
         case "checkout.session.expired":
         case "checkout.session.async_payment_failed":
           return handleCheckoutFailedEvent(type, obj, orderId);
@@ -353,6 +379,12 @@ export function createStripeAdapter(cfg: P.StripeAdapterConfig): P.PaymentAdapte
         }
         target =
           resolved ?? fail("MISSING_PAYMENT_INTENT", "Stripe session missing payment_intent", 409);
+      } else if (target.startsWith("in_")) {
+        const inv = await getJson(`/v1/invoices/${enc(target)}`, "invoice");
+        target =
+          idOf(inv.payment_intent) ??
+          idOf(inv.charge) ??
+          fail("MISSING_PAYMENT_INTENT", "Stripe invoice missing payment_intent", 409);
       }
       const p = new URLSearchParams({
         [target.startsWith("ch_") ? "charge" : "payment_intent"]: target,

@@ -275,6 +275,18 @@ describe("Order refund, webhook, checkout, and invoice hardening regressions", (
 
   test("symptom: partial REFUND on SUBSCRIPTION order cancels entire subscription and claws back 100% allowance", async () => {
     const { db, state } = createInMemoryPaymentsDb({
+      walletTxs: [
+        {
+          id: crypto.randomUUID(),
+          idempotency_key: `payment_order:${SUB_ORDER_ID}`,
+          reference_type: "payment_order",
+          reference_id: SUB_ORDER_ID,
+          subscription_id: SUB_ID,
+          kind: "SUBSCRIPTION_GRANT",
+          cash_delta_atoms: 0n,
+          sub_delta_atoms: 5_000_000_000n,
+        },
+      ],
       wallets: makeWallet(5_000_000_000n),
       orders: new Map([
         [

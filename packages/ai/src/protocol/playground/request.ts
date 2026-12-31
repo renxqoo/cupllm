@@ -153,22 +153,38 @@ export function readPlaygroundResponse(
   return { text: JSON.stringify(body, null, 2), reasoning: "" };
 }
 
+const SAFE_PLAYGROUND_DATA_IMAGE_RE =
+  /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\s]+$/i;
+
+function isSafePlaygroundImageUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (SAFE_PLAYGROUND_DATA_IMAGE_RE.test(trimmed)) return true;
+  if (!URL.canParse(trimmed)) return false;
+  const parsed = new URL(trimmed);
+  return parsed.protocol === "https:" || parsed.protocol === "http:";
+}
+
 export function playgroundImageUrls(body: Record<string, unknown>): string[] {
   const urls: string[] = [];
+  const pushSafe = (candidate: string) => {
+    const trimmed = candidate.trim();
+    if (isSafePlaygroundImageUrl(trimmed)) urls.push(trimmed);
+  };
   for (const item of Array.isArray(body.data) ? body.data : []) {
-    if (typeof item === "string") urls.push(item);
+    if (typeof item === "string") pushSafe(item);
     else {
       const image = optionalObject(item);
-      if (typeof image.url === "string") urls.push(image.url);
+      if (typeof image.url === "string") pushSafe(image.url);
       else if (typeof image.b64_json === "string") {
-        urls.push(`data:image/png;base64,${image.b64_json}`);
+        pushSafe(`data:image/png;base64,${image.b64_json}`);
       }
     }
   }
   for (const url of Array.isArray(optionalObject(body.data).image_urls)
     ? (optionalObject(body.data).image_urls as unknown[])
     : []) {
-    if (typeof url === "string") urls.push(url);
+    if (typeof url === "string") pushSafe(url);
   }
   return urls;
 }

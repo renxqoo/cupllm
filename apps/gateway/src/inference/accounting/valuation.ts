@@ -2,6 +2,7 @@ import { hidesNoOutput } from "@gateway/ai";
 import type { Usage } from "@gateway/ai/values";
 import type { SettlementItem } from "@gateway/billing";
 import {
+  nullablePgText,
   reportSystemEvent,
   type AsyncTaskRequestPricingContext,
   type PricingSnapshotSummary,
@@ -121,7 +122,9 @@ export function createRequestValuation(deps: GatewayDeps, ctx: RequestContext): 
     requestMetrics,
     inputCharacters,
     clientBody,
+    reservationMeasurement,
   } = ctx.decoded;
+  const customRequestBody: JsonBody = reservationMeasurement?.requestBody ?? clientBody;
   const executionMode = operation === "batches" ? "BATCH" : "SYNC";
   const planCache = getPlanResolutionCache(snapshot.pricingPlan);
   const outputBound = requestedOutputLimit(admitted, ctx.decoded);
@@ -245,9 +248,9 @@ export function createRequestValuation(deps: GatewayDeps, ctx: RequestContext): 
       if (!cached) {
         cached = {
           requestMetrics,
-          customMetrics: readCustomMetrics(compiled, clientBody),
+          customMetrics: readCustomMetrics(compiled, customRequestBody),
           baselineCustomMetrics: compiled.baselineSupplier
-            ? readCustomMetrics(compiled.baselineSupplier, clientBody)
+            ? readCustomMetrics(compiled.baselineSupplier, customRequestBody)
             : undefined,
           attrs: pricingAttrs,
           outputBound,
@@ -258,9 +261,9 @@ export function createRequestValuation(deps: GatewayDeps, ctx: RequestContext): 
     }
     return {
       requestMetrics,
-      customMetrics: readCustomMetrics(compiled, clientBody, responseBody),
+      customMetrics: readCustomMetrics(compiled, customRequestBody, responseBody),
       baselineCustomMetrics: compiled.baselineSupplier
-        ? readCustomMetrics(compiled.baselineSupplier, clientBody, responseBody)
+        ? readCustomMetrics(compiled.baselineSupplier, customRequestBody, responseBody)
         : undefined,
       attrs: pricingAttrs,
       outputBound,
@@ -558,13 +561,15 @@ export function createRequestValuation(deps: GatewayDeps, ctx: RequestContext): 
         subsidyAtoms,
         fxRateSnapshot,
         pricingSnapshot,
-        responseId: storedResponseId ?? input.responseId ?? null,
+        responseId: nullablePgText(storedResponseId ?? input.responseId, 256),
         latencyMs: Math.max(0, Math.trunc(input.latencyMs)),
         ttftMs:
           input.ttftMs !== undefined && input.ttftMs !== null
             ? Math.max(0, Math.trunc(input.ttftMs))
             : null,
-        ...(input.errorCode !== undefined ? { errorCode: input.errorCode } : {}),
+        ...(input.errorCode !== undefined
+          ? { errorCode: nullablePgText(input.errorCode, 128) ?? undefined }
+          : {}),
       };
       return { item, price, supplier, usage: accepted.usage };
     },

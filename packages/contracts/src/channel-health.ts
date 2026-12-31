@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { atomsSchema, currencySchema } from "./billing.ts";
+import { currencySchema, luaSafeAtomsSchema } from "./billing.ts";
 
 export const channelForcedStatusSchema = z.enum(["NORMAL", "DRAINING", "DISABLED"]);
 
@@ -104,8 +104,8 @@ export const upstreamBalanceSnapshotSchema = z
 export const fallbackSubsidyPolicySchema = z
   .object({
     enabled: z.boolean().default(false),
-    max_subsidy_per_request_atoms: atomsSchema.optional(),
-    max_subsidy_per_hour_atoms: atomsSchema.optional(),
+    max_subsidy_per_request_atoms: luaSafeAtomsSchema.optional(),
+    max_subsidy_per_hour_atoms: luaSafeAtomsSchema.optional(),
   })
   .strict()
   .superRefine((policy, ctx) => {

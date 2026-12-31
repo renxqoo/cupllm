@@ -88,8 +88,9 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
     deps.quotaGuard.releaseHold(apiKey.organizationId, requestId).catch(() => undefined);
 
   const recoveryOwnsHold = (result: SettlementItemResult) =>
-    streamRecorded &&
-    (result.errorCode === "settlement_claimed" || result.errorCode === BILLING_UNAVAILABLE.code);
+    result.recoveryPending ||
+    (streamRecorded &&
+      (result.errorCode === "settlement_claimed" || result.errorCode === BILLING_UNAVAILABLE.code));
 
   const finishLater = async (
     settlement: Promise<SettlementItemResult>,
@@ -277,9 +278,10 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
         }
         if (result.status === "ERROR") {
           throw new BillingError(
-            result.errorCode ?? "SETTLEMENT_ERROR",
-            result.error ?? "Settlement failed",
-            503,
+            BILLING_UNAVAILABLE.code,
+            BILLING_UNAVAILABLE.message,
+            BILLING_UNAVAILABLE.status,
+            { cause: result.error ?? result.errorCode ?? "SETTLEMENT_ERROR" },
           );
         }
         return { chargeId: result.chargeId ?? item.id ?? null, ...costs };
@@ -288,9 +290,9 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
         if (!pending && !preserveHold && !journalRecorded && !streamRecorded) await releaseHold();
         if (error instanceof BillingError) throw error;
         throw new BillingError(
-          "SETTLEMENT_ERROR",
-          error instanceof Error ? error.message : "Settlement failed",
-          503,
+          BILLING_UNAVAILABLE.code,
+          BILLING_UNAVAILABLE.message,
+          BILLING_UNAVAILABLE.status,
           { cause: error },
         );
       } finally {
@@ -309,6 +311,7 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
         activeSubsidyToken = null;
       }
       try {
+        if (streamRecorded) return;
         const shouldLogRow =
           input.recordErrorCharge === true || deps.config.requestLogMode === "all";
         if (shouldLogRow) {

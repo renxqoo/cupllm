@@ -449,9 +449,11 @@ export class VertexTokens {
           }),
           signal: timeout,
         });
-        const bytes = await readBounded(response.body, 16384, timeout);
-        if (!response.ok)
+        if (!response.ok) {
+          void response.body?.cancel().catch(() => undefined);
           throw new GatewayError(503, "cloud_auth_failed", "Cloud authentication failed");
+        }
+        const bytes = await readBounded(response.body, 16384, timeout);
         let data: Record<string, unknown>;
         try {
           data = providerObject(JSON.parse(new TextDecoder().decode(bytes)));

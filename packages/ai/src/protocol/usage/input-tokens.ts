@@ -67,20 +67,27 @@ function geminiPartTokenUnits(entry: unknown, meter: InputMeter): number {
   return total;
 }
 
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 function documentTokens(source: unknown, meter: InputMeter): number {
-  const { type, data, media_type: mime, file_id: file } = optionalObject(source);
+  const obj = optionalObject(source);
+  const { type, data, media_type: mime, file_id: file, url } = obj;
   let estimate = 0;
-  for (const [key, child] of Object.entries(optionalObject(source)))
+  for (const [key, child] of Object.entries(obj))
     estimate +=
       key === "data" && typeof child === "string" && child.length > 256
         ? 256
         : collectTokenUnits(child, meter);
+  const hasPayload = typeof data === "string" && data.length > 0;
+  const hasUrl = typeof url === "string" && url.length > 0;
   return meter.rules.attachment({
     kind: "file",
     estimate,
     ...(typeof mime === "string" ? { mime } : {}),
     ...(typeof data === "string" ? (type === "text" ? { text: data } : { data }) : {}),
-    sized: file !== undefined || type === "content",
+    sized: (nonEmptyString(file) || type === "content") && !hasPayload && !hasUrl,
   });
 }
 
@@ -89,12 +96,18 @@ function imageTokens(part: Record<string, unknown>, meter: InputMeter): number {
   const url =
     typeof part.image_url === "string" ? part.image_url : optionalObject(part.image_url).url;
   const data =
-    source.data ?? (typeof url === "string" && url.startsWith("data:") ? url : undefined);
+    source.data ??
+    (typeof url === "string" && url.slice(0, 5).toLowerCase() === "data:" ? url : undefined);
+  const hasFileId = nonEmptyString(source.file_id) || nonEmptyString(part.file_id);
+  const hasPayload =
+    (typeof data === "string" && data.length > 0) ||
+    (typeof url === "string" && url.length > 0) ||
+    (typeof source.url === "string" && source.url.length > 0);
   return meter.rules.attachment({
     kind: "image",
     estimate: 256,
     ...(typeof data === "string" ? { data } : {}),
-    sized: source.file_id !== undefined || part.file_id !== undefined,
+    sized: hasFileId && !hasPayload,
   });
 }
 
@@ -154,7 +167,8 @@ function contentTokenUnits(
     }
     if (part.type === "video_url") {
       const { url } = optionalObject(part.video_url);
-      const data = typeof url === "string" && url.startsWith("data:") ? url : undefined;
+      const data =
+        typeof url === "string" && url.slice(0, 5).toLowerCase() === "data:" ? url : undefined;
       meter.mediaTokens += meter.rules.attachment({
         kind: "video",
         estimate: videoTokenEstimate(data),
@@ -198,16 +212,29 @@ function contentTokenUnits(
         });
       } else if (part.type === "document" && key === "source") {
         meter.mediaTokens += documentTokens(child, meter);
+      } else if (part.type === "file" && key === "file") {
+        const fileObj = optionalObject(child);
+        const hasFileData = typeof fileObj.file_data === "string" && fileObj.file_data.length > 0;
+        const hasFileUrl = typeof fileObj.file_url === "string" && fileObj.file_url.length > 0;
+        const hasFileId = nonEmptyString(fileObj.file_id);
+        if (hasFileData || hasFileUrl || hasFileId) {
+          meter.mediaTokens += meter.rules.attachment({
+            kind: "file",
+            estimate: 256,
+            ...(hasFileData ? { data: fileObj.file_data as string } : {}),
+            sized: hasFileId && !hasFileData && !hasFileUrl,
+          });
+        } else {
+          total += collectTokenUnits(child, meter);
+        }
       } else if (
-        (part.type === "file" && key === "file" && optionalObject(child).file_data) ||
-        (part.type === "input_file" &&
-          (key === "file_data" || key === "file_url" || key === "file_id"))
+        part.type === "input_file" &&
+        (key === "file_data" || key === "file_url" || (key === "file_id" && nonEmptyString(child)))
       ) {
-        const data = part.type === "file" ? optionalObject(child).file_data : child;
         meter.mediaTokens += meter.rules.attachment({
           kind: "file",
           estimate: 256,
-          ...(typeof data === "string" && key !== "file_url" && key !== "file_id" ? { data } : {}),
+          ...(typeof child === "string" && key === "file_data" ? { data: child } : {}),
           sized: key === "file_id",
         });
       } else {

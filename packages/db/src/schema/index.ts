@@ -35,6 +35,7 @@ import { schemaMigrations } from "./columns.ts";
 import {
   invoices,
   paymentOrders,
+  paymentRefundReceipts,
   paymentRefunds,
   plans,
   redeemCodeClaims,
@@ -116,6 +117,7 @@ export const userTables = {
   plans,
   subscriptions,
   paymentOrders,
+  paymentRefundReceipts,
   paymentRefunds,
   invoices,
   redeemCodes,
@@ -185,6 +187,7 @@ export {
   plans,
   subscriptions,
   paymentOrders,
+  paymentRefundReceipts,
   paymentRefunds,
   invoices,
   redeemCodes,

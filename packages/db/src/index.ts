@@ -1,3 +1,4 @@
+export { pgText, nullablePgText } from "./pg-text.ts";
 export { extractPgCode, extractPgConstraint, isPgContention, isPgUnavailable } from "./pg-error.ts";
 export {
   DB_POOL_PROFILES,
@@ -92,6 +93,7 @@ export {
   orgRoutingPreferences,
   organizations,
   paymentOrders,
+  paymentRefundReceipts,
   paymentRefunds,
   plans,
   platformSettings,

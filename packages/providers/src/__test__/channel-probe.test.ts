@@ -397,7 +397,7 @@ describe("channel probe, model discovery, and balance probe", () => {
     const spellings = [secret, encodeURIComponent(secret)];
     const result = await testChannelConnection({
       providerPreset: preset,
-      baseUrl: "https://api.example.com",
+      baseUrl: "http://127.0.0.1:18080",
       secret,
       allowPrivateUpstream: true,
       fetchImpl: mockFetch(async (url) =>

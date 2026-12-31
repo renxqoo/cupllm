@@ -276,6 +276,7 @@ describe("R2 adapter security regressions (C1, H3, M4)", () => {
       provider: "stripe",
       orderId: undefined,
       externalOrderId: "pi_resolved_100",
+      fallbackExternalOrderIds: ["ch_1"],
       externalRefundId: "re_unexp_2",
       fiatCents: 400,
       fiatCurrency: "USD",

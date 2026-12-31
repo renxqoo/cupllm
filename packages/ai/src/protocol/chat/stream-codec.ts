@@ -2,6 +2,7 @@ import { isPlainObject, text } from "../../values/errors.ts";
 import type { StreamCodec, StreamNonTextOutput } from "../ir/stream.ts";
 import { hasExtraPayload } from "../shared/native-payload.ts";
 import { omitChatPath } from "../wire/conversation-text.ts";
+import { readChatImages } from "./images.ts";
 import { createChatStreamDecoder } from "./stream-decode.ts";
 import { createChatStreamWriter } from "./stream-write.ts";
 
@@ -38,12 +39,22 @@ function hasRedactedThinkingBlock(blocks: unknown): boolean {
   return false;
 }
 
+function hasEncryptedReasoningDetail(details: unknown): boolean {
+  if (!Array.isArray(details)) return false;
+  for (let i = 0; i < details.length; i++) {
+    const detail = details[i];
+    if (isPlainObject(detail) && text(detail.data).length > 0) return true;
+  }
+  return false;
+}
+
 export function hasChatMessagePayload(
   message: unknown,
   reasoningPath?: readonly string[],
 ): boolean {
   if (!isPlainObject(message)) return false;
   if (hasRedactedThinkingBlock(message.thinking_blocks)) return true;
+  if (hasEncryptedReasoningDetail(message.reasoning_details)) return true;
   const singleReasoningKey = reasoningPath?.length === 1 ? reasoningPath[0] : undefined;
   const nestedReasoningPath = reasoningPath && reasoningPath.length > 1 ? reasoningPath : undefined;
   const inspect = nestedReasoningPath ? omitChatPath(message, nestedReasoningPath) : message;
@@ -73,6 +84,23 @@ function hasChatNativePayload(
   return undefined;
 }
 
+export function hasChatNonTextMessage(message: unknown): boolean {
+  if (!isPlainObject(message)) return false;
+  return (
+    (isPlainObject(message.audio) && text(message.audio.data).length > 0) ||
+    readChatImages(message.images).length > 0 ||
+    hasRedactedThinkingBlock(message.thinking_blocks) ||
+    hasEncryptedReasoningDetail(message.reasoning_details)
+  );
+}
+
+function hasChatNonTextOutput(_type: string, body: Record<string, unknown>): boolean {
+  return (
+    Array.isArray(body.choices) &&
+    body.choices.some((choice) => isPlainObject(choice) && hasChatNonTextMessage(choice.delta))
+  );
+}
+
 export const chatStreamCodec: StreamCodec = {
   delivery: "interleaved",
   signsReasoning: false,
@@ -81,6 +109,7 @@ export const chatStreamCodec: StreamCodec = {
   allowsTrailer: false,
   repeatsOutput: false,
   hasNativePayload: hasChatNativePayload,
+  hasNonTextOutput: hasChatNonTextOutput,
   createDecoder: createChatStreamDecoder,
   createWriter: createChatStreamWriter,
 };

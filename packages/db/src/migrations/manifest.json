@@ -188,6 +188,15 @@
           "checksum": "5b6f7ab03c741d7aa3a448686cf43ff78d12d1e2e150d4158f0cb91292a8ae85"
         }
       ]
+    },
+    {
+      "version": 2026123101,
+      "files": [
+        {
+          "path": "./migrations/0022_v6_refund_receipts.sql",
+          "checksum": "81f9cab75833efa81ab145ab98bcc49d08d7cdae4beabe468912af69b8f3af3c"
+        }
+      ]
     }
   ]
 }

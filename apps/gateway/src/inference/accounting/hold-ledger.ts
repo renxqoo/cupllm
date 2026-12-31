@@ -103,8 +103,9 @@ export function createHoldLedger(input: {
       const { effectiveOutputBound: limit, heldOutputBound: segment } = admitted;
       const segmented = limit !== "ceiling" && segment !== "ceiling" && segment < limit;
       if (!segmented) {
+        if (limit === 0 && deficit <= 0n) return;
         if (deficit + growthAtoms <= 0n) return;
-        if (growthAtoms > 0n) {
+        if (limit !== 0 && growthAtoms > 0n) {
           const topUp = await growHold(deficit + growthAtoms);
           if (topUp.status === "OK") return;
           if (!OUT_OF_FUNDS.has(topUp.reason)) return BILLING_UNAVAILABLE;

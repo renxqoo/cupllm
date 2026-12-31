@@ -183,6 +183,42 @@ describe("SettlementBatcher async delivery backpressure", () => {
     expect(probe.isDown()).toBe(true);
   });
 
+  test("property: each checkpoint requires its own Redis and PostgreSQL receipts despite unrelated returned IDs", async () => {
+    const requests = [makeItem(1), makeItem(2), makeItem(3)];
+    for (let redis = 0; redis < 8; redis++) {
+      for (let pg = 0; pg < 8; pg++) {
+        const accepted = requests.filter((_, i) => pg & (1 << i));
+        const db = createMockDb({
+          begin: async () => [],
+          query: async () =>
+            [makeItem(4), ...accepted]
+              .reverse()
+              .map(({ requestId }) => ({ request_id: requestId })),
+        });
+        const guard = {
+          settlementJournal: {
+            writeStreams: async (batch: readonly { item: SettlementItem }[]) =>
+              batch.map(({ item }) =>
+                Boolean(
+                  redis &
+                  (1 << requests.findIndex((candidate) => candidate.requestId === item.requestId)),
+                ),
+              ),
+          },
+        } as unknown as QuotaGuard;
+        const batcher = createSettlementBatcher(db, guard);
+        try {
+          const result = await Promise.all(requests.map((item) => batcher.checkpoint(item)));
+          expect(result, `redis=${redis}, pg=${pg}`).toEqual(
+            requests.map((_, i) => Boolean(redis & pg & (1 << i))),
+          );
+        } finally {
+          await batcher.drain();
+        }
+      }
+    }
+  });
+
   test("symptom: drain returned while checkpoints enqueued during drain were still buffered", async () => {
     const firstWriteStarted = Promise.withResolvers<void>();
     const releaseFirstWrite = Promise.withResolvers<void>();

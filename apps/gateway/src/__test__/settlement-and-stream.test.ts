@@ -131,7 +131,9 @@ describe("Gateway settlement, failover, and stream regressions (C1, C2, H2, H3)"
         }),
       });
       expect(res.status).toBe(503);
-      expect(await res.text()).toContain("PG_PARTITION_MISSING");
+      const bodyText = await res.text();
+      expect(bodyText).toContain("billing_unavailable");
+      expect(bodyText).not.toContain("PG_PARTITION_MISSING");
       expect(primaryHits).toBe(1);
       expect(backupHits).toBe(0);
     } finally {
@@ -206,7 +208,8 @@ describe("Gateway settlement, failover, and stream regressions (C1, C2, H2, H3)"
       });
       expect(res.status).toBe(200);
       const sseText = await res.text();
-      expect(sseText).toContain("PG_WRITE_FAILED");
+      expect(sseText).toContain("billing_unavailable");
+      expect(sseText).not.toContain("PG_WRITE_FAILED");
       expect(sseText).not.toContain("data: [DONE]");
     } finally {
       fx.close();

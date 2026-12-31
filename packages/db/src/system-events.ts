@@ -1,6 +1,7 @@
 import type { SystemEventCode, SystemEventService } from "@gateway/contracts";
 import type { SQL } from "bun";
-import { isPgContention, isPgUnavailable } from "./pg-error.ts";
+import { extractPgCode, isPgContention, isPgUnavailable } from "./pg-error.ts";
+import { pgText } from "./pg-text.ts";
 import type { SystemEventSpool } from "./system-event-spool.ts";
 import { fastUuidV7 } from "./uuidv7.ts";
 
@@ -51,17 +52,17 @@ function recorderFor(db: SQL): Recorder {
   return created;
 }
 
-function storableText(text: string): string {
-  return text.replaceAll("\0", "").toWellFormed();
-}
-
 function storableDetail(detail: Record<string, unknown>): Record<string, unknown> {
-  return JSON.parse(
-    JSON.stringify(detail, (_key, value) => {
-      if (typeof value === "bigint") return value.toString();
-      return typeof value === "string" ? storableText(value) : value;
-    }),
-  ) as Record<string, unknown>;
+  try {
+    return JSON.parse(
+      JSON.stringify(detail, (_key, value) => {
+        if (typeof value === "bigint") return value.toString();
+        return typeof value === "string" ? pgText(value) : value;
+      }),
+    ) as Record<string, unknown>;
+  } catch {
+    return { serialization_error: true };
+  }
 }
 
 function add(recorder: Recorder, event: PendingEvent): void {
@@ -135,21 +136,59 @@ export function useSystemEventSpool(db: SQL, spool: SystemEventSpool): void {
   recorderFor(db).spool = spool;
 }
 
+function isInvalidEvent(error: unknown): boolean {
+  const code = extractPgCode(error);
+  return code?.startsWith("22") || code === "23502" || code === "23514";
+}
+
 export async function restoreSystemEvents(db: SQL): Promise<void> {
   const spool = recorders.get(db)?.spool;
   if (!spool) return;
   for (;;) {
     const entries = await spool.peek(RESTORE_BATCH);
     if (entries.length === 0) return;
-    const events = entries.map((entry) => JSON.parse(entry) as PendingEvent);
-    try {
-      await write(db, events);
-    } catch (error) {
-      if (isPgUnavailable(error) || isPgContention(error)) return;
-      reportWriteFailure(events.length, error);
-      return;
+    const validEntries: string[] = [];
+    const validEvents: PendingEvent[] = [];
+    const malformedEntries: string[] = [];
+    for (const entry of entries) {
+      try {
+        const parsed: unknown = JSON.parse(entry);
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          validEntries.push(entry);
+          validEvents.push(parsed as PendingEvent);
+        } else {
+          malformedEntries.push(entry);
+        }
+      } catch (error) {
+        reportWriteFailure(1, error);
+        malformedEntries.push(entry);
+      }
     }
-    await spool.acknowledge(entries);
+    if (malformedEntries.length > 0) {
+      await spool.acknowledge(malformedEntries);
+    }
+    if (validEvents.length === 0) continue;
+    let handled = validEntries.length;
+    try {
+      await write(db, validEvents);
+    } catch (error) {
+      if (!isInvalidEvent(error)) {
+        reportWriteFailure(validEvents.length, error);
+        return;
+      }
+      handled = 0;
+      for (const event of validEvents) {
+        try {
+          await write(db, [event]);
+        } catch (rowError) {
+          reportWriteFailure(1, rowError);
+          if (!isInvalidEvent(rowError)) break;
+        }
+        handled++;
+      }
+    }
+    if (handled > 0) await spool.acknowledge(validEntries.slice(0, handled));
+    if (handled < validEntries.length) return;
   }
 }
 
@@ -208,8 +247,8 @@ export function reportSystemEvent(db: SQL, event: SystemEvent): void {
     id: fastUuidV7(),
     service,
     code,
-    subject: storableText(subject.slice(0, 200)),
-    message: message === null ? null : storableText(message.slice(0, 1_000)),
+    subject: pgText(subject.slice(0, 200)),
+    message: message === null ? null : pgText(message.slice(0, 1_000)),
     detail,
     occurrences: 1,
     first_seen_at: seenAt,

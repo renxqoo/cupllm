@@ -9,6 +9,7 @@ import {
   type CurrencyCode,
   DomainError,
   MAX_LUA_SAFE_ATOMS,
+  MAX_SAFE_TPM_LIMIT,
   type SettlementCurrency,
   isLuaSafeAtoms,
 } from "@gateway/kernel";
@@ -46,7 +47,6 @@ export class QuotaUnavailableError extends BillingError {
   }
 }
 
-const MAX_SAFE_TPM_LIMIT = 150_119_987_579n;
 const MAX_INT64_ATOMS = 9_223_372_036_854_775_807n;
 
 export const cmpAsc = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -634,6 +634,7 @@ export type SettlementItemResult = R<
   PR<"error" | "errorCode", U<string>> & {
     chargeId: string | null;
     status: "COMMITTED" | "ALREADY_SETTLED" | "DEFERRED" | "ERROR";
+    recoveryPending?: true;
     retryable?: boolean;
     databaseDown?: boolean;
     settledTokens?: bigint;

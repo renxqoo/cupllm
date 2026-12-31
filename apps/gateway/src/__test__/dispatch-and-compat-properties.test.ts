@@ -522,72 +522,78 @@ describe("Gateway dispatch error isolation, 3xx redirect rejection, and two-pass
     },
   );
 
-  test("symptom: HTTP 200 logical client_error relays upstream body with sanitized headers and zero charge", async () => {
-    const settled: SettlementItem[] = [];
-    const srv = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch: () =>
-        new Response(
-          JSON.stringify({
-            error: {
-              message: "bad tool schema",
-              type: "invalid_request_error",
-              code: "invalid_request",
+  test.each(["text/html; charset=utf-8", "image/svg+xml", "application/xml"])(
+    "property: HTTP 200 logical client_error with %s is sanitized and free",
+    async (mime) => {
+      const settled: SettlementItem[] = [];
+      const srv = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                message: "bad tool schema",
+                type: "invalid_request_error",
+                code: "invalid_request",
+              },
+            }),
+            {
+              status: 200,
+              headers: { "content-type": mime },
             },
-          }),
-          {
-            status: 200,
-            headers: { "content-type": "text/html; charset=utf-8" },
-          },
-        ),
-    });
-    const batcher: SettlementBatcher = {
-      submit: async (item) => {
-        settled.push(item);
-        await fx.quotaGuard.releaseHold(item.organizationId, item.requestId);
-        return {
-          requestId: item.requestId,
-          chargeId: "01960000-0000-7000-8000-000000000778",
-          organizationId: item.organizationId,
-          status: "COMMITTED",
-          subDeductedAtoms: 0n,
-          grantDeductedAtoms: 0n,
-          cashDeductedAtoms: item.customerCostAtoms,
-        };
-      },
-      databaseReady: async () => true,
-      checkpoint: async () => true,
-      drain: async () => undefined,
-    };
-    const fx = makeGatewayUnitFixture({
-      upstreamBaseUrl: `http://127.0.0.1:${srv.port}/v1`,
-      batcher,
-      channelName: "中文-错误通道",
-      errorRules: [{ path: "error.code", equals: "invalid_request", retry_kind: "client_error" }],
-    });
-    try {
-      const res = await proxyInferenceRequest({
-        deps: fx.deps,
-        operation: "chat",
-        request: new Request("http://gw.local/v1/chat/completions", {
-          method: "POST",
-          headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
-          body: JSON.stringify({ model: "gpt-4o", messages: [{ role: "user", content: "hi" }] }),
-        }),
+          ),
       });
-      expect(res.status).toBe(400);
-      expect(res.headers.get("content-type")).toBe("application/octet-stream");
-      expect(res.headers.get("x-gateway-channel")).toMatch(/^[\x20-\x7e]+$/);
-      expect(settled).toHaveLength(0);
-      expect(
-        (await fx.quotaGuard.inspectOrgState(fx.apiKeyRecord.organizationId))?.holdsCount,
-      ).toBe(0);
-    } finally {
-      fx.close();
-      srv.stop(true);
-    }
-  });
+      const batcher: SettlementBatcher = {
+        submit: async (item) => {
+          settled.push(item);
+          await fx.quotaGuard.releaseHold(item.organizationId, item.requestId);
+          return {
+            requestId: item.requestId,
+            chargeId: "01960000-0000-7000-8000-000000000778",
+            organizationId: item.organizationId,
+            status: "COMMITTED",
+            subDeductedAtoms: 0n,
+            grantDeductedAtoms: 0n,
+            cashDeductedAtoms: item.customerCostAtoms,
+          };
+        },
+        databaseReady: async () => true,
+        checkpoint: async () => true,
+        drain: async () => undefined,
+      };
+      const fx = makeGatewayUnitFixture({
+        upstreamBaseUrl: `http://127.0.0.1:${srv.port}/v1`,
+        batcher,
+        channelName: "中文-错误通道",
+        errorRules: [{ path: "error.code", equals: "invalid_request", retry_kind: "client_error" }],
+      });
+      try {
+        const res = await proxyInferenceRequest({
+          deps: fx.deps,
+          operation: "chat",
+          request: new Request("http://gw.local/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${TEST_RAW_KEY}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ model: "gpt-4o", messages: [{ role: "user", content: "hi" }] }),
+          }),
+        });
+        expect(res.status).toBe(400);
+        expect(res.headers.get("content-type")).toBe("application/octet-stream");
+        expect(res.headers.get("x-gateway-channel")).toMatch(/^[\x20-\x7e]+$/);
+        expect(settled).toHaveLength(0);
+        expect(
+          (await fx.quotaGuard.inspectOrgState(fx.apiKeyRecord.organizationId))?.holdsCount,
+        ).toBe(0);
+      } finally {
+        fx.close();
+        srv.stop(true);
+      }
+    },
+  );
 
   test("symptom: local runtime error after upstream 200 on retry-safe API service penalizes healthy channel and fails over", async () => {
     let primaryHits = 0;
@@ -670,63 +676,66 @@ describe("Gateway dispatch error isolation, 3xx redirect rejection, and two-pass
     }
   });
 
-  test("symptom: HTTP 302 redirect on API service with retry-like JSON body retries instead of returning 502 upstream_redirect", async () => {
-    let backupHits = 0;
-    let redirectBodyCancelled = false;
-    const fx = makeGatewayUnitFixture({
-      preset: "http_api",
-      upstreamBaseUrl: "http://127.0.0.1:1",
-      secondUpstreamBaseUrl: "http://127.0.0.1:2",
-    });
-    const { snapshot } = buildServiceSnapshot(fx, "GET", true);
-    const deps = {
-      ...fx.deps,
-      snapshotStore: { ...fx.deps.snapshotStore, get: () => snapshot },
-      transport: {
-        ...fx.deps.transport,
-        tryPrepareDispatchSync: () => null,
-        fetchFast: async (url: URL) => {
-          if (url.href.includes(":2/")) backupHits += 1;
-          const body = new ReadableStream<Uint8Array>({
-            start(controller) {
-              controller.enqueue(
-                new TextEncoder().encode(
-                  JSON.stringify({ error: { code: "rate_limit_exceeded" } }),
-                ),
-              );
-            },
-            cancel() {
-              redirectBodyCancelled = true;
-            },
-          });
-          return {
-            fast: false as const,
-            response: new Response(body, {
-              status: 302,
-              headers: { location: "https://evil.example/x", "content-type": "application/json" },
-            }),
-          };
-        },
-      },
-    };
-    try {
-      const res = await proxyInferenceRequest({
-        deps,
-        operation: "services",
-        service: readServiceTarget("http://gw.local/v1/services/web-data/search"),
-        request: new Request("http://gw.local/v1/services/web-data/search", {
-          method: "GET",
-          headers: { authorization: `Bearer ${TEST_RAW_KEY}` },
-        }),
+  test.each([301, 302, 303, 307, 308])(
+    "property: API service redirect %i overrides retry-like body and cancels without failover",
+    async (status) => {
+      let backupHits = 0;
+      let redirectBodyCancelled = false;
+      const fx = makeGatewayUnitFixture({
+        preset: "http_api",
+        upstreamBaseUrl: "http://127.0.0.1:1",
+        secondUpstreamBaseUrl: "http://127.0.0.1:2",
       });
-      expect(res.status).toBe(502);
-      expect(await res.json()).toMatchObject({ error: { code: "upstream_redirect" } });
-      expect(backupHits).toBe(0);
-      expect(redirectBodyCancelled).toBe(true);
-    } finally {
-      fx.close();
-    }
-  });
+      const { snapshot } = buildServiceSnapshot(fx, "GET", true);
+      const deps = {
+        ...fx.deps,
+        snapshotStore: { ...fx.deps.snapshotStore, get: () => snapshot },
+        transport: {
+          ...fx.deps.transport,
+          tryPrepareDispatchSync: () => null,
+          fetchFast: async (url: URL) => {
+            if (url.href.includes(":2/")) backupHits += 1;
+            const body = new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(
+                  new TextEncoder().encode(
+                    JSON.stringify({ error: { code: "rate_limit_exceeded" } }),
+                  ),
+                );
+              },
+              cancel() {
+                redirectBodyCancelled = true;
+              },
+            });
+            return {
+              fast: false as const,
+              response: new Response(body, {
+                status,
+                headers: { location: "https://evil.example/x", "content-type": "application/json" },
+              }),
+            };
+          },
+        },
+      };
+      try {
+        const res = await proxyInferenceRequest({
+          deps,
+          operation: "services",
+          service: readServiceTarget("http://gw.local/v1/services/web-data/search"),
+          request: new Request("http://gw.local/v1/services/web-data/search", {
+            method: "GET",
+            headers: { authorization: `Bearer ${TEST_RAW_KEY}` },
+          }),
+        });
+        expect(res.status).toBe(502);
+        expect(await res.json()).toMatchObject({ error: { code: "upstream_redirect" } });
+        expect(backupHits).toBe(0);
+        expect(redirectBodyCancelled).toBe(true);
+      } finally {
+        fx.close();
+      }
+    },
+  );
 
   test.each([301, 302, 303, 307, 308])(
     "symptom: HTTP %i redirect on non-JSON inference operation is coerced to billed HTTP 200",

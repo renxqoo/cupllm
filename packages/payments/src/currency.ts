@@ -240,8 +240,8 @@ export async function convertReferralRewardAtomsWithFx(
     const directRate = await findActiveFxRate(sql, input.srcCur, input.dstCur, input.atIso);
     if (directRate) {
       fxRows.push(toActiveFxRateEntry(directRate));
-    } else if (input.srcCur === "POINTS") {
-      const inverseRate = await findActiveFxRate(sql, input.dstCur, "POINTS", input.atIso);
+    } else {
+      const inverseRate = await findActiveFxRate(sql, input.dstCur, input.srcCur, input.atIso);
       if (inverseRate) {
         fxRows.push(toActiveFxRateEntry(inverseRate));
       }
@@ -258,7 +258,7 @@ export async function convertReferralRewardAtomsWithFx(
     toCurrency: input.dstCur,
     fxRows,
     decimalsMap,
-    allowInverse: input.srcCur === "POINTS",
+    allowInverse: true,
     pivotCurrency: null,
     rounding: "floor",
     pointsPerUsdFallback: input.pointsPerUsd,

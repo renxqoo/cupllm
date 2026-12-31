@@ -25,8 +25,11 @@ async function runOnBothBackends(
   fn: (qg: QuotaGuard, backend: "memory" | "redis") => Promise<void>,
 ): Promise<void> {
   const mem = createMemoryQuotaGuard();
-  await fn(mem, "memory");
-  await mem.close();
+  try {
+    await fn(mem, "memory");
+  } finally {
+    await mem.close();
+  }
 
   const red = createRedisQuotaGuard(redis!.url, { keyPrefix: `qb-${label}-${Date.now()}` });
   try {
@@ -37,228 +40,240 @@ async function runOnBothBackends(
 }
 
 describe("Billing quota and Lua boundary properties", () => {
-  test("symptom: cold syncBalance(hasPendingCharges: true) fails closed until clean sync clears recheck while warm reconcile preserves live stream admission", async () => {
-    await runOnBothBackends("recheck", async (qg) => {
-      const coldOrg = nextId("cold");
-      const warmOrg = nextId("warm");
-      const req1 = nextId("r1");
-      const req2 = nextId("r2");
-      const nowMs = Date.now();
+  test.each([1n, 2n, 97n])(
+    "property: cold recheck and warm admission agree across stores at version %s",
+    async (version) => {
+      await runOnBothBackends("recheck", async (qg) => {
+        const coldOrg = nextId("cold");
+        const warmOrg = nextId("warm");
+        const req1 = nextId("r1");
+        const req2 = nextId("r2");
+        const nowMs = Date.now();
 
-      const coldFlagged = await qg.syncBalance({
-        ...makeOrgSnap(coldOrg, 10_000n, 1n),
-        hydratedAsOfMs: nowMs,
-        hasPendingCharges: true,
-      });
-      expect(coldFlagged).toBe(true);
+        const coldFlagged = await qg.syncBalance({
+          ...makeOrgSnap(coldOrg, 10_000n, version),
+          hydratedAsOfMs: nowMs,
+          hasPendingCharges: true,
+        });
+        expect(coldFlagged).toBe(true);
 
-      const blockedReserve = await qg.reserve({
-        requestId: req1,
-        organizationId: coldOrg,
-        apiKeyId: "k1",
-        modelId: "m1",
-        maxEstAtoms: 100n,
-        estTokens: 10n,
-        ttlMs: 30_000,
-        nowMs,
-      });
-      expect(blockedReserve.status).toBe("CACHE_MISS");
-
-      const blockedZeroTopUp = await qg.topUpHold(coldOrg, req1, 0n, { nowMs });
-      expect(blockedZeroTopUp).toEqual({ status: "REJECT", reason: "ORG_UNHYDRATED" });
-
-      const clearedAtSameVersion = await qg.syncBalance({
-        ...makeOrgSnap(coldOrg, 10_000n, 1n),
-        hydratedAsOfMs: nowMs,
-        hasPendingCharges: false,
-      });
-      expect(clearedAtSameVersion).toBe(true);
-
-      const allowedAfterClear = await qg.reserve({
-        requestId: req1,
-        organizationId: coldOrg,
-        apiKeyId: "k1",
-        modelId: "m1",
-        maxEstAtoms: 1_000n,
-        estTokens: 10n,
-        ttlMs: 30_000,
-        nowMs,
-      });
-      expect(allowedAfterClear.status).toBe("OK");
-      expect(await qg.topUpHold(coldOrg, req1, 0n, { nowMs })).toEqual({
-        status: "OK",
-        newHoldAtoms: 1_000n,
-      });
-
-      await qg.syncBalance(makeOrgSnap(warmOrg, 10_000n, 1n));
-      expect(
-        (
-          await qg.reserve({
-            requestId: req1,
-            organizationId: warmOrg,
-            apiKeyId: "k1",
-            modelId: "m1",
-            maxEstAtoms: 1_000n,
-            estTokens: 10n,
-            ttlMs: 30_000,
-            nowMs,
-          })
-        ).status,
-      ).toBe("OK");
-
-      const warmPending = await qg.syncBalance({
-        ...makeOrgSnap(warmOrg, 10_000n, 1n),
-        hydratedAsOfMs: nowMs + 1_000,
-        hasPendingCharges: true,
-      });
-      expect(warmPending).toBe(false);
-
-      const concurrentWarm = await qg.reserve({
-        requestId: req2,
-        organizationId: warmOrg,
-        apiKeyId: "k1",
-        modelId: "m1",
-        maxEstAtoms: 100n,
-        estTokens: 10n,
-        ttlMs: 30_000,
-        nowMs,
-      });
-      expect(concurrentWarm.status).toBe("OK");
-      expect(await qg.topUpHold(warmOrg, req1, 0n, { nowMs })).toEqual({
-        status: "OK",
-        newHoldAtoms: 1_000n,
-      });
-    });
-  });
-
-  test("symptom: topUpHold with deltaAtoms === 0n bypasses frozen org and expiry checks", async () => {
-    await runOnBothBackends("topup-zero", async (qg) => {
-      const orgId = nextId("org");
-      const reqId = nextId("r");
-      const nowMs = Date.now();
-
-      await qg.syncBalance(makeOrgSnap(orgId, 5_000n, 1n));
-      const reserved = await qg.reserve({
-        requestId: reqId,
-        organizationId: orgId,
-        apiKeyId: "k1",
-        modelId: "m1",
-        maxEstAtoms: 500n,
-        estTokens: 10n,
-        ttlMs: 30_000,
-        nowMs,
-      });
-      expect(reserved.status).toBe("OK");
-
-      await qg.syncBalance({ ...makeOrgSnap(orgId, 5_000n, 2n), frozenDebt: true });
-      expect(await qg.topUpHold(orgId, reqId, 0n, { nowMs })).toEqual({
-        status: "REJECT",
-        reason: "FROZEN_DEBT",
-      });
-
-      await qg.syncBalance({
-        ...makeOrgSnap(orgId, 5_000n, 3n),
-        frozenDebt: false,
-        nextExpiryMs: nowMs - 1,
-      });
-      expect(await qg.topUpHold(orgId, reqId, 0n, { nowMs })).toEqual({
-        status: "REJECT",
-        reason: "STALE_EXPIRY",
-      });
-    });
-  });
-
-  test("symptom: reserve with estTokens === 0n bypasses saturated TPM and omits TPM bucket for settled actualTokens", async () => {
-    await runOnBothBackends("zero-tpm", async (qg) => {
-      const orgId = nextId("org");
-      const keyId = nextId("key");
-      const nowMs = Math.floor(Date.now() / 60_000) * 60_000 + 5_000;
-
-      await qg.syncBalance(makeOrgSnap(orgId, 100_000n, 1n));
-      await qg.hydrateKey(
-        { ...makeKeySnap(keyId, "LIFETIME", 0n, 1n), organizationId: orgId },
-        "LIFETIME",
-      );
-
-      const req1 = nextId("r1");
-      const r1 = await qg.reserve({
-        requestId: req1,
-        organizationId: orgId,
-        apiKeyId: keyId,
-        modelId: "m1",
-        maxEstAtoms: 100n,
-        estTokens: 0n,
-        ttlMs: 30_000,
-        nowMs,
-        tpmLimit: 100n,
-      });
-      expect(r1.status).toBe("OK");
-
-      const settled = await qg.syncSettleBatch([
-        {
-          organizationId: orgId,
+        const blockedReserve = await qg.reserve({
           requestId: req1,
-          orgBalance: makeOrgSnap(orgId, 99_900n, 2n),
-          actualCostAtoms: 100n,
-          actualTokens: 100n,
-        },
-      ]);
-      expect(settled[0]?.orgUpdated).toBe(true);
+          organizationId: coldOrg,
+          apiKeyId: "k1",
+          modelId: "m1",
+          maxEstAtoms: 100n,
+          estTokens: 10n,
+          ttlMs: 30_000,
+          nowMs,
+        });
+        expect(blockedReserve.status).toBe("CACHE_MISS");
 
-      const blockedZero = await qg.reserve({
-        requestId: nextId("r2"),
-        organizationId: orgId,
-        apiKeyId: keyId,
-        modelId: "m1",
-        maxEstAtoms: 100n,
-        estTokens: 0n,
-        ttlMs: 30_000,
-        nowMs: nowMs + 200,
-        tpmLimit: 100n,
+        const blockedZeroTopUp = await qg.topUpHold(coldOrg, req1, 0n, { nowMs });
+        expect(blockedZeroTopUp).toEqual({ status: "REJECT", reason: "ORG_UNHYDRATED" });
+
+        const clearedAtSameVersion = await qg.syncBalance({
+          ...makeOrgSnap(coldOrg, 10_000n, version),
+          hydratedAsOfMs: nowMs,
+          hasPendingCharges: false,
+        });
+        expect(clearedAtSameVersion).toBe(true);
+
+        const allowedAfterClear = await qg.reserve({
+          requestId: req1,
+          organizationId: coldOrg,
+          apiKeyId: "k1",
+          modelId: "m1",
+          maxEstAtoms: 1_000n,
+          estTokens: 10n,
+          ttlMs: 30_000,
+          nowMs,
+        });
+        expect(allowedAfterClear.status).toBe("OK");
+        expect(await qg.topUpHold(coldOrg, req1, 0n, { nowMs })).toEqual({
+          status: "OK",
+          newHoldAtoms: 1_000n,
+        });
+
+        await qg.syncBalance(makeOrgSnap(warmOrg, 10_000n, version));
+        expect(
+          (
+            await qg.reserve({
+              requestId: req1,
+              organizationId: warmOrg,
+              apiKeyId: "k1",
+              modelId: "m1",
+              maxEstAtoms: 1_000n,
+              estTokens: 10n,
+              ttlMs: 30_000,
+              nowMs,
+            })
+          ).status,
+        ).toBe("OK");
+
+        const warmPending = await qg.syncBalance({
+          ...makeOrgSnap(warmOrg, 10_000n, version),
+          hydratedAsOfMs: nowMs + 1_000,
+          hasPendingCharges: true,
+        });
+        expect(warmPending).toBe(false);
+
+        const concurrentWarm = await qg.reserve({
+          requestId: req2,
+          organizationId: warmOrg,
+          apiKeyId: "k1",
+          modelId: "m1",
+          maxEstAtoms: 100n,
+          estTokens: 10n,
+          ttlMs: 30_000,
+          nowMs,
+        });
+        expect(concurrentWarm.status).toBe("OK");
+        expect(await qg.topUpHold(warmOrg, req1, 0n, { nowMs })).toEqual({
+          status: "OK",
+          newHoldAtoms: 1_000n,
+        });
       });
-      expect(blockedZero).toMatchObject({ status: "REJECT", reason: "RATE_LIMIT_TPM" });
-    });
-  });
+    },
+  );
 
-  test("symptom: UP_TO subsidy grant reduced to 0 fails to reclaim prior grant capacity", async () => {
-    await runOnBothBackends("subsidy-zero", async (qg) => {
-      const budgetKey = nextId("sub");
-      const nowMs = Date.now();
+  test.each([1n, 500n, 5000n])(
+    "property: zero-delta top-up cannot bypass frozen or expired state on a %s atom hold",
+    async (amount) => {
+      await runOnBothBackends("topup-zero", async (qg) => {
+        const orgId = nextId("org");
+        const reqId = nextId("r");
+        const nowMs = Date.now();
 
-      const first = await qg.applySubsidy({
-        budgetKey,
-        id: "req-1",
-        amountAtoms: 60n,
-        mode: "UP_TO",
-        maxPerRequestAtoms: 100n,
-        maxPerHourAtoms: 100n,
-        nowMs,
+        await qg.syncBalance(makeOrgSnap(orgId, 5_000n, 1n));
+        const reserved = await qg.reserve({
+          requestId: reqId,
+          organizationId: orgId,
+          apiKeyId: "k1",
+          modelId: "m1",
+          maxEstAtoms: amount,
+          estTokens: 10n,
+          ttlMs: 30_000,
+          nowMs,
+        });
+        expect(reserved.status).toBe("OK");
+
+        await qg.syncBalance({ ...makeOrgSnap(orgId, 5_000n, 2n), frozenDebt: true });
+        expect(await qg.topUpHold(orgId, reqId, 0n, { nowMs })).toEqual({
+          status: "REJECT",
+          reason: "FROZEN_DEBT",
+        });
+
+        await qg.syncBalance({
+          ...makeOrgSnap(orgId, 5_000n, 3n),
+          frozenDebt: false,
+          nextExpiryMs: nowMs - 1,
+        });
+        expect(await qg.topUpHold(orgId, reqId, 0n, { nowMs })).toEqual({
+          status: "REJECT",
+          reason: "STALE_EXPIRY",
+        });
       });
-      expect(first).toBe(60n);
+    },
+  );
 
-      const zeroed = await qg.applySubsidy({
-        budgetKey,
-        id: "req-1",
-        amountAtoms: 0n,
-        mode: "UP_TO",
-        maxPerRequestAtoms: 100n,
-        maxPerHourAtoms: 100n,
-        nowMs: nowMs + 1,
-      });
-      expect(zeroed).toBe(0n);
+  test.each([1n, 100n, 10000n])(
+    "property: settling unestimated tokens at the %s TPM limit blocks the next zero estimate",
+    async (limit) => {
+      await runOnBothBackends("zero-tpm", async (qg) => {
+        const orgId = nextId("org");
+        const keyId = nextId("key");
+        const nowMs = Math.floor(Date.now() / 60_000) * 60_000 + 5_000;
 
-      const second = await qg.applySubsidy({
-        budgetKey,
-        id: "req-2",
-        amountAtoms: 100n,
-        mode: "UP_TO",
-        maxPerRequestAtoms: 100n,
-        maxPerHourAtoms: 100n,
-        nowMs: nowMs + 2,
+        await qg.syncBalance(makeOrgSnap(orgId, 100_000n, 1n));
+        await qg.hydrateKey(
+          { ...makeKeySnap(keyId, "LIFETIME", 0n, 1n), organizationId: orgId },
+          "LIFETIME",
+        );
+
+        const req1 = nextId("r1");
+        const r1 = await qg.reserve({
+          requestId: req1,
+          organizationId: orgId,
+          apiKeyId: keyId,
+          modelId: "m1",
+          maxEstAtoms: 100n,
+          estTokens: 0n,
+          ttlMs: 30_000,
+          nowMs,
+          tpmLimit: limit,
+        });
+        expect(r1.status).toBe("OK");
+
+        const settled = await qg.syncSettleBatch([
+          {
+            organizationId: orgId,
+            requestId: req1,
+            orgBalance: makeOrgSnap(orgId, 99_900n, 2n),
+            actualCostAtoms: 100n,
+            actualTokens: limit,
+          },
+        ]);
+        expect(settled[0]?.orgUpdated).toBe(true);
+
+        const blockedZero = await qg.reserve({
+          requestId: nextId("r2"),
+          organizationId: orgId,
+          apiKeyId: keyId,
+          modelId: "m1",
+          maxEstAtoms: 100n,
+          estTokens: 0n,
+          ttlMs: 30_000,
+          nowMs: nowMs + 200,
+          tpmLimit: limit,
+        });
+        expect(blockedZero).toMatchObject({ status: "REJECT", reason: "RATE_LIMIT_TPM" });
       });
-      expect(second).toBe(100n);
-    });
-  });
+    },
+  );
+
+  test.each([1n, 60n, 100n, 101n])(
+    "property: replacing a %s atom request by zero restores the entire subsidy limit",
+    async (amount) => {
+      await runOnBothBackends("subsidy-zero", async (qg) => {
+        const budgetKey = nextId("sub");
+        const nowMs = Date.now();
+
+        const first = await qg.applySubsidy({
+          budgetKey,
+          id: "req-1",
+          amountAtoms: amount,
+          mode: "UP_TO",
+          maxPerRequestAtoms: 100n,
+          maxPerHourAtoms: 100n,
+          nowMs,
+        });
+        expect(first).toBe(amount > 100n ? 100n : amount);
+
+        const zeroed = await qg.applySubsidy({
+          budgetKey,
+          id: "req-1",
+          amountAtoms: 0n,
+          mode: "UP_TO",
+          maxPerRequestAtoms: 100n,
+          maxPerHourAtoms: 100n,
+          nowMs: nowMs + 1,
+        });
+        expect(zeroed).toBe(0n);
+
+        const second = await qg.applySubsidy({
+          budgetKey,
+          id: "req-2",
+          amountAtoms: 100n,
+          mode: "UP_TO",
+          maxPerRequestAtoms: 100n,
+          maxPerHourAtoms: 100n,
+          nowMs: nowMs + 2,
+        });
+        expect(second).toBe(100n);
+      });
+    },
+  );
 
   test("symptom: NaN, Infinity, fractional, negative, or out-of-range inputs bypass quota, subsidy, tombstone, and edge IP guards", async () => {
     await runOnBothBackends("validation", async (qg) => {

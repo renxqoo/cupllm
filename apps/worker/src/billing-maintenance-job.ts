@@ -111,6 +111,7 @@ export async function runBillingMaintenance(
   const grantResult = await expireDueGrants(db, quotaGuard, nowMs);
 
   let expiredSubscriptions = 0;
+  const failedExpiredSubIds = new Set<string>();
   for (let iter = 0; iter < 50; iter++) {
     const expiredSubRows = await db<ExpiredSubRow[]>`
       SELECT
@@ -126,21 +127,32 @@ export async function runBillingMaintenance(
     if (expiredSubRows.length === 0) break;
     let iterApplied = 0;
     for (const row of expiredSubRows) {
-      const res = await cancelOrExpireSubscription(db, quotaGuard, {
-        organizationId: row.organization_id,
-        subscriptionId: row.id,
-        status: "EXPIRED",
-        idempotencyKey: `worker:sub_expire:${row.id}:${row.period_end}`,
-      });
-      if (res.applied) {
-        expiredSubscriptions += 1;
-        iterApplied += 1;
+      if (failedExpiredSubIds.has(row.id)) continue;
+      try {
+        const res = await cancelOrExpireSubscription(db, quotaGuard, {
+          organizationId: row.organization_id,
+          subscriptionId: row.id,
+          status: "EXPIRED",
+          idempotencyKey: `worker:sub_expire:${row.id}:${row.period_end}`,
+        });
+        if (res.applied) {
+          expiredSubscriptions += 1;
+          iterApplied += 1;
+        }
+      } catch (error) {
+        failedExpiredSubIds.add(row.id);
+        console.error(
+          "[worker] expire subscription failed",
+          row.id,
+          error instanceof Error ? error.message : String(error),
+        );
       }
     }
     if (expiredSubRows.length < 100 || iterApplied === 0) break;
   }
 
   let resetSubscriptions = 0;
+  const failedResetSubIds = new Set<string>();
   for (let iter = 0; iter < 50; iter++) {
     const dueResetRows = await db<DueResetSubRow[]>`
       SELECT
@@ -163,27 +175,37 @@ export async function runBillingMaintenance(
     if (dueResetRows.length === 0) break;
     let iterApplied = 0;
     for (const row of dueResetRows) {
-      const nextResetAt = computeNextResetAt(
-        row.next_allowance_reset_at,
-        row.period_end,
-        row.reset_interval,
-        nowMs,
-      );
-      const res = await activateOrResetSubscription(db, quotaGuard, {
-        organizationId: row.organization_id,
-        planId: row.plan_id,
-        allowanceAtoms: BigInt(row.allowance_atoms),
-        periodStart: row.period_start,
-        periodEnd: row.period_end,
-        nextAllowanceResetAt: nextResetAt,
-        idempotencyKey: `worker:sub_reset:${row.id}:${row.next_allowance_reset_at}`,
-        mode: "RESET",
-        expectedSubscriptionId: row.id,
-        expectedResetAt: row.next_allowance_reset_at,
-      });
-      if (res.applied) {
-        resetSubscriptions += 1;
-        iterApplied += 1;
+      if (failedResetSubIds.has(row.id)) continue;
+      try {
+        const nextResetAt = computeNextResetAt(
+          row.next_allowance_reset_at,
+          row.period_end,
+          row.reset_interval,
+          nowMs,
+        );
+        const res = await activateOrResetSubscription(db, quotaGuard, {
+          organizationId: row.organization_id,
+          planId: row.plan_id,
+          allowanceAtoms: BigInt(row.allowance_atoms),
+          periodStart: row.period_start,
+          periodEnd: row.period_end,
+          nextAllowanceResetAt: nextResetAt,
+          idempotencyKey: `worker:sub_reset:${row.id}:${row.next_allowance_reset_at}`,
+          mode: "RESET",
+          expectedSubscriptionId: row.id,
+          expectedResetAt: row.next_allowance_reset_at,
+        });
+        if (res.applied) {
+          resetSubscriptions += 1;
+          iterApplied += 1;
+        }
+      } catch (error) {
+        failedResetSubIds.add(row.id);
+        console.error(
+          "[worker] reset subscription failed",
+          row.id,
+          error instanceof Error ? error.message : String(error),
+        );
       }
     }
     if (dueResetRows.length < 100 || iterApplied === 0) break;

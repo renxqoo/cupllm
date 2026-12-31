@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { creditTopup, drainUsageDailyRollups, settleChargeBatch } from "@gateway/billing";
-import { createDbPool, fastUuidV7, migrateDatabase, SCHEMA_VERSION } from "@gateway/db";
+import { createDbPool, fastUuidV7, migrateDatabase, SCHEMA_VERSION, userTables } from "@gateway/db";
+import { getTableName } from "drizzle-orm";
 import { expectJson, extractCookie } from "./v6-console-test-harness.ts";
 import {
   expectErrCode,
@@ -20,7 +21,7 @@ afterAll(async () => {
 });
 
 describe("V14-1 ~ V14-3: migration 0007 backfill, L2 admin isolation, and reporting purity", () => {
-  test("V14-1a~1c: 0006 -> 0007 backfill precision, 47 user tables, idempotent migrate, and bootstrap vs register is_internal", async () => {
+  test("V14-1a~1c: 0006 -> 0007 backfill precision, schema parity, idempotent migrate, and bootstrap vs register is_internal", async () => {
     const pgAdminUrl = new URL("/postgres", h.databaseUrl).toString();
     const pgAdmin = createDbPool(pgAdminUrl, "migration");
     const dbName = "stg_v14_backfill_check";
@@ -92,8 +93,10 @@ describe("V14-1 ~ V14-3: migration 0007 backfill, L2 admin isolation, and report
       `;
       const names = tables.map((t) => t.relname);
       expect(names).toContain("enterprise_applications");
-      expect(names.length).toBe(60);
-      expect(names.filter((n) => n !== "schema_migrations").length).toBe(59);
+      expect(names).toContain("payment_refund_receipts");
+      expect(names.sort()).toEqual(
+        ["schema_migrations", ...Object.values(userTables).map(getTableName)].sort(),
+      );
     } finally {
       await mdb.close({ timeout: 2 }).catch(() => undefined);
     }

@@ -16,6 +16,52 @@ function statsFor(content: string) {
 }
 
 describe("usage-bounds deterministic acceptance rules", () => {
+  const limits = { requestedOutput: 50n, modelOutput: 8192n, input: 1000n, estimatedInput: 42n };
+
+  test("BV-03 cached media overlaps cache reads and writes without inflating the context", () => {
+    for (const cached of [1, 500, 900, 1000]) {
+      for (const key of [
+        "cached_input_tokens",
+        "cache_write_tokens",
+        "cache_write_5m_tokens",
+      ] as const) {
+        for (const media of [
+          "audio_input_tokens",
+          "image_input_tokens",
+          "video_input_tokens",
+        ] as const) {
+          const usage = {
+            input_tokens: String(1000 - cached),
+            [key]: String(cached),
+            [media]: "1000",
+          };
+          expect(acceptUsage(usage, limits, undefined)).toEqual({ usage });
+          expect(acceptUsage({ ...usage, [media]: "1001" }, limits, undefined).usage).toEqual({
+            input_tokens: "42",
+          });
+        }
+      }
+    }
+  });
+
+  test("BV-03 plausible text above the requested limit still discards unsupported media charges", () => {
+    for (const output of [49, 50, 51, 106]) {
+      for (const field of ["audio_output_tokens", "image_output_tokens"] as const) {
+        const usage = { output_tokens: String(output), [field]: "5" };
+        const deliver = (hasNonTextOutput: boolean) =>
+          acceptUsage(usage, limits, undefined, () => ({
+            estimated: 17,
+            upperBound: 37,
+            hasNonTextOutput,
+          }));
+        expect(deliver(true).usage).toEqual(usage);
+        const text = deliver(false);
+        expect(text.usage).toEqual({ output_tokens: String(output) });
+        expect(text.reported).toEqual(usage);
+      }
+    }
+  });
+
   test("verifies exact plausibility boundaries, monotonic clamping, hidden reasoning, non-text exemptions, and non-finite guards", () => {
     const answerText = "This is a complete answer with a reasonable number of words in it.";
     const answerStats = statsFor(answerText);
@@ -77,11 +123,23 @@ describe("usage-bounds deterministic acceptance rules", () => {
         { input_tokens: "10", output_tokens: "4000", audio_output_tokens: "3980" },
         standardLimit,
         () => 17,
-        () => measured,
+        () => ({ ...measured, hasNonTextOutput: true }),
       ),
     ).toEqual({
       usage: { input_tokens: "10", output_tokens: "4000", audio_output_tokens: "3980" },
       conflict: "output exceeds the requested limit",
+    });
+    expect(
+      acceptUsage(
+        { input_tokens: "10", output_tokens: "4000", audio_output_tokens: "1" },
+        standardLimit,
+        () => 17,
+        () => measured,
+      ),
+    ).toEqual({
+      usage: { input_tokens: "10", output_tokens: "17" },
+      conflict: "output exceeds the requested limit and delivered estimate",
+      reported: { input_tokens: "10", output_tokens: "4000", audio_output_tokens: "1" },
     });
     expect(
       acceptUsage(

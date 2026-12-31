@@ -1,6 +1,39 @@
 import { z } from "zod";
 import { normalizedEmailSchema } from "./auth.ts";
-import { positiveAtomsSchema } from "./billing.ts";
+import { luaSafePositiveAtomsSchema } from "./billing.ts";
+
+const MAX_PLAYGROUND_PRESETS_KEYS = 50;
+const MAX_PLAYGROUND_PRESETS_DEPTH = 8;
+const MAX_PLAYGROUND_PRESETS_BYTES = 32_768;
+
+function isBoundedPlaygroundPresets(presets: Record<string, unknown>): boolean {
+  if (Object.keys(presets).length > MAX_PLAYGROUND_PRESETS_KEYS) return false;
+  const stack: Array<{ readonly value: unknown; readonly depth: number }> = [
+    { value: presets, depth: 0 },
+  ];
+  let nodes = 0;
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (++nodes > 4096) return false;
+    if (current.depth > MAX_PLAYGROUND_PRESETS_DEPTH) return false;
+    if (Array.isArray(current.value)) {
+      for (let i = 0; i < current.value.length; i++) {
+        stack.push({ value: current.value[i], depth: current.depth + 1 });
+      }
+    } else if (current.value !== null && typeof current.value === "object") {
+      for (const entry of Object.values(current.value as Record<string, unknown>)) {
+        stack.push({ value: entry, depth: current.depth + 1 });
+      }
+    }
+  }
+  try {
+    return (
+      new TextEncoder().encode(JSON.stringify(presets)).byteLength <= MAX_PLAYGROUND_PRESETS_BYTES
+    );
+  } catch {
+    return false;
+  }
+}
 
 export const orgProviderSortSchema = z.enum(["default", "price", "latency", "throughput"]);
 
@@ -11,7 +44,13 @@ export const upsertOrgRoutingPreferencesInputSchema = z
     ignored_providers: z.array(z.string().trim().min(1).max(120)).max(64).default([]),
     fallback_models: z.array(z.string().trim().min(1).max(150)).max(16).default([]),
     zdr_only: z.boolean().default(false),
-    playground_presets: z.record(z.string().min(1).max(64), z.unknown()).default({}),
+    playground_presets: z
+      .record(z.string().min(1).max(64), z.unknown())
+      .refine(
+        isBoundedPlaygroundPresets,
+        "playground_presets exceeds maximum key count, depth, or size limits",
+      )
+      .default({}),
   })
   .strict();
 
@@ -58,7 +97,7 @@ export type OrgBillingProfileView = z.infer<typeof orgBillingProfileViewSchema>;
 export const createMemberAllocationInputSchema = z
   .object({
     user_id: z.uuid(),
-    allocated_atoms: positiveAtomsSchema,
+    allocated_atoms: luaSafePositiveAtomsSchema,
     expires_at: z.iso.datetime({ offset: true }).nullable().optional(),
     reason: z.string().trim().max(500).nullable().optional(),
   })
@@ -66,7 +105,7 @@ export const createMemberAllocationInputSchema = z
 
 export const updateMemberAllocationInputSchema = z
   .object({
-    allocated_atoms: positiveAtomsSchema.optional(),
+    allocated_atoms: luaSafePositiveAtomsSchema.optional(),
     expires_at: z.iso.datetime({ offset: true }).nullable().optional(),
     reason: z.string().trim().max(500).nullable().optional(),
   })

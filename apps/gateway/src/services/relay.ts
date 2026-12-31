@@ -17,7 +17,12 @@ import {
 } from "../inference/response-headers.ts";
 import { createStreamCheckpoints } from "../inference/attempt/response/stream-checkpoint.ts";
 import { createStreamReadGuard } from "../inference/attempt/response/stream-idle-wheel.ts";
-import { CLIENT_ABORTED, GATEWAY_DRAINING } from "../inference/failures.ts";
+import {
+  BILLING_UNAVAILABLE,
+  CLIENT_ABORTED,
+  GATEWAY_DRAINING,
+  HOLD_EXHAUSTED,
+} from "../inference/failures.ts";
 import type { GatewayDeps } from "../inference/types.ts";
 import {
   readUpstreamHead,
@@ -160,7 +165,11 @@ function streamAnswer(
           });
           return;
         }
-        if (failure !== GATEWAY_DRAINING)
+        if (
+          failure !== GATEWAY_DRAINING &&
+          failure !== BILLING_UNAVAILABLE &&
+          failure !== HOLD_EXHAUSTED
+        )
           deps.router.recordChannelFailure(candidate.route.channelId);
         await accounting.releaseOnFailure({
           candidate,

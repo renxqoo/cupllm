@@ -342,6 +342,7 @@ describe("Stripe adapter hardening regressions", () => {
       provider: "stripe",
       orderId: undefined,
       externalOrderId: "pi_meta_1",
+      fallbackExternalOrderIds: ["ch_meta_1"],
       externalRefundId: "re_meta_1",
       refundRequestId: "req_meta_001",
       fiatCents: 500,
@@ -392,6 +393,7 @@ describe("Alipay refund webhook regressions", () => {
       externalOrderId: "2026122422001400099",
       externalRefundId: "2026122422001400099:refund:2026-12-24 12:30:45.123",
       fiatCents: 10000,
+      cumulativeRefundFiatCents: 10000,
       fiatCurrency: "CNY",
     });
 
@@ -410,6 +412,7 @@ describe("Alipay refund webhook regressions", () => {
       externalOrderId: "2026122422001400099",
       externalRefundId: "2026122422001400099:refund:100.00",
       fiatCents: 10000,
+      cumulativeRefundFiatCents: 10000,
       fiatCurrency: "CNY",
     });
 
@@ -448,6 +451,7 @@ describe("Alipay refund webhook regressions", () => {
       externalRefundId: "HZ01RF001",
       refundRequestId: "HZ01RF001",
       fiatCents: 3550,
+      cumulativeRefundFiatCents: 3550,
       fiatCurrency: "CNY",
     });
 

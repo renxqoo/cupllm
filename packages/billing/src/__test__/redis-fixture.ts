@@ -6,7 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HydratedKeySpend, HydratedOrgBalance } from "../index.ts";
 
-const REDIS_BIN = Bun.which("redis-server") ?? "/opt/homebrew/opt/redis/bin/redis-server";
+const REDIS_BIN =
+  process.env.DURABILITY_REDIS_SERVER?.trim() ||
+  Bun.which("redis-server") ||
+  "/opt/homebrew/opt/redis/bin/redis-server";
 
 async function findFreePort(): Promise<number> {
   const srv = createServer();

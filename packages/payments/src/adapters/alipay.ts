@@ -82,6 +82,7 @@ export function createAlipayAdapter(cfg: P.AlipayAdapterConfig): P.PaymentAdapte
             externalOrderId: externalId,
             externalRefundId: outBizNo ?? `${externalId}:refund:${gmtRefund ?? refundFeeRaw}`,
             fiatCents: refundCents,
+            cumulativeRefundFiatCents: refundCents,
             fiatCurrency: "CNY",
             ...(outBizNo ? { refundRequestId: outBizNo } : {}),
           };

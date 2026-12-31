@@ -168,9 +168,23 @@ export function createInMemoryPaymentsDb(initial?: Partial<MemDbState>): {
     failedOrderStatusUpdates: 0,
   };
 
+  const receipts = new Map<string, { payment_order_id: string; cumulative_fiat_cents: number }>();
   const executeQuery = async (sqlText: string, params: unknown[]): Promise<unknown[]> => {
     const q = sqlText.replace(/\s+/g, " ").trim();
 
+    if (q.startsWith("INSERT INTO public.payment_refund_receipts")) {
+      const id = String(params[1]);
+      if (!receipts.has(id))
+        receipts.set(id, {
+          payment_order_id: String(params[2]),
+          cumulative_fiat_cents: Number(params[3]),
+        });
+      return [];
+    }
+    if (q.includes("FROM public.payment_refund_receipts")) {
+      const receipt = receipts.get(String(params[1]));
+      return receipt ? [receipt] : [];
+    }
     if (q.includes("FROM public.wallets WHERE organization_id = ANY")) {
       const ids = params[0] as string[];
       return ids
@@ -478,6 +492,42 @@ export function createInMemoryPaymentsDb(initial?: Partial<MemDbState>): {
       return found ? [{ id: found.id }] : [];
     }
 
+    if (q.includes("AS start_version") && q.includes("JOIN public.subscriptions s")) {
+      const index = state.walletTxs.findIndex(
+        (t) =>
+          (t.reference_type === "payment_order" && t.reference_id === params[1]) ||
+          t.idempotency_key === params[2],
+      );
+      const sub = state.subs.get(state.walletTxs[index]?.subscription_id ?? "");
+      return sub
+        ? [
+            {
+              id: sub.id,
+              status: sub.status,
+              remaining_atoms: String(sub.remaining_atoms),
+              start_version: String(index),
+            },
+          ]
+        : [];
+    }
+
+    if (q.includes("AS net_atoms") && q.includes("FROM public.wallet_transactions")) {
+      let total = 0n;
+      const start = Number(params[2]);
+      for (const [i, row] of state.walletTxs.entries()) {
+        if (i < start || row.subscription_id !== params[1] || !row.kind.startsWith("SUBSCRIPTION_"))
+          continue;
+        if (
+          i > start &&
+          (row.reference_type === "payment_order" || row.idempotency_key.startsWith("sub_renew:"))
+        ) {
+          return [{ net_atoms: String(total), renewed: true }];
+        }
+        total += row.sub_delta_atoms;
+      }
+      return [{ net_atoms: String(total), renewed: false }];
+    }
+
     if (q.startsWith("INSERT INTO public.wallet_transactions")) {
       state.walletTxs.push({
         id: String(params[0]),
@@ -577,15 +627,11 @@ export function createInMemoryPaymentsDb(initial?: Partial<MemDbState>): {
     }
 
     if (
-      q.includes("FROM public.subscriptions WHERE organization_id =") &&
-      q.includes("plan_id =")
+      q.includes("FROM public.subscriptions") &&
+      (q.includes("WHERE id = $1::uuid") || q.includes("WHERE id = $?::uuid")) &&
+      q.includes("FOR UPDATE")
     ) {
-      const sub = [...state.subs.values()].find(
-        (s) =>
-          s.organization_id === String(params[0]) &&
-          s.plan_id === String(params[1]) &&
-          (s.status === "ACTIVE" || s.status === "PAST_DUE"),
-      );
+      const sub = state.subs.get(String(params[0]));
       return sub
         ? [
             {

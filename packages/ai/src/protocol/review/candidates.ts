@@ -20,6 +20,7 @@ export function createCandidateStreamReview<D extends TextReviewDecision>(
   const reviews = new Map<number, InternalConversationStreamReview<D>>();
   const sseParser = new SSEParser(maxBytes);
   const trailer: Uint8Array[] = [];
+  let trailerBytes = 0;
   let finishing = false;
 
   function reviewFor(candidate: number): InternalConversationStreamReview<D> {
@@ -57,6 +58,14 @@ export function createCandidateStreamReview<D extends TextReviewDecision>(
       if (!parts.length) {
         if (!terminal && !finishing)
           return reviewFor(0).consumeParsed(chunk, false, { event, body });
+        trailerBytes += chunk.byteLength;
+        if (trailerBytes > maxBytes) {
+          throw new ModelError(
+            502,
+            "stream_interrupted",
+            "Moderated response exceeds buffer limit",
+          );
+        }
         trailer.push(chunk);
         return { output: [], chars: 0, blocked: false };
       }

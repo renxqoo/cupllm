@@ -104,10 +104,7 @@ export class StreamTranslator {
   private readonly nonTextOutput: StreamNonTextOutput = {};
   private deliveredNonText = false;
   get hasNonTextOutput(): boolean {
-    return (
-      this.deliveredNonText ||
-      Boolean(this.nonTextOutput.image || this.nonTextOutput.audio || this.nonTextOutput.other)
-    );
+    return this.deliveredNonText || Boolean(this.nonTextOutput.image || this.nonTextOutput.audio);
   }
   terminal = false;
   private streamFailed = false;
@@ -364,6 +361,7 @@ export class StreamTranslator {
     if (this.codec.endsWithSentinel && (this.lanes.complete || this.endsPartialChat(body)))
       this.metering.completeChat();
     this.hasNamedTool ||= decoded.hasNamedTool === true;
+    if (this.codec.hasNonTextOutput(rawType, body)) this.deliveredNonText = true;
     const nativePayload = this.native
       ? this.codec.hasNativePayload(rawType, body, this.options.reasoningPath)
       : undefined;

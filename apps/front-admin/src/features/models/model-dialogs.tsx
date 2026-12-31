@@ -17,6 +17,7 @@ import {
 import { Input } from '@gateway/console-ui/ui/input'
 import { Label } from '@gateway/console-ui/ui/label'
 import { Switch } from '@gateway/console-ui/ui/switch'
+import { MAX_SAFE_TPM_LIMIT } from '@gateway/kernel'
 import { Lock, Plus, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { type AdminModel } from '@/api/catalog'
@@ -164,7 +165,7 @@ export function ModelFormDialog({
       const defTpm = parseOptLimit(
         defaultTpm,
         '单租户默认 TPM',
-        9_007_199_254_740_991
+        Number(MAX_SAFE_TPM_LIMIT)
       )
       const defConc = parseOptLimit(defaultConc, '单租户默认并发', 100_000)
 

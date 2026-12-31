@@ -5,6 +5,7 @@ import { assertIpAllowed, authenticateRequest, type AuthenticatedApiKey } from "
 import { protocolErrorResponse } from "./error-response.ts";
 import { createRequestAccounting } from "./inference/accounting.ts";
 import { admitInferenceRequest } from "./inference/admission.ts";
+import { mapRejectReason } from "./inference/admission-budget.ts";
 import { resolveRouteTimeouts } from "./inference/attempt/lifecycle.ts";
 import {
   candidatesForModel,
@@ -24,6 +25,7 @@ import {
   buildEdgeIpBlockError,
   GatewayAccessError,
   resolveGatewayClientIp,
+  resolveOrgRpmLimit,
 } from "./rate-limit-headers.ts";
 import { keepsRequestLog } from "./request-log-writer.ts";
 import type { DispatchCandidate } from "./routing.ts";
@@ -435,9 +437,11 @@ export async function proxyCountTokensRequest(input: {
   const { deps, request, protocol, modelFromPath, peerIp } = input;
   const startedAtMs = performance.now();
   const requestId = crypto.randomUUID();
+  let releaseInFlight: (() => void) | undefined;
   const bodyLease = deps.bodyBudget.open();
   let status = 200;
   try {
+    releaseInFlight = deps.lifecycle.enter();
     const { apiKey } = await authenticateAndGuardClient({
       deps,
       request,
@@ -445,8 +449,18 @@ export async function proxyCountTokensRequest(input: {
       checkRevocationNow: true,
     });
     const snapshot = deps.snapshotStore.get();
+    const counted = await deps.quotaGuard.countRequest({
+      organizationId: apiKey.organizationId,
+      apiKeyId: apiKey.id,
+      orgRpmLimit: resolveOrgRpmLimit(apiKey, snapshot),
+      rpmLimit: apiKey.rpmLimit,
+    });
+    if (!counted.allowed) {
+      throw mapRejectReason("RATE_LIMIT_RPM", apiKey, deps, counted.rateLimit);
+    }
     const decoded = await decodeCountTokensRequest({
       onBodyBytes: bodyLease.track,
+      drainSignal: deps.lifecycle.drainSignal,
       deps,
       apiKey,
       snapshot,
@@ -483,6 +497,7 @@ export async function proxyCountTokensRequest(input: {
       reportUnhandledError(deps, `${protocol}:count_tokens`, requestId, error);
     return response;
   } finally {
+    releaseInFlight?.();
     bodyLease.release();
     deps.metrics.recordRequest(`${protocol}:count_tokens`, status, performance.now() - startedAtMs);
   }

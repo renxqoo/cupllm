@@ -36,6 +36,17 @@ export async function revokeWalletGrant(
     { organizationId: input.organizationId, idempotencyKey },
     async (tx, wallet, existingTx) => {
       if (existingTx) {
+        if (
+          existingTx.kind !== "GRANT_EXPIRE" ||
+          existingTx.reference_type !== "admin_grant_revoke" ||
+          existingTx.reference_id !== input.grantId
+        ) {
+          failBilling(
+            "IDEMPOTENCY_KEY_CONFLICT",
+            "Idempotency key already used with different grant revocation parameters",
+            409,
+          );
+        }
         const delta = toBigInt(existingTx.grant_delta_atoms, "grant_delta_atoms");
         return {
           applied: false,

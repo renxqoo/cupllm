@@ -1,3 +1,4 @@
+import { nullablePgText } from "@gateway/db";
 import type { SettlementCurrency } from "@gateway/kernel";
 import type { SQL } from "bun";
 import type * as B from "./types.ts";
@@ -177,12 +178,12 @@ export function pushChargeColumnRow(
   cols.pricingSnapshotId.push(pricingSnapshotId !== null ? `${pricingSnapshotId}` : null);
   cols.memberUserId.push(item.memberUserId ?? null);
   cols.spendWindowKey.push(item.spendWindowKey ?? null);
-  cols.responseId.push(item.responseId ?? null);
+  cols.responseId.push(nullablePgText(item.responseId, 256));
   cols.latencyMs.push(Math.trunc(item.latencyMs ?? 0));
   cols.ttftMs.push(
     item.ttftMs !== null && item.ttftMs !== undefined ? `${Math.trunc(item.ttftMs)}` : null,
   );
-  cols.errorCode.push(item.errorCode ?? null);
+  cols.errorCode.push(nullablePgText(item.errorCode, 128));
 }
 
 export async function insertUsageChargesInTx(
