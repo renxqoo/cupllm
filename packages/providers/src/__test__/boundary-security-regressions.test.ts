@@ -52,6 +52,22 @@ describe("providers boundary and exception security regressions", () => {
     expect(pemStreamed).not.toContain("MIIFDjBABgkqhkiG9w0BBQ0wMzAbBgkqhkiG9w0BBQwwDgQI");
   });
 
+  test("BV-11 all PEM labels of length 25 to 32 hide the entire payload for every split", () => {
+    const guard = createPiiGuard({ mode: "redact" });
+    for (let length = 25; length <= 32; length++) {
+      const label = "A".repeat(length - 1) + " PRIVATE KEY";
+      const pem = `-----BEGIN ${label}-----\nMIIFDjBABgkqhkiG9w0BBQ0wMzAbBgkqhkiG9w0BBQwwDgQI\n-----END ${label}-----`;
+      const expected = guard.inspect(pem).text;
+      expect(expected).not.toContain("MIIFDjBA");
+      for (let i = 0; i <= pem.length; i++) {
+        const stream = guard.openStream();
+        expect(
+          stream.push(pem.slice(0, i)).text + stream.push(pem.slice(i)).text + stream.end().text,
+        ).toBe(expected);
+      }
+    }
+  });
+
   test("symptom EB-09: sendProbe redacts JSON secret fields and signed outbound credential headers in error messages", async () => {
     const rawSecret = JSON.stringify({
       apiKey: "azure-secret-value-999999",
@@ -110,14 +126,17 @@ describe("providers boundary and exception security regressions", () => {
     expect(customHeaderRes.error?.message).not.toContain("custom-raw-secret-123456");
   });
 
-  test("symptom BV-24: fetchCommunityPricingCatalog aborts immediately when given an already-aborted signal", async () => {
-    const controller = new AbortController();
-    controller.abort(new Error("caller_cancelled"));
-    await expect(
-      fetchCommunityPricingCatalog("openrouter", {
-        catalogUrl: "https://example.invalid/models.json",
-        signal: controller.signal,
-      }),
-    ).rejects.toThrow();
-  });
+  for (const source of ["openrouter", "litellm"] as const) {
+    test(`BV-24: already-aborted ${source} sync is rejected before dispatch`, async () => {
+      for (const reason of [undefined, new Error("caller_cancelled")]) {
+        await expect(
+          fetchCommunityPricingCatalog(source, {
+            catalogUrl: "http://127.0.0.1:1/models.json",
+            allowPrivate: true,
+            signal: AbortSignal.abort(reason),
+          }),
+        ).rejects.toMatchObject({ code: "upstream_not_dispatched" });
+      }
+    });
+  }
 });

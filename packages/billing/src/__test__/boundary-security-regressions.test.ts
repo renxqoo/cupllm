@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { RedisClient, SQL } from "bun";
 import {
-  BillingError,
   adminAdjustWallet,
   createRedisEdgeIpGuard,
   grantCredit,
@@ -78,35 +77,34 @@ describe("billing boundary and exception security regressions", () => {
 
     const guard = createRedisEdgeIpGuard(failingMain, { keyPrefix: "stg_eb08" });
     try {
-      const now = Date.now();
-      expect(
-        (await guard.checkBeforeAuth("203.0.113.10", { ipRpmLimit: 2, nowMs: now })).allowed,
-      ).toBe(true);
-      expect(
-        (await guard.checkBeforeAuth("203.0.113.10", { ipRpmLimit: 2, nowMs: now })).allowed,
-      ).toBe(true);
-      const third = await guard.checkBeforeAuth("203.0.113.10", { ipRpmLimit: 2, nowMs: now });
-      expect(third.allowed).toBe(false);
-      if (!third.allowed) expect(third.reason).toBe("ip_rate_limit_exceeded");
-
-      const f1 = await guard.recordAuthFailure("203.0.113.20", {
-        failLimit: 2,
-        blockSec: 60,
-        nowMs: now,
-      });
-      expect(f1.blocked).toBe(false);
-      const f2 = await guard.recordAuthFailure("203.0.113.20", {
-        failLimit: 2,
-        blockSec: 60,
-        nowMs: now,
-      });
-      expect(f2.blocked).toBe(true);
-      const blockedCheck = await guard.checkBeforeAuth("203.0.113.20", {
-        ipRpmLimit: 0,
-        nowMs: now + 1000,
-      });
-      expect(blockedCheck.allowed).toBe(false);
-      if (!blockedCheck.allowed) expect(blockedCheck.reason).toBe("ip_auth_blocked");
+      const now = 1_800_000_000_000;
+      for (const limit of [1, 2, 5, 11]) {
+        const ip = `203.0.113.${limit}`;
+        const authIp = `198.51.100.${limit}`;
+        for (let n = 1; n <= limit; n++) {
+          expect((await guard.checkBeforeAuth(ip, { ipRpmLimit: limit, nowMs: now })).allowed).toBe(
+            true,
+          );
+          const failure = await guard.recordAuthFailure(authIp, {
+            failLimit: limit,
+            blockSec: 60,
+            nowMs: now,
+          });
+          expect(failure.blocked).toBe(n === limit);
+        }
+        expect(await guard.checkBeforeAuth(ip, { ipRpmLimit: limit, nowMs: now })).toMatchObject({
+          allowed: false,
+          reason: "ip_rate_limit_exceeded",
+        });
+        expect(
+          await guard.checkBeforeAuth(authIp, { ipRpmLimit: 0, nowMs: now + 1000 }),
+        ).toMatchObject({ allowed: false, reason: "ip_auth_blocked" });
+        for (const address of [ip, authIp])
+          expect(
+            (await guard.checkBeforeAuth(address, { ipRpmLimit: limit, nowMs: now + 60_001 }))
+              .allowed,
+          ).toBe(true);
+      }
     } finally {
       await guard.close();
     }
@@ -152,7 +150,7 @@ describe("billing boundary and exception security regressions", () => {
 
   test("symptom EB-13(3): adminAdjustWallet, grantCredit, and revokeWalletGrant throw 409 IDEMPOTENCY_KEY_CONFLICT on mismatched replay parameters", async () => {
     const ORG_A = "01960000-0000-7000-8000-0000000000a1";
-    const GRANT_1 = "01960000-0000-7000-8000-0000000000g1";
+    const GRANT_1 = "01960000-0000-7000-8000-0000000000b1";
 
     const makeConflictDb = (existingTx: Record<string, unknown>): SQL => {
       const sqlFn = (async (strings: TemplateStringsArray) => {
@@ -210,15 +208,16 @@ describe("billing boundary and exception security regressions", () => {
       reference_type: null,
       reference_id: null,
     });
-    await expect(
-      adminAdjustWallet(adjustDb, null, {
-        organizationId: ORG_A,
-        cashDeltaAtoms: 999n,
-        idempotencyKey: "adj-key-1",
-        reason: "diff",
-      }),
-    ).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_CONFLICT", httpStatus: 409 });
-
+    for (const cashDeltaAtoms of [-500n, 1n, 499n, 501n, 999n]) {
+      await expect(
+        adminAdjustWallet(adjustDb, null, {
+          organizationId: ORG_A,
+          cashDeltaAtoms,
+          idempotencyKey: "adj-key-1",
+          reason: "diff",
+        }),
+      ).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_CONFLICT", httpStatus: 409 });
+    }
     const grantDb = makeConflictDb({
       id: "tx-2",
       organization_id: ORG_A,
@@ -230,15 +229,16 @@ describe("billing boundary and exception security regressions", () => {
       reference_type: null,
       reference_id: null,
     });
-    await expect(
-      grantCredit(grantDb, null, {
-        organizationId: ORG_A,
-        amountAtoms: 999n,
-        source: "ADMIN_GRANT",
-        idempotencyKey: "grant-key-1",
-      }),
-    ).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_CONFLICT", httpStatus: 409 });
-
+    for (const amountAtoms of [1n, 499n, 501n, 999n]) {
+      await expect(
+        grantCredit(grantDb, null, {
+          organizationId: ORG_A,
+          amountAtoms,
+          source: "ADMIN_GRANT",
+          idempotencyKey: "grant-key-1",
+        }),
+      ).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_CONFLICT", httpStatus: 409 });
+    }
     const revokeDb = makeConflictDb({
       id: "tx-3",
       organization_id: ORG_A,
@@ -258,7 +258,5 @@ describe("billing boundary and exception security regressions", () => {
         reason: "revoke",
       }),
     ).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_CONFLICT", httpStatus: 409 });
-
-    expect(new BillingError("IDEMPOTENCY_KEY_CONFLICT", "dup", 409).httpStatus).toBe(409);
   });
 });

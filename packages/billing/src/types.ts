@@ -634,6 +634,7 @@ export type SettlementItemResult = R<
   PR<"error" | "errorCode", U<string>> & {
     chargeId: string | null;
     status: "COMMITTED" | "ALREADY_SETTLED" | "DEFERRED" | "ERROR";
+    recoveryPending?: true;
     retryable?: boolean;
     databaseDown?: boolean;
     settledTokens?: bigint;

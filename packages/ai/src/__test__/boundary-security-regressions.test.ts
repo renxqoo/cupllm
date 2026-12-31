@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { inspectMeteredRequestSignals } from "../metering-attrs.ts";
 import { extractRequestPricingMetrics } from "../pricing-metrics.ts";
+import { responsesStreamCodec } from "../protocol/responses/stream-codec.ts";
 import { geminiStreamCodec } from "../protocol/gemini/stream-codec.ts";
 import { createGeminiJsonArrayStreamTransform } from "../protocol/gemini/stream-json.ts";
 import { messagesStreamCodec } from "../protocol/messages/stream-codec.ts";
@@ -45,28 +46,29 @@ function buildBedrockFrame(payloadText: string): Uint8Array {
 
 describe("ai boundary and exception security regressions", () => {
   test("symptom BV-02: null file_id with remote file_url reserves non-zero attachment tokens", () => {
-    const responsesTokens = reserveRequestTokens("responses", {
-      model: "gpt-5",
-      input: [
-        {
-          role: "user",
-          content: [{ type: "input_file", file_id: null, file_url: "https://example.com/a.pdf" }],
-        },
-      ],
-    });
-    expect(responsesTokens).toBeGreaterThanOrEqual(4096n);
+    for (const file_id of [null, "", "  ", "files/known", undefined]) {
+      const responsesTokens = reserveRequestTokens("responses", {
+        model: "gpt-5",
+        input: [
+          {
+            role: "user",
+            content: [{ type: "input_file", file_id, file_url: "https://example.com/a.pdf" }],
+          },
+        ],
+      });
+      expect(responsesTokens).toBeGreaterThanOrEqual(4096n);
 
-    const chatTokens = reserveRequestTokens("chat", {
-      model: "gpt-5",
-      messages: [
-        {
-          role: "user",
-          content: [{ type: "file", file: { file_url: "https://example.com/b.pdf" } }],
-        },
-      ],
-    });
-    expect(chatTokens).toBeGreaterThanOrEqual(4096n);
-
+      const chatTokens = reserveRequestTokens("chat", {
+        model: "gpt-5",
+        messages: [
+          {
+            role: "user",
+            content: [{ type: "file", file: { file_id, file_url: "https://example.com/b.pdf" } }],
+          },
+        ],
+      });
+      expect(chatTokens).toBeGreaterThanOrEqual(4096n);
+    }
     const bigPngBase64 = Buffer.from([
       0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
       0x52, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x20, 0x00,
@@ -98,19 +100,23 @@ describe("ai boundary and exception security regressions", () => {
   });
 
   test("symptom BV-05 and BV-01: web_search_options ignores tool_choice none and reasoning_effort length is capped", () => {
-    const signals = inspectMeteredRequestSignals(
-      {
-        model: "gpt-5",
-        tool_choice: "none",
-        web_search_options: { search_context_size: "medium" },
-        reasoning_effort: "x".repeat(500),
-        messages: [{ role: "user", content: "hi" }],
-      },
-      "chat",
-    );
-    expect(signals.hostedTools.has("web_search_calls")).toBe(true);
-    expect(signals.attrs?.reasoning_effort).toBeUndefined();
-
+    for (const length of [1, 119, 120, 121, 500]) {
+      for (const tool_choice of ["none", "auto", undefined]) {
+        const effort = "x".repeat(length);
+        const signals = inspectMeteredRequestSignals(
+          {
+            model: "gpt-5",
+            tool_choice,
+            web_search_options: { search_context_size: "medium" },
+            reasoning_effort: effort,
+            messages: [{ role: "user", content: "hi" }],
+          },
+          "chat",
+        );
+        expect(signals.hostedTools.has("web_search_calls")).toBe(true);
+        expect(signals.attrs?.reasoning_effort).toBe(length <= 120 ? effort : undefined);
+      }
+    }
     const normal = inspectMeteredRequestSignals(
       {
         model: "gpt-5",
@@ -140,29 +146,80 @@ describe("ai boundary and exception security regressions", () => {
     );
   });
 
-  test("symptom BV-14: deeply double-encoded file URIs and oversized URIs terminate in bounded time", () => {
-    let encoded = "../v1/files/secret";
-    for (let i = 0; i < 60; i++) encoded = encodeURIComponent(encoded);
+  test("BV-14 an over-budget file URI fails explicitly instead of losing its ownership check", () => {
+    const refs = (fileUri: string) =>
+      collectFileReferences({ contents: [{ parts: [{ fileData: { fileUri } }] }] });
     const started = performance.now();
-    collectFileReferences({
-      contents: [
-        {
-          role: "user",
-          parts: [{ fileData: { fileUri: `https://example.com/${encoded}` } }],
-        },
-      ],
-    });
+    let path = "v1/files/doc";
+    for (let depth = 0; depth <= 60; depth++) {
+      const uri = "https://example.com/" + path;
+      if (depth <= 4) expect(refs(uri)).toEqual([{ id: "files/doc", readByModel: true }]);
+      else expect(() => refs(uri)).toThrow(ModelError);
+      path = encodeURIComponent(path);
+    }
+    const base = "https://example.com/v1/files/doc?q=";
+    expect(refs(base.padEnd(8192, "a"))).toEqual([{ id: "files/doc", readByModel: true }]);
+    for (const uri of [
+      base.padEnd(8193, "a"),
+      base + "界".repeat(3000),
+      "https://example.com/v1/files/" + "a".repeat(9000),
+    ]) {
+      expect(() => refs(uri)).toThrow(ModelError);
+    }
     expect(performance.now() - started).toBeLessThan(200);
-
-    const oversized = `https://example.com/v1/files/${"a".repeat(9000)}`;
-    expect(
-      collectFileReferences({
-        contents: [{ role: "user", parts: [{ fileData: { fileUri: oversized } }] }],
-      }),
-    ).toEqual([]);
   });
 
+  for (const operation of ["responses", "chat"] as const) {
+    test(`BV-13 edited ${operation} citations never replace following answer text`, () => {
+      for (const title of ["TITLE", "来源", "📚 Long reference"]) {
+        const original =
+          operation === "responses"
+            ? {
+                output: [
+                  {
+                    type: "message",
+                    content: [
+                      { type: "output_text", text: "secret", annotations: [{ title }] },
+                      { type: "output_text", text: "OK" },
+                    ],
+                  },
+                ],
+              }
+            : {
+                choices: [
+                  {
+                    message: {
+                      content: "secret",
+                      annotations: [{ url_citation: { title } }],
+                      refusal: "OK",
+                    },
+                  },
+                ],
+              };
+        const source = extractResponseText(original, operation, "answer");
+        expect(source).toBe("secret" + title + "OK");
+        const result = replaceResponseText(
+          original,
+          operation,
+          "answer",
+          source,
+          source.replace("secret", "[MASK]"),
+          "r",
+        );
+        expect(extractResponseText(result, operation, "answer")).toBe("[MASK]OK");
+      }
+    });
+  }
+
   test("symptom BV-23: playgroundImageUrls allows only http/https and base64 raster data URIs", () => {
+    for (const scheme of ["data", "DATA", "Data"]) {
+      for (const mime of ["png", "jpeg", "gif", "webp", "svg+xml", "html"]) {
+        const url = `${scheme}:image/${mime};base64,YWJj`;
+        expect(playgroundImageUrls({ data: [{ url }] })).toEqual(
+          mime === "svg+xml" || mime === "html" ? [] : [url],
+        );
+      }
+    }
     const urls = playgroundImageUrls({
       data: [
         { url: "https://cdn.example.com/img.png" },
@@ -176,12 +233,14 @@ describe("ai boundary and exception security regressions", () => {
   });
 
   test("symptom BV-13: readInlineText handles uppercase/whitespace/plain data URLs and response review scans citation titles", async () => {
-    const encoded = Buffer.from("secret text").toString("base64");
-    expect(
-      readInlineText(
-        `DATA:TEXT/PLAIN;CHARSET=UTF-8;BASE64,${encoded.slice(0, 4)} ${encoded.slice(4)}`,
-      )?.text,
-    ).toBe("secret text");
+    for (const text of ["secret text", "隐私 🌎", "line one\nline two"]) {
+      const encoded = Buffer.from(text).toString("base64");
+      for (let split = 1; split < encoded.length; split++) {
+        const value = `DATA:TEXT/PLAIN;CHARSET=UTF-8;BASE64,${encoded.slice(0, split)} \n${encoded.slice(split)}`;
+        expect(readInlineText(value)?.text).toBe(text);
+      }
+      expect(readInlineText("data:text/plain," + encodeURIComponent(text))?.text).toBe(text);
+    }
     expect(readInlineText("data:text/plain,hello%20world")?.text).toBe("hello world");
 
     const response = {
@@ -236,6 +295,29 @@ describe("ai boundary and exception security regressions", () => {
     expect(reqBody.messages[0]!.content[0]!.input_audio.transcript).toBe("[REDACTED] audio");
   });
 
+  for (const [item, evidence] of [
+    [{ type: "code_interpreter_call", status: "in_progress" }, false],
+    [{ type: "code_interpreter_call", code: "print(1)" }, true],
+    [{ type: "code_interpreter_call", outputs: [{ type: "logs", logs: "result" }] }, true],
+    [{ type: "custom_tool_call", name: "patch", input: "change" }, true],
+    [{ type: "tool_search_call", execution: "client", call_id: "call-1" }, true],
+    [{ type: "reasoning", encrypted_content: "opaque" }, true],
+    [{ type: "reasoning", encrypted_content: "" }, false],
+    [{ type: "image_generation_call", result: "image" }, true],
+    [{ type: "vendor", metadata: "trace" }, false],
+  ] as const) {
+    test(`BV-03 Responses evidence agrees across unary and streaming for ${JSON.stringify(item)}`, () => {
+      const response = { output: [item] };
+      expect(hasNonTextResponseOutput(response, "responses")).toBe(evidence);
+      for (const type of ["response.completed", "response.incomplete"]) {
+        expect(responsesStreamCodec.hasNonTextOutput(type, { response })).toBe(evidence);
+      }
+      for (const type of ["response.output_item.added", "response.output_item.done"]) {
+        expect(responsesStreamCodec.hasNonTextOutput(type, { item })).toBe(evidence);
+      }
+    });
+  }
+
   test("symptom BV-03: hasNonTextResponseOutput ignores vendor extra fields and detects encrypted reasoning", () => {
     expect(
       hasNonTextResponseOutput(
@@ -279,78 +361,64 @@ describe("ai boundary and exception security regressions", () => {
     ).toBe(true);
 
     expect(
-      messagesStreamCodec.hasNonTextOutput?.("content_block_start", {
+      messagesStreamCodec.hasNonTextOutput("content_block_start", {
         content_block: { type: "redacted_thinking", data: "opaque" },
       }),
     ).toBe(true);
     expect(
-      hasNonTextResponseOutput(
-        {
-          id: "chatcmpl-2",
-          choices: [
-            {
-              index: 0,
-              message: {
-                role: "assistant",
-                content: "ok",
-                reasoning_details: [{ type: "reasoning.encrypted", data: "cipher" }],
-              },
-            },
-          ],
-        },
-        "chat",
-      ),
-    ).toBe(true);
-
-    expect(
-      messagesStreamCodec.hasNonTextOutput?.("content_block_start", {
+      messagesStreamCodec.hasNonTextOutput("content_block_start", {
         content_block: { type: "text", text: "" },
       }),
     ).toBe(false);
     expect(
-      geminiStreamCodec.hasNonTextOutput?.("message", {
+      geminiStreamCodec.hasNonTextOutput("message", {
         candidates: [{ content: { parts: [{ executableCode: { code: "print(1)" } }] } }],
       }),
     ).toBe(true);
     expect(
-      geminiStreamCodec.hasNonTextOutput?.("message", {
+      geminiStreamCodec.hasNonTextOutput("message", {
         candidates: [{ content: { parts: [{ text: "hello" }] } }],
       }),
     ).toBe(false);
   });
 
   test("symptom EB-12: Bedrock decoder fails closed on corrupt JSON and SSE/Gemini framers propagate trailing flush errors", async () => {
-    const bedrockDecoder = getProviderStreamFraming("bedrock_eventstream").createDecoder();
     const corruptFrame = buildBedrockFrame("{not-json");
-    const result = bedrockDecoder.read(corruptFrame);
-    expect(result.error).toBeInstanceOf(ModelError);
-
-    const parser = new SSEParser(16);
+    for (let i = 0; i < corruptFrame.length; i++) {
+      const bedrockDecoder = getProviderStreamFraming("bedrock_eventstream").createDecoder();
+      expect(bedrockDecoder.read(corruptFrame.subarray(0, i)).error).toBeUndefined();
+      expect(bedrockDecoder.read(corruptFrame.subarray(i)).error).toBeInstanceOf(ModelError);
+    }
     const oversized = new TextEncoder().encode(`data: ${"x".repeat(64)}`);
-    const readRes = parser.read(oversized, true);
-    expect(readRes.error).toBeInstanceOf(ModelError);
+    for (let i = 0; i <= oversized.length; i++) {
+      const parser = new SSEParser(16);
+      const error =
+        parser.read(oversized.subarray(0, i), false).error ??
+        parser.read(oversized.subarray(i), true).error;
+      expect(error).toBeInstanceOf(ModelError);
+      expect(error?.code).toBe("invalid_upstream");
+    }
 
     const transform = createGeminiJsonArrayStreamTransform();
     const writer = transform.writable.getWriter();
     const reader = transform.readable.getReader();
     const oversizedSse = new TextEncoder().encode(`data: ${"a".repeat(33 * 1024 * 1024)}`);
-    let failed = false;
-    try {
-      await Promise.all([
-        (async () => {
-          await writer.write(oversizedSse);
-          await writer.close();
-        })(),
-        (async () => {
-          while (true) {
-            const { done } = await reader.read();
-            if (done) break;
-          }
-        })(),
-      ]);
-    } catch {
-      failed = true;
+    const results = await Promise.allSettled([
+      (async () => {
+        await writer.write(oversizedSse);
+        await writer.close();
+      })(),
+      (async () => {
+        while (true) {
+          const { done } = await reader.read();
+          if (done) break;
+        }
+      })(),
+    ]);
+    for (const outcome of results) {
+      expect(outcome).toMatchObject({ status: "rejected", reason: { code: "invalid_upstream" } });
     }
-    expect(failed).toBe(true);
+    writer.releaseLock();
+    reader.releaseLock();
   });
 });

@@ -21,13 +21,6 @@ import { withLockedWallets } from "./db-locks.ts";
 import { type OrderRow, computeProportionalCreditAtoms } from "./order-checkout.ts";
 import { failPayment } from "./types.ts";
 
-export type LockedSubscriptionRow = {
-  id: string;
-  status: SubscriptionStatus;
-  allowance_atoms: string;
-  remaining_atoms: string;
-};
-
 export type ReferralRewardRow = {
   id: string;
   referrer_org_id: string;
@@ -338,106 +331,58 @@ export async function applySubscriptionRefundInTx(
       400,
     );
   }
-  const [linkedSub]: {
-    id: string;
-    subscription_id: string;
-    sub_delta_atoms: string;
-    created_at: string;
-  }[] = await tx`
-    SELECT
-      id::text,
-      subscription_id::text,
-      sub_delta_atoms::text,
-      to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at
-    FROM public.wallet_transactions
-    WHERE organization_id = ${order.organization_id}::uuid
-      AND reference_type = 'payment_order'
-      AND reference_id = ${order.id}
-      AND subscription_id IS NOT NULL
-    ORDER BY created_at DESC, id DESC
-    LIMIT 1
+  const [subscription] = await tx<
+    {
+      id: string;
+      status: SubscriptionStatus;
+      remaining_atoms: string;
+      start_version: string;
+    }[]
+  >`
+    SELECT s.id, s.status, s.remaining_atoms::text, t.balance_version::text AS start_version
+    FROM public.wallet_transactions t
+    JOIN public.subscriptions s ON s.id = t.subscription_id AND s.organization_id = t.organization_id
+    WHERE t.organization_id = ${order.organization_id}::uuid
+      AND t.kind IN ('SUBSCRIPTION_GRANT', 'SUBSCRIPTION_RESET')
+      AND (t.reference_type = 'payment_order' AND t.reference_id = ${order.id}
+        OR t.idempotency_key = ${order.external_id ? `sub_renew:${order.provider}:${order.external_id}` : null})
+    FOR UPDATE OF s
   `;
-  let subscription: LockedSubscriptionRow | undefined;
-  if (linkedSub?.subscription_id) {
-    [subscription] = await tx<LockedSubscriptionRow[]>`
-      SELECT id, status, allowance_atoms::text, remaining_atoms::text
-      FROM public.subscriptions
-      WHERE id = ${linkedSub.subscription_id}::uuid
-      FOR UPDATE
-    `;
-  } else if (order.plan_id) {
-    [subscription] = await tx<LockedSubscriptionRow[]>`
-      SELECT id, status, allowance_atoms::text, remaining_atoms::text
-      FROM public.subscriptions
+  if (!subscription)
+    failPayment("INVALID_STATE", "Subscription order has no linked allowance", 409);
+
+  const [period] = await tx<{ net_atoms: string; renewed: boolean }[]>`
+    WITH entries AS (
+      SELECT balance_version, sub_delta_atoms,
+        kind = 'SUBSCRIPTION_RESET' AND
+          (reference_type = 'payment_order' OR starts_with(idempotency_key, 'sub_renew:')) AS renewal
+      FROM public.wallet_transactions
       WHERE organization_id = ${order.organization_id}::uuid
-        AND plan_id = ${order.plan_id}::uuid
-      ORDER BY (status = 'ACTIVE') DESC, (status = 'PAST_DUE') DESC, updated_at DESC
-      LIMIT 1
-      FOR UPDATE
-    `;
-  }
-  const [nextReset]: { next_at: string | null }[] =
-    subscription && linkedSub
-      ? await tx`
-          SELECT to_char(min(created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS next_at
-          FROM public.wallet_transactions
-          WHERE organization_id = ${order.organization_id}::uuid
-            AND subscription_id = ${subscription.id}::uuid
-            AND kind = 'SUBSCRIPTION_RESET'
-            AND (
-              created_at > ${linkedSub.created_at}::timestamptz
-              OR (created_at = ${linkedSub.created_at}::timestamptz AND id > ${linkedSub.id}::uuid)
-            )
-        `
-      : [{ next_at: null }];
+        AND subscription_id = ${subscription.id}::uuid
+        AND balance_version >= ${subscription.start_version}::bigint
+        AND kind IN ('SUBSCRIPTION_GRANT', 'SUBSCRIPTION_RESET', 'SUBSCRIPTION_EXPIRE')
+    ), boundary AS (
+      SELECT min(balance_version) AS next_version FROM entries
+      WHERE renewal AND balance_version > ${subscription.start_version}::bigint
+    )
+    SELECT sum(sub_delta_atoms)::text AS net_atoms, next_version IS NOT NULL AS renewed
+    FROM entries CROSS JOIN boundary
+    WHERE next_version IS NULL OR balance_version < next_version
+    GROUP BY next_version
+  `;
+  if (!period) failPayment("INVALID_STATE", "Missing subscription ledger period", 409);
   const isCurrentLivePeriod =
-    subscription !== undefined &&
-    (subscription.status === "ACTIVE" || subscription.status === "PAST_DUE") &&
-    !nextReset?.next_at;
-  let priorRemainingAtoms = 0n;
-  let consumedAtoms = 0n;
-  if (subscription) {
-    const linkedAllowanceAtoms = linkedSub
-      ? toBigInt(linkedSub.sub_delta_atoms, "sub_delta_atoms")
-      : 0n;
-    const allowanceAtoms =
-      linkedAllowanceAtoms > 0n
-        ? linkedAllowanceAtoms
-        : toBigInt(subscription.allowance_atoms, "allowance_atoms");
-    if (isCurrentLivePeriod) {
-      priorRemainingAtoms = toBigInt(subscription.remaining_atoms, "remaining_atoms");
-      consumedAtoms = allowanceAtoms - priorRemainingAtoms;
-    } else {
-      const periodStartIso = linkedSub?.created_at ?? order.paid_at ?? null;
-      const periodStartId = linkedSub?.id ?? null;
-      const periodEndIso = nextReset?.next_at ?? null;
-      const [expired]: { atoms: string }[] = await tx`
-        SELECT coalesce(-sum(sub_delta_atoms), 0)::text AS atoms
-        FROM public.wallet_transactions
-        WHERE organization_id = ${order.organization_id}::uuid
-          AND subscription_id = ${subscription.id}::uuid
-          AND kind = 'SUBSCRIPTION_EXPIRE'
-          AND (
-            ${periodStartIso}::timestamptz IS NULL
-            OR created_at > ${periodStartIso}::timestamptz
-            OR (
-              created_at = ${periodStartIso}::timestamptz
-              AND (${periodStartId}::uuid IS NULL OR id > ${periodStartId}::uuid)
-            )
-          )
-          AND (${periodEndIso}::timestamptz IS NULL OR created_at <= ${periodEndIso}::timestamptz)
-      `;
-      const rawExpired = toBigInt(expired?.atoms ?? "0", "expired_subscription_atoms");
-      const expiredUnusedAtoms =
-        rawExpired <= 0n ? 0n : rawExpired > allowanceAtoms ? allowanceAtoms : rawExpired;
-      consumedAtoms = allowanceAtoms - expiredUnusedAtoms;
-    }
-  }
+    !period.renewed && (subscription.status === "ACTIVE" || subscription.status === "PAST_DUE");
+  const priorRemainingAtoms = isCurrentLivePeriod
+    ? toBigInt(subscription.remaining_atoms, "remaining_atoms")
+    : 0n;
+  const consumedAtoms = toBigInt(period.net_atoms, "net_atoms") - priorRemainingAtoms;
+  if (consumedAtoms < 0n) failPayment("INVALID_STATE", "Inconsistent subscription allowance", 409);
   if (params.requireFunds && refereeWallet.cashAtoms < consumedAtoms) {
     failPayment("INSUFFICIENT_CASH_FOR_REFUND", "Insufficient cash balance", 409);
   }
   let subscriptionRevertState: SubscriptionRevertState | undefined;
-  if (subscription && isCurrentLivePeriod) {
+  if (isCurrentLivePeriod) {
     subscriptionRevertState = {
       subscriptionId: subscription.id,
       previousStatus: subscription.status,

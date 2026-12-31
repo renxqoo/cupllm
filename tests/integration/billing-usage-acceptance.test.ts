@@ -161,60 +161,66 @@ describe("the charge for an answer follows the usage the upstream could really h
       },
     );
 
-  test("A4c low-balance stream delivers complete content when upstream inflates output_tokens above max_tokens on short content", async () => {
-    const topup = 20_000_000n;
-    const { orgId, rawKey } = await fx.seedCustomer(topup);
-    fx.upstream.reply = () => chatStream(usage(10, 0, 8_192));
-    const conflicts = await fx.metric("stg_gateway_usage_conflicts_total");
+  test.each([1001, 2048, 8192])(
+    "property: inflated %i token report cannot exhaust a low balance for the same short stream",
+    async (reported) => {
+      const topup = 20_000_000n;
+      const { orgId, rawKey } = await fx.seedCustomer(topup);
+      fx.upstream.reply = () => chatStream(usage(10, 0, reported));
+      const conflicts = await fx.metric("stg_gateway_usage_conflicts_total");
 
-    const response = await fx.send(rawKey, {
-      model: "chat-m",
-      messages: [{ role: "user", content: "hi" }],
-      max_tokens: 1_000,
-      stream: true,
-    });
-    expect(response.status).toBe(200);
-    const body = await response.text();
-    expect(body).toContain("complete answer");
-    expect(body).toContain("data: [DONE]");
-    expect(body).not.toContain("insufficient_balance");
+      const response = await fx.send(rawKey, {
+        model: "chat-m",
+        messages: [{ role: "user", content: "hi" }],
+        max_tokens: 1_000,
+        stream: true,
+      });
+      expect(response.status).toBe(200);
+      const body = await response.text();
+      expect(body).toContain("complete answer");
+      expect(body).toContain("data: [DONE]");
+      expect(body).not.toContain("insufficient_balance");
 
-    const rows = await fx.chargesOnceSettled(orgId);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({
-      input: "10",
-      output: "17",
-      customer: "285000",
-      supplierUsd: "190000",
-      errorCode: null,
-      snapshot: {
-        usage_conflict: "output exceeds the requested limit and delivered estimate",
-        reported_usage: { input_tokens: "10", output_tokens: "8192" },
-      },
-    });
-    expect(await fx.cash(orgId)).toBe(topup - 285_000n);
-    expect((await fx.metric("stg_gateway_usage_conflicts_total")) - conflicts).toBe(1);
-    await fx.expectBooksBalanced();
-  });
+      const rows = await fx.chargesOnceSettled(orgId);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        input: "10",
+        output: "17",
+        customer: "285000",
+        supplierUsd: "190000",
+        errorCode: null,
+        snapshot: {
+          usage_conflict: "output exceeds the requested limit and delivered estimate",
+          reported_usage: { input_tokens: "10", output_tokens: String(reported) },
+        },
+      });
+      expect(await fx.cash(orgId)).toBe(topup - 285_000n);
+      expect((await fx.metric("stg_gateway_usage_conflicts_total")) - conflicts).toBe(1);
+      await fx.expectBooksBalanced();
+    },
+  );
 
-  test("symptom: a cost beyond the safe amount left the hold frozen and the settlement retrying forever", async () => {
-    const topup = 10_000n * USD;
-    const { orgId, rawKey } = await fx.seedCustomer(topup);
-    fx.upstream.reply = () => chatAnswer(usage(10, 0, 8_192), { content: genuineModelLimit });
-    const unpriced = await fx.metric('stg_gateway_unpriced_charges_total{side="customer"}');
+  test.each([501, 1024, 8192])(
+    "property: unrepresentable price for %i output tokens releases the hold with review evidence",
+    async (reported) => {
+      const topup = 10_000n * USD;
+      const { orgId, rawKey } = await fx.seedCustomer(topup);
+      fx.upstream.reply = () => chatAnswer(usage(10, 0, reported), { content: genuineModelLimit });
+      const unpriced = await fx.metric('stg_gateway_unpriced_charges_total{side="customer"}');
 
-    const response = await fx.send(rawKey, {
-      model: "costly-m",
-      messages: [{ role: "user", content: "hi" }],
-      max_tokens: 1,
-    });
-    expect(response.status, await response.text()).toBe(200);
-    const [row] = await fx.chargesOnceSettled(orgId);
-    expect(row).toMatchObject({ customer: "0", snapshot: { rc_error: "cost_out_of_range" } });
-    expect(await fx.cash(orgId)).toBe(topup);
-    expect(
-      (await fx.metric('stg_gateway_unpriced_charges_total{side="customer"}')) - unpriced,
-    ).toBe(1);
-    await fx.expectBooksBalanced();
-  });
+      const response = await fx.send(rawKey, {
+        model: "costly-m",
+        messages: [{ role: "user", content: "hi" }],
+        max_tokens: 1,
+      });
+      expect(response.status, await response.text()).toBe(200);
+      const [row] = await fx.chargesOnceSettled(orgId);
+      expect(row).toMatchObject({ customer: "0", snapshot: { rc_error: "cost_out_of_range" } });
+      expect(await fx.cash(orgId)).toBe(topup);
+      expect(
+        (await fx.metric('stg_gateway_unpriced_charges_total{side="customer"}')) - unpriced,
+      ).toBe(1);
+      await fx.expectBooksBalanced();
+    },
+  );
 });

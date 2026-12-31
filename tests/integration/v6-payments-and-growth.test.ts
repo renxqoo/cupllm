@@ -779,7 +779,6 @@ describe("v6 E3 & B5: Unified Payment SPI, Concurrency Idempotency, Growth & Con
     expect(usageCsv).toContain("8500000000");
     await assertConserved();
   });
-
   registerPaymentsR2Tests(() => ({
     db,
     workerDb: infra!.workerDb,
@@ -788,6 +787,7 @@ describe("v6 E3 & B5: Unified Payment SPI, Concurrency Idempotency, Growth & Con
     seedOrg,
     settleOne,
     stripeEvent,
+    signAlipayForm,
     assertConserved,
     getStripeRefundCalls: () => stripeRefundCalls,
     setStripeRefundMode: (m) => {

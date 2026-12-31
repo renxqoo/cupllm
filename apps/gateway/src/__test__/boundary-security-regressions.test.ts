@@ -48,6 +48,17 @@ function createBaseGatewayConfig() {
 
 describe("gateway boundary and exception security regressions", () => {
   test("symptom BV-01: pricing cache key serialization prevents \\x1f and pipe delimiter collisions and putBounded evicts oldest instead of clearing all", () => {
+    for (const separator of ["|", "\u001f", ",", "=", ":", '"', "\u0000"]) {
+      for (const value of [1, true, "true", "1", separator]) {
+        const left = { a: value, b: separator };
+        expect(serializeAttrsCacheKey(left)).toBe(
+          serializeAttrsCacheKey({ b: separator, a: value }),
+        );
+        expect(serializeAttrsCacheKey(left)).not.toBe(
+          serializeAttrsCacheKey({ a: `${value}${separator}b=${separator}` }),
+        );
+      }
+    }
     const k1 = serializeAttrsCacheKey({ a: "1\u001fb=string:2" });
     const k2 = serializeAttrsCacheKey({ a: "1", b: "2" });
     expect(k1).not.toBe(k2);
@@ -180,7 +191,7 @@ describe("gateway boundary and exception security regressions", () => {
       getCustomerSnapshot: () => null,
       estimateCustomerCostAtoms: () => 500n,
     });
-    await ledger.coverCost(500n, {} as never, {});
+    for (const cost of [0n, 1n, 500n, 999n, 1000n]) await ledger.coverCost(cost, {} as never, {});
     expect(topUpCalls).toBe(0);
   });
 
@@ -372,6 +383,21 @@ describe("gateway boundary and exception security regressions", () => {
       }),
     ).rejects.toMatchObject({ status: 400, code: "invalid_json" });
 
+    for (const body of ["null", "true", "-3.25", '"word"']) {
+      const decoded = await decodeServiceRequest({
+        deps,
+        snapshot,
+        apiKey,
+        requestId: "req-bv07-scalar",
+        target: { slug: "search-svc", path: "/query", search: "" },
+        request: new Request("http://gw.local/v1/services/search-svc/query", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body,
+        }),
+      });
+      expect(new TextDecoder().decode(decoded.service!.body)).toBe(body);
+    }
     const decodedArray = await decodeServiceRequest({
       deps,
       snapshot,
@@ -388,56 +414,49 @@ describe("gateway boundary and exception security regressions", () => {
     expect((decodedArray.reservationMeasurement.requestBody as unknown[]).length).toBe(2);
   });
 
-  test("symptom BV-20: count_tokens enforces RPM quota instead of bypassing rate limits", async () => {
-    const qg = createMemoryQuotaGuard();
-    const mockDb = Object.assign(
-      async (strings: TemplateStringsArray) => {
-        const q = strings.join("?");
-        if (q.includes("FROM public.api_keys")) return [makeGatewayAuthRow({ rpm_limit: 1 })];
-        return [];
-      },
-      { json: (v: unknown) => v },
-    ) as unknown as SQL;
+  for (const limit of [1, 2, 5]) {
+    test(`BV-20: count_tokens consumes RPM even on unknown model and rejects after ${limit} requests`, async () => {
+      const qg = createMemoryQuotaGuard();
+      const mockDb = Object.assign(
+        async (strings: TemplateStringsArray) => {
+          const q = strings.join("?");
+          if (q.includes("FROM public.api_keys")) return [makeGatewayAuthRow({ rpm_limit: limit })];
+          return [];
+        },
+        { json: (v: unknown) => v },
+      ) as unknown as SQL;
 
-    const gw = createGatewayApp({
-      db: mockDb,
-      quotaGuard: qg,
-      config: createBaseGatewayConfig(),
+      const gw = createGatewayApp({
+        db: mockDb,
+        quotaGuard: qg,
+        config: createBaseGatewayConfig(),
+      });
+      try {
+        const count = () =>
+          gw.app.fetch(
+            new Request("http://gw.local/v1/messages/count_tokens", {
+              method: "POST",
+              headers: {
+                "x-api-key": TEST_RAW_KEY,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+              },
+              body: JSON.stringify({
+                model: "claude-unknown",
+                messages: [{ role: "user", content: "hi" }],
+              }),
+            }),
+          );
+        for (let i = 0; i < limit; i++) {
+          const response = await count();
+          expect(response.status, await response.text()).toBe(404);
+        }
+        expect((await count()).status).toBe(429);
+      } finally {
+        await gw.close();
+      }
     });
-    try {
-      await gw.app.fetch(
-        new Request("http://gw.local/v1/messages/count_tokens", {
-          method: "POST",
-          headers: {
-            "x-api-key": TEST_RAW_KEY,
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({
-            model: "claude-unknown",
-            messages: [{ role: "user", content: "hi" }],
-          }),
-        }),
-      );
-      const second = await gw.app.fetch(
-        new Request("http://gw.local/v1/messages/count_tokens", {
-          method: "POST",
-          headers: {
-            "x-api-key": TEST_RAW_KEY,
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({
-            model: "claude-unknown",
-            messages: [{ role: "user", content: "hi" }],
-          }),
-        }),
-      );
-      expect(second.status).toBe(429);
-    } finally {
-      await gw.close();
-    }
-  });
+  }
 
   test("symptom BV-22 and EB-13(1): videos list rejects invalid huge offset with 400 and generation strips unknown pricing_snapshot fields", async () => {
     const mockDb = Object.assign(
@@ -486,19 +505,15 @@ describe("gateway boundary and exception security regressions", () => {
       config: createBaseGatewayConfig(),
     });
     try {
-      const badOffset = await gw.app.fetch(
-        new Request("http://gw.local/v1/videos?offset=1e20", {
-          headers: { authorization: `Bearer ${TEST_RAW_KEY}` },
-        }),
-      );
-      expect(badOffset.status).toBe(400);
-
-      const negOffset = await gw.app.fetch(
-        new Request("http://gw.local/v1/videos?offset=-5", {
-          headers: { authorization: `Bearer ${TEST_RAW_KEY}` },
-        }),
-      );
-      expect(negOffset.status).toBe(400);
+      for (const offset of ["-5", "-1", "1.2", "1e20", "1000001", "999999999999999999999"]) {
+        const response = await gw.app.fetch(
+          new Request(`http://gw.local/v1/videos?offset=${offset}`, {
+            headers: { authorization: `Bearer ${TEST_RAW_KEY}` },
+          }),
+        );
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({ error: { code: "invalid_request" } });
+      }
 
       const genRes = await gw.app.fetch(
         new Request("http://gw.local/v1/generation?id=chatcmpl-gen-eb13", {

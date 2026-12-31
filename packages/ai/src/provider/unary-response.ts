@@ -89,7 +89,7 @@ export function createProviderUnaryBody(
     adaptedBody,
     get hasNonTextOutput(): boolean {
       cachedHasNonText ??= upstreamProtocol
-        ? hasNonTextResponseOutput(adaptedBody, upstreamProtocol, chatReasoningPath)
+        ? hasNonTextResponseOutput(adaptedBody, upstreamProtocol)
         : false;
       return cachedHasNonText;
     },

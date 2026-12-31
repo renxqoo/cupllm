@@ -42,7 +42,7 @@ The developer portal lists services under **API 服务**, with prices, a cURL ex
 
 ## What Is Forwarded
 
-- The body and the query are forwarded unchanged. JSON, forms, and files all work, up to `MAX_BODY_BYTES`.
+- The gateway relays request bytes up to `MAX_BODY_BYTES`. Nonempty JSON requests must parse or they return `400 invalid_json`. Objects and arrays are available to pricing extractors. JSON scalars and `null` are valid payloads without extractable fields. Only absent or `identity` content encoding is accepted. Other encodings return `415 unsupported_content_encoding`.
 - Only these request headers are forwarded: `Accept`, `Accept-Language`, `Content-Type`, `Content-Encoding`, `Content-Language`, `Range`, and `Idempotency-Key`. The customer's API key, cookies, and IP address are never sent upstream. A gateway key in the query is removed.
 - JSON answers are returned as received. Files and streams are relayed as they arrive. An upstream redirect is not followed and returns `502` `upstream_redirect`.
 - The SSRF protection for channels also applies to services.

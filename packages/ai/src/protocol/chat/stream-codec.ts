@@ -29,7 +29,7 @@ const STANDARD_CHAT_MESSAGE_FIELDS = new Set([
   "reasoning_details",
 ]);
 
-export function hasRedactedThinkingBlock(blocks: unknown): boolean {
+function hasRedactedThinkingBlock(blocks: unknown): boolean {
   if (!Array.isArray(blocks)) return false;
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i];
@@ -39,7 +39,7 @@ export function hasRedactedThinkingBlock(blocks: unknown): boolean {
   return false;
 }
 
-export function hasEncryptedReasoningDetail(details: unknown): boolean {
+function hasEncryptedReasoningDetail(details: unknown): boolean {
   if (!Array.isArray(details)) return false;
   for (let i = 0; i < details.length; i++) {
     const detail = details[i];
@@ -84,22 +84,21 @@ function hasChatNativePayload(
   return undefined;
 }
 
+export function hasChatNonTextMessage(message: unknown): boolean {
+  if (!isPlainObject(message)) return false;
+  return (
+    (isPlainObject(message.audio) && text(message.audio.data).length > 0) ||
+    readChatImages(message.images).length > 0 ||
+    hasRedactedThinkingBlock(message.thinking_blocks) ||
+    hasEncryptedReasoningDetail(message.reasoning_details)
+  );
+}
+
 function hasChatNonTextOutput(_type: string, body: Record<string, unknown>): boolean {
-  const choices = body.choices;
-  if (!Array.isArray(choices)) return false;
-  for (let i = 0; i < choices.length; i++) {
-    const choice = choices[i];
-    if (!isPlainObject(choice)) continue;
-    const delta = choice.delta;
-    if (!isPlainObject(delta)) continue;
-    const audio = delta.audio;
-    if (isPlainObject(audio) && typeof audio.data === "string" && audio.data.length > 0)
-      return true;
-    if (readChatImages(delta.images).length > 0) return true;
-    if (hasRedactedThinkingBlock(delta.thinking_blocks)) return true;
-    if (hasEncryptedReasoningDetail(delta.reasoning_details)) return true;
-  }
-  return false;
+  return (
+    Array.isArray(body.choices) &&
+    body.choices.some((choice) => isPlainObject(choice) && hasChatNonTextMessage(choice.delta))
+  );
 }
 
 export const chatStreamCodec: StreamCodec = {

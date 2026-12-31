@@ -4,6 +4,7 @@ import {
   SCHEMA_VERSION,
   checkDbReadiness,
   createDbPool,
+  extractPgCode,
   createDrizzle,
   dropArchivedUsageChargesMonth,
   ensureInferenceRequestLogPartitions,
@@ -22,10 +23,11 @@ import {
   usageChargesArchivedMonths,
   usageDailyRollups,
   users,
+  userTables,
   wallets,
 } from "@gateway/db";
 import type { SQL } from "bun";
-import { eq } from "drizzle-orm";
+import { eq, getTableName } from "drizzle-orm";
 import { once } from "node:events";
 import { appendFile, cp, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -67,19 +69,6 @@ function addUtcMonths(month: string, offset: number): string {
   const [yearPart, monthPart] = month.split("-");
   const date = new Date(Date.UTC(Number(yearPart), Number(monthPart) - 1 + offset, 1));
   return `${String(date.getUTCFullYear()).padStart(4, "0")}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
-}
-
-function extractPgCode(error: unknown): string | undefined {
-  if (!error || typeof error !== "object") return undefined;
-  const record = error as { errno?: unknown; code?: unknown; cause?: unknown };
-  if (typeof record.errno === "string") return record.errno;
-  if (typeof record.code === "string") return record.code;
-  if (record.cause && typeof record.cause === "object") {
-    const cause = record.cause as { errno?: unknown; code?: unknown };
-    if (typeof cause.errno === "string") return cause.errno;
-    if (typeof cause.code === "string") return cause.code;
-  }
-  return undefined;
 }
 
 async function expectSqlError(
@@ -162,7 +151,7 @@ afterAll(async () => {
 });
 
 describe("v6 PostgreSQL 17 baseline schema, triggers, and partition lifecycle", () => {
-  test("migrateDatabase initializes exactly 60 tables, seeds platform_settings, builds 4 partitions, and is idempotent", async () => {
+  test("migrateDatabase initializes every declared table, seeds platform_settings, builds 4 partitions, and is idempotent", async () => {
     expect(await getSchemaVersion(db)).toBeNull();
     const beforeReady = await checkDbReadiness(db);
     expect(beforeReady.ok).toBe(false);
@@ -189,12 +178,14 @@ describe("v6 PostgreSQL 17 baseline schema, triggers, and partition lifecycle", 
       ORDER BY c.relname
     `;
     const tableNames = tableRows.map((row) => row.relname);
-    expect(tableNames).toHaveLength(60);
+    expect(tableNames).toEqual(
+      ["schema_migrations", ...Object.values(userTables).map(getTableName)].sort(),
+    );
     expect(tableNames).toContain("schema_migrations");
     expect(tableNames).toContain("pricing_snapshots");
     expect(tableNames).toContain("rate_limit_overrides");
     expect(tableNames).toContain("enterprise_applications");
-    expect(tableNames.filter((name) => name !== "schema_migrations")).toHaveLength(59);
+    expect(tableNames).toContain("payment_refund_receipts");
 
     const settingsRows = await db<{ key: string }[]>`
       SELECT key FROM public.platform_settings ORDER BY key

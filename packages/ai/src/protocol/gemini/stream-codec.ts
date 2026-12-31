@@ -49,7 +49,7 @@ function hasGeminiNativePayload(
   return undefined;
 }
 
-function hasGeminiNonTextOutput(_type: string, body: Record<string, unknown>): boolean {
+export function hasGeminiNonTextOutput(body: Record<string, unknown>): boolean {
   const candidates = body.candidates;
   if (!Array.isArray(candidates)) return false;
   for (let i = 0; i < candidates.length; i++) {
@@ -76,7 +76,7 @@ export const geminiStreamCodec: StreamCodec = {
   allowsTrailer: true,
   repeatsOutput: false,
   hasNativePayload: hasGeminiNativePayload,
-  hasNonTextOutput: hasGeminiNonTextOutput,
+  hasNonTextOutput: (_type, body) => hasGeminiNonTextOutput(body),
   createDecoder: createGeminiStreamDecoder,
   createWriter: createGeminiStreamWriter,
 };

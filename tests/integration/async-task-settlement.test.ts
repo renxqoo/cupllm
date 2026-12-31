@@ -391,25 +391,29 @@ test.each([
   },
 );
 
-test("symptom: a broken supplier cost formula kept a finished video at its submission price", async () => {
-  const task = await createTask(
-    { status: "succeeded", usage: { video_seconds: 2, output_tokens: 4_096 } },
-    BAD_COST,
-  );
-  expect((await outcome(task)).paid).toBe(400_000_000n);
-  await runAsyncTasksJob(f.workerDb, {
-    keyring,
-    quotaGuard: f.quotaGuard,
-    allowPrivateUpstream: true,
-  });
-  expect((await outcome(task)).paid).toBe(200_000_000n);
-  const [review] =
-    await f.db`SELECT result_json->'billing_calibration'->>'sc_error' AS code FROM public.async_tasks WHERE id=${task.taskId}::uuid`;
-  expect(review?.code).toBe("invalid_formula");
-  const expected = { net: "200000000", subsidy: "0", supplier: "200000000" };
-  expect(await ledger(task.orgId)).toEqual({ charges: expected, rollup: expected });
-  await f.assertConserved();
-});
+test.each([1, 2, 4, 6])(
+  "property: supplier formula failure preserves customer recalibration at %i seconds",
+  async (seconds) => {
+    const task = await createTask(
+      { status: "succeeded", usage: { video_seconds: seconds, output_tokens: 4_096 } },
+      BAD_COST,
+    );
+    expect((await outcome(task)).paid).toBe(400_000_000n);
+    await runAsyncTasksJob(f.workerDb, {
+      keyring,
+      quotaGuard: f.quotaGuard,
+      allowPrivateUpstream: true,
+    });
+    const paid = BigInt(seconds) * 100_000_000n;
+    expect((await outcome(task)).paid).toBe(paid);
+    const [review] =
+      await f.db`SELECT result_json->'billing_calibration'->>'sc_error' AS code FROM public.async_tasks WHERE id=${task.taskId}::uuid`;
+    expect(review?.code).toBe("invalid_formula");
+    const expected = { net: String(paid), subsidy: "0", supplier: "200000000" };
+    expect(await ledger(task.orgId)).toEqual({ charges: expected, rollup: expected });
+    await f.assertConserved();
+  },
+);
 
 test.each(["gateway", "worker"])(
   "a later price or channel change must not reprice an in-flight video on the %s",
@@ -441,15 +445,22 @@ test.each(["gateway", "worker"])(
   },
 );
 
-test("symptom: a priority video was repriced at the standard tier when it finished", async () => {
-  const task = await createTask({ status: "succeeded", usage: { video_seconds: 2 } }, PLAIN, {
-    service_tier: "priority",
-  });
-  expect((await outcome(task)).paid).toBe(1_200_000_000n);
-  await poll(task);
-  expect((await outcome(task)).paid).toBe(600_000_000n);
-  await f.assertConserved();
-});
+test.each([1, 2, 4, 6])(
+  "property: priority tier keeps its 3x multiplier at %i seconds",
+  async (seconds) => {
+    const task = await createTask(
+      { status: "succeeded", usage: { video_seconds: seconds } },
+      PLAIN,
+      {
+        service_tier: "priority",
+      },
+    );
+    expect((await outcome(task)).paid).toBe(1_200_000_000n);
+    await poll(task);
+    expect((await outcome(task)).paid).toBe(BigInt(seconds) * 300_000_000n);
+    await f.assertConserved();
+  },
+);
 
 test("a higher final price draws the subscription, then grants, then cash, and counts against the member", async () => {
   const org = await f.seedOrg({

@@ -540,6 +540,13 @@ describe('Admin V10 operational completeness UI flows', () => {
         name: '确认按比例追回余额/赠金/返佣并提交不可逆退款流水。',
       })
     )
+    await expect.element(confirmOrderRefundButton).toBeDisabled()
+    const reference = screen.getByRole('textbox', { name: /外部渠道/ })
+    for (const value of [' ', '   ', '  chb_001  ']) {
+      await userEvent.fill(reference, value)
+      if (!value.trim())
+        await expect.element(confirmOrderRefundButton).toBeDisabled()
+    }
     await expect.element(confirmOrderRefundButton).toBeEnabled()
     await userEvent.click(confirmOrderRefundButton)
     await expect
@@ -550,6 +557,7 @@ describe('Admin V10 operational completeness UI flows', () => {
     ).toMatchObject({
       fiat_cents: 40000,
       kind: 'CHARGEBACK',
+      external_refund_id: 'chb_001',
       reason: '发卡行争议扣款',
     })
 

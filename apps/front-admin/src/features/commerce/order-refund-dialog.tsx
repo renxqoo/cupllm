@@ -78,6 +78,8 @@ export function OrderRefundDialog({
   const [confirmed, setConfirmed] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  const externalId = externalRefundId.trim()
+  const missingDisputeId = kind === 'CHARGEBACK' && !externalId
   const parsedCents = parseFiatToCents(fiatAmount, minorDigits)
   const estimatedCreditAtoms =
     order && parsedCents !== null && order.fiat_amount_cents > 0
@@ -107,15 +109,14 @@ export function OrderRefundDialog({
       if (idempotencyKey.trim().length < 8) {
         throw new Error('幂等键长度须至少 8 个字符')
       }
+      if (missingDisputeId) throw new Error('请填写外部渠道争议编号')
       if (!confirmed) throw new Error('请先勾选不可逆退款流水确认')
       return billingApi.refundOrder(order.id, {
         fiat_cents: cents,
         kind,
         reason: reason.trim(),
         idempotency_key: idempotencyKey.trim(),
-        ...(externalRefundId.trim()
-          ? { external_refund_id: externalRefundId.trim() }
-          : {}),
+        ...(externalId ? { external_refund_id: externalId } : {}),
       })
     },
     onSuccess: ({ data }) => {
@@ -293,12 +294,20 @@ export function OrderRefundDialog({
               />
 
               <div className='space-y-1.5'>
-                <Label htmlFor='ref-ext'>外部渠道退款号（可选）</Label>
+                <Label htmlFor='ref-ext'>
+                  {kind === 'CHARGEBACK'
+                    ? '外部渠道争议编号（必填）'
+                    : '外部渠道退款号（可选）'}
+                </Label>
                 <Input
                   id='ref-ext'
                   value={externalRefundId}
                   onChange={(event) => setExternalRefundId(event.target.value)}
-                  placeholder='如 Stripe re_…'
+                  required={kind === 'CHARGEBACK'}
+                  maxLength={256}
+                  placeholder={
+                    kind === 'CHARGEBACK' ? '如 Stripe dp_…' : '如 Stripe re_…'
+                  }
                   className='font-mono-tabular text-[12px]'
                   spellCheck={false}
                 />
@@ -364,7 +373,7 @@ export function OrderRefundDialog({
               <Button
                 type='submit'
                 variant={kind === 'CHARGEBACK' ? 'destructive' : 'default'}
-                disabled={mutation.isPending || !confirmed}
+                disabled={mutation.isPending || !confirmed || missingDisputeId}
               >
                 {mutation.isPending ? '提交中…' : '确认执行'}
               </Button>

@@ -175,7 +175,6 @@ describe("payments boundary and exception security regressions", () => {
           kind: "SUBSCRIPTION_GRANT",
           cash_delta_atoms: 0n,
           sub_delta_atoms: 20_000_000_000n,
-          created_at: "2026-11-01T00:00:00.000000Z",
         },
         {
           id: "77777777-7777-4777-8777-777777777782",
@@ -186,7 +185,6 @@ describe("payments boundary and exception security regressions", () => {
           kind: "SUBSCRIPTION_RESET",
           cash_delta_atoms: 0n,
           sub_delta_atoms: 20_000_000_000n,
-          created_at: "2026-12-01T00:00:00.000000Z",
         },
         {
           id: "77777777-7777-4777-8777-777777777783",
@@ -197,7 +195,6 @@ describe("payments boundary and exception security regressions", () => {
           kind: "SUBSCRIPTION_EXPIRE",
           cash_delta_atoms: 0n,
           sub_delta_atoms: -20_000_000_000n,
-          created_at: "2026-12-05T00:00:00.000000Z",
         },
       ],
     });
@@ -440,14 +437,22 @@ describe("payments boundary and exception security regressions", () => {
       return [];
     }) as unknown as SQL;
 
-    const converted = await convertReferralRewardAtomsWithFx(fakeSql, {
-      baseAtoms: 1_400_000_000n,
-      srcCur: "USD",
-      dstCur: "CNY",
-      rateBps: 1000,
-      pointsPerUsd: 1_000_000_000n,
-    });
-    expect(converted).toBe(1_000_000_000n);
+    for (const [baseAtoms, expected] of [
+      [9n, 0n],
+      [10n, 7n],
+      [69n, 42n],
+      [70n, 50n],
+      [1_400_000_000n, 1_000_000_000n],
+    ] as const) {
+      const converted = await convertReferralRewardAtomsWithFx(fakeSql, {
+        baseAtoms,
+        srcCur: "USD",
+        dstCur: "CNY",
+        rateBps: 1000,
+        pointsPerUsd: 1_000_000_000n,
+      });
+      expect(converted).toBe(expected);
+    }
   });
 
   test("symptom EB-11: manual CHARGEBACK rejects missing externalRefundId and skips PSP refund call when externalRefundId is provided", async () => {
@@ -473,22 +478,24 @@ describe("payments boundary and exception security regressions", () => {
       },
     });
 
-    let missingErr: unknown;
-    try {
-      await initiateOrderRefund(db, null, {
+    for (const externalRefundId of [undefined, "", " ", "\t", "\u3000"]) {
+      const attempt = initiateOrderRefund(db, null, {
         paymentOrderId: TEST_ORDER_ID,
         provider: "stripe",
         fiatCents: 1000,
         kind: "CHARGEBACK",
         reason: "dispute",
         idempotencyKey: "cb-missing-id",
+        externalRefundId,
         adapter,
       });
-    } catch (error) {
-      missingErr = error;
+      await expect(attempt).rejects.toBeInstanceOf(PaymentError);
+      await expect(attempt).rejects.toMatchObject({
+        code: "EXTERNAL_REFUND_ID_REQUIRED",
+        statusCode: 400,
+      });
+      expect(state.wallets.get(TEST_ORG_ID)?.cash_atoms).toBe(10_000_000_000n);
     }
-    expect(missingErr).toBeInstanceOf(PaymentError);
-    expect((missingErr as PaymentError).code).toBe("EXTERNAL_REFUND_ID_REQUIRED");
     expect(pspRefundCalls).toBe(0);
 
     await initiateOrderRefund(db, null, {

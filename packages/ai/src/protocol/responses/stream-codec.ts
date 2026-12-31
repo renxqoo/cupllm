@@ -1,6 +1,7 @@
 import { isPlainObject, text } from "../../values/errors.ts";
 import type { StreamCodec, StreamNonTextOutput } from "../ir/stream.ts";
 import { hasExtraPayload, hasNonEmptyValue } from "../shared/native-payload.ts";
+import { isExtendedClientToolCall } from "./tools.ts";
 import { createResponsesStreamDecoder } from "./stream-decode.ts";
 import { createResponsesStreamWriter } from "./stream-write.ts";
 
@@ -133,17 +134,15 @@ function hasResponsesNativePayload(
   return undefined;
 }
 
-function isResponsesNonTextItem(item: unknown): boolean {
+export function isResponsesNonTextItem(item: unknown): boolean {
   if (!isPlainObject(item)) return false;
-  const itemType = text(item.type);
-  if (itemType === "reasoning") return text(item.encrypted_content).length > 0;
-  if (itemType === "code_interpreter_call") {
-    return Boolean(text(item.code)) || hasNonEmptyValue(item.outputs);
-  }
-  if (itemType === "image_generation_call") {
-    return hasExtraPayload(item, RESPONSES_ITEM_META_FIELDS);
-  }
-  return false;
+  if (isExtendedClientToolCall(item)) return true;
+  return (
+    (item.type === "reasoning" ||
+      item.type === "code_interpreter_call" ||
+      item.type === "image_generation_call") &&
+    hasResponsesItemPayload(item) !== undefined
+  );
 }
 
 function hasResponsesNonTextOutput(type: string, body: Record<string, unknown>): boolean {

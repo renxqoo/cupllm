@@ -8,9 +8,8 @@ import {
   forgetSettlements,
   RECOVERY_LEASE_MS,
   refuseSettlements,
-  saveFinalBatch,
-  saveStreamBatch,
 } from "./settlement-recovery.ts";
+import { createSettlementRecorder, type Recording } from "./settlement-recorder.ts";
 import { keepHolds, REFUSED_RETRY_MS, syncSettled } from "./settlement-sync.ts";
 import {
   BatchConflictRetryError,
@@ -21,7 +20,7 @@ import {
   settleChunkInTx,
 } from "./settlement-tx.ts";
 import * as B from "./types.ts";
-import { createCoalescingWriteQueue, createDebouncedIdQueue } from "./write-queue.ts";
+import { createDebouncedIdQueue } from "./write-queue.ts";
 
 const DATABASE_PROBE_MS = 1_000;
 const PAID_STATUSES: ReadonlySet<B.SettlementItemResult["status"]> = new Set([
@@ -280,7 +279,7 @@ function hashLane(orgId: string, laneCount: number): number {
 
 type BatchEntry = {
   item: B.SettlementItem;
-  recording: Promise<boolean>;
+  recording: Promise<Recording>;
   onRecorded: (() => void) | undefined;
   attempts: number;
   retryUntilMs: number;
@@ -382,48 +381,6 @@ export function createSettlementBatcher(
     return true;
   };
 
-  const recordBatch = async (
-    items: readonly B.SettlementItem[],
-    delayMs = RECOVERY_LEASE_MS,
-  ): Promise<boolean> => {
-    if (!journal) return false;
-    const dueMs = Date.now() + delayMs;
-    try {
-      await journal.record(items, dueMs);
-    } catch {
-      return false;
-    }
-    try {
-      await saveFinalBatch(db, items, dueMs, delayMs === REFUSED_RETRY_MS);
-    } catch (error) {
-      if (isPgUnavailable(error)) {
-        dbProbe.markFromResults([{ databaseDown: true }]);
-      } else {
-        report(db, { code: "settlement_recovery_failed", error });
-      }
-    }
-    return true;
-  };
-
-  const keepRecorded = async (
-    entries: readonly BatchEntry[],
-    delayMs: number,
-  ): Promise<ReadonlySet<BatchEntry>> => {
-    const charges = entries.filter((entry) => entry.item.status === "SETTLED");
-    if (charges.length === 0) return new Set();
-    const items = charges.map((entry) => entry.item);
-    const renewing = recordBatch(items, delayMs);
-    const recordedBefore = await Promise.all(charges.map((entry) => entry.recording));
-    const renewed = (await renewing) || (await recordBatch(items, delayMs));
-    const recorded = charges.filter((_, idx) => renewed || recordedBefore[idx]);
-    for (const [idx, entry] of charges.entries()) {
-      if (!renewed || recordedBefore[idx]) continue;
-      entry.recording = Promise.resolve(true);
-      entry.onRecorded?.();
-    }
-    return new Set(recorded);
-  };
-
   const trackBackground = (work: Promise<void>) => {
     const tracked = work
       .catch((error: unknown) => report(db, { code: "settlement_recovery_failed", error }))
@@ -431,118 +388,41 @@ export function createSettlementBatcher(
     journaling.add(tracked);
   };
 
-  const coalesceDelayMs = highLoadFlushMs > 0 ? Math.min(2, highLoadFlushMs) : 0;
-
-  const pgFinalWrites = createCoalescingWriteQueue<{
-    item: B.SettlementItem;
-    dueMs: number;
-    resolve: (stored: boolean) => void;
-  }>({
-    maxBatchSize: maxBatchSize * 2,
-    coalesceDelayMs: highLoadFlushMs,
-    singleFlight: true,
-    track: trackBackground,
-    write: async (batch) => {
-      const dueMs = batch[batch.length - 1]!.dueMs;
-      try {
-        await saveFinalBatch(
-          db,
-          batch.map((entry) => entry.item),
-          dueMs,
-          false,
-        );
-      } catch (error) {
-        if (isPgUnavailable(error)) {
-          dbProbe.markFromResults([{ databaseDown: true }]);
-        } else {
-          report(db, { code: "settlement_recovery_failed", error });
-        }
-      }
-      for (const entry of batch) entry.resolve(true);
-    },
-  });
-
-  const initialWrites = createCoalescingWriteQueue<{
-    item: B.SettlementItem;
-    onRedisRecorded: (() => void) | undefined;
-    resolve: (stored: boolean) => void;
-  }>({
+  const recorder = createSettlementRecorder({
+    db,
+    journal,
+    dbProbe,
     maxBatchSize,
-    coalesceDelayMs: highLoadFlushMs,
-    initialDelayMs: lowLoadFlushMs,
-    highLoadThreshold: 2,
+    lowLoadFlushMs,
+    highLoadFlushMs,
     track: trackBackground,
-    write: async (batch) => {
-      if (!journal) {
-        for (const entry of batch) entry.resolve(false);
-        return;
-      }
-      const dueMs = Date.now() + RECOVERY_LEASE_MS;
-      try {
-        await journal.record(
-          batch.map((entry) => entry.item),
-          dueMs,
-        );
-      } catch {
-        for (const entry of batch) entry.resolve(false);
-        return;
-      }
-      for (const entry of batch) entry.onRedisRecorded?.();
-      for (const entry of batch) {
-        pgFinalWrites.push({ item: entry.item, dueMs, resolve: entry.resolve });
-      }
-    },
   });
 
-  const recordFinal = (item: B.SettlementItem, onRedisRecorded?: () => void) =>
-    new Promise<boolean>((resolve) => initialWrites.push({ item, onRedisRecorded, resolve }));
-
-  const checkpoints = createCoalescingWriteQueue<{
-    item: B.SettlementItem;
-    final: boolean;
-    resolve: (result: boolean | undefined) => void;
-  }>({
-    maxBatchSize,
-    coalesceDelayMs,
-    track: trackBackground,
-    write: async (batch) => {
-      let stored: readonly boolean[] = [];
-      try {
-        const dueMs = Date.now() + RECOVERY_LEASE_MS;
-        const writable = await journal!.writeStreams(batch, dueMs);
-        let saved: ReadonlySet<string>;
-        try {
-          saved = await saveStreamBatch(
-            db,
-            batch.filter((_, idx) => writable[idx]),
-            dueMs,
-          );
-        } catch (error) {
-          if (isPgUnavailable(error)) {
-            dbProbe.markFromResults([{ databaseDown: true }]);
-          }
-          throw error;
-        }
-        const confirmedFinals = batch
-          .filter((entry, idx) => entry.final && writable[idx] && saved.has(entry.item.requestId))
-          .map((entry) => entry.item);
-        if (confirmedFinals.length > 0) {
-          await journal!.finalizeHolds?.(confirmedFinals, dueMs).catch(() => undefined);
-        }
-        stored = batch.map(
-          (entry, idx) => Boolean(writable[idx]) && saved.has(entry.item.requestId),
-        );
-      } finally {
-        for (const [idx, entry] of batch.entries()) entry.resolve(stored[idx]);
+  const keepRecorded = async (entries: readonly BatchEntry[], delayMs: number) => {
+    const charges = entries.filter((entry) => entry.item.status === "SETTLED");
+    const retained = new Set<BatchEntry>();
+    if (!charges.length) return retained;
+    await Promise.all(charges.map((entry) => entry.recording));
+    const renew = async (batch: readonly BatchEntry[]) => {
+      const states = await recorder.recordBatch(
+        batch.map(({ item }) => item),
+        delayMs,
+      );
+      for (const [i, entry] of batch.entries()) {
+        const prior = await entry.recording;
+        const next = states[i]!;
+        if (prior === "none" && next === "none") continue;
+        retained.add(entry);
+        if (prior === "durable" || next === "none") continue;
+        entry.recording = Promise.resolve(next);
+        if (next === "durable") entry.onRecorded?.();
       }
-    },
-  });
-
-  const writeStream = (item: B.SettlementItem, final: boolean) =>
-    new Promise<boolean | undefined>((resolve) => {
-      if (!journal) return resolve(undefined);
-      checkpoints.push({ item, final, resolve });
-    });
+    };
+    await renew(charges);
+    const missing = charges.filter((entry) => !retained.has(entry));
+    if (missing.length) await renew(missing);
+    return retained;
+  };
 
   const cleanupQueue = createDebouncedIdQueue({
     maxBatchSize,
@@ -641,7 +521,11 @@ export function createSettlementBatcher(
 
           for (const [idx, entry] of doneEntries.entries()) entry.resolve(doneResults[idx]!);
           for (const { entry, result } of keptEntries) {
-            entry.resolve({ ...result, status: "DEFERRED", chargeId: entry.item.id ?? null });
+            entry.resolve(
+              (await entry.recording) === "durable"
+                ? { ...result, status: "DEFERRED", chargeId: entry.item.id ?? null }
+                : { ...result, status: "ERROR", chargeId: null, recoveryPending: true },
+            );
           }
         } catch (error) {
           if (isPgUnavailable(error)) {
@@ -662,7 +546,7 @@ export function createSettlementBatcher(
     },
     acceptsAsyncDelivery: () => !dbProbe.isDown() && pendingCount < maxAsyncPending,
     databaseReady: () => dbProbe.ready(),
-    checkpoint: async (item) => (await writeStream(item, false)) === true,
+    checkpoint: async (item) => (await recorder.writeStream(item, false)) === true,
     async submit(item, onRecorded, source) {
       const dated = { ...item, createdAt: item.createdAt ?? new Date().toISOString() };
       let notified = false;
@@ -670,14 +554,18 @@ export function createSettlementBatcher(
         ? () => {
             if (notified) return;
             notified = true;
-            onRecorded();
+            try {
+              onRecorded();
+            } catch (error) {
+              report(db, { code: "settlement_recovery_failed", error });
+            }
           }
         : undefined;
       pendingCount += 1;
       try {
-        let recording: Promise<boolean>;
+        let recording: Promise<Recording>;
         if (source === "stream") {
-          const stored = await writeStream(dated, true);
+          const stored = await recorder.writeStream(dated, true);
           if (!stored) {
             return failedItem(
               dated,
@@ -688,12 +576,12 @@ export function createSettlementBatcher(
               ),
             );
           }
-          recording = Promise.resolve(true);
+          recording = Promise.resolve("durable");
         } else {
           recording =
             journal && item.status === "SETTLED"
-              ? recordFinal(dated, notifyRecorded)
-              : Promise.resolve(false);
+              ? recorder.recordFinal(dated)
+              : Promise.resolve("none");
         }
         return await new Promise<B.SettlementItemResult>((resolve, reject) => {
           const lane = lanes[hashLane(item.organizationId, laneCount)]!;
@@ -707,7 +595,12 @@ export function createSettlementBatcher(
             reject,
           });
           scheduleLane(lane);
-          if (source === "stream") notifyRecorded?.();
+          if (notifyRecorded)
+            trackBackground(
+              recording.then((state) => {
+                if (state === "durable") notifyRecorded();
+              }),
+            );
         });
       } finally {
         pendingCount -= 1;
@@ -716,9 +609,7 @@ export function createSettlementBatcher(
     async drain() {
       const retryUntilMs = Date.now() + drainRetryMs;
       for (;;) {
-        initialWrites.flush();
-        pgFinalWrites.flush();
-        checkpoints.flush();
+        recorder.flush();
         const activeRuns: Promise<void>[] = [];
         for (const lane of lanes) {
           stopFlushTimer(lane);
@@ -731,9 +622,7 @@ export function createSettlementBatcher(
         }
         if (!activeRuns.length) {
           await Promise.all(journaling);
-          initialWrites.flush();
-          pgFinalWrites.flush();
-          checkpoints.flush();
+          recorder.flush();
           cleanupQueue.flush();
           if (
             journaling.size ||

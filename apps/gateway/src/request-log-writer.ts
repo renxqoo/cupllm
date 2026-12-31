@@ -1,5 +1,6 @@
 import type { RequestNotice } from "@gateway/contracts";
 import {
+  pgText,
   isPgContention,
   isPgUnavailable,
   reportSystemEvent,
@@ -72,13 +73,9 @@ function clampStatus(status: number): number {
   return truncated;
 }
 
-function cleanPgText(raw: string): string {
-  return raw.replaceAll("\0", "").toWellFormed();
-}
-
 function truncateText(raw: string | null | undefined, maxLen: number): string | null {
   if (!raw) return null;
-  const trimmed = cleanPgText(raw).trim();
+  const trimmed = pgText(raw).trim();
   if (trimmed.length === 0) return null;
   return trimmed.length <= maxLen ? trimmed : trimmed.slice(0, maxLen).toWellFormed();
 }
@@ -88,9 +85,8 @@ function sanitizeTags(tags: readonly string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const tag of tags) {
-    const trimmed = cleanPgText(tag).trim();
-    if (!trimmed) continue;
-    const bounded = trimmed.length <= 64 ? trimmed : trimmed.slice(0, 64).toWellFormed();
+    const bounded = truncateText(tag, 64);
+    if (!bounded) continue;
     if (seen.has(bounded)) continue;
     seen.add(bounded);
     out.push(bounded);
@@ -101,7 +97,7 @@ function sanitizeTags(tags: readonly string[]): string[] {
 
 function normalizeEntry(entry: InferenceRequestLogEntry): InferenceRequestLogEntry {
   return {
-    request_id: cleanPgText(entry.request_id),
+    request_id: pgText(entry.request_id),
     started_at: entry.started_at,
     charge_id: entry.charge_id,
     organization_id: entry.organization_id,

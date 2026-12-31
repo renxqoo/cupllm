@@ -34,7 +34,7 @@ import {
   AlertDescription,
   AlertTitle,
 } from '@gateway/console-ui/ui/alert'
-import { type SettlementCurrency } from '@gateway/kernel'
+import { MAX_SAFE_TPM_LIMIT, type SettlementCurrency } from '@gateway/kernel'
 import {
   type ApiKeyRecord,
   type CreateApiKeyResponse,
@@ -93,7 +93,7 @@ function createKeySchema(
       }
     }),
     rpm_limit: optionalPosInt(1_000_000),
-    tpm_limit: optionalPosInt(9_007_199_254_740_991),
+    tpm_limit: optionalPosInt(Number(MAX_SAFE_TPM_LIMIT)),
     max_concurrency: optionalPosInt(100_000),
     spend_limit_decimal: z
       .string()

@@ -1,6 +1,7 @@
 import type { SystemEventCode, SystemEventService } from "@gateway/contracts";
 import type { SQL } from "bun";
-import { isPgContention, isPgUnavailable } from "./pg-error.ts";
+import { extractPgCode, isPgContention, isPgUnavailable } from "./pg-error.ts";
+import { pgText } from "./pg-text.ts";
 import type { SystemEventSpool } from "./system-event-spool.ts";
 import { fastUuidV7 } from "./uuidv7.ts";
 
@@ -51,16 +52,12 @@ function recorderFor(db: SQL): Recorder {
   return created;
 }
 
-function storableText(text: string): string {
-  return text.replaceAll("\0", "").toWellFormed();
-}
-
 function storableDetail(detail: Record<string, unknown>): Record<string, unknown> {
   try {
     return JSON.parse(
       JSON.stringify(detail, (_key, value) => {
         if (typeof value === "bigint") return value.toString();
-        return typeof value === "string" ? storableText(value) : value;
+        return typeof value === "string" ? pgText(value) : value;
       }),
     ) as Record<string, unknown>;
   } catch {
@@ -139,6 +136,11 @@ export function useSystemEventSpool(db: SQL, spool: SystemEventSpool): void {
   recorderFor(db).spool = spool;
 }
 
+function isInvalidEvent(error: unknown): boolean {
+  const code = extractPgCode(error);
+  return code?.startsWith("22") || code === "23502" || code === "23514";
+}
+
 export async function restoreSystemEvents(db: SQL): Promise<void> {
   const spool = recorders.get(db)?.spool;
   if (!spool) return;
@@ -166,33 +168,27 @@ export async function restoreSystemEvents(db: SQL): Promise<void> {
       await spool.acknowledge(malformedEntries);
     }
     if (validEvents.length === 0) continue;
-    let batchWritten = false;
+    let handled = validEntries.length;
     try {
       await write(db, validEvents);
-      batchWritten = true;
     } catch (error) {
-      if (isPgUnavailable(error) || isPgContention(error)) return;
-      reportWriteFailure(validEvents.length, error);
-    }
-    if (batchWritten) {
-      await spool.acknowledge(validEntries);
-      continue;
-    }
-    const handled: string[] = [];
-    for (let i = 0; i < validEvents.length; i++) {
-      try {
-        await write(db, [validEvents[i]!]);
-        handled.push(validEntries[i]!);
-      } catch (error) {
-        if (isPgUnavailable(error) || isPgContention(error)) {
-          if (handled.length > 0) await spool.acknowledge(handled);
-          return;
+      if (!isInvalidEvent(error)) {
+        reportWriteFailure(validEvents.length, error);
+        return;
+      }
+      handled = 0;
+      for (const event of validEvents) {
+        try {
+          await write(db, [event]);
+        } catch (rowError) {
+          reportWriteFailure(1, rowError);
+          if (!isInvalidEvent(rowError)) break;
         }
-        reportWriteFailure(1, error);
-        handled.push(validEntries[i]!);
+        handled++;
       }
     }
-    if (handled.length > 0) await spool.acknowledge(handled);
+    if (handled > 0) await spool.acknowledge(validEntries.slice(0, handled));
+    if (handled < validEntries.length) return;
   }
 }
 
@@ -251,8 +247,8 @@ export function reportSystemEvent(db: SQL, event: SystemEvent): void {
     id: fastUuidV7(),
     service,
     code,
-    subject: storableText(subject.slice(0, 200)),
-    message: message === null ? null : storableText(message.slice(0, 1_000)),
+    subject: pgText(subject.slice(0, 200)),
+    message: message === null ? null : pgText(message.slice(0, 1_000)),
     detail,
     occurrences: 1,
     first_seen_at: seenAt,

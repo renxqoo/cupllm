@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { extractPgCode } from "@gateway/db";
 import { startIsolatedPgRedis } from "./v6-test-infra.ts";
 
 let infra: Awaited<ReturnType<typeof startIsolatedPgRedis>> | null = null;
@@ -48,6 +49,27 @@ test("the gateway and the worker cannot change balances outside the ledger colum
       await expect(db.unsafe(statement).execute(), `${pool} ${statement}`).rejects.toThrow(
         "permission denied",
       );
+    }
+  }
+});
+
+test("only Console can read and append refund receipts, and no service can rewrite them", async () => {
+  const read = "SELECT * FROM public.payment_refund_receipts";
+  const append =
+    "INSERT INTO public.payment_refund_receipts (provider, external_refund_id, payment_order_id, cumulative_fiat_cents) SELECT 'alipay', 'test', gen_random_uuid(), 1 WHERE false";
+  for (const statement of [read, append]) {
+    await infra!.consoleDb.unsafe(statement);
+    for (const db of [infra!.gatewayDb, infra!.workerDb]) {
+      expect(await db.unsafe(statement).execute().catch(extractPgCode), statement).toBe("42501");
+    }
+  }
+  for (const db of [infra!.gatewayDb, infra!.workerDb, infra!.consoleDb]) {
+    for (const statement of [
+      "UPDATE public.payment_refund_receipts SET cumulative_fiat_cents = 1",
+      "DELETE FROM public.payment_refund_receipts",
+      "TRUNCATE public.payment_refund_receipts",
+    ]) {
+      expect(await db.unsafe(statement).execute().catch(extractPgCode), statement).toBe("42501");
     }
   }
 });

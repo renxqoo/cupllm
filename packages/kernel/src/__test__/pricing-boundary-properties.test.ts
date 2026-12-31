@@ -60,12 +60,21 @@ describe("Kernel pricing boundary properties and regressions", () => {
       }).total_atoms,
     ).toBe(1_000_000_000n);
 
-    expect(() =>
-      evaluateCompiledSnapshotInternal(snap, {
-        input_tokens: "99999999999999999999999999999999999999",
-        output_tokens: "0",
-      }),
-    ).toThrow(RangeError);
+    const edge = (10n ** 38n - 1n) / 1_000_000_000n;
+    for (const tokens of [edge - 1n, edge]) {
+      expect(
+        evaluateCompiledSnapshotInternal(snap, { input_tokens: String(tokens), output_tokens: "0" })
+          .total_atoms,
+      ).toBe(1_000_000_000n);
+    }
+    for (const tokens of [edge + 1n, edge + 2n, 10n ** 38n - 1n]) {
+      expect(() =>
+        evaluateCompiledSnapshotInternal(snap, {
+          input_tokens: String(tokens),
+          output_tokens: "0",
+        }),
+      ).toThrow(RangeError);
+    }
   });
 
   test("symptom: exceedsVisibleInputCeiling silently passes non-safe-integer visibleTokens", () => {

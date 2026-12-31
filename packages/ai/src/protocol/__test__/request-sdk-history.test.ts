@@ -41,12 +41,30 @@ const sdkToolTurn = {
 };
 
 test.each(targets)(
-  "symptom: assistant turn dumped by the OpenAI SDK with null fields is refused for %s",
+  "property: all SDK assistant null subsets preserve tool arguments and results in %s",
   (target) => {
-    const { payload, droppedFields } = convert("chat", target, sdkToolTurn);
-    expect(JSON.stringify(payload)).toContain("Paris");
-    expect(JSON.stringify(payload)).toContain("18C");
-    expect(droppedFields).toEqual([]);
+    const fields = ["content", "refusal", "audio", "function_call"];
+    const [question, assistant, result] = sdkToolTurn.messages;
+    const history = (mask: number) => ({
+      ...sdkToolTurn,
+      messages: [
+        question,
+        Object.fromEntries(
+          Object.entries(assistant!).filter(
+            ([field]) => !fields.includes(field) || mask & (1 << fields.indexOf(field)),
+          ),
+        ),
+        result,
+      ],
+    });
+    const plain = convert("chat", target, history(0));
+    for (let mask = 0; mask < 2 ** fields.length; mask++) {
+      const { payload, droppedFields } = convert("chat", target, history(mask));
+      expect(payload, `${target} mask=${mask}`).toEqual(plain.payload);
+      expect(JSON.stringify(payload)).toContain("Paris");
+      expect(JSON.stringify(payload)).toContain("18C");
+      expect(droppedFields).toEqual([]);
+    }
   },
 );
 

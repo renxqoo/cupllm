@@ -9,9 +9,52 @@ import {
 } from "../system-events.ts";
 
 describe("db system-events boundary and exception security regressions", () => {
+  for (const code of ["42501", "42P01", "08006", "40001", undefined]) {
+    test(`EB-13(2) spool survives storage failure ${code ?? "unknown"} and drains after recovery`, async () => {
+      let offline = true;
+      const stored: unknown[] = [];
+      const db = Object.assign(
+        async (_sql: TemplateStringsArray, rows: unknown[]) => {
+          if (offline) throw Object.assign(new Error("store failed"), { code });
+          stored.push(...rows);
+        },
+        { json: (rows: unknown) => rows },
+      ) as unknown as SQL;
+      const events = [1, 2].map((id) => ({
+        id: `01960000-0000-7000-8000-00000000000${id}`,
+        service: "gateway",
+        code: "unhandled_error",
+        subject: String(id),
+        message: null,
+        detail: {},
+        occurrences: 1,
+        first_seen_at: "2026-12-22T00:00:00Z",
+        last_seen_at: "2026-12-22T00:00:00Z",
+      }));
+      const pending = new Set(events.map((event) => JSON.stringify(event)));
+      useSystemEventSpool(db, {
+        async push(entries) {
+          for (const entry of entries) pending.add(entry);
+        },
+        async peek(limit) {
+          return [...pending].slice(0, limit);
+        },
+        async acknowledge(entries) {
+          for (const entry of entries) pending.delete(entry);
+        },
+        close() {},
+      });
+      await restoreSystemEvents(db);
+      expect(pending.size).toBe(2);
+      offline = false;
+      await restoreSystemEvents(db);
+      expect(stored).toEqual(events);
+      expect(pending.size).toBe(0);
+    });
+  }
+
   test("symptom EB-13(2): restoreSystemEvents drops poison JSON entries without blocking valid events and reportSystemEvent survives cyclic/BigInt details", async () => {
     const insertedIds: string[] = [];
-    let batchFailures = 0;
     const fakeDb = (async (strings: TemplateStringsArray, ...values: unknown[]) => {
       const sql = strings.join("?");
       if (sql.includes("INSERT INTO public.system_events")) {
@@ -19,7 +62,6 @@ describe("db system-events boundary and exception security regressions", () => {
           { value?: { id?: string; service?: string }[] } | { id?: string; service?: string }[];
         const rows = Array.isArray(jsonArg) ? jsonArg : (jsonArg?.value ?? []);
         if (rows.some((r) => !r.id || !r.service)) {
-          batchFailures += 1;
           const pgErr = new Error("invalid input syntax for type uuid") as Error & {
             code: string;
           };
@@ -32,18 +74,20 @@ describe("db system-events boundary and exception security regressions", () => {
     }) as unknown as SQL;
     (fakeDb as unknown as { json: (v: unknown) => unknown }).json = (v: unknown) => ({ value: v });
 
-    const validEntry = JSON.stringify({
-      id: "01960000-0000-7000-8000-000000000099",
-      service: "gateway",
-      code: "unhandled_error",
-      subject: "POST /v1/chat/completions",
-      message: "ok",
-      detail: {},
-      occurrences: 1,
-      first_seen_at: "2026-12-22T00:00:00.000Z",
-      last_seen_at: "2026-12-22T00:00:00.000Z",
-    });
-    const queue = ["{corrupt-json", JSON.stringify({ invalid: true }), validEntry];
+    const validEntry = (id: string) =>
+      JSON.stringify({
+        id,
+        service: "gateway",
+        code: "unhandled_error",
+        subject: "POST /v1/chat/completions",
+        message: "ok",
+        detail: {},
+        occurrences: 1,
+        first_seen_at: "2026-12-22T00:00:00.000Z",
+        last_seen_at: "2026-12-22T00:00:00.000Z",
+      });
+    const ids = ["01960000-0000-7000-8000-000000000099", "01960000-0000-7000-8000-000000000098"];
+    const queue: string[] = [];
     const acked: string[] = [];
     const spool: SystemEventSpool = {
       async push(entries) {
@@ -63,12 +107,17 @@ describe("db system-events boundary and exception security regressions", () => {
     };
 
     useSystemEventSpool(fakeDb, spool);
-    await restoreSystemEvents(fakeDb);
-    expect(batchFailures).toBe(2);
-    expect(insertedIds).toContain("01960000-0000-7000-8000-000000000099");
-    expect(acked).toContain("{corrupt-json");
-    expect(acked).toContain(JSON.stringify({ invalid: true }));
-    expect(queue).toHaveLength(0);
+    for (let position = 0; position <= ids.length; position++) {
+      insertedIds.length = 0;
+      acked.length = 0;
+      queue.push(...ids.map(validEntry));
+      queue.splice(position, 0, "{corrupt-json", JSON.stringify({ invalid: true }));
+      const pending = [...queue];
+      await restoreSystemEvents(fakeDb);
+      expect(insertedIds).toEqual(ids);
+      expect(acked.sort()).toEqual(pending.sort());
+      expect(queue).toHaveLength(0);
+    }
 
     const cyclic: Record<string, unknown> = { count: 42n };
     cyclic.self = cyclic;
@@ -81,6 +130,6 @@ describe("db system-events boundary and exception security regressions", () => {
       }),
     ).not.toThrow();
     await flushSystemEvents(fakeDb);
-    expect(insertedIds.length).toBeGreaterThanOrEqual(2);
+    expect(insertedIds).toHaveLength(ids.length + 1);
   });
 });

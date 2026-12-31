@@ -2,6 +2,7 @@ import { hidesNoOutput } from "@gateway/ai";
 import type { Usage } from "@gateway/ai/values";
 import type { SettlementItem } from "@gateway/billing";
 import {
+  nullablePgText,
   reportSystemEvent,
   type AsyncTaskRequestPricingContext,
   type PricingSnapshotSummary,
@@ -105,13 +106,6 @@ function extractMediaUnits(usage: Usage): bigint {
     recordedQuantity(usage.music_ms) +
     recordedQuantity(usage.pages)
   );
-}
-
-function sanitizeSettlementText(raw: string | null | undefined, maxLen: number): string | null {
-  if (!raw) return null;
-  const cleaned = raw.replaceAll("\0", "").toWellFormed();
-  if (!cleaned) return null;
-  return cleaned.length > maxLen ? cleaned.slice(0, maxLen).toWellFormed() : cleaned;
 }
 
 function pricingErrorCode(error: unknown): string {
@@ -567,14 +561,14 @@ export function createRequestValuation(deps: GatewayDeps, ctx: RequestContext): 
         subsidyAtoms,
         fxRateSnapshot,
         pricingSnapshot,
-        responseId: sanitizeSettlementText(storedResponseId ?? input.responseId, 256),
+        responseId: nullablePgText(storedResponseId ?? input.responseId, 256),
         latencyMs: Math.max(0, Math.trunc(input.latencyMs)),
         ttftMs:
           input.ttftMs !== undefined && input.ttftMs !== null
             ? Math.max(0, Math.trunc(input.ttftMs))
             : null,
         ...(input.errorCode !== undefined
-          ? { errorCode: sanitizeSettlementText(input.errorCode, 128) ?? undefined }
+          ? { errorCode: nullablePgText(input.errorCode, 128) ?? undefined }
           : {}),
       };
       return { item, price, supplier, usage: accepted.usage };

@@ -71,12 +71,17 @@ function withoutGatewayKey(request: Request, search: string): string {
   return kept.length > 0 ? `?${new URLSearchParams(kept)}` : "";
 }
 
-export function parseJsonBody(contentType: string, bytes: Uint8Array): JsonBody | undefined {
-  if (!isJsonContentType(contentType)) return undefined;
+export function parseJsonBody(
+  contentType: string,
+  bytes: Uint8Array,
+  strict = false,
+): JsonBody | undefined {
+  if (!bytes.length || !isJsonContentType(contentType)) return undefined;
   try {
     const value: unknown = parseClientJson(utf8Decoder.decode(bytes));
     return value !== null && typeof value === "object" ? (value as JsonBody) : undefined;
   } catch {
+    if (strict) throw new GatewayError(400, "invalid_json", "Request body must be valid JSON");
     return undefined;
   }
 }
@@ -106,10 +111,7 @@ export async function decodeServiceRequest(
       "Compressed request bodies are not supported for custom services",
     );
   }
-  const parsed = parseJsonBody(contentType, body);
-  if (isJsonContentType(contentType) && body.byteLength > 0 && parsed === undefined) {
-    throw new GatewayError(400, "invalid_json", "Request body must be valid JSON");
-  }
+  const parsed = parseJsonBody(contentType, body, true);
   const clientBody = parsed && !Array.isArray(parsed) ? { ...parsed } : {};
   const routing = parseRoutingExtensions(
     publicId,

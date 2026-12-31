@@ -35,50 +35,38 @@ describe("Gateway boundary hardening properties and regressions", () => {
         });
       };
 
-      const dupModel = await makeReq([
-        ["model", "whisper-1"],
-        ["model", "gpt-4o"],
-        ["file", new File([new Uint8Array([1])], "a.wav")],
-      ]);
-      await expect(
+      const file = new File([new Uint8Array([1])], "a.wav");
+      const decode = async (entries: [string, string | File][]) =>
         decodeInferenceRequest({
           deps: fx.deps,
-          request: dupModel,
+          request: await makeReq(entries),
           operation: "transcription",
           apiKey: fx.apiKeyRecord,
           snapshot: fx.snapshot,
-        }),
-      ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
-
-      const dupScalar = await makeReq([
-        ["model", "whisper-1"],
-        ["n", "1"],
-        ["n", "10"],
-        ["file", new File([new Uint8Array([1])], "a.wav")],
-      ]);
-      await expect(
-        decodeInferenceRequest({
-          deps: fx.deps,
-          request: dupScalar,
-          operation: "transcription",
-          apiKey: fx.apiKeyRecord,
-          snapshot: fx.snapshot,
-        }),
-      ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
-
-      const protoKey = await makeReq([
-        ["model", "whisper-1"],
-        ["__proto__", "polluted"],
-      ]);
-      await expect(
-        decodeInferenceRequest({
-          deps: fx.deps,
-          request: protoKey,
-          operation: "transcription",
-          apiKey: fx.apiKeyRecord,
-          snapshot: fx.snapshot,
-        }),
-      ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+        });
+      const model: [string, string] = ["model", "whisper-1"];
+      const binary: [string, File] = ["file", file];
+      const invalid = { status: 400, code: "invalid_request" };
+      await decode([model, binary]);
+      for (const [field, x, y] of [
+        ["model", "whisper-1", "gpt-4o"],
+        ["n", "1", "10"],
+      ] as const) {
+        for (const values of [
+          [x, y],
+          [y, x],
+          [x, x],
+        ]) {
+          const rest = field === "model" ? [] : [model];
+          const duplicates: [string, string][] = values.map((value) => [field, value]);
+          for (let at = 0; at <= 2; at++) {
+            const parts: [string, string | File][] = [...duplicates];
+            parts.splice(at, 0, binary);
+            await expect(decode([...rest, ...parts])).rejects.toMatchObject(invalid);
+          }
+        }
+      }
+      await expect(decode([model, ["__proto__", "polluted"]])).rejects.toMatchObject(invalid);
     } finally {
       fx.close();
     }
@@ -117,20 +105,22 @@ describe("Gateway boundary hardening properties and regressions", () => {
   });
 
   test("symptom: readUpstreamError discards oversized error bodies and swallows abort signals", async () => {
-    const big = new Uint8Array(70_000).fill(65);
-    const stream = new ReadableStream<Uint8Array>({
-      start(c) {
-        c.enqueue(big.subarray(0, 40_000));
-        c.enqueue(big.subarray(40_000));
-        c.close();
-      },
-    });
-    const truncated = await readUpstreamError(
-      { fast: false, response: new Response(stream, { status: 400 }) },
-      1_000_000,
-      new AbortController().signal,
-    );
-    expect(truncated.byteLength).toBe(65_536);
+    const big = Uint8Array.from({ length: 70_000 }, (_, i) => i % 251);
+    for (const cut of [1, 40000, 65535, 65536, 65537, 69999]) {
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(big.subarray(0, cut));
+          c.enqueue(big.subarray(cut));
+          c.close();
+        },
+      });
+      const truncated = await readUpstreamError(
+        { fast: false, response: new Response(stream, { status: 400 }) },
+        1_000_000,
+        new AbortController().signal,
+      );
+      expect(truncated).toEqual(big.slice(0, 65536));
+    }
 
     let exactCancelled = false;
     const exactStream = new ReadableStream<Uint8Array>({
@@ -237,69 +227,76 @@ describe("Gateway boundary hardening properties and regressions", () => {
     expect(quota429?.reason).toBe("auth_error");
     expect(quota429?.code).toBe("upstream_quota_depleted");
 
-    const clientRule429 = classifyUpstreamRefusal({
-      status: 429,
-      headers: {},
-      body: new TextEncoder().encode(JSON.stringify({ error: { code: "prompt_policy" } })),
-      rules: [
-        {
-          when_http_status: [429],
-          path: "error.code",
-          equals: "prompt_policy",
-          retry_kind: "client_error",
-        },
-      ],
-    });
-    expect(clientRule429).toBeUndefined();
-
-    const authRule429 = classifyUpstreamRefusal({
-      status: 429,
-      headers: {},
-      body: new TextEncoder().encode(JSON.stringify({ error: { code: "account_suspended" } })),
-      rules: [
-        {
-          when_http_status: [429],
-          path: "error.code",
-          equals: "account_suspended",
-          retry_kind: "auth_error",
-        },
-      ],
-    });
-    expect(authRule429?.reason).toBe("auth_error");
-    expect(authRule429?.code).toBe("auth_error");
-  });
-
-  test("symptom: NaN and -Infinity deadlines hang stream idle wheel instead of expiring immediately", async () => {
-    const wheel = createSharedIdleTimeoutWheel({ tickMs: 50, nowMs: () => 1_000 });
-    try {
-      let firedNan = 0;
-      let firedNegInf = 0;
-      let firedPosInf = 0;
-      wheel.register(Number.NaN, () => firedNan++);
-      wheel.register(Number.NEGATIVE_INFINITY, () => firedNegInf++);
-      const paused = wheel.register(Number.POSITIVE_INFINITY, () => firedPosInf++);
-      wheel.sweep(1_000);
-      expect(firedNan).toBe(1);
-      expect(firedNegInf).toBe(1);
-      expect(firedPosInf).toBe(0);
-      wheel.touch(paused, Number.NaN);
-      wheel.sweep(1_000);
-      expect(firedPosInf).toBe(1);
-    } finally {
-      wheel.clear();
-    }
-
-    const reader = new ReadableStream<Uint8Array>({ start() {} }).getReader();
-    const guard = createStreamReadGuard({ reader });
-    try {
-      await expect(guard.readFirst(Number.NaN)).rejects.toMatchObject({
-        status: 504,
-        code: "first_content_timeout",
+    for (const code of ["prompt_policy", "account_suspended", "custom_error"]) {
+      const clientRule429 = classifyUpstreamRefusal({
+        status: 429,
+        headers: {},
+        body: new TextEncoder().encode(JSON.stringify({ error: { code: code } })),
+        rules: [
+          {
+            when_http_status: [429],
+            path: "error.code",
+            equals: code,
+            retry_kind: "client_error",
+          },
+        ],
       });
-    } finally {
-      guard.dispose();
+      expect(clientRule429).toBeUndefined();
+
+      const authRule429 = classifyUpstreamRefusal({
+        status: 429,
+        headers: {},
+        body: new TextEncoder().encode(JSON.stringify({ error: { code: code } })),
+        rules: [
+          {
+            when_http_status: [429],
+            path: "error.code",
+            equals: code,
+            retry_kind: "auth_error",
+          },
+        ],
+      });
+      expect(authRule429?.reason).toBe("auth_error");
+      expect(authRule429?.code).toBe("auth_error");
     }
   });
+
+  test.each([0, 49, 50, 1000, 1001])(
+    "property: invalid deadlines expire immediately across wheel ticks at %i",
+    async (now) => {
+      const wheel = createSharedIdleTimeoutWheel({ tickMs: 50, nowMs: () => now });
+      try {
+        let firedNan = 0;
+        let firedNegInf = 0;
+        let firedPosInf = 0;
+        wheel.register(Number.NaN, () => firedNan++);
+        wheel.register(Number.NEGATIVE_INFINITY, () => firedNegInf++);
+        const paused = wheel.register(Number.POSITIVE_INFINITY, () => firedPosInf++);
+        wheel.sweep(now);
+        expect(firedNan).toBe(1);
+        expect(firedNegInf).toBe(1);
+        expect(firedPosInf).toBe(0);
+        wheel.touch(paused, Number.NaN);
+        wheel.sweep(now);
+        expect(firedPosInf).toBe(1);
+        wheel.sweep(now + 100);
+        expect([firedNan, firedNegInf, firedPosInf]).toEqual([1, 1, 1]);
+      } finally {
+        wheel.clear();
+      }
+
+      const reader = new ReadableStream<Uint8Array>({ start() {} }).getReader();
+      const guard = createStreamReadGuard({ reader });
+      try {
+        await expect(guard.readFirst(Number.NaN)).rejects.toMatchObject({
+          status: 504,
+          code: "first_content_timeout",
+        });
+      } finally {
+        guard.dispose();
+      }
+    },
+  );
 
   test("symptom: falsy video seconds, invalid starting_after, moderation segmented hold, and out-of-range file metadata bypass guards", async () => {
     expect(
@@ -315,24 +312,26 @@ describe("Gateway boundary hardening properties and regressions", () => {
       );
     }
 
-    const heldMod = firstHeldOutput({
-      decoded: {
-        operation: "chat",
-        isStream: true,
-        candidates: 1,
-        clientBody: {},
-        requestedOutputBound: 8_192,
-        routing: { enableThinking: false },
-        reservationMeasurement: {},
-      } as unknown as Parameters<typeof firstHeldOutput>[0]["decoded"],
-      candidates: [{ route: { binding: {} } }] as unknown as Parameters<
-        typeof firstHeldOutput
-      >[0]["candidates"],
-      prices: [],
-      segmentTokens: 1_024,
-      moderationBuffered: true,
-    });
-    expect(heldMod).toBe(8_192);
+    for (const bound of [1, 1023, 1024, 1025, 8192]) {
+      const heldMod = firstHeldOutput({
+        decoded: {
+          operation: "chat",
+          isStream: true,
+          candidates: 1,
+          clientBody: {},
+          requestedOutputBound: bound,
+          routing: { enableThinking: false },
+          reservationMeasurement: {},
+        } as unknown as Parameters<typeof firstHeldOutput>[0]["decoded"],
+        candidates: [{ route: { binding: {} } }] as unknown as Parameters<
+          typeof firstHeldOutput
+        >[0]["candidates"],
+        prices: [],
+        segmentTokens: 1_024,
+        moderationBuffered: true,
+      });
+      expect(heldMod).toBe(bound);
+    }
 
     const fxFiles = makeGatewayUnitFixture({ upstreamBaseUrl: "http://127.0.0.1:1/v1" });
     try {
@@ -382,148 +381,154 @@ describe("Gateway boundary hardening properties and regressions", () => {
     }
   });
 
-  test("symptom: service relay 204 streaming crash and failed first checkpoint billing ONE_CALL", async () => {
-    const fx = makeGatewayUnitFixture({
-      upstreamBaseUrl: "http://127.0.0.1:1/v1",
-      modelPublicId: "claude-3-5-sonnet",
-    });
-    try {
-      let settledCount = 0;
-      let releasedCount = 0;
-      const makeCtx = () =>
-        ({
-          requestId: "req-svc-1",
-          apiKey: fx.apiKeyRecord,
-          snapshot: fx.snapshot,
-          decoded: { operation: "services", startedAtMs: performance.now() },
-          admitted: { rateLimit: {} },
-          clientSignal: new AbortController().signal,
-          drainSignal: new AbortController().signal,
-          handoffStreamLifecycle: () => {},
-          attempts: [],
-          recordRequestLog: () => {},
-        }) as unknown as Parameters<typeof relayServiceAnswer>[0]["ctx"];
-
-      const candidate = {
-        route: { channelId: "ch-1", channel: { name: "svc-ch" } },
-        channelKey: { id: "ck-1" },
-        model: { id: "m-1", publicId: "svc-m" },
-      } as unknown as Parameters<typeof relayServiceAnswer>[0]["candidate"];
-
-      const nonNull204 = new Response(null, { status: 204 });
-      Object.defineProperty(nonNull204, "body", {
-        value: new ReadableStream<Uint8Array>({
-          start(c) {
-            c.close();
-          },
-        }),
+  test.each([204, 205])(
+    "property: bodyless status %i settles once and failed first checkpoints never bill ONE_CALL",
+    async (status) => {
+      const fx = makeGatewayUnitFixture({
+        upstreamBaseUrl: "http://127.0.0.1:1/v1",
+        modelPublicId: "claude-3-5-sonnet",
       });
-      const noContentResp = await relayServiceAnswer({
-        deps: fx.deps,
-        ctx: makeCtx(),
-        accounting: {
-          checkpoint: async () => undefined,
-          settleSuccess: async () => {
-            settledCount++;
-            return {
-              chargeId: "c1",
-              customerCostAtoms: 0n,
-              supplierCostUsdAtoms: 0n,
-              subsidyAtoms: 0n,
-              usage: {},
-            };
-          },
-          releaseOnFailure: async () => {
-            releasedCount++;
-          },
-        } as unknown as Parameters<typeof relayServiceAnswer>[0]["accounting"],
-        candidate,
-        result: { fast: false, response: nonNull204 },
-        attempt: {
-          signal: new AbortController().signal,
-          abort: () => {},
-          detachClient: () => {},
-          release: () => {},
-        } as unknown as Parameters<typeof relayServiceAnswer>[0]["attempt"],
-        attemptStartedAtMs: performance.now(),
-      });
-      expect(noContentResp.status).toBe(204);
-      expect(settledCount).toBe(1);
+      try {
+        let settledCount = 0;
+        let releasedCount = 0;
+        const makeCtx = () =>
+          ({
+            requestId: "req-svc-1",
+            apiKey: fx.apiKeyRecord,
+            snapshot: fx.snapshot,
+            decoded: { operation: "services", startedAtMs: performance.now() },
+            admitted: { rateLimit: {} },
+            clientSignal: new AbortController().signal,
+            drainSignal: new AbortController().signal,
+            handoffStreamLifecycle: () => {},
+            attempts: [],
+            recordRequestLog: () => {},
+          }) as unknown as Parameters<typeof relayServiceAnswer>[0]["ctx"];
 
-      settledCount = 0;
-      releasedCount = 0;
-      let streamDone: Promise<void> = Promise.resolve();
-      const ctx2 = makeCtx();
-      (ctx2 as { handoffStreamLifecycle: (p: Promise<void>) => void }).handoffStreamLifecycle = (
-        p,
-      ) => {
-        streamDone = p;
-      };
-      const failingStreamResp = await relayServiceAnswer({
-        deps: fx.deps,
-        ctx: ctx2,
-        accounting: {
-          checkpoint: async () => ({
-            status: 503,
-            code: "billing_unavailable",
-            message: "checkpoint failed",
+        const candidate = {
+          route: { channelId: "ch-1", channel: { name: "svc-ch" } },
+          channelKey: { id: "ck-1" },
+          model: { id: "m-1", publicId: "svc-m" },
+        } as unknown as Parameters<typeof relayServiceAnswer>[0]["candidate"];
+
+        const noContent = new Response(null, { status });
+        Object.defineProperty(noContent, "body", {
+          value: new ReadableStream<Uint8Array>({
+            start(c) {
+              c.close();
+            },
           }),
-          settleSuccess: async () => {
-            settledCount++;
-            return {
-              chargeId: "c2",
-              customerCostAtoms: 100n,
-              supplierCostUsdAtoms: 0n,
-              subsidyAtoms: 0n,
-              usage: {},
-            };
-          },
-          releaseOnFailure: async () => {
-            releasedCount++;
-          },
-        } as unknown as Parameters<typeof relayServiceAnswer>[0]["accounting"],
-        candidate,
-        result: {
-          fast: false,
-          response: new Response(
-            new ReadableStream<Uint8Array>({
-              start(c) {
-                c.enqueue(new Uint8Array([1, 2, 3]));
-                c.close();
-              },
-            }),
-            { status: 200, headers: { "content-type": "application/octet-stream" } },
-          ),
-        },
-        attempt: {
-          signal: new AbortController().signal,
-          abort: () => {},
-          detachClient: () => {},
-          release: () => {},
-        } as unknown as Parameters<typeof relayServiceAnswer>[0]["attempt"],
-        attemptStartedAtMs: performance.now(),
-      });
-      const reader = failingStreamResp.body!.getReader();
-      await expect(reader.read()).rejects.toThrow(/checkpoint failed/);
-      await streamDone;
-      expect(settledCount).toBe(0);
-      expect(releasedCount).toBe(1);
+        });
+        const noContentResp = await relayServiceAnswer({
+          deps: fx.deps,
+          ctx: makeCtx(),
+          accounting: {
+            checkpoint: async () => undefined,
+            settleSuccess: async () => {
+              settledCount++;
+              return {
+                chargeId: "c1",
+                customerCostAtoms: 0n,
+                supplierCostUsdAtoms: 0n,
+                subsidyAtoms: 0n,
+                usage: {},
+              };
+            },
+            releaseOnFailure: async () => {
+              releasedCount++;
+            },
+          } as unknown as Parameters<typeof relayServiceAnswer>[0]["accounting"],
+          candidate,
+          result: { fast: false, response: noContent },
+          attempt: {
+            signal: new AbortController().signal,
+            abort: () => {},
+            detachClient: () => {},
+            release: () => {},
+          } as unknown as Parameters<typeof relayServiceAnswer>[0]["attempt"],
+          attemptStartedAtMs: performance.now(),
+        });
+        expect(noContentResp.status).toBe(status);
+        expect(noContentResp.body).toBeNull();
+        expect(releasedCount).toBe(0);
+        expect(settledCount).toBe(1);
 
-      const aborted = new AbortController();
-      aborted.abort();
-      const countRes = await dispatchCountTokens({
-        deps: fx.deps,
-        protocol: "messages",
-        requestId: "req-ct-abort",
-        clientBody: { model: "claude-3-5-sonnet", messages: [{ role: "user", content: "hi" }] },
-        clientHeaders: new Headers(),
-        estimatedTokens: 42,
-        candidates: [],
-        signal: aborted.signal,
-      });
-      expect(countRes.status).toBe(499);
-    } finally {
-      fx.close();
-    }
-  });
+        for (const size of [1, 3, 65537]) {
+          settledCount = 0;
+          releasedCount = 0;
+          let streamDone: Promise<void> = Promise.resolve();
+          const ctx2 = makeCtx();
+          (ctx2 as { handoffStreamLifecycle: (p: Promise<void>) => void }).handoffStreamLifecycle =
+            (p) => {
+              streamDone = p;
+            };
+          const failingStreamResp = await relayServiceAnswer({
+            deps: fx.deps,
+            ctx: ctx2,
+            accounting: {
+              checkpoint: async () => ({
+                status: 503,
+                code: "billing_unavailable",
+                message: "checkpoint failed",
+              }),
+              settleSuccess: async () => {
+                settledCount++;
+                return {
+                  chargeId: "c2",
+                  customerCostAtoms: 100n,
+                  supplierCostUsdAtoms: 0n,
+                  subsidyAtoms: 0n,
+                  usage: {},
+                };
+              },
+              releaseOnFailure: async () => {
+                releasedCount++;
+              },
+            } as unknown as Parameters<typeof relayServiceAnswer>[0]["accounting"],
+            candidate,
+            result: {
+              fast: false,
+              response: new Response(
+                new ReadableStream<Uint8Array>({
+                  start(c) {
+                    c.enqueue(new Uint8Array(size).fill(1));
+                    c.close();
+                  },
+                }),
+                { status: 200, headers: { "content-type": "application/octet-stream" } },
+              ),
+            },
+            attempt: {
+              signal: new AbortController().signal,
+              abort: () => {},
+              detachClient: () => {},
+              release: () => {},
+            } as unknown as Parameters<typeof relayServiceAnswer>[0]["attempt"],
+            attemptStartedAtMs: performance.now(),
+          });
+          const reader = failingStreamResp.body!.getReader();
+          await expect(reader.read()).rejects.toThrow(/checkpoint failed/);
+          await streamDone;
+          expect(settledCount).toBe(0);
+          expect(releasedCount).toBe(1);
+        }
+
+        const aborted = new AbortController();
+        aborted.abort();
+        const countRes = await dispatchCountTokens({
+          deps: fx.deps,
+          protocol: "messages",
+          requestId: "req-ct-abort",
+          clientBody: { model: "claude-3-5-sonnet", messages: [{ role: "user", content: "hi" }] },
+          clientHeaders: new Headers(),
+          estimatedTokens: 42,
+          candidates: [],
+          signal: aborted.signal,
+        });
+        expect(countRes.status).toBe(499);
+      } finally {
+        fx.close();
+      }
+    },
+  );
 });

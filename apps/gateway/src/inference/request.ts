@@ -25,6 +25,7 @@ import { assertModelAllowed, type AuthenticatedApiKey } from "../auth.ts";
 import type { RequestMeasurement } from "../pricing.ts";
 import { planUsesCharacterPricing } from "../pricing-cache.ts";
 import {
+  ROUTING_EXTENSION_KEYS,
   parseRoutingExtensions,
   requiresZeroRetention,
   resolveModelSuffix,
@@ -38,7 +39,6 @@ import type { DecodedInferenceRequest, GatewayDeps } from "./types.ts";
 const outputlessOperations = new Set<Operation>(["embeddings", "rerank", "moderations"]);
 const MULTIPART_ARRAY_FIELDS = new Set(["image", "image[]", "timestamp_granularities[]", "prompt"]);
 const MULTIPART_BINARY_FIELDS = new Set(["image", "image[]", "mask", "file"]);
-const MULTIPART_ROUTING_FIELDS = new Set(["provider", "models", "route"]);
 const FORBIDDEN_FORM_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
@@ -275,7 +275,7 @@ export async function decodeInferenceRequest(
   if (multipartEntries) {
     const arrayCursors = new Map<string, number>();
     syncedMultipartEntries = multipartEntries
-      .filter(([key]) => !MULTIPART_ROUTING_FIELDS.has(key))
+      .filter(([key]) => !ROUTING_EXTENSION_KEYS.has(key))
       .map(([key, value]): [string, string | File] => {
         if (typeof value !== "string") return [key, value];
         const updated = clientBody[key];

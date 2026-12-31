@@ -1,13 +1,9 @@
 import { optionalObject, text } from "../../values/errors.ts";
 import { readChatImages } from "../chat/images.ts";
-import {
-  hasChatMessagePayload,
-  hasEncryptedReasoningDetail,
-  hasRedactedThinkingBlock,
-} from "../chat/stream-codec.ts";
-import { hasGeminiPartPayload } from "../gemini/stream-codec.ts";
-import { hasMessagesBlockPayload } from "../messages/stream-codec.ts";
-import { hasResponsesItemPayload } from "../responses/stream-codec.ts";
+import { hasChatMessagePayload, hasChatNonTextMessage } from "../chat/stream-codec.ts";
+import { hasGeminiNonTextOutput, hasGeminiPartPayload } from "../gemini/stream-codec.ts";
+import { hasMessagesBlockPayload, hasMessagesNonTextBlock } from "../messages/stream-codec.ts";
+import { hasResponsesItemPayload, isResponsesNonTextItem } from "../responses/stream-codec.ts";
 import { geminiMediaKind, hasMediaUsage } from "../usage/modalities.ts";
 import { isExtendedClientToolCall } from "../responses/tools.ts";
 import { protocols, type Operation, type Protocol, type Usage } from "../../values/vocabulary.ts";
@@ -239,13 +235,13 @@ function mapChatChoice(
         })
       : mapText(withReasoning, "content", mapContent);
     let withAnnotations = content;
-    if (edited) delete withAnnotations.annotations;
-    else if (Array.isArray(withAnnotations.annotations)) {
+    if (Array.isArray(withAnnotations.annotations)) {
       withAnnotations = copyExact(withAnnotations, {
         ...withAnnotations,
         annotations: mapChatAnnotations(withAnnotations.annotations, map),
       });
     }
+    if (edited) delete withAnnotations.annotations;
     const spoken = mapText(withAnnotations, "refusal", map);
     const [audio] = mapObjects([spoken.audio], (sound) => {
       const transcribed = mapText(sound, "transcript", map);
@@ -323,11 +319,11 @@ function mapResponsesBody(body: JsonObject, { reasoning, answer }: MapTexts): Js
     if (part.type === "output_text" && typeof part.text === "string") {
       source += part.text;
       approved += String(result.text);
-      if (result.text !== part.text && Array.isArray(part.annotations)) result.annotations = [];
-      else if (Array.isArray(result.annotations)) {
+      if (Array.isArray(result.annotations)) {
+        const annotations = mapObjects(result.annotations, (entry) => mapText(entry, "title", map));
         result = copyExact(result, {
           ...result,
-          annotations: mapObjects(result.annotations, (entry) => mapText(entry, "title", map)),
+          annotations: result.text === part.text ? annotations : [],
         });
       }
     }
@@ -466,59 +462,17 @@ export function hasGeneratedResponseOutput(
   return false;
 }
 
-export function hasNonTextResponseOutput(
-  body: JsonObject,
-  protocol: Protocol,
-  _reasoningPath?: readonly string[],
-): boolean {
-  const has = (items: unknown, matches: (item: JsonObject) => boolean) =>
-    Array.isArray(items) && items.some((item) => matches(optionalObject(item)));
-  if (protocol === "chat") {
-    return has(body.choices, (choice) => {
-      const message = optionalObject(choice.message);
-      const data = optionalObject(message.audio).data;
-      return (
-        (typeof data === "string" && data.length > 0) ||
-        readChatImages(message.images).length > 0 ||
-        hasRedactedThinkingBlock(message.thinking_blocks) ||
-        hasEncryptedReasoningDetail(message.reasoning_details)
-      );
-    });
-  }
-  if (protocol === "responses") {
-    return has(body.output, (item) => {
-      const payload = hasResponsesItemPayload(item);
-      return Boolean(
-        isExtendedClientToolCall(item) ||
-        item.type === "code_interpreter_call" ||
-        payload?.image ||
-        payload?.audio ||
-        (item.type === "reasoning" && text(item.encrypted_content).length > 0),
-      );
-    });
-  }
-  if (protocol === "messages") {
-    return has(body.content, (part) => {
-      const type = text(part.type);
-      return (
-        (type === "redacted_thinking" && text(part.data).length > 0) ||
-        type === "image" ||
-        type === "audio" ||
-        type === "document" ||
-        type === "code_execution_tool_result" ||
-        type === "bash_code_execution_tool_result" ||
-        type === "text_editor_code_execution_tool_result"
-      );
-    });
-  }
-  return has(body.candidates, (candidate) =>
-    has(optionalObject(candidate.content).parts, (part) =>
-      Boolean(
-        geminiMediaKind(part) ||
-        text(optionalObject(part.executableCode ?? part.executable_code).code).length > 0,
-      ),
-    ),
-  );
+export function hasNonTextResponseOutput(body: JsonObject, protocol: Protocol): boolean {
+  if (protocol === "chat")
+    return (
+      Array.isArray(body.choices) &&
+      body.choices.some((choice) => hasChatNonTextMessage(optionalObject(choice).message))
+    );
+  if (protocol === "responses")
+    return Array.isArray(body.output) && body.output.some(isResponsesNonTextItem);
+  if (protocol === "messages")
+    return Array.isArray(body.content) && body.content.some(hasMessagesNonTextBlock);
+  return hasGeminiNonTextOutput(body);
 }
 
 function appendResponseText(

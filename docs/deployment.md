@@ -156,7 +156,7 @@ maxmemory 256mb
 maxmemory-policy noeviction
 ```
 
-PostgreSQL and Redis both store metered stream checkpoints. Redis can hold the only copy of a final charge during a database outage. Keep its data directory on persistent storage. Use `always` for acknowledged stream checkpoints. The Gateway batches concurrent writes to share the disk sync cost. Existing external Redis instances must be configured separately. Verify storage latency and capacity under load. With `everysec`, a Redis host failure can lose the last second of writes.
+PostgreSQL and Redis both store metered stream checkpoints. Redis can hold the only copy of an unconfirmed charge during a database outage. Such a record cannot authorize a successful final response. Keep its data directory on persistent storage. Use `always` for acknowledged stream checkpoints. The Gateway batches concurrent writes to share the disk sync cost. Existing external Redis instances must be configured separately. Verify storage latency and capacity under load. With `everysec`, a Redis host failure can lose the last second of writes.
 
 > **Important**: Never use LRU/LFU eviction (`allkeys-lru`, `volatile-lru`) on the CupLLM Redis instance. Evicting active quota hold hashes disrupts in-flight reservation tracking until the Worker reconciles against PostgreSQL.
 

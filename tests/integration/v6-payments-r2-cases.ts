@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import { type QuotaGuard, creditTopup, expireDueGrants } from "@gateway/billing";
+import {
+  activateOrResetSubscription,
+  type QuotaGuard,
+  creditTopup,
+  expireDueGrants,
+} from "@gateway/billing";
 import { fastUuidV7 } from "@gateway/db";
 import type { SettlementCurrency } from "@gateway/kernel";
 import {
@@ -25,6 +30,7 @@ export type PaymentsR2Context = {
     referredByOrgId?: string,
   ) => Promise<{ orgId: string; keyId: string }>;
   readonly settleOne: (orgId: string, apiKeyId: string, costAtoms: bigint) => Promise<unknown>;
+  readonly signAlipayForm: (params: Record<string, string>) => Uint8Array;
   readonly stripeEvent: (
     id: string,
     type: string,
@@ -247,6 +253,100 @@ export function registerPaymentsR2Tests(getCtx: () => PaymentsR2Context): void {
     expect(cbSub).toEqual({ status: "CANCELLED", remaining_atoms: "0" });
     await assertConserved();
   });
+
+  for (const { spend, compensate } of [
+    { spend: [20n, 30n], compensate: false },
+    { spend: [100n, 0n, 40n], compensate: false },
+    { spend: [30n], compensate: true },
+    { spend: [0n, 10n], compensate: true },
+  ]) {
+    test(`BV-04 refund after daily spends ${spend} and compensation=${compensate} cancels the paid period once`, async () => {
+      const {
+        db,
+        redis,
+        seedOrg,
+        settleOne,
+        buildService,
+        stripeEvent,
+        assertConserved,
+        setStripeRefundMode,
+      } = getCtx();
+      const svc = buildService();
+      const { orgId, keyId } = await seedOrg("USD");
+      const planId = fastUuidV7();
+      await db`INSERT INTO public.plans (id, code, name, currency, billing_cycle, price_fiat_cents, price_fiat_currency, allowance_atoms, reset_interval)
+        VALUES (${planId}::uuid, ${planId}, 'Daily', 'USD', 'MONTHLY', 2000, 'USD', 100, 'DAILY')`;
+      const { order } = await svc.createSubscriptionOrder("stripe", {
+        organizationId: orgId,
+        planId,
+      });
+      const paid = stripeEvent(`evt_${order.id}`, "checkout.session.completed", {
+        id: order.external_id,
+        payment_intent: `pi_${order.id}`,
+        subscription: `sub_${order.id}`,
+        payment_status: "paid",
+        amount_total: 2000,
+        currency: "usd",
+        metadata: { order_id: order.id },
+      });
+      const result = await svc.handleWebhook("stripe", paid.raw, paid.headers);
+      expect(result.applied).toBe(true);
+      await creditTopup(db, redis, {
+        organizationId: orgId,
+        cashAtoms: 1000n,
+        idempotencyKey: `cover:${orgId}`,
+      });
+      for (const [day, atoms] of spend.entries()) {
+        if (day) {
+          const [sub] = await db<{ start: string; end: string; reset: string; next: string }[]>`
+            SELECT period_start::text AS start, period_end::text AS "end", next_allowance_reset_at::text AS reset,
+              (next_allowance_reset_at + interval '1 day')::text AS next
+            FROM public.subscriptions WHERE id = ${result.subscriptionId}::uuid`;
+          const reset = await activateOrResetSubscription(db, redis, {
+            organizationId: orgId,
+            planId,
+            allowanceAtoms: 100n,
+            periodStart: sub!.start,
+            periodEnd: sub!.end,
+            nextAllowanceResetAt: sub!.next,
+            idempotencyKey: `daily:${orgId}:${day}`,
+            mode: "RESET",
+            expectedSubscriptionId: result.subscriptionId!,
+            expectedResetAt: sub!.reset,
+          });
+          expect(reset.applied).toBe(true);
+        }
+        if (atoms > 0n) await settleOne(orgId, keyId, atoms);
+      }
+      const refund = (key: string) =>
+        initiateOrderRefund(db, redis, {
+          paymentOrderId: order.id,
+          fiatCents: 2000,
+          kind: "REFUND",
+          reason: "daily allowance",
+          idempotencyKey: `${key}:${order.id}`,
+          adapter: svc.getAdapter("stripe"),
+        });
+      if (compensate) {
+        setStripeRefundMode("fail");
+        try {
+          await expect(refund("failed")).rejects.toMatchObject({ code: "STRIPE_API_ERROR" });
+        } finally {
+          setStripeRefundMode("succeeded");
+        }
+        expect((await redis.inspectOrgState(orgId))?.availAtoms).toBe(1100n - spend.at(-1)!);
+      }
+      const consumed = spend.reduce((a, b) => a + b, 0n);
+      const applied = await refund("success");
+      expect(applied.creditAtoms).toBe(consumed);
+      expect((await refund("success")).applied).toBe(false);
+      const [after] =
+        await db`SELECT status, remaining_atoms::text FROM public.subscriptions WHERE id = ${result.subscriptionId}::uuid`;
+      expect(after).toEqual({ status: "CANCELLED", remaining_atoms: "0" });
+      expect((await redis.inspectOrgState(orgId))?.availAtoms).toBe(1000n - consumed);
+      await assertConserved();
+    });
+  }
 
   registerRefundDeliveryCases(getCtx);
 

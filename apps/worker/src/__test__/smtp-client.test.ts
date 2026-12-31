@@ -239,51 +239,59 @@ describe("SMTP client hardening", () => {
     }
   });
 
-  test("sendViaSmtp rejects non-loopback cleartext credentials with smtp_starttls_required", async () => {
-    const receivedCommands: string[] = [];
-    const server = createServer((socket) => {
-      let buf = "";
-      socket.write("220 plain-smtp ready\r\n");
-      socket.on("data", (chunk: Buffer) => {
-        buf += chunk.toString("utf8");
-        let idx = buf.indexOf("\r\n");
-        while (idx >= 0) {
-          const line = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          receivedCommands.push(line);
-          if (line.startsWith("EHLO ")) {
-            socket.write("250-plain-smtp\r\n250 AUTH PLAIN\r\n");
-          }
-          idx = buf.indexOf("\r\n");
+  for (const credentials of [true, false]) {
+    for (const capability of ["AUTH PLAIN", "SIZE 10240000"]) {
+      test(`EB-07: non-loopback SMTP without STARTTLS stops before credentials or mail (login=${credentials}, ${capability})`, async () => {
+        const receivedCommands: string[] = [];
+        const server = createServer((socket) => {
+          let buf = "";
+          socket.write("220 plain-smtp ready\r\n");
+          socket.on("data", (chunk: Buffer) => {
+            buf += chunk.toString("utf8");
+            let idx = buf.indexOf("\r\n");
+            while (idx >= 0) {
+              const line = buf.slice(0, idx);
+              buf = buf.slice(idx + 2);
+              receivedCommands.push(line);
+              if (line.startsWith("EHLO ")) {
+                socket.write(`250-plain-smtp\r\n250 ${capability}\r\n`);
+              }
+              idx = buf.indexOf("\r\n");
+            }
+          });
+        });
+
+        await new Promise<void>((resolve) => server.listen(0, "0.0.0.0", resolve));
+        const addr = server.address();
+        if (!addr || typeof addr === "string") throw new Error("Plain SMTP server failed to bind");
+
+        try {
+          await expect(
+            sendViaSmtp(
+              {
+                enabled: true,
+                host: "0.0.0.0",
+                port: addr.port,
+                user: credentials ? "admin" : null,
+                pass: credentials ? "never-send-in-clear" : null,
+                from: "noreply@example.test",
+                secure: false,
+              },
+              credentials
+                ? baseMessage()
+                : baseMessage({ template: "PASSWORD_RESET", text: "Reset token body" }),
+            ),
+          ).rejects.toThrow("smtp_starttls_required");
+          expect(receivedCommands.some((cmd) => cmd.startsWith("EHLO "))).toBe(true);
+          expect(receivedCommands.filter((cmd) => /^(?:AUTH |MAIL |RCPT |DATA)/.test(cmd))).toEqual(
+            [],
+          );
+        } finally {
+          await new Promise<void>((resolve) => server.close(() => resolve()));
         }
       });
-    });
-
-    await new Promise<void>((resolve) => server.listen(0, "0.0.0.0", resolve));
-    const addr = server.address();
-    if (!addr || typeof addr === "string") throw new Error("Plain SMTP server failed to bind");
-
-    try {
-      await expect(
-        sendViaSmtp(
-          {
-            enabled: true,
-            host: "0.0.0.0",
-            port: addr.port,
-            user: "admin",
-            pass: "never-send-in-clear",
-            from: "noreply@example.test",
-            secure: false,
-          },
-          baseMessage(),
-        ),
-      ).rejects.toThrow("smtp_starttls_required");
-      expect(receivedCommands.some((cmd) => cmd.startsWith("AUTH "))).toBe(false);
-    } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
-  });
-
+  }
   test("sendViaSmtp rejects envelope injection in from and to addresses", async () => {
     const cfg: SmtpConfig = {
       enabled: true,

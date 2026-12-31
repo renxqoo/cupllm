@@ -88,8 +88,9 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
     deps.quotaGuard.releaseHold(apiKey.organizationId, requestId).catch(() => undefined);
 
   const recoveryOwnsHold = (result: SettlementItemResult) =>
-    streamRecorded &&
-    (result.errorCode === "settlement_claimed" || result.errorCode === BILLING_UNAVAILABLE.code);
+    result.recoveryPending ||
+    (streamRecorded &&
+      (result.errorCode === "settlement_claimed" || result.errorCode === BILLING_UNAVAILABLE.code));
 
   const finishLater = async (
     settlement: Promise<SettlementItemResult>,

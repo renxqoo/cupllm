@@ -91,18 +91,23 @@ describe("a supplier cost in another currency", () => {
   test("symptom: a cost without an exchange rate was reported as free", async () => {
     await fx.db`DELETE FROM public.fx_rate_versions WHERE base_currency = 'CNY' OR quote_currency = 'CNY'`;
     const baseUrl = await fx.startGateway("gw-no-rate");
-    const { orgId, rawKey } = await fx.seedCustomer();
-    fx.upstream.reply = () => chatAnswer(usage);
-    const response = await ask(rawKey, "yuan-m", baseUrl);
-    expect(response.status, await response.text()).toBe(200);
-    const [row] = await fx.chargesOnceSettled(orgId);
-    expect(row).toMatchObject({
-      customer: "9420000",
-      supplier: "6280000",
-      supplierUsd: "0",
-      snapshot: { sc_error: "fx_rate_unavailable" },
-    });
-    expect(await fx.metric('stg_gateway_unpriced_charges_total{side="supplier"}')).toBe(1);
+    const counter = 'stg_gateway_unpriced_charges_total{side="supplier"}';
+    const before = await fx.metric(counter);
+    for (const cached of [0, 1, 400, 999, 1000]) {
+      const { orgId, rawKey } = await fx.seedCustomer();
+      fx.upstream.reply = () =>
+        chatAnswer({ ...usage, prompt_tokens_details: { cached_tokens: cached } });
+      const response = await ask(rawKey, "yuan-m", baseUrl);
+      expect(response.status, await response.text()).toBe(200);
+      const [row] = await fx.chargesOnceSettled(orgId);
+      expect(row).toMatchObject({
+        customer: String(10500000 - 2700 * cached),
+        supplier: String(7000000 - 1800 * cached),
+        supplierUsd: "0",
+        snapshot: { sc_error: "fx_rate_unavailable" },
+      });
+    }
+    expect(await fx.metric(counter)).toBe(before + 5);
     await fx.expectBooksBalanced();
   });
 

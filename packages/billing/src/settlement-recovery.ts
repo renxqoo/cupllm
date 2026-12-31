@@ -6,25 +6,20 @@ import type { PendingSettlement, SettlementItem, SettlementJournal } from "./typ
 export const RECOVERY_LEASE_MS = 30_000;
 const PAGE_SIZE = 256;
 
-type Write = {
-  item: SettlementItem;
-  final: boolean;
-};
+type PendingWrite = PendingSettlement & { readonly refused?: boolean };
 
-function batchRows(db: SQL, entries: readonly PendingSettlement[], refused = false) {
-  const byRequest = new Map<string, StoredRow & { state: string }>();
-  for (const { item, interrupted, recoverAfterMs } of entries) {
-    byRequest.set(item.requestId, {
-      request_id: item.requestId,
-      organization_id: item.organizationId,
-      charge_id: item.id ?? null,
-      payload: encodePayload(item),
-      state: refused ? "refused" : interrupted ? "stream" : "final",
-      recover_after_ms: String(recoverAfterMs),
-    });
-  }
-  const rows = [...byRequest.values()];
+function batchRows(db: SQL, entries: readonly PendingWrite[]) {
+  const byRequest = new Map(entries.map((entry) => [entry.item.requestId, entry]));
+  const rows = [...byRequest.values()].map(({ item, interrupted, recoverAfterMs, refused }) => ({
+    request_id: item.requestId,
+    organization_id: item.organizationId,
+    charge_id: item.id ?? null,
+    payload: encodePayload(item),
+    state: refused ? "refused" : interrupted ? "stream" : "final",
+    recover_after_ms: String(recoverAfterMs),
+  }));
   return {
+    byRequest,
     requests: db.array(
       rows.map((r) => r.request_id),
       "UUID",
@@ -52,9 +47,12 @@ function batchRows(db: SQL, entries: readonly PendingSettlement[], refused = fal
   };
 }
 
-export async function saveStreamBatch(db: SQL, writes: readonly Write[], recoverAfterMs: number) {
-  if (!writes.length) return new Set<string>();
-  const entries = writes.map(({ item, final }) => ({ item, recoverAfterMs, interrupted: !final }));
+export async function savePendingBatch(
+  db: SQL,
+  entries: readonly PendingWrite[],
+  mode: "checkpoint" | "final",
+): Promise<ReadonlySet<SettlementItem>> {
+  if (!entries.length) return new Set();
   const b = batchRows(db, entries);
   const accepted = await db<{ request_id: string }[]>`
     INSERT INTO public.pending_settlements AS p (request_id,organization_id,charge_id,payload,state,recover_after_ms)
@@ -64,33 +62,21 @@ export async function saveStreamBatch(db: SQL, writes: readonly Write[], recover
     ORDER BY r.request_id
     ON CONFLICT (request_id) DO UPDATE SET
       charge_id = EXCLUDED.charge_id, payload = EXCLUDED.payload, state = EXCLUDED.state, recover_after_ms = EXCLUDED.recover_after_ms
-    WHERE p.state = 'stream' AND p.organization_id = EXCLUDED.organization_id
+    WHERE p.organization_id = EXCLUDED.organization_id
       AND p.charge_id IS NOT DISTINCT FROM EXCLUDED.charge_id
+      AND (p.state = 'stream' OR (
+        ${mode === "final"} AND p.state = 'final'
+        AND p.payload = EXCLUDED.payload
+        AND EXCLUDED.recover_after_ms >= p.recover_after_ms
+      ))
     RETURNING p.request_id
   `;
-  return new Set(accepted.map((r) => r.request_id));
-}
-
-export async function saveFinalBatch(
-  db: SQL,
-  items: readonly SettlementItem[],
-  recoverAfterMs: number,
-  refused: boolean,
-) {
-  const b = batchRows(
-    db,
-    items.map((item) => ({ item, recoverAfterMs })),
-    refused,
-  );
-  await db`
-    INSERT INTO public.pending_settlements AS p (request_id,organization_id,charge_id,payload,state,recover_after_ms)
-    SELECT r.* FROM unnest(${b.requests},${b.orgs},${b.charges},${b.payloads},${b.states},${b.deadlines})
-      AS r(request_id,organization_id,charge_id,payload,state,recover_after_ms) ORDER BY r.request_id
-    ON CONFLICT (request_id) DO UPDATE SET
-      charge_id = EXCLUDED.charge_id, payload = EXCLUDED.payload, state = EXCLUDED.state, recover_after_ms = EXCLUDED.recover_after_ms
-    WHERE p.organization_id = EXCLUDED.organization_id
-      AND (p.state = 'stream' OR (p.state = 'final' AND EXCLUDED.recover_after_ms >= p.recover_after_ms))
-  `;
+  const saved = new Set<SettlementItem>();
+  for (const row of accepted) {
+    const entry = b.byRequest.get(row.request_id);
+    if (entry) saved.add(entry.item);
+  }
+  return saved;
 }
 
 export async function forgetSettlements(

@@ -55,7 +55,7 @@ describe("console-api boundary and exception security regressions", () => {
         return [];
       }
       if (sql.startsWith("SELECT id, disabled") && sql.includes("FROM public.users")) {
-        return [{ id: USER_1, disabled: false, email_verified: false }];
+        return [{ id: USER_1, disabled: false, email_verified: false, has_password: true }];
       }
       if (sql.startsWith("UPDATE public.api_keys")) {
         return [{ key_hash: "attacker-key-hash-1" }];
@@ -118,111 +118,120 @@ describe("console-api boundary and exception security regressions", () => {
     });
     const apps = createTestConsoleApps(db);
     try {
-      const evilReturn = await apps.clientApp.fetch(
-        new Request(`http://localhost/api/v1/orgs/${ORG_1}/orders/topup`, {
-          method: "POST",
-          headers: {
-            cookie: "stg_client_session=tok",
-            origin: TEST_CLIENT_ORIGIN,
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({
-            provider: "stripe",
-            fiat_currency: "USD",
-            fiat_amount_cents: 1000,
-            return_url: "https://evil.example.net/phish",
-          }),
-        }),
-        { peerIp: "198.51.100.82" },
-      );
-      expect(evilReturn.status).toBe(400);
-      const body1 = (await evilReturn.json()) as { error: { code: string } };
-      expect(body1.error.code).toBe("invalid_redirect_url");
-
-      const evilCancel = await apps.clientApp.fetch(
-        new Request(`http://localhost/api/v1/orgs/${ORG_1}/orders/topup`, {
-          method: "POST",
-          headers: {
-            cookie: "stg_client_session=tok",
-            origin: TEST_CLIENT_ORIGIN,
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({
-            provider: "stripe",
-            fiat_currency: "USD",
-            fiat_amount_cents: 1000,
-            cancel_url: "https://evil.example.net/cancel",
-          }),
-        }),
-        { peerIp: "198.51.100.82" },
-      );
-      expect(evilCancel.status).toBe(400);
-      const body2 = (await evilCancel.json()) as { error: { code: string } };
-      expect(body2.error.code).toBe("invalid_redirect_url");
+      for (const field of ["return_url", "cancel_url"]) {
+        for (const url of [
+          "https://evil.example.net/phish",
+          "https://foreign.example:8443/path",
+          "https://trusted.example@evil.example.net/",
+        ]) {
+          const res = await apps.clientApp.fetch(
+            new Request(`http://localhost/api/v1/orgs/${ORG_1}/orders/topup`, {
+              method: "POST",
+              headers: {
+                cookie: "stg_client_session=tok",
+                origin: TEST_CLIENT_ORIGIN,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify({
+                provider: "stripe",
+                fiat_currency: "USD",
+                fiat_amount_cents: 1000,
+                [field]: url,
+              }),
+            }),
+            { peerIp: "198.51.100.82" },
+          );
+          expect(res.status).toBe(400);
+          expect(await res.json()).toMatchObject({ error: { code: "invalid_redirect_url" } });
+        }
+      }
     } finally {
       await apps.close();
     }
   });
 
-  test("symptom BV-17: org redeem endpoint rate-limits brute-force attempts and returns 429", async () => {
-    const db = createMockSql((sql) => {
-      if (sql.includes("FROM public.sessions s")) return [sessionRow()];
-      if (sql.includes("FROM public.org_members")) {
-        return [
-          {
-            role: "OWNER",
-            suspended: false,
-            allowed_ip_cidrs: [],
-            enforce_ip_allowlist_on_console: false,
-          },
-        ];
-      }
-      return [];
-    });
-    const apps = createTestConsoleApps(db);
-    try {
-      let lastStatus = 0;
-      for (let i = 0; i < 25; i++) {
-        const res = await apps.clientApp.fetch(
-          new Request(`http://localhost/api/v1/orgs/${ORG_1}/redeem`, {
-            method: "POST",
-            headers: {
-              cookie: "stg_client_session=tok",
-              origin: TEST_CLIENT_ORIGIN,
-              "content-type": "application/json",
+  for (const scope of ["org", "ip"] as const) {
+    test(`BV-17: redeem rate limit by ${scope} survives rotating the other identity`, async () => {
+      const db = createMockSql((sql, vals) => {
+        if (sql.includes("FROM public.sessions s")) return [sessionRow()];
+        if (sql.includes("FROM public.wallets")) {
+          return [
+            {
+              organization_id: (vals[0] as string[])[0],
+              currency: "USD",
+              cash_atoms: "0",
+              balance_version: "1",
+              frozen_debt: false,
             },
-            body: JSON.stringify({ code: `GUESS-${i}` }),
-          }),
-          { peerIp: "198.51.100.83" },
-        );
-        lastStatus = res.status;
-        if (res.status === 429) break;
+          ];
+        }
+        if (sql.includes("FROM public.org_members")) {
+          return [
+            {
+              role: "OWNER",
+              suspended: false,
+              allowed_ip_cidrs: [],
+              enforce_ip_allowlist_on_console: false,
+            },
+          ];
+        }
+        return [];
+      });
+      const apps = createTestConsoleApps(db);
+      try {
+        const limit = scope === "org" ? 10 : 20;
+        for (let i = 0; i <= limit; i++) {
+          const org =
+            scope === "org"
+              ? ORG_1
+              : `01960000-0000-7000-8000-0000000002${String(i).padStart(2, "0")}`;
+          const ip = scope === "ip" ? "198.51.100.83" : `198.51.100.${i + 1}`;
+          const res = await apps.clientApp.fetch(
+            new Request(`http://localhost/api/v1/orgs/${org}/redeem`, {
+              method: "POST",
+              headers: {
+                cookie: "stg_client_session=tok",
+                origin: TEST_CLIENT_ORIGIN,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify({ code: `GUESS-${i}` }),
+            }),
+            { peerIp: ip },
+          );
+          const body = await res.json();
+          expect(res.status, JSON.stringify(body)).toBe(i < limit ? 404 : 429);
+          expect(body).toMatchObject({
+            error: { code: i < limit ? "redeem_code_not_found" : "rate_limit_exceeded" },
+          });
+          if (i === limit) expect(Number(res.headers.get("retry-after"))).toBeGreaterThan(0);
+        }
+      } finally {
+        await apps.close();
       }
-      expect(lastStatus).toBe(429);
-    } finally {
-      await apps.close();
-    }
-  });
-
+    });
+  }
   test("symptom BV-16: console-api rejects oversized JSON bodies above 256 KiB with 413 body_too_large", async () => {
     const db = createMockSql(() => []);
     const apps = createTestConsoleApps(db);
     try {
-      const oversized = JSON.stringify({
-        email: "a@example.com",
-        pad: "x".repeat(300_000),
-      });
-      const res = await apps.clientApp.fetch(
-        new Request("http://localhost/api/v1/auth/password-reset/request", {
-          method: "POST",
-          headers: { origin: TEST_CLIENT_ORIGIN, "content-type": "application/json" },
-          body: oversized,
-        }),
-        { peerIp: "198.51.100.84" },
-      );
-      expect(res.status).toBe(413);
-      const body = (await res.json()) as { error: { code: string } };
-      expect(body.error.code).toBe("body_too_large");
+      const valid = JSON.stringify({ email: "a@example.com" });
+      for (const size of [262143, 262144, 262145, 300000]) {
+        const res = await apps.clientApp.fetch(
+          new Request("http://localhost/api/v1/auth/password-reset/request", {
+            method: "POST",
+            headers: { origin: TEST_CLIENT_ORIGIN, "content-type": "application/json" },
+            body: valid.padEnd(size),
+          }),
+          { peerIp: "198.51.100.84" },
+        );
+        if (size <= 262144) {
+          expect(res.status).toBe(202);
+          expect(await res.json()).toEqual({ accepted: true });
+        } else {
+          expect(res.status).toBe(413);
+          expect(await res.json()).toMatchObject({ error: { code: "body_too_large" } });
+        }
+      }
     } finally {
       await apps.close();
     }
@@ -237,24 +246,28 @@ describe("console-api boundary and exception security regressions", () => {
     });
     const apps = createTestConsoleApps(db);
     try {
-      const res = await apps.adminApp.fetch(
-        new Request(`http://localhost/admin/v1/orders/${ORDER_1}/refund`, {
-          method: "POST",
-          headers: {
-            cookie: "stg_admin_session=tok",
-            origin: TEST_ADMIN_ORIGIN,
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({
-            kind: "CHARGEBACK",
-            fiat_cents: 1000,
-            idempotency_key: "cb-idem-missing-ext-1",
-            reason: "dispute",
+      for (const external_refund_id of [undefined, "", "  ", "\t", "\u3000"]) {
+        const res = await apps.adminApp.fetch(
+          new Request(`http://localhost/admin/v1/orders/${ORDER_1}/refund`, {
+            method: "POST",
+            headers: {
+              cookie: "stg_admin_session=tok",
+              origin: TEST_ADMIN_ORIGIN,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              kind: "CHARGEBACK",
+              external_refund_id,
+              fiat_cents: 1000,
+              idempotency_key: "cb-idem-missing-ext-1",
+              reason: "dispute",
+            }),
           }),
-        }),
-        { peerIp: "198.51.100.85" },
-      );
-      expect(res.status).toBe(400);
+          { peerIp: "198.51.100.85" },
+        );
+        expect(res.status).toBe(400);
+        expect(await res.json()).toMatchObject({ error: { code: "validation_error" } });
+      }
     } finally {
       await apps.close();
     }

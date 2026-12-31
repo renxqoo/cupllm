@@ -179,11 +179,11 @@ export function acceptUsage(
   const conflicts: string[] = [];
   let accepted = usage;
   const mediaInput = totalMediaInput(usage);
-  const rawInput = parseQuantity(usage.input_tokens);
+  const input = totalInput(usage);
   if (
-    totalInput(usage) > limits.input ||
+    input > limits.input ||
     mediaInput > limits.input ||
-    (usage.input_tokens !== undefined && mediaInput > rawInput)
+    (usage.input_tokens !== undefined && mediaInput > input)
   ) {
     conflicts.push("input exceeds the context window");
     accepted = { ...accepted, input_tokens: limits.estimatedInput.toString() };
@@ -201,29 +201,29 @@ export function acceptUsage(
     accepted = delivered
       ? clampOutputUsage(accepted, delivered.estimated, limits.modelOutput)
       : clampOutputUsage(accepted, estimateOutput?.() ?? 0, limits.requestedOutput);
-  } else if (output > limits.requestedOutput || mediaOutput > limits.requestedOutput) {
-    const delivered = !limits.hasHostedTools ? deliveredOutput?.() : undefined;
-    const reasoning = parseQuantity(usage.reasoning_tokens);
-    const checkedOutput =
-      limits.allowsHiddenReasoning && reasoning > 0n
-        ? output > reasoning
-          ? output - reasoning
-          : 0n
-        : output;
-    if (
-      delivered &&
-      !delivered.hasNonTextOutput &&
-      (checkedOutput > plausibleDeliveredOutputLimit(delivered.upperBound) ||
-        mediaOutput > limits.requestedOutput)
-    ) {
-      conflicts.push("output exceeds the requested limit and delivered estimate");
-      accepted = clampOutputUsage(accepted, delivered.estimated, limits.modelOutput);
-    } else {
-      conflicts.push("output exceeds the requested limit");
+  } else {
+    const overRequest = output > limits.requestedOutput || mediaOutput > limits.requestedOutput;
+    const delivered =
+      !limits.hasHostedTools && (overRequest || mediaOutput > 0n) ? deliveredOutput?.() : undefined;
+    const textOnly = delivered && !delivered.hasNonTextOutput;
+    if (overRequest) {
+      const hidden = limits.allowsHiddenReasoning ? parseQuantity(usage.reasoning_tokens) : 0n;
+      if (
+        textOnly &&
+        (output - hidden > plausibleDeliveredOutputLimit(delivered.upperBound) ||
+          mediaOutput > limits.requestedOutput)
+      ) {
+        conflicts.push("output exceeds the requested limit and delivered estimate");
+        accepted = clampOutputUsage(accepted, delivered.estimated, limits.modelOutput);
+      } else {
+        conflicts.push("output exceeds the requested limit");
+      }
     }
-  } else if (mediaOutput > 0n && !limits.hasHostedTools) {
-    const delivered = deliveredOutput?.();
-    if (delivered && !delivered.hasNonTextOutput) {
+    if (
+      textOnly &&
+      mediaOutput > 0n &&
+      (accepted.audio_output_tokens || accepted.image_output_tokens)
+    ) {
       conflicts.push("media output tokens reported without non-text output");
       accepted = { ...accepted };
       delete accepted.audio_output_tokens;

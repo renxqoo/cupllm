@@ -63,8 +63,11 @@ const NON_TEXT_MESSAGES_BLOCK_TYPES = new Set([
 ]);
 
 function hasMessagesNonTextOutput(type: string, body: Record<string, unknown>): boolean {
-  if (type !== "content_block_start" || !isPlainObject(body.content_block)) return false;
-  const block = body.content_block;
+  return type === "content_block_start" && hasMessagesNonTextBlock(body.content_block);
+}
+
+export function hasMessagesNonTextBlock(block: unknown): boolean {
+  if (!isPlainObject(block)) return false;
   const blockType = text(block.type);
   if (blockType === "redacted_thinking") return text(block.data).length > 0;
   return NON_TEXT_MESSAGES_BLOCK_TYPES.has(blockType);

@@ -5,6 +5,69 @@ import { initiateOrderRefund } from "@gateway/payments";
 import type { PaymentsR2Context } from "./v6-payments-r2-cases.ts";
 
 export function registerRefundDeliveryCases(getCtx: () => PaymentsR2Context) {
+  for (const sequence of [
+    [1, 0, 1],
+    [2, 0, 1, 2],
+    [2, 1, 0, 1],
+    [1, 2, 0, 2],
+  ]) {
+    test(`BV-12 late cumulative Alipay notification ${sequence} cannot be debited again manually`, async () => {
+      const { seedOrg, buildService, signAlipayForm, redis, db, assertConserved } = getCtx();
+      const { orgId } = await seedOrg("USD");
+      const svc = buildService();
+      const { order } = await svc.createTopupOrder("alipay", {
+        organizationId: orgId,
+        fiatCurrency: "CNY",
+        fiatAmountCents: 7250,
+      });
+      const notify = (fields: Record<string, string>) =>
+        svc.handleWebhook(
+          "alipay",
+          signAlipayForm({
+            app_id: "2026000100020003",
+            seller_id: "2088100000000001",
+            out_trade_no: order.id,
+            trade_no: `ali_${order.id}`,
+            trade_status: "TRADE_SUCCESS",
+            total_amount: "72.50",
+            ...fields,
+          }),
+          new Headers(),
+        );
+      expect((await notify({})).applied).toBe(true);
+      const amounts = ["3.00", "7.00", "9.00"];
+      let highest = -1;
+      for (const i of sequence) {
+        const result = await notify({
+          out_biz_no: `refund_${order.id}_${i}`,
+          refund_fee: amounts[i]!,
+        });
+        expect(result.applied).toBe(i > highest);
+        highest = Math.max(i, highest);
+      }
+      await expect(
+        notify({ out_biz_no: `refund_${order.id}_0`, refund_fee: "4.00" }),
+      ).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_CONFLICT", statusCode: 409 });
+      const before = (await redis.inspectOrgState(orgId))!.availAtoms;
+      await expect(
+        initiateOrderRefund(db, redis, {
+          paymentOrderId: order.id,
+          provider: "alipay",
+          fiatCents: 300,
+          kind: "REFUND",
+          reason: "reconcile",
+          externalRefundId: `refund_${order.id}_0`,
+          idempotencyKey: `manual:${order.id}`,
+        }),
+      ).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_CONFLICT", statusCode: 409 });
+      const [after] =
+        await db`SELECT refunded_fiat_cents FROM public.payment_orders WHERE id=${order.id}::uuid`;
+      expect(after.refunded_fiat_cents).toBe(highest === 2 ? 900 : 700);
+      expect((await redis.inspectOrgState(orgId))!.availAtoms).toBe(before);
+      await assertConserved();
+    });
+  }
+
   async function paidOrder() {
     const { buildService, seedOrg, stripeEvent, getStripeRefundCalls } = getCtx();
     const svc = buildService();

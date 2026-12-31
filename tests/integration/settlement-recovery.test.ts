@@ -332,21 +332,34 @@ test("symptom: an answer whose charge the database refused was never billed", as
   expect(await pendingRequests()).toEqual([]);
 });
 
-test("symptom: money owed for an unsettled charge could be spent again before it was collected", async () => {
-  const { item, state } = await setup();
-  await guard.keepHold({
-    organizationId: item.organizationId,
-    requestId: item.requestId,
-    holdAtoms: 300n,
-    actualTokens: 18n,
-    ttlMs: 60_000,
-  });
-  expect((await state()).held).toBe(300n);
-  const reserve = (maxEstAtoms: bigint) =>
-    guard.reserve({ organizationId: item.organizationId, requestId: fastUuidV7(), maxEstAtoms });
-  expect(await reserve(701n)).toMatchObject({ status: "REJECT", reason: "INSUFFICIENT_BALANCE" });
-  expect((await reserve(700n)).status).toBe("OK");
-});
+test.each([1n, 300n, 500n, 999n])(
+  "property: a pending debt of %s leaves only its exact complement available",
+  async (debt) => {
+    const { item, state } = await setup();
+    await guard.keepHold({
+      organizationId: item.organizationId,
+      requestId: item.requestId,
+      holdAtoms: debt,
+      actualTokens: 18n,
+      ttlMs: 60_000,
+    });
+    expect((await state()).held).toBe(debt);
+    const other = fastUuidV7();
+    try {
+      const reserve = (maxEstAtoms: bigint) =>
+        guard.reserve({ organizationId: item.organizationId, requestId: other, maxEstAtoms });
+      expect(await reserve(1001n - debt)).toMatchObject({
+        status: "REJECT",
+        reason: "INSUFFICIENT_BALANCE",
+      });
+      expect((await reserve(1000n - debt)).status).toBe("OK");
+      expect((await state()).held).toBe(1000n);
+    } finally {
+      await guard.releaseHold(item.organizationId, other);
+      await guard.releaseHold(item.organizationId, item.requestId);
+    }
+  },
+);
 
 test("symptom: a gateway killed while streaming never billed what it had sent", async () => {
   const { item, state, charge } = await setup();
@@ -452,24 +465,27 @@ describe.each(["redis", "memory"])("subsidy budget in %s", (kind) => {
     );
   });
 
-  test("an hourly allowance above the safe Lua range retains its last three atoms", async () => {
-    const budget = kind === "redis" ? guard : createMemoryQuotaGuard();
-    const budgetKey = fastUuidV7();
-    const grant = () =>
-      budget.applySubsidy(
-        request({
-          budgetKey,
-          mode: "UP_TO",
-          maxPerHourAtoms: 9_007_199_254_740_993n,
-          maxPerRequestAtoms: 4_503_599_627_370_495n,
-          amountAtoms: 4_503_599_627_370_495n,
-        }),
-      );
-    expect(await grant()).toBe(4_503_599_627_370_495n);
-    expect(await grant()).toBe(4_503_599_627_370_495n);
-    expect(await grant()).toBe(3n);
-    expect(await grant()).toBe(0n);
-  });
+  test.each([1n, 2n, 3n, 5n, 17n])(
+    "property: exact remaining hourly subsidy of %s atoms around 2^53",
+    async (tail) => {
+      const budget = kind === "redis" ? guard : createMemoryQuotaGuard();
+      const budgetKey = fastUuidV7();
+      const grant = () =>
+        budget.applySubsidy(
+          request({
+            budgetKey,
+            mode: "UP_TO",
+            maxPerHourAtoms: 9_007_199_254_740_990n + tail,
+            maxPerRequestAtoms: 4_503_599_627_370_495n,
+            amountAtoms: 4_503_599_627_370_495n,
+          }),
+        );
+      expect(await grant()).toBe(4_503_599_627_370_495n);
+      expect(await grant()).toBe(4_503_599_627_370_495n);
+      expect(await grant()).toBe(tail);
+      expect(await grant()).toBe(0n);
+    },
+  );
 
   test("grants stay within the request and hourly caps and expire after an hour", async () => {
     const budget = kind === "redis" ? guard : createMemoryQuotaGuard();
@@ -485,28 +501,34 @@ describe.each(["redis", "memory"])("subsidy budget in %s", (kind) => {
   });
 });
 
-test("symptom: every gateway instance and restart had its own hourly subsidy cap", async () => {
-  const spend = (budget: QuotaGuard) =>
-    budget.applySubsidy({
-      mode: "UP_TO",
-      budgetKey: "shared:route:org",
-      id: fastUuidV7(),
-      amountAtoms: 70n,
-      maxPerRequestAtoms: 70n,
-      maxPerHourAtoms: 100n,
-      nowMs: Date.now(),
-    });
-  const first = openGuard();
-  expect(await spend(first)).toBe(70n);
-  await first.close();
-  const second = openGuard();
-  try {
-    expect(await spend(second)).toBe(30n);
-    expect(await spend(guard)).toBe(0n);
-  } finally {
-    await second.close();
-  }
-});
+test.each([1n, 30n, 50n, 70n, 100n])(
+  "property: gateway replacement preserves a previous %s atom subsidy",
+  async (amount) => {
+    const spend = (budget: QuotaGuard, requested = 100n) =>
+      budget.applySubsidy({
+        mode: "UP_TO",
+        budgetKey: `shared:route:org:${amount}`,
+        id: fastUuidV7(),
+        amountAtoms: requested,
+        maxPerRequestAtoms: 100n,
+        maxPerHourAtoms: 100n,
+        nowMs: Date.now(),
+      });
+    const first = openGuard();
+    try {
+      expect(await spend(first, amount)).toBe(amount);
+    } finally {
+      await first.close();
+    }
+    const second = openGuard();
+    try {
+      expect(await spend(second)).toBe(100n - amount);
+      expect(await spend(guard)).toBe(0n);
+    } finally {
+      await second.close();
+    }
+  },
+);
 
 test("request logs set aside in Redis survive a gateway restart and stay bounded", async () => {
   const entry = (n: number) => ({ request_id: `r${n}` }) as unknown as InferenceRequestLogEntry;
@@ -636,26 +658,31 @@ test.each([1, 2, 5])(
   },
 );
 
-test("a restart during request log restoration must retain the uncommitted batch", async () => {
-  const prefix = PREFIX + "_crash";
-  const entry = (n: number) => ({ request_id: `r${n}` }) as unknown as InferenceRequestLogEntry;
-  const first = createRequestLogSpool(infra.redisUrl, prefix);
-  try {
-    await first.push([entry(1), entry(2), entry(3)]);
-    expect(await first.peek(2)).toEqual([entry(1), entry(2)]);
-  } finally {
-    first.close();
-  }
-  const second = createRequestLogSpool(infra.redisUrl, prefix);
-  try {
-    expect(await second.peek(3)).toEqual([entry(1), entry(2), entry(3)]);
-    await second.acknowledge([entry(1), entry(2)]);
-    await second.acknowledge([entry(1), entry(2)]);
-    expect(await second.peek(3)).toEqual([entry(3)]);
-  } finally {
-    second.close();
-  }
-});
+test.each([1, 2, 3])(
+  "property: restart after reading %i log entries retains all and duplicate acknowledgments preserve the suffix",
+  async (n) => {
+    const prefix = PREFIX + "_crash" + n;
+    const entry = (n: number) => ({ request_id: `r${n}` }) as unknown as InferenceRequestLogEntry;
+    const batch = [entry(1), entry(2), entry(3)];
+    const prefixBatch = batch.slice(0, n);
+    const first = createRequestLogSpool(infra.redisUrl, prefix);
+    try {
+      await first.push(batch);
+      expect(await first.peek(n)).toEqual(prefixBatch);
+    } finally {
+      first.close();
+    }
+    const second = createRequestLogSpool(infra.redisUrl, prefix);
+    try {
+      expect(await second.peek(3)).toEqual([entry(1), entry(2), entry(3)]);
+      await second.acknowledge(prefixBatch);
+      await second.acknowledge(prefixBatch);
+      expect(await second.peek(3)).toEqual(batch.slice(n));
+    } finally {
+      second.close();
+    }
+  },
+);
 
 test("a failed quota sync after commit must leave recovery work until reservations and balances converge", async () => {
   const { item, state, charge } = await setup();

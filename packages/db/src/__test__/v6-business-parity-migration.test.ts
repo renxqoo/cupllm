@@ -8,6 +8,7 @@ import { join } from "node:path";
 import {
   SCHEMA_VERSION,
   createDbPool,
+  extractPgCode,
   createDrizzle,
   currencies,
   dropArchivedUsageChargesMonth,
@@ -67,19 +68,6 @@ function addUtcMonths(month: string, offset: number): string {
   const [yearPart, monthPart] = month.split("-");
   const date = new Date(Date.UTC(Number(yearPart), Number(monthPart) - 1 + offset, 1));
   return `${String(date.getUTCFullYear()).padStart(4, "0")}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
-}
-
-function extractPgCode(error: unknown): string | undefined {
-  if (!error || typeof error !== "object") return undefined;
-  const record = error as { errno?: unknown; code?: unknown; cause?: unknown };
-  if (typeof record.errno === "string") return record.errno;
-  if (typeof record.code === "string") return record.code;
-  if (record.cause && typeof record.cause === "object") {
-    const cause = record.cause as { errno?: unknown; code?: unknown };
-    if (typeof cause.errno === "string") return cause.errno;
-    if (typeof cause.code === "string") return cause.code;
-  }
-  return undefined;
 }
 
 async function expectPgError(operation: () => Promise<unknown>, expectedCode: string) {
@@ -250,7 +238,9 @@ describe("0002_v6_business_parity migration, currency locking, and inference log
         AND NOT c.relispartition
       ORDER BY c.relname
     `;
-    expect(pgTables.filter((t) => t.relname !== "schema_migrations")).toHaveLength(59);
+    expect(pgTables.map((t) => t.relname)).toEqual(
+      ["schema_migrations", ...Object.values(userTables).map(getTableName)].sort(),
+    );
 
     for (const table of Object.values(userTables)) {
       const tableName = getTableName(table);

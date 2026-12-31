@@ -321,33 +321,46 @@ describe("background responses", () => {
     }
   });
 
-  test("cancelling from another gateway stops the upstream and stays cancelled", async () => {
-    const { rawKey } = await seedCustomer();
-    const release = holdUpstream();
-    const response = await call(rawKey, "POST", "/v1/responses", {
-      model: CLAUDE,
-      background: true,
-      stream: true,
-      input: "slow",
-    });
-    const reader = response.body!.getReader();
-    let wire = "";
-    while (!wire.includes('"first "'))
-      wire += new TextDecoder().decode((await reader.read()).value);
-    const { id } = events(wire.slice(0, wire.lastIndexOf("\n\n") + 2))[0].response;
-    const cancel = () => call(rawKey, "POST", `/v1/responses/${id}/cancel`, {}, 1);
-    expect(await (await cancel()).json()).toMatchObject({ id, status: "cancelled" });
-    while (!(await reader.read()).done);
-    await waitFor(async () => (upstream.aborted ? true : null));
-    release();
-    expect(await (await cancel()).json()).toMatchObject({ id, status: "cancelled" });
-    const { rows } = {
-      rows: await infra!.db`
-      SELECT status, heartbeat_at FROM public.stored_responses WHERE status = 'cancelled'
+  test.each([0, 1])(
+    "property: cancellation on gateway %i stops delivery and stays terminal across retries",
+    async (instance) => {
+      const { rawKey, orgId } = await seedCustomer();
+      const release = holdUpstream();
+      try {
+        const response = await call(rawKey, "POST", "/v1/responses", {
+          model: CLAUDE,
+          background: true,
+          stream: true,
+          input: "slow",
+        });
+        const reader = response.body!.getReader();
+        try {
+          let wire = "";
+          while (!wire.includes('"first "')) {
+            const part = await reader.read();
+            if (part.done) throw new Error("Background stream ended before first content");
+            wire += new TextDecoder().decode(part.value);
+          }
+          const { id } = events(wire.slice(0, wire.lastIndexOf("\n\n") + 2))[0].response;
+          const cancel = () => call(rawKey, "POST", `/v1/responses/${id}/cancel`, {}, instance);
+          expect(await (await cancel()).json()).toMatchObject({ id, status: "cancelled" });
+          while (!(await reader.read()).done);
+          await waitFor(async () => (upstream.aborted ? true : null));
+          expect(await (await cancel()).json()).toMatchObject({ id, status: "cancelled" });
+          const { rows } = {
+            rows: await infra!.db`
+      SELECT status, heartbeat_at FROM public.stored_responses WHERE organization_id = ${orgId}::uuid
     `,
-    };
-    expect(rows).toEqual([{ status: "cancelled", heartbeat_at: null }]);
-  });
+          };
+          expect(rows).toEqual([{ status: "cancelled", heartbeat_at: null }]);
+        } finally {
+          reader.releaseLock();
+        }
+      } finally {
+        release();
+      }
+    },
+  );
 
   test("an upstream failure is reported by the stored response and its stream", async () => {
     const { rawKey } = await seedCustomer();
@@ -545,26 +558,35 @@ describe("uploaded files", () => {
     ],
   });
 
-  test("a file is always used with the provider key it was uploaded with", async () => {
+  test("property: all length-three file schedules retain their provider key across gateways", async () => {
     const { rawKey } = await seedCustomer();
-    const first = await upload(rawKey);
-    const second = await upload(rawKey);
+    const first = await upload(rawKey, "first");
+    const second = await upload(rawKey, "第二份");
+    expect(upstream.files.get(first)).toBe("first");
+    expect(upstream.files.get(second)).toBe("第二份");
     expect(upstream.fileKeys[0]).not.toBe(upstream.fileKeys[1]!);
-    for (let round = 0; round < 3; round++) {
-      await send(rawKey, "POST", "/v1/messages", question(first));
-      await send(rawKey, "POST", "/v1/messages", question(second));
+    const keys = upstream.fileKeys.slice();
+    const expected = [];
+    for (let mask = 0; mask < 8; mask++) {
+      for (let step = 0; step < 3; step++) {
+        const index = (mask >> step) & 1;
+        const file = index === 0 ? first : second;
+        const response = await call(rawKey, "POST", "/v1/messages", question(file), step % 2);
+        expect(response.status, await response.text()).toBe(200);
+        expected.push(keys[index]!);
+      }
+      expect(upstream.messageKeys, `schedule ${mask}`).toEqual(expected);
     }
-    const [firstKey, secondKey] = upstream.fileKeys as [string, string];
-    expect(upstream.messageKeys).toEqual([
-      firstKey,
-      secondKey,
-      firstKey,
-      secondKey,
-      firstKey,
-      secondKey,
-    ]);
-    const mixed = await send(rawKey, "POST", "/v1/messages", question(first, second), 400);
-    expect(mixed.error.message).toContain("different provider accounts");
+    for (const ids of [
+      [first, second],
+      [second, first],
+      [first, first, second],
+      [second, first, second],
+    ]) {
+      const mixed = await send(rawKey, "POST", "/v1/messages", question(...ids), 400);
+      expect(mixed.error.message).toContain("different provider accounts");
+      expect(upstream.messageKeys).toEqual(expected);
+    }
     expect(await send(rawKey, "DELETE", `/v1/files/${first}`)).toMatchObject({ deleted: true });
     await send(rawKey, "POST", "/v1/messages", question(first), 404);
   });
@@ -575,8 +597,15 @@ describe("uploaded files", () => {
     const id = await upload(owner.rawKey, "salaries");
     await send(owner.rawKey, "POST", "/v1/messages", question(id));
     const seen = upstream.messageKeys.length;
-    await send(stranger.rawKey, "POST", "/v1/messages", question(id), 404);
-    await send(stranger.rawKey, "POST", "/v1/messages/count_tokens", question(id), 404);
+    const ownFile = await upload(stranger.rawKey);
+    for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
+      for (const ids of [[id], [id, ownFile], [ownFile, id], [id, id]]) {
+        for (const instance of [0, 1]) {
+          const response = await call(stranger.rawKey, "POST", path, question(...ids), instance);
+          expect(response.status, await response.text()).toBe(404);
+        }
+      }
+    }
     const other = { ...question(id), model: "other-claude" };
     const mismatch = await send(owner.rawKey, "POST", "/v1/messages", other, 400);
     expect(mismatch.error.message).toContain("does not serve other-claude");

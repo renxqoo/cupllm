@@ -96,7 +96,6 @@ export type MemWalletTx = {
   kind: string;
   cash_delta_atoms: bigint;
   sub_delta_atoms: bigint;
-  created_at?: string | undefined;
 };
 
 export type MemDbState = {
@@ -169,9 +168,23 @@ export function createInMemoryPaymentsDb(initial?: Partial<MemDbState>): {
     failedOrderStatusUpdates: 0,
   };
 
+  const receipts = new Map<string, { payment_order_id: string; cumulative_fiat_cents: number }>();
   const executeQuery = async (sqlText: string, params: unknown[]): Promise<unknown[]> => {
     const q = sqlText.replace(/\s+/g, " ").trim();
 
+    if (q.startsWith("INSERT INTO public.payment_refund_receipts")) {
+      const id = String(params[1]);
+      if (!receipts.has(id))
+        receipts.set(id, {
+          payment_order_id: String(params[2]),
+          cumulative_fiat_cents: Number(params[3]),
+        });
+      return [];
+    }
+    if (q.includes("FROM public.payment_refund_receipts")) {
+      const receipt = receipts.get(String(params[1]));
+      return receipt ? [receipt] : [];
+    }
     if (q.includes("FROM public.wallets WHERE organization_id = ANY")) {
       const ids = params[0] as string[];
       return ids
@@ -479,71 +492,40 @@ export function createInMemoryPaymentsDb(initial?: Partial<MemDbState>): {
       return found ? [{ id: found.id }] : [];
     }
 
-    if (
-      q.includes("subscription_id::text") &&
-      q.includes("sub_delta_atoms::text") &&
-      q.includes("FROM public.wallet_transactions")
-    ) {
-      const found = [...state.walletTxs]
-        .reverse()
-        .find(
-          (t) =>
-            t.reference_type === "payment_order" &&
-            t.reference_id === String(params[1]) &&
-            t.subscription_id !== null &&
-            t.subscription_id !== undefined,
-        );
-      return found?.subscription_id
+    if (q.includes("AS start_version") && q.includes("JOIN public.subscriptions s")) {
+      const index = state.walletTxs.findIndex(
+        (t) =>
+          (t.reference_type === "payment_order" && t.reference_id === params[1]) ||
+          t.idempotency_key === params[2],
+      );
+      const sub = state.subs.get(state.walletTxs[index]?.subscription_id ?? "");
+      return sub
         ? [
             {
-              id: found.id,
-              subscription_id: found.subscription_id,
-              sub_delta_atoms: found.sub_delta_atoms.toString(),
-              created_at: found.created_at ?? "2026-12-24T12:00:00.000000Z",
+              id: sub.id,
+              status: sub.status,
+              remaining_atoms: String(sub.remaining_atoms),
+              start_version: String(index),
             },
           ]
         : [];
     }
 
-    if (
-      q.includes("AS next_at") &&
-      q.includes("kind = 'SUBSCRIPTION_RESET'") &&
-      q.includes("FROM public.wallet_transactions")
-    ) {
-      const subId = String(params[1]);
-      const afterIso = String(params[2]);
-      const afterId = String(params[4]);
-      const matches = state.walletTxs
-        .filter((t) => {
-          if (t.subscription_id !== subId || t.kind !== "SUBSCRIPTION_RESET") return false;
-          const ts = t.created_at ?? "2026-12-24T12:00:00.000000Z";
-          return ts > afterIso || (ts === afterIso && t.id > afterId);
-        })
-        .map((t) => t.created_at ?? "2026-12-24T12:00:00.000000Z")
-        .sort();
-      return [{ next_at: matches[0] ?? null }];
-    }
-
-    if (
-      q.includes("SELECT coalesce(-sum(sub_delta_atoms), 0)::text AS atoms") &&
-      q.includes("FROM public.wallet_transactions")
-    ) {
-      const subId = String(params[1]);
-      const startIso = params[2] ? String(params[2]) : null;
-      const startId = params[5] ? String(params[5]) : null;
-      const endIso = params[7] ? String(params[7]) : null;
-      let expired = 0n;
-      for (const t of state.walletTxs) {
-        if (t.subscription_id !== subId || t.kind !== "SUBSCRIPTION_EXPIRE") continue;
-        const ts = t.created_at ?? "2026-12-24T12:00:01.000000Z";
-        if (startIso !== null) {
-          if (ts < startIso) continue;
-          if (ts === startIso && startId !== null && t.id <= startId) continue;
+    if (q.includes("AS net_atoms") && q.includes("FROM public.wallet_transactions")) {
+      let total = 0n;
+      const start = Number(params[2]);
+      for (const [i, row] of state.walletTxs.entries()) {
+        if (i < start || row.subscription_id !== params[1] || !row.kind.startsWith("SUBSCRIPTION_"))
+          continue;
+        if (
+          i > start &&
+          (row.reference_type === "payment_order" || row.idempotency_key.startsWith("sub_renew:"))
+        ) {
+          return [{ net_atoms: String(total), renewed: true }];
         }
-        if (endIso !== null && ts > endIso) continue;
-        expired += -t.sub_delta_atoms;
+        total += row.sub_delta_atoms;
       }
-      return [{ atoms: expired.toString() }];
+      return [{ net_atoms: String(total), renewed: false }];
     }
 
     if (q.startsWith("INSERT INTO public.wallet_transactions")) {
@@ -650,30 +632,6 @@ export function createInMemoryPaymentsDb(initial?: Partial<MemDbState>): {
       q.includes("FOR UPDATE")
     ) {
       const sub = state.subs.get(String(params[0]));
-      return sub
-        ? [
-            {
-              id: sub.id,
-              status: sub.status,
-              allowance_atoms: sub.allowance_atoms.toString(),
-              remaining_atoms: sub.remaining_atoms.toString(),
-            },
-          ]
-        : [];
-    }
-
-    if (
-      q.includes("FROM public.subscriptions") &&
-      q.includes("organization_id =") &&
-      q.includes("plan_id =")
-    ) {
-      const candidates = [...state.subs.values()].filter(
-        (s) => s.organization_id === String(params[0]) && s.plan_id === String(params[1]),
-      );
-      const sub =
-        candidates.find((s) => s.status === "ACTIVE") ??
-        candidates.find((s) => s.status === "PAST_DUE") ??
-        candidates.at(-1);
       return sub
         ? [
             {

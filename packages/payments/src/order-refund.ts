@@ -281,6 +281,38 @@ async function executeOrderRefund(
       [order.provider, externalId, requestKey ?? null],
     );
     const existingRefund = matches[0];
+    if (order.provider === "alipay") {
+      const cumulative = options.cumulativeRefundFiatCents;
+      if (cumulative !== undefined) {
+        if (
+          !Number.isSafeInteger(cumulative) ||
+          cumulative <= 0 ||
+          cumulative > order.fiat_amount_cents
+        ) {
+          failPayment("REFUND_EXCEEDS_ORDER", "Invalid cumulative refund amount", 409);
+        }
+        await tx`INSERT INTO public.payment_refund_receipts
+          (provider, external_refund_id, payment_order_id, cumulative_fiat_cents)
+          VALUES (${order.provider}, ${externalId}, ${order.id}::uuid, ${cumulative})
+          ON CONFLICT DO NOTHING`;
+      }
+      const [receipt] = await tx<{ payment_order_id: string; cumulative_fiat_cents: number }[]>`
+        SELECT payment_order_id, cumulative_fiat_cents FROM public.payment_refund_receipts
+        WHERE provider = ${order.provider} AND external_refund_id = ${externalId}`;
+      if (
+        receipt &&
+        (receipt.payment_order_id !== order.id ||
+          (cumulative !== undefined
+            ? receipt.cumulative_fiat_cents !== cumulative
+            : !existingRefund))
+      ) {
+        failPayment(
+          "IDEMPOTENCY_KEY_CONFLICT",
+          "Refund identity already included in a cumulative payment",
+          409,
+        );
+      }
+    }
     if (existingRefund) {
       const awaitingProviderId =
         existingRefund.status === "PENDING" &&

@@ -16,6 +16,18 @@ import {
 } from "../index.ts";
 
 describe("contracts boundary and exception security regressions", () => {
+  test("BV-09 malformed decimal atoms return validation errors without throwing from BigInt", () => {
+    for (const schema of [
+      luaSafeAtomsSchema,
+      luaSafePositiveAtomsSchema,
+      luaSafeNonZeroSignedAtomsSchema,
+    ]) {
+      for (const text of ["x", "1.5", "1e9", "0x11", " 1", "+1", "--1", "01", "1".repeat(1024)]) {
+        expect(schema.safeParse(text).success).toBe(false);
+      }
+    }
+  });
+
   test("symptom BV-09: luaSafe atom schemas and TPM schemas reject values above Lua IEEE-754 exact bounds while accepting valid controls", () => {
     const maxSafeAtoms = "4503599627370495";
     const overSafeAtoms = "4503599627370496";

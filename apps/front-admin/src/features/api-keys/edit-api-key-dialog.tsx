@@ -23,6 +23,7 @@ import {
 import { Input } from '@gateway/console-ui/ui/input'
 import { Label } from '@gateway/console-ui/ui/label'
 import { Textarea } from '@gateway/console-ui/ui/textarea'
+import { MAX_SAFE_TPM_LIMIT } from '@gateway/kernel'
 import { X } from 'lucide-react'
 import { toast } from 'sonner'
 import { type AdminApiKey, type ApiKeySpendWindow } from '@/api/observability'
@@ -104,7 +105,7 @@ export function EditApiKeyDialog({
       const tpm = parseOptionalPositiveInt(
         tpmLimit,
         'TPM 限流',
-        9_007_199_254_740_991
+        Number(MAX_SAFE_TPM_LIMIT)
       )
       const conc = parseOptionalPositiveInt(maxConcurrency, '最大并发', 100_000)
 

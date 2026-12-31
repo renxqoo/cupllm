@@ -51,6 +51,8 @@ describe("Gateway content policies and malformed path regressions (H1, L3)", () 
       piiForm.append("model", "whisper-1");
       piiForm.append("prompt", "Contact alice@example.com");
       piiForm.append("prompt", "Key sk-1234567890abcdefghijklmnop");
+      for (const key of ["session_id", "tags", "cache", "plugins", "transforms"])
+        piiForm.set(key, "internal");
       piiForm.append("file", new File([new Uint8Array([1, 2, 3])], "clip.wav"));
       const decoded = await decodeInferenceRequest({
         deps: fx.deps,
@@ -59,6 +61,12 @@ describe("Gateway content policies and malformed path regressions (H1, L3)", () 
         apiKey: fx.apiKeyRecord,
         snapshot: fx.snapshot,
       });
+      expect(decoded.multipartEntries?.map(([key]) => key)).toEqual([
+        "model",
+        "prompt",
+        "prompt",
+        "file",
+      ]);
       const promptValues = (decoded.multipartEntries ?? [])
         .filter(([k]) => k === "prompt")
         .map(([, v]) => String(v));

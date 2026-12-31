@@ -154,7 +154,13 @@ describe("Module 5A: rate-limiter, OAuth hardening, password reset, and auth acc
       if (q.includes("FROM public.oauth_accounts")) return [];
       if (q.includes("FROM public.users WHERE email =")) {
         return [
-          { id: USER_1, email: "claimed@example.com", email_verified: false, disabled: false },
+          {
+            id: USER_1,
+            email: "claimed@example.com",
+            email_verified: false,
+            has_password: true,
+            disabled: false,
+          },
         ];
       }
       if (q.startsWith("UPDATE public.api_keys")) return [];

@@ -27,6 +27,7 @@ export { type ChannelMetricsView, type KeyCooldownChangeEvent } from "./routing-
 export {
   effectiveChannelWeight,
   getActiveRuntimeOverride,
+  ROUTING_EXTENSION_KEYS,
   parseRoutingExtensions,
   requiresZeroRetention,
   resolveModelSuffix,

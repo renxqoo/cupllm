@@ -188,6 +188,7 @@ GRANT SELECT, INSERT ON
   public.admin_audit_logs,
   public.alert_deliveries,
   public.channel_health_events,
+  public.payment_refund_receipts,
   public.redeem_code_claims,
   public.wallet_transactions
   TO stg_console;

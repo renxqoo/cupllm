@@ -55,7 +55,7 @@ function unreliable(
   });
 }
 
-async function setup(cashAtoms: bigint) {
+async function setup(cashAtoms: bigint, cost = 300n) {
   organizations += 1;
   const { orgId, keyId } = await seedBillingOrg(infra.db, organizations, "USD");
   const item: SettlementItem = {
@@ -66,7 +66,7 @@ async function setup(cashAtoms: bigint) {
     operation: "chat",
     status: "SETTLED",
     customerCurrency: "USD",
-    customerCostAtoms: 300n,
+    customerCostAtoms: cost,
   };
   await creditTopup(infra.consoleDb, quotaGuard, {
     organizationId: orgId,
@@ -90,47 +90,56 @@ async function setup(cashAtoms: bigint) {
   return { item, cash, held };
 }
 
-test("symptom: a short database outage lost the charge of a delivered answer", async () => {
-  const { item, cash, held } = await setup(1_000n);
-  let failures = 0;
-  let down = true;
-  const db = unreliable(() => {
-    if (!down) return;
-    failures += 1;
-    throw connectionLost();
+for (const cost of [1n, 300n, 500n]) {
+  test(`property: an outage before commit retains the exact ${cost}-atom debt`, async () => {
+    const { item, cash, held } = await setup(1_000n, cost);
+    let failures = 0;
+    let down = true;
+    const db = unreliable(() => {
+      if (!down) return;
+      failures += 1;
+      throw connectionLost();
+    });
+    const batcher = createSettlementBatcher(db, quotaGuard, { lowLoadFlushMs: 1 });
+    const settlement = batcher.submit(item);
+    try {
+      await waitFor(async () => (failures >= 2 ? true : null), 5_000);
+      expect(await cash()).toBe(1_000n);
+      expect(await held()).toBe(cost);
+      down = false;
+      expect(await settlement).toMatchObject({ status: "COMMITTED", cashDeductedAtoms: cost });
+      expect(await cash()).toBe(1_000n - cost);
+      expect(await held()).toBe(0n);
+    } finally {
+      down = false;
+      await batcher.drain();
+    }
+    expect((await auditBillingConservation(infra.db)).ok).toBe(true);
   });
-  const batcher = createSettlementBatcher(db, quotaGuard, { lowLoadFlushMs: 1 });
-  const settlement = batcher.submit(item);
-  await waitFor(async () => (failures >= 2 ? true : null), 5_000);
-  expect(await cash()).toBe(1_000n);
-  expect(await held()).toBe(300n);
-  down = false;
-  expect(await settlement).toMatchObject({ status: "COMMITTED", cashDeductedAtoms: 300n });
-  expect(await cash()).toBe(700n);
-  expect(await held()).toBe(0n);
-  await batcher.drain();
-  expect((await auditBillingConservation(infra.db)).ok).toBe(true);
-});
 
-test("symptom: losing the connection after commit reported a paid request as failed", async () => {
-  const { item, cash, held } = await setup(1_000n);
-  let commits = 0;
-  const db = unreliable(
-    () => undefined,
-    () => {
-      commits += 1;
-      if (commits === 1) throw connectionLost();
-    },
-  );
-  const batcher = createSettlementBatcher(db, quotaGuard, { lowLoadFlushMs: 1 });
-  expect(await batcher.submit(item)).toMatchObject({
-    status: "ALREADY_SETTLED",
-    cashDeductedAtoms: 300n,
+  test(`property: losing the commit reply still debits ${cost} atoms exactly once`, async () => {
+    const { item, cash, held } = await setup(1_000n, cost);
+    let commits = 0;
+    const db = unreliable(
+      () => undefined,
+      () => {
+        commits += 1;
+        if (commits === 1) throw connectionLost();
+      },
+    );
+    const batcher = createSettlementBatcher(db, quotaGuard, { lowLoadFlushMs: 1 });
+    try {
+      expect(await batcher.submit(item)).toMatchObject({
+        status: "ALREADY_SETTLED",
+        cashDeductedAtoms: cost,
+      });
+      expect(await cash()).toBe(1_000n - cost);
+      expect(await held()).toBe(0n);
+    } finally {
+      await batcher.drain();
+    }
   });
-  expect(await cash()).toBe(700n);
-  expect(await held()).toBe(0n);
-  await batcher.drain();
-});
+}
 
 const redisDown = (): QuotaGuard => {
   const fail = async () => {
@@ -142,40 +151,47 @@ const redisDown = (): QuotaGuard => {
   });
 };
 
-test("symptom: with PostgreSQL and Redis both down a charge was retried from memory", async () => {
-  const { item, cash, held } = await setup(1_000n);
-  const lines: string[] = [];
-  let attempts = 0;
-  const batcher = createSettlementBatcher(
-    unreliable((isolation) => {
-      if (!isolation.includes("read only")) attempts += 1;
-      throw connectionLost();
-    }),
-    redisDown(),
-    { lowLoadFlushMs: 1 },
-  );
-  const log = console.error;
-  console.error = (line: string) => void lines.push(line);
-  try {
-    expect(await batcher.submit(item)).toMatchObject({
-      status: "ERROR",
-      chargeId: null,
-      errorCode: "SETTLEMENT_ERROR",
-    });
-    await batcher.drain();
-  } finally {
-    console.error = log;
-  }
-  expect(attempts).toBe(1);
-  expect(lines.map((line) => JSON.parse(line))).toMatchObject([
-    {
-      event: "settlement_lost",
-      item: { requestId: item.requestId, customerCostAtoms: "300", customerCurrency: "USD" },
-    },
-  ]);
-  expect(await cash()).toBe(1_000n);
-  expect(await held()).toBe(0n);
-});
+test.each([1n, 300n, 500n])(
+  "property: dual outage must not retry a %s-atom charge from memory",
+  async (cost) => {
+    const { item, cash, held } = await setup(1_000n, cost);
+    const lines: string[] = [];
+    let attempts = 0;
+    const batcher = createSettlementBatcher(
+      unreliable((isolation) => {
+        if (!isolation.includes("read only")) attempts += 1;
+        throw connectionLost();
+      }),
+      redisDown(),
+      { lowLoadFlushMs: 1 },
+    );
+    const log = console.error;
+    console.error = (line: string) => void lines.push(line);
+    try {
+      expect(await batcher.submit(item)).toMatchObject({
+        status: "ERROR",
+        chargeId: null,
+        errorCode: "SETTLEMENT_ERROR",
+      });
+      await batcher.drain();
+    } finally {
+      console.error = log;
+    }
+    expect(attempts).toBe(1);
+    expect(lines.map((line) => JSON.parse(line))).toMatchObject([
+      {
+        event: "settlement_lost",
+        item: {
+          requestId: item.requestId,
+          customerCostAtoms: String(cost),
+          customerCurrency: "USD",
+        },
+      },
+    ]);
+    expect(await cash()).toBe(1_000n);
+    expect(await held()).toBe(0n);
+  },
+);
 
 test("a delivered charge is left to the worker if Redis returns before PostgreSQL", async () => {
   const { item, cash } = await setup(1_000n);

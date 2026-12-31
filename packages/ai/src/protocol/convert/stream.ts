@@ -361,7 +361,7 @@ export class StreamTranslator {
     if (this.codec.endsWithSentinel && (this.lanes.complete || this.endsPartialChat(body)))
       this.metering.completeChat();
     this.hasNamedTool ||= decoded.hasNamedTool === true;
-    if (this.codec.hasNonTextOutput?.(rawType, body)) this.deliveredNonText = true;
+    if (this.codec.hasNonTextOutput(rawType, body)) this.deliveredNonText = true;
     const nativePayload = this.native
       ? this.codec.hasNativePayload(rawType, body, this.options.reasoningPath)
       : undefined;

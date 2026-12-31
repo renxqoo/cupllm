@@ -171,9 +171,8 @@ export function createRedisEdgeIpGuard(
     } catch {}
   };
 
-  const rememberBlock = (ip: string, ttlMs: number): boolean => {
+  const rememberBlock = (ip: string, ttlMs: number, nowMs = Date.now()): boolean => {
     if (!ip || ttlMs <= 0) return false;
-    const nowMs = Date.now();
     let evicted = false;
     if (blockedUntil.size >= MAX_MEMORY_ENTRIES) {
       for (const [k, exp] of blockedUntil) {
@@ -327,7 +326,7 @@ export function createRedisEdgeIpGuard(
   return {
     async checkBeforeAuth(ip, opts) {
       const lim = Number.isFinite(opts.ipRpmLimit) ? Math.max(0, Math.trunc(opts.ipRpmLimit)) : 0;
-      const nowMs = Date.now();
+      const nowMs = opts.nowMs ?? Date.now();
       if ((++ops & 255) === 0 && blockedUntil.size > 0) {
         for (const [k, exp] of blockedUntil) {
           if (exp <= nowMs) blockedUntil.delete(k);
@@ -353,7 +352,7 @@ export function createRedisEdgeIpGuard(
           if (closed) return { allowed: true };
           const pttl = Number((await client.send("PTTL", [bk])) ?? 0);
           if (pttl > 0) {
-            rememberBlock(ip, pttl);
+            rememberBlock(ip, pttl, nowMs);
             return { allowed: false, reason: "ip_auth_blocked", retryAfterMs: pttl };
           }
           return { allowed: true };
@@ -378,7 +377,7 @@ export function createRedisEdgeIpGuard(
             ? ("ip_rate_limit_exceeded" as const)
             : ("ip_auth_blocked" as const);
         const retryAfterMs = Math.max(1, Number(raw[2]));
-        if (reason === "ip_auth_blocked") rememberBlock(ip, retryAfterMs);
+        if (reason === "ip_auth_blocked") rememberBlock(ip, retryAfterMs, nowMs);
         const rLim = Number(raw[3]);
         return {
           allowed: false,
@@ -428,7 +427,7 @@ export function createRedisEdgeIpGuard(
         }
         const blocked = Number(raw[0]) === 1;
         const retryAfterMs = Number(raw[2]);
-        if (blocked && retryAfterMs > 0) rememberBlock(ip, retryAfterMs);
+        if (blocked && retryAfterMs > 0) rememberBlock(ip, retryAfterMs, opts.nowMs);
         return {
           blocked,
           count: Number(raw[1]),
@@ -436,11 +435,11 @@ export function createRedisEdgeIpGuard(
         };
       } catch (error) {
         reportRedisError("recordAuthFailure", error);
-        const nowMs = Date.now();
+        const nowMs = opts.nowMs ?? Date.now();
         const entry = bumpFallbackCounter(fallbackAuthFails, ip, 60_000, nowMs);
         if (entry.count >= failLimit) {
           const retryAfterMs = blockSec * 1000;
-          rememberBlock(ip, retryAfterMs);
+          rememberBlock(ip, retryAfterMs, nowMs);
           fallbackAuthFails.delete(ip);
           return { blocked: true, count: entry.count, retryAfterMs };
         }

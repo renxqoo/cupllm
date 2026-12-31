@@ -1,3 +1,4 @@
+import { isUnverifiedSignup, sanitizeClaimedUnverifiedAccountTx } from "./account-claim.ts";
 import { GatewayError } from "@gateway/contracts";
 import type { SQL } from "bun";
 import type { VerifiedOAuthProfile } from "./oauth-providers.ts";
@@ -12,179 +13,16 @@ type UserLockRow = {
   id: string;
   email: string;
   email_verified: boolean;
+  has_password: boolean;
   disabled: boolean;
 };
 
 export type ResolvedOAuthAccount = {
   readonly userId: string;
   readonly revokedKeyHashes: readonly string[];
-  readonly emailNewlyVerified: boolean;
+  readonly eligibleForSignupBonus: boolean;
   readonly sanitizedClaimedAccount: boolean;
 };
-
-export async function sanitizeClaimedUnverifiedAccountTx(
-  tx: SQL,
-  params: {
-    readonly userId: string;
-    readonly email: string;
-    readonly nowIso: string;
-    readonly supersedeReason: string;
-  },
-): Promise<readonly string[]> {
-  const revokedKeyHashes: string[] = [];
-
-  await tx`DELETE FROM public.sessions WHERE user_id = ${params.userId}::uuid`;
-  await tx`
-    UPDATE public.mail_jobs
-    SET
-      payload = (payload - 'reset_token' - 'reset_url' - 'verify_token' - 'verify_url')
-        || ${tx.json({ used_at: params.nowIso, superseded: true })},
-      status = CASE WHEN status = 'PENDING' THEN 'FAILED' ELSE status END,
-      last_error = CASE WHEN status = 'PENDING' THEN ${params.supersedeReason} ELSE last_error END
-    WHERE template IN ('PASSWORD_RESET', 'ACCOUNT_ACTIVATION', 'EMAIL_VERIFY')
-      AND recipient_email = ${params.email}
-      AND payload->>'used_at' IS NULL
-  `;
-  const revokedKeys = await tx<{ key_hash: string }[]>`
-    UPDATE public.api_keys
-    SET enabled = false, revoked_at = COALESCE(revoked_at, now())
-    WHERE member_user_id = ${params.userId}::uuid
-      OR created_by_user_id = ${params.userId}::uuid
-      OR organization_id IN (
-        SELECT o.id
-        FROM public.organizations o
-        JOIN public.org_members m ON m.organization_id = o.id
-        WHERE m.user_id = ${params.userId}::uuid
-          AND o.kind = 'PERSONAL'
-          AND m.role = 'OWNER'
-      )
-    RETURNING key_hash
-  `;
-  for (const row of revokedKeys) revokedKeyHashes.push(row.key_hash);
-  await tx`
-    DELETE FROM public.org_invitations
-    WHERE accepted_at IS NULL
-      AND (
-        invited_by_user_id = ${params.userId}::uuid
-        OR organization_id IN (
-          SELECT o.id
-          FROM public.organizations o
-          JOIN public.org_members m ON m.organization_id = o.id
-          WHERE m.user_id = ${params.userId}::uuid
-            AND o.kind = 'PERSONAL'
-            AND m.role = 'OWNER'
-        )
-      )
-  `;
-  const removedMemberships = await tx<{ organization_id: string }[]>`
-    DELETE FROM public.org_members
-    WHERE user_id = ${params.userId}::uuid
-      AND organization_id NOT IN (
-        SELECT o.id
-        FROM public.organizations o
-        JOIN public.org_members m ON m.organization_id = o.id
-        WHERE m.user_id = ${params.userId}::uuid
-          AND o.kind = 'PERSONAL'
-          AND m.role = 'OWNER'
-      )
-    RETURNING organization_id
-  `;
-  await tx`
-    DELETE FROM public.org_members
-    WHERE user_id <> ${params.userId}::uuid
-      AND organization_id IN (
-        SELECT o.id
-        FROM public.organizations o
-        JOIN public.org_members m ON m.organization_id = o.id
-        WHERE m.user_id = ${params.userId}::uuid
-          AND o.kind = 'PERSONAL'
-          AND m.role = 'OWNER'
-      )
-  `;
-  if (removedMemberships.length > 0) {
-    const removedOrgIds = [...new Set(removedMemberships.map((row) => row.organization_id))];
-    await tx`
-      UPDATE public.organizations o
-      SET disabled = true
-      WHERE o.id = ANY(${tx.array(removedOrgIds, "UUID")}::uuid[])
-        AND o.kind = 'TEAM'
-        AND NOT EXISTS (
-          SELECT 1
-          FROM public.org_members m
-          WHERE m.organization_id = o.id
-            AND m.suspended = false
-        )
-    `;
-  }
-  await tx`
-    DELETE FROM public.alert_rules
-    WHERE organization_id IN (
-      SELECT o.id
-      FROM public.organizations o
-      JOIN public.org_members m ON m.organization_id = o.id
-      WHERE m.user_id = ${params.userId}::uuid
-        AND o.kind = 'PERSONAL'
-        AND m.role = 'OWNER'
-    )
-  `;
-  await tx`
-    UPDATE public.org_routing_preferences
-    SET
-      default_provider_sort = 'default',
-      allowed_providers = '{}'::text[],
-      ignored_providers = '{}'::text[],
-      fallback_models = '{}'::text[],
-      zdr_only = false,
-      playground_presets = '{}'::jsonb,
-      updated_at = now()
-    WHERE organization_id IN (
-      SELECT o.id
-      FROM public.organizations o
-      JOIN public.org_members m ON m.organization_id = o.id
-      WHERE m.user_id = ${params.userId}::uuid
-        AND o.kind = 'PERSONAL'
-        AND m.role = 'OWNER'
-    )
-  `;
-  await tx`
-    UPDATE public.org_billing_profiles
-    SET
-      legal_name = '',
-      tax_id = NULL,
-      billing_email = NULL,
-      address_line1 = NULL,
-      city = NULL,
-      country = NULL,
-      updated_at = now()
-    WHERE organization_id IN (
-      SELECT o.id
-      FROM public.organizations o
-      JOIN public.org_members m ON m.organization_id = o.id
-      WHERE m.user_id = ${params.userId}::uuid
-        AND o.kind = 'PERSONAL'
-        AND m.role = 'OWNER'
-    )
-  `;
-  await tx`
-    UPDATE public.organizations
-    SET
-      allowed_ip_cidrs = '{}'::text[],
-      enforce_ip_allowlist_on_console = false,
-      rpm_limit = NULL,
-      tpm_limit = NULL,
-      allow_member_key_creation = true,
-      referred_by_org_id = NULL
-    WHERE id IN (
-      SELECT o.id
-      FROM public.organizations o
-      JOIN public.org_members m ON m.organization_id = o.id
-      WHERE m.user_id = ${params.userId}::uuid
-        AND o.kind = 'PERSONAL'
-        AND m.role = 'OWNER'
-    )
-  `;
-  return revokedKeyHashes;
-}
 
 async function claimUnverifiedAccountTx(
   tx: SQL,
@@ -203,13 +41,20 @@ async function claimUnverifiedAccountTx(
       avatar_url = ${profile.avatarUrl}
     WHERE id = ${byEmail.id}::uuid
   `;
-  const revokedKeyHashes = await sanitizeClaimedUnverifiedAccountTx(tx, {
-    userId: byEmail.id,
-    email: byEmail.email,
-    nowIso,
-    supersedeReason: "superseded_by_oauth_claim",
-  });
-
+  await tx`DELETE FROM public.sessions WHERE user_id = ${byEmail.id}::uuid`;
+  await tx`
+    UPDATE public.mail_jobs
+    SET
+      payload = (payload - 'reset_token' - 'reset_url' - 'verify_token' - 'verify_url')
+        || ${tx.json({ used_at: nowIso, superseded: true })},
+      status = CASE WHEN status = 'PENDING' THEN 'FAILED' ELSE status END,
+      last_error = CASE WHEN status = 'PENDING' THEN 'superseded_by_oauth_claim' ELSE last_error END
+    WHERE template IN ('PASSWORD_RESET', 'ACCOUNT_ACTIVATION', 'EMAIL_VERIFY')
+      AND recipient_email = ${byEmail.email}
+      AND payload->>'used_at' IS NULL
+  `;
+  if (!isUnverifiedSignup(byEmail)) return [];
+  const revokedKeyHashes = await sanitizeClaimedUnverifiedAccountTx(tx, byEmail.id);
   let validRefOrgId: string | null = null;
   if (referralCode) {
     const candidateRefId = await resolveReferralOrgId(tx, referralCode);
@@ -260,7 +105,7 @@ export async function resolveOAuthAccountTx(
   `;
   if (linked) {
     const [existingUser] = await tx<UserLockRow[]>`
-      SELECT id, email, email_verified, disabled
+      SELECT id, email, email_verified, disabled, password_hash IS NOT NULL AS has_password
       FROM public.users
       WHERE id = ${linked.user_id}::uuid
       FOR UPDATE
@@ -281,13 +126,13 @@ export async function resolveOAuthAccountTx(
     return {
       userId: existingUser.id,
       revokedKeyHashes: [],
-      emailNewlyVerified: false,
+      eligibleForSignupBonus: false,
       sanitizedClaimedAccount: false,
     };
   }
 
   const [byEmail] = await tx<UserLockRow[]>`
-    SELECT id, email, email_verified, disabled
+    SELECT id, email, email_verified, disabled, password_hash IS NOT NULL AS has_password
     FROM public.users
     WHERE email = ${profile.email}
     FOR UPDATE
@@ -315,8 +160,8 @@ export async function resolveOAuthAccountTx(
     return {
       userId: byEmail.id,
       revokedKeyHashes,
-      emailNewlyVerified: !byEmail.email_verified,
-      sanitizedClaimedAccount: !byEmail.email_verified,
+      eligibleForSignupBonus: isUnverifiedSignup(byEmail),
+      sanitizedClaimedAccount: isUnverifiedSignup(byEmail),
     };
   }
 
@@ -342,7 +187,7 @@ export async function resolveOAuthAccountTx(
   return {
     userId,
     revokedKeyHashes: [],
-    emailNewlyVerified: true,
+    eligibleForSignupBonus: true,
     sanitizedClaimedAccount: false,
   };
 }

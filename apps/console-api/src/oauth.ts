@@ -203,7 +203,7 @@ export function registerOAuthRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDeps): v
       }
       const outcome = await deps.db.begin("isolation level read committed", async (tx) => {
         const resolved = await resolveOAuthAccountTx(tx, profile, stored.referralCode);
-        const signupBonusSnapshot = resolved.emailNewlyVerified
+        const signupBonusSnapshot = resolved.eligibleForSignupBonus
           ? await awardSignupBonusInTx(tx, { userId: resolved.userId, ip })
           : null;
         await revokePriorSessionCookie({

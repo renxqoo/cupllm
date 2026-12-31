@@ -126,6 +126,10 @@ Machine-readable errors follow a structured contract keyed by `error.code` (plus
 
 ## 2. Developer Portal API (`app.<domain>/api/v1/*`)
 
+Both console ports limit standard JSON bodies to 256 KiB. Playground requests allow 16 MiB. Oversized bodies return `413 body_too_large`. Checkout return and cancellation links must match an allowed client origin. Redeem attempts are limited to 10 per organization and 20 per IP in 15 minutes.
+
+Administrator-created owners awaiting activation can verify by password reset or OAuth without losing membership or platform limits. Self-registration sets a password before verification. When the verified email owner claims such an account, the console revokes existing sessions and keys, clears untrusted preferences and retains administrator-imposed RPM and TPM limits.
+
 - **Authentication**: Host-only `HttpOnly` cookie (`__Host-stg_client_session` in production HTTPS; `stg_client_session` when `INSECURE_LOCAL_DEV=1`).
 - **CSRF Protection**: All non-safe methods (`POST`, `PUT`, `PATCH`, `DELETE`) require an exact `Origin` matching `CLIENT_ORIGIN` and reject `Sec-Fetch-Site: cross-site`. Payment webhooks (`/api/v1/webhooks/payments/{stripe|alipay|wechat|epay}`) are CSRF-exempt and authenticate via provider-specific cryptographic signatures or active order verification.
 - **Public Routes** (defined in `PUBLIC_CLIENT_ROUTES` in `apps/console-api/src/security.ts`):
@@ -137,6 +141,8 @@ Machine-readable errors follow a structured contract keyed by `error.code` (plus
 ---
 
 ## 3. Admin Console API (`admin.<domain>/admin/v1/*`)
+
+A manual `CHARGEBACK` requires the external dispute identifier in `external_refund_id` and never initiates a provider refund. An ordinary `REFUND` may omit the identifier to request provider dispatch. See [order refund identity and reconciliation](billing-and-database.md). The maximum configured TPM is 150,119,987,579. Quota amounts checked by Redis must fit within ±4,503,599,627,370,495 atoms and satisfy the sign rules of the field.
 
 - **Authentication**: Host-only `HttpOnly` cookie (`__Host-stg_admin_session` in production HTTPS; `stg_admin_session` when `INSECURE_LOCAL_DEV=1`) bound to `role = 'SUPER_ADMIN'`.
 - **CSRF Protection**: All non-safe methods require an exact `Origin` matching `ADMIN_ORIGIN` and reject `Sec-Fetch-Site: cross-site`.

@@ -3,6 +3,7 @@ import {
   runAlertsAndMailJob,
   type MailMessage,
 } from "../../apps/worker/src/alerts-and-mail-job.ts";
+import { resolveOAuthAccountTx } from "../../apps/console-api/src/oauth-account.ts";
 import { expectJson } from "./v6-console-test-harness.ts";
 import {
   expectErrCode,
@@ -400,6 +401,74 @@ describe("V14-4 ~ V14-5: tri-state enterprise onboarding & 20-way concurrent app
     expect(resubmit.application.status).toBe("PENDING");
     await h.assertCleanConservation();
   });
+
+  for (const kind of ["TEAM", "PERSONAL"])
+    for (const method of ["reset", "oauth"]) {
+      test(`EB-02 admin-created ${kind} retains owner and platform limits after ${method} before activation`, async () => {
+        const email = `pending-${kind.toLowerCase()}-${method}@example.com`;
+        const { organization, owner_user } = await expectJson<{
+          organization: { id: string };
+          owner_user: { id: string };
+        }>(
+          await sendHttp(h.adminOrigin, "POST", "/admin/v1/orgs", h.adminCookie, {
+            kind,
+            name: `Pending ${kind}`,
+            settlement_currency: "USD",
+            owner_email: email,
+            owner_name: "Owner",
+            send_activation_email: true,
+          }),
+          201,
+        );
+        await h.db`UPDATE public.organizations SET rpm_limit = 17, tpm_limit = 41 WHERE id = ${organization.id}::uuid`;
+        if (method === "reset") {
+          await expectJson(
+            await sendHttp(h.clientOrigin, "POST", "/api/v1/auth/password-reset/request", null, {
+              email,
+            }),
+            202,
+          );
+          const [mail] = await h.db`SELECT payload->>'reset_token' AS token FROM public.mail_jobs
+          WHERE recipient_email = ${email} AND template = 'PASSWORD_RESET' AND status = 'PENDING'`;
+          expect(mail.token).toBeTruthy();
+          await expectJson(
+            await sendHttp(h.clientOrigin, "POST", "/api/v1/auth/password-reset/confirm", null, {
+              token: mail.token,
+              new_password: "OwnerPassword123!",
+            }),
+            200,
+          );
+        } else {
+          await h.db.begin((tx) =>
+            resolveOAuthAccountTx(
+              tx,
+              {
+                provider: "github",
+                providerAccountId: owner_user.id,
+                email,
+                name: "Owner",
+                avatarUrl: null,
+              },
+              null,
+            ),
+          );
+        }
+        const [row] =
+          await h.db`SELECT o.disabled, o.rpm_limit::int, o.tpm_limit::int, m.role, u.email_verified
+        FROM public.organizations o LEFT JOIN public.org_members m ON o.id=m.organization_id AND m.user_id=${owner_user.id}::uuid
+        LEFT JOIN public.users u ON u.id=m.user_id WHERE o.id=${organization.id}::uuid`;
+        expect(row).toEqual({
+          disabled: false,
+          rpm_limit: 17,
+          tpm_limit: 41,
+          role: "OWNER",
+          email_verified: true,
+        });
+        const pending = await h.db`SELECT id FROM public.mail_jobs WHERE recipient_email=${email}
+        AND template IN ('ACCOUNT_ACTIVATION','PASSWORD_RESET') AND payload->>'used_at' IS NULL`;
+        expect(pending).toHaveLength(0);
+      });
+    }
 
   test("Admin unified create customer supports PERSONAL and TEAM with new or existing external user", async () => {
     const personalRes = await expectJson<{
