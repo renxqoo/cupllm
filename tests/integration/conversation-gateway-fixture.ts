@@ -26,7 +26,7 @@ export const upstream = {
   gate: Promise.resolve(),
   status: 200,
   aborted: 0,
-  files: new Map<string, string>(),
+  files: new Map<string, string | Uint8Array<ArrayBuffer>>(),
   fileKeys: [] as (string | null)[],
   messageKeys: [] as (string | null)[],
 };
@@ -208,7 +208,7 @@ export async function startConversationGateways(): Promise<void> {
           type: "file",
           filename: "chart.html",
           mime_type: "text/html",
-          size_bytes: data.length,
+          size_bytes: typeof data === "string" ? Buffer.byteLength(data) : data.byteLength,
           created_at: "2026-01-01T00:00:00Z",
           downloadable: true,
         });
@@ -219,7 +219,8 @@ export async function startConversationGateways(): Promise<void> {
         const form = await request.formData();
         if (form.has("model")) return Response.json({ type: "error" }, { status: 400 });
         const file = form.get("file");
-        upstream.files.set(id, file instanceof File ? await file.text() : "");
+        if (!(file instanceof File)) return Response.json({ type: "error" }, { status: 400 });
+        upstream.files.set(id, new Uint8Array(await file.arrayBuffer()));
         return Response.json({ id, type: "file", filename: "notes.txt", downloadable: false });
       }
       upstream.messageKeys.push(request.headers.get("x-api-key"));

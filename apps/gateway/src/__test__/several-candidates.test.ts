@@ -120,25 +120,40 @@ function streamedText(wire: string, index: number): string {
 const chatPath = "/v1/chat/completions";
 
 describe("billing for several candidates", () => {
-  test.each([2, 3, 5])(
-    "property: native requests for %i answers reserve each output and settle the reported total once",
-    async (n) => {
-      const fx = setup("openai", (body) =>
-        chatAnswer(...Array.from({ length: Number(body.n ?? 1) }, (_, i) => String(i))),
-      );
-      const control = await fx.send("chat", chatPath, { messages, max_tokens: 100 });
-      expect((await control.json()).choices).toHaveLength(1);
-      const response = await fx.send("chat", chatPath, { messages, max_tokens: 100, n });
-      expect((await response.json()).choices).toHaveLength(n);
-      const [one, many] = fx.reserve.mock.calls.map(([request]) => request);
-      const extra = BigInt(n - 1) * 100n;
-      expect(many!.maxEstAtoms - one!.maxEstAtoms).toBe(extra * 4000n);
-      expect(BigInt(many!.estTokens ?? 0) - BigInt(one!.estTokens ?? 0)).toBe(extra);
-      expect(fx.received[1]).toMatchObject({ n, max_tokens: 100 });
-      expect(fx.settled).toHaveLength(2);
-      expect(fx.settled[1]).toMatchObject({ inputTokens: 5n, outputTokens: 9n });
-    },
-  );
+  for (const stream of [false, true])
+    test.each([2, 3, 5])(
+      `property: native requests for %i answers reserve each output and settle the reported total once (stream=${stream})`,
+      async (n) => {
+        const fx = setup("openai", (body) =>
+          (body.stream ? chatStream : chatAnswer)(
+            ...Array.from({ length: Number(body.n ?? 1) }, (_, i) => String(i)),
+          ),
+        );
+        const control = await fx.send("chat", chatPath, { messages, max_tokens: 100 });
+        expect((await control.json()).choices).toHaveLength(1);
+        const response = await fx.send("chat", chatPath, { messages, max_tokens: 100, n, stream });
+        if (stream) {
+          const text = await response.text();
+          expect(text.match(/data: \[DONE\]/g)).toHaveLength(1);
+          for (let i = 0; i < n; i++) expect(streamedText(text, i)).toBe(String(i));
+        } else {
+          expect((await response.json()).choices).toHaveLength(n);
+        }
+        const [one, many] = fx.reserve.mock.calls.map(([request]) => request);
+        const extra = BigInt(n - 1) * 100n;
+        expect(many!.maxEstAtoms - one!.maxEstAtoms).toBe(extra * 4000n);
+        expect(BigInt(many!.estTokens ?? 0) - BigInt(one!.estTokens ?? 0)).toBe(extra);
+        expect(fx.received[1]).toMatchObject({ n, max_tokens: 100 });
+        expect(fx.settled).toHaveLength(2);
+        for (const item of fx.settled)
+          expect(item).toMatchObject({
+            inputTokens: 5n,
+            outputTokens: 9n,
+            customerCostAtoms: 46_000n,
+            supplierCostUsdAtoms: 23_000n,
+          });
+      },
+    );
 
   test("candidates without a token limit are not refused by the per-answer price ceiling", async () => {
     const fx = setup("openai", () => chatAnswer("a", "b"));

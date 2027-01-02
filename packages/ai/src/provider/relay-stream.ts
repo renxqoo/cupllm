@@ -7,6 +7,7 @@ import {
   reportsError,
 } from "../protocol/wire/finish.ts";
 import {
+  createTextFields,
   emptyPlaintextStats,
   observeCompletionsPlaintext,
   type PlaintextStats,
@@ -16,7 +17,6 @@ import {
   evaluateErrorRules,
   classifyProviderResponseError,
   matchesMediaStreamTerminal,
-  type MatchedProviderError,
   UpstreamStreamError,
 } from "./declarative.ts";
 import { createProviderMediaStream } from "./media.ts";
@@ -38,15 +38,12 @@ export function createProviderRelayStream(
   overrides: MergedProviderOverrides,
   upstreamStatus: number,
   candidates = 1,
-  observeResponse?: (
-    body: Record<string, unknown> | undefined,
-    event: string,
-    error?: MatchedProviderError,
-  ) => void,
+  observeResponse?: (body: Record<string, unknown>) => void,
 ) {
   const media = createProviderMediaStream(operation, usageDialect, overrides);
   const { error_rules: errorRules, media_stream_terminal: mediaTerminal } = overrides;
   const outputStats: PlaintextStats = emptyPlaintextStats();
+  const completionFields = operation === "completions" ? createTextFields(candidates) : undefined;
   let terminal = false;
   let terminalEvent: string | undefined;
   let holding = false;
@@ -56,13 +53,12 @@ export function createProviderRelayStream(
   let sawDone = false;
   let failedFrame: Record<string, unknown> | undefined;
 
-  function parseFrame(event: SSEEvent): Record<string, unknown> | undefined {
+  function parseFrame(event: SSEEvent): Record<string, unknown> | undefined | null {
     const parsed = parseProviderSseObject(event);
     if (!parsed && !isNamedStreamFailure(event.event)) return undefined;
     const providerError =
       evaluateErrorRules(upstreamStatus, parsed, errorRules) ??
       classifyProviderResponseError(upstreamStatus, parsed, event.event);
-    observeResponse?.(parsed, event.event, providerError ?? undefined);
     if (
       !parsed ||
       providerError ||
@@ -70,11 +66,13 @@ export function createProviderRelayStream(
       isNamedStreamFailure(parsed.type) ||
       reportsError(parsed.error)
     ) {
+      if (answered()) return null;
       failedFrame = parsed;
       if (providerError)
         throw new UpstreamStreamError(providerError, "Upstream reported a media stream error");
       throw new ModelError(502, "upstream_stream_error", "Upstream reported a media stream error");
     }
+    observeResponse?.(parsed);
     return parsed;
   }
 
@@ -82,10 +80,9 @@ export function createProviderRelayStream(
     return terminal || (finished.size >= candidates && finished.size === seen.size);
   }
 
-  function reportsFailure(event: SSEEvent): boolean {
-    if (isNamedStreamFailure(event.event)) return true;
-    const body = event.data ? parseProviderSseObject(event) : undefined;
-    return body !== undefined && (isNamedStreamFailure(body.type) || reportsError(body.error));
+  function skipTrailing(event: SSEEvent): RelayedFrame {
+    if (event.data) adaptations.add("trailing_event");
+    return { parsed: undefined, hold: true, businessOutput: false, skip: true };
   }
 
   return {
@@ -102,12 +99,8 @@ export function createProviderRelayStream(
     },
     observe(event: SSEEvent): RelayedFrame {
       if (event.repaired) adaptations.add("repaired_event");
-      if (sawDone || (answered() && reportsFailure(event))) {
-        if (event.data) adaptations.add("trailing_event");
-        return { parsed: undefined, hold: true, businessOutput: false, skip: true };
-      }
+      if (sawDone || (answered() && isNamedStreamFailure(event.event))) return skipTrailing(event);
       if (isNamedStreamFailure(event.event) && !event.data.trimStart().startsWith("{")) {
-        observeResponse?.(undefined, event.event);
         throw new ModelError(
           502,
           "upstream_stream_error",
@@ -117,20 +110,22 @@ export function createProviderRelayStream(
       const namedTerminal = matchesMediaStreamTerminal(mediaTerminal, event.event);
       let parsed: Record<string, unknown> | undefined;
       if (isStreamEnd(event)) {
-        observeResponse?.(undefined, "[DONE]");
         if (operation !== "completions" || outputStats.chunks > 0 || finished.size > 0) {
           terminal = true;
         }
         sawDone = true;
       } else if (event.data && (!namedTerminal || event.data.trimStart().startsWith("{"))) {
-        parsed = parseFrame(event);
+        const body = parseFrame(event);
+        if (body === null) return skipTrailing(event);
+        parsed = body;
         if (!parsed && !namedTerminal) {
           adaptations.add("unreadable_event");
           return { parsed: undefined, hold: holding, businessOutput: false, skip: true };
         }
       }
       const before = outputStats.chunks;
-      if (parsed && operation === "completions") observeCompletionsPlaintext(outputStats, parsed);
+      if (parsed && completionFields)
+        observeCompletionsPlaintext(outputStats, parsed, completionFields);
       const { completed, imageResult, businessOutput } = media.observe(event, parsed);
       terminal ||= completed;
       if (completed)

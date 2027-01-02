@@ -1,5 +1,4 @@
 import { isIncomplete, type Finish } from "../ir/finish.ts";
-import { newCallId } from "../ir/response.ts";
 import {
   isDetailDelta,
   type StreamDelta,
@@ -7,11 +6,49 @@ import {
   type StreamWriterContext,
 } from "../ir/stream.ts";
 import { hasParsableArguments } from "./output-parts.ts";
-import { StreamBlocks, type StreamBlock, type ToolBlock } from "./stream-blocks.ts";
+import {
+  FragmentSize,
+  publishTool,
+  StreamBlocks,
+  type StreamBlock,
+  type ToolBlock,
+} from "./stream-blocks.ts";
 
 type Entry =
-  | { delta: StreamDelta; block: StreamBlock; bytes: number; tool?: undefined }
+  | {
+      delta: StreamDelta;
+      block: StreamBlock;
+      bytes: number;
+      textSize: FragmentSize;
+      tool?: undefined;
+    }
   | { delta?: undefined; block: ToolBlock; bytes: number; tool: StreamTool };
+
+function queuedDetailBytes(delta: StreamDelta): number {
+  let size = 0;
+  if (delta.id) size += Buffer.byteLength(delta.id);
+  if (delta.query) size += Buffer.byteLength(delta.query);
+  if (delta.code) {
+    const { id, code, output } = delta.code;
+    size += Buffer.byteLength(id) + Buffer.byteLength(code) + Buffer.byteLength(output ?? "");
+  }
+  const media = delta.audio ?? delta.image;
+  if (media) size += Buffer.byteLength(media.data) + Buffer.byteLength(media.mime);
+  if (delta.files)
+    for (const file of delta.files)
+      size +=
+        32 +
+        Buffer.byteLength(file.id) +
+        Buffer.byteLength(file.name) +
+        Buffer.byteLength(file.container);
+  if (delta.logprobs)
+    for (const score of delta.logprobs) {
+      size += 16 + Buffer.byteLength(score.token) + (score.bytes?.length ?? 0);
+      for (const candidate of score.top)
+        size += 16 + Buffer.byteLength(candidate.token) + (candidate.bytes?.length ?? 0);
+    }
+  return size;
+}
 
 export interface OrderedEncoder {
   content(delta: StreamDelta, block: StreamBlock): Uint8Array[];
@@ -29,8 +66,7 @@ export class OrderedStream {
   readonly blocks: StreamBlocks;
   private queue: Entry[] = [];
   private readonly pending = new Map<StreamBlock, "streaming" | "truncated">();
-  private open: { block: ToolBlock; id: string } | undefined;
-  private bufferedBytes = 0;
+  private open: ToolBlock | undefined;
 
   constructor(
     private readonly ctx: StreamWriterContext,
@@ -52,22 +88,21 @@ export class OrderedStream {
   }
 
   private writeTool(delta: StreamDelta): Uint8Array[] {
-    const { block, first } = this.blocks.openTool(delta);
-    const { open } = this;
-    if (!first && open?.block === block) {
-      if (delta.name || (delta.id && delta.id !== open.id))
-        this.ctx.output.adaptations.add("tool_identity");
+    const { block, first } = this.blocks.openTool(delta, this.open);
+    if (this.open === block) {
       if (!delta.text) return [];
-      this.ctx.output.reasoning(delta.text);
+      this.ctx.output.toolDelta(block.tool, undefined, delta.text);
       return this.live!.append(block.index, delta.text);
     }
     if (first) {
       if (this.ctx.delivery === "whole" && !this.pending.size) return this.encodeTool(block, false);
       if (this.ctx.delivery !== "whole") this.pending.set(block, "streaming");
       this.queue.push({ block, tool: block.tool, bytes: 32 });
-      this.buffer(32);
+      this.ctx.output.retain(32);
     }
-    return this.live && this.queue[0]?.block === block ? this.flush() : [];
+    const chunks = this.live && this.queue[0]?.block === block ? this.flush() : [];
+    this.blocks.retainArguments(block, delta.text);
+    return chunks;
   }
 
   private enqueue(delta: StreamDelta, block: StreamBlock, sealed: boolean): void {
@@ -77,11 +112,11 @@ export class OrderedStream {
       !isDetailDelta(delta) &&
       previous?.delta !== undefined &&
       previous.block === block &&
+      previous.delta.textField === delta.textField &&
       !previous.delta.signature &&
       !previous.delta.redacted;
-    const media = delta.audio?.data.length ?? delta.image?.data.length ?? 0;
-    const scores = (delta.logprobs?.length ?? 0) * 16;
-    const bytes = Buffer.byteLength(delta.text) + media + scores + (merges ? 0 : 32);
+    const textSize = merges ? previous.textSize : new FragmentSize();
+    const bytes = textSize.append(delta.text) + queuedDetailBytes(delta) + (merges ? 0 : 32);
     if (merges) {
       previous.delta.text += delta.text;
       if (delta.logprobs) (previous.delta.logprobs ??= []).push(...delta.logprobs);
@@ -91,18 +126,15 @@ export class OrderedStream {
         delta: { ...delta, ...(delta.logprobs && { logprobs: [...delta.logprobs] }) },
         block,
         bytes,
+        textSize,
       });
-    this.buffer(bytes);
-  }
-
-  private buffer(bytes: number): void {
-    this.bufferedBytes += bytes;
-    this.ctx.output.assertBuffered(this.bufferedBytes);
+    this.ctx.output.retain(bytes);
   }
 
   private encodeTool(block: ToolBlock, truncated: boolean): Uint8Array[] {
-    const chunks = this.encoder.tool(block.index, block.tool, truncated);
+    const chunks = this.encoder.tool(block.index, publishTool(block.tool), truncated);
     if (chunks.length) this.ctx.output.tool(block.tool);
+    this.blocks.releaseArguments(block);
     return chunks;
   }
 
@@ -121,7 +153,6 @@ export class OrderedStream {
   }
 
   finish(finish: Finish): Uint8Array[] {
-    for (const { tool } of this.queue) if (tool) tool.id ||= newCallId();
     const chunks = this.flush(finish);
     this.pending.clear();
     return chunks;
@@ -129,12 +160,13 @@ export class OrderedStream {
 
   private streamLive(live: LiveToolEncoder, block: ToolBlock, ends: boolean, chunks: Uint8Array[]) {
     const { index, tool } = block;
-    if (this.open?.block !== block) {
+    if (this.open !== block) {
       if (this.ctx.delivery === "interleaved" && !ends && (!tool.id || !tool.args)) return false;
-      chunks.push(...live.open(index, tool));
+      chunks.push(...live.open(index, publishTool(tool)));
       this.ctx.output.tool(tool);
       if (tool.args) chunks.push(...live.append(index, tool.args));
-      this.open = { block, id: tool.id };
+      this.blocks.releaseArguments(block);
+      this.open = block;
     }
     if (this.pending.has(block) && !ends) return false;
     chunks.push(...live.close());
@@ -155,7 +187,7 @@ export class OrderedStream {
         if (pending && !ends) break;
         chunks.push(...this.encodeTool(block, pending && ends && isIncomplete(finish)));
       }
-      this.bufferedBytes -= bytes;
+      this.ctx.output.release(bytes);
       written++;
     }
     if (written) this.queue = this.queue.slice(written);

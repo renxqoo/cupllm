@@ -250,7 +250,7 @@ export function registerAdminAnalyticsRoutes(app: Hono<ConsoleEnv>, deps: Consol
           r.channel_id, ch.name AS channel_name, r.customer_currency,
           r.request_count::text, r.error_count::text,
           r.input_tokens::text, r.output_tokens::text,
-          r.cache_read_tokens::text, r.reasoning_tokens::text,
+          r.cache_read_tokens::text, r.cache_write_5m_tokens::text, r.cache_write_1h_tokens::text, r.cache_write_12h_tokens::text, r.reasoning_tokens::text,
           r.customer_cost_atoms::text, r.refunded_atoms::text,
           r.supplier_cost_usd_atoms::text, r.subsidy_atoms::text
         FROM public.usage_daily_rollups r

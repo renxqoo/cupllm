@@ -1,4 +1,17 @@
+type Phase =
+  | "authentication"
+  | "decode_route"
+  | "admission"
+  | "reserve_queue"
+  | "reserve_redis"
+  | "first_output"
+  | "settlement_receipt"
+  | "stream_finalize"
+  | "wallet_queue"
+  | "wallet_tx";
+
 export type GatewayMetrics = {
+  recordPhase(phase: Phase, ms: number): void;
   recordRequest(operation: string, status: number, durationMs: number): void;
   recordTtft(ttftMs: number): void;
   incrementActiveStreams(): void;
@@ -19,7 +32,9 @@ export type GatewayMetrics = {
   renderPrometheus(): string;
 };
 
-const DURATION_BUCKETS = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 15000, 60000] as const;
+const DURATION_BUCKETS = [
+  0.25, 0.5, 1, 2, 3, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 15000, 60000,
+] as const;
 
 type HistogramState = {
   counts: number[];
@@ -42,14 +57,17 @@ function observeHistogram(hist: HistogramState, value: number): void {
   for (let i = 0; i < DURATION_BUCKETS.length; i++) {
     if (safe <= DURATION_BUCKETS[i]!) {
       hist.counts[i]! += 1;
+      break;
     }
   }
 }
 
 function renderHistogram(name: string, hist: HistogramState): string {
   const lines: string[] = [];
+  let total = 0;
   for (let i = 0; i < DURATION_BUCKETS.length; i++) {
-    lines.push(`${name}_bucket{le="${DURATION_BUCKETS[i]}"} ${hist.counts[i]}`);
+    total += hist.counts[i]!;
+    lines.push(`${name}_bucket{le="${DURATION_BUCKETS[i]}"} ${total}`);
   }
   lines.push(`${name}_bucket{le="+Inf"} ${hist.count}`);
   lines.push(`${name}_sum ${hist.sum.toFixed(3)}`);
@@ -75,6 +93,7 @@ export function createGatewayMetrics(): GatewayMetrics {
   const rateLimitRejected = new Map<string, number>();
   const requestDuration = createHistogram();
   const ttft = createHistogram();
+  const phases = new Map<Phase, HistogramState>();
   let activeStreams = 0;
   let settlementBatches = 0;
   let settlementErrors = 0;
@@ -85,6 +104,14 @@ export function createGatewayMetrics(): GatewayMetrics {
       const key = `${operation}\0${status}`;
       requests.set(key, (requests.get(key) ?? 0) + 1);
       observeHistogram(requestDuration, durationMs);
+    },
+    recordPhase(phase, ms) {
+      let hist = phases.get(phase);
+      if (!hist) {
+        hist = createHistogram();
+        phases.set(phase, hist);
+      }
+      observeHistogram(hist, ms);
     },
     recordTtft(ttftMs) {
       observeHistogram(ttft, ttftMs);
@@ -148,6 +175,8 @@ export function createGatewayMetrics(): GatewayMetrics {
       }
       lines.push(renderHistogram("stg_gateway_request_duration_ms", requestDuration));
       lines.push(renderHistogram("stg_gateway_ttft_ms", ttft));
+      for (const [phase, hist] of phases)
+        lines.push(renderHistogram("stg_gateway_" + phase + "_ms", hist));
       lines.push(`stg_gateway_active_streams ${activeStreams}`);
       for (const [reason, count] of failovers) {
         lines.push(`stg_gateway_failovers_total{reason="${escapeLabel(reason)}"} ${count}`);

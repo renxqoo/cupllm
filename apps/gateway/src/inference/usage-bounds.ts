@@ -186,7 +186,8 @@ export function acceptUsage(
     (usage.input_tokens !== undefined && mediaInput > input)
   ) {
     conflicts.push("input exceeds the context window");
-    accepted = { ...accepted, input_tokens: limits.estimatedInput.toString() };
+    const fallback = limits.estimatedInput < limits.input ? limits.estimatedInput : limits.input;
+    accepted = { ...accepted, input_tokens: fallback.toString() };
     for (const dimension of INPUT_DETAILS) delete accepted[dimension];
   }
   const output = parseQuantity(usage.output_tokens);

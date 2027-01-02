@@ -420,6 +420,7 @@ describe("T7.2 Backend Verification (V7-1, V7-2, V7-3, V7-5, V4-6 & Control Plan
       status: "SETTLED",
       input_tokens: "100",
       output_tokens: "50",
+      cache_write_12h_tokens: "0",
       customer_cost_atoms: "400000",
       supplier_cost_usd_atoms: "200000",
     });
@@ -437,6 +438,9 @@ describe("T7.2 Backend Verification (V7-1, V7-2, V7-3, V7-5, V4-6 & Control Plan
     );
     expect(csvRes.status).toBe(200);
     const csvText = await csvRes.text();
+    expect(csvText.split("\n")[0]).toContain(
+      "cache_write_5m_tokens,cache_write_1h_tokens,cache_write_12h_tokens",
+    );
     expect(csvText).toContain("'=SUM(A1:A2)");
 
     const dsBal = await expectJson<{

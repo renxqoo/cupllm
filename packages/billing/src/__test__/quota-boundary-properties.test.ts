@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { forEachSeed } from "../../../../tests/support/random.ts";
 import { createRedisEdgeIpGuard } from "../edge-ip-guard.ts";
 import { createMemoryQuotaGuard } from "../quota-memory.ts";
 import { createRedisQuotaGuard } from "../quota-redis.ts";
@@ -274,6 +275,46 @@ describe("Billing quota and Lua boundary properties", () => {
       });
     },
   );
+
+  test("property: subsidy probes and rejected replacements preserve the exact balance and original expiry", async () => {
+    await runOnBothBackends("subsidy-expiry", async (qg) => {
+      await forEachSeed(16, async (random) => {
+        const budgetKey = nextId("budget");
+        const start = Date.now();
+        const cap = BigInt(random.int(100, 1_000_000));
+        const first = BigInt(random.int(1, Number(cap) - 2));
+        const second = BigInt(random.int(1, Number(cap - first) - 1));
+        const grant = (
+          id: string,
+          amountAtoms: bigint,
+          elapsed: number,
+          mode: "UP_TO" | "CHECK" | "ALL_OR_NOTHING",
+        ) =>
+          qg.applySubsidy({
+            budgetKey,
+            id,
+            amountAtoms,
+            mode,
+            maxPerRequestAtoms: cap,
+            maxPerHourAtoms: cap,
+            nowMs: start + elapsed,
+          });
+        expect(await grant("a", first, 0, "UP_TO")).toBe(first);
+        expect(await grant("b", second, 1, "UP_TO")).toBe(second);
+        expect(await grant("a", cap - second, 2, "CHECK")).toBe(cap - second);
+        expect(await grant("a", cap - second + 1n, 3, "ALL_OR_NOTHING")).toBe(0n);
+        expect(await grant("a", 0n, 4, "CHECK")).toBe(0n);
+        for (const [elapsed, used] of [
+          [3_599_999, first + second],
+          [3_600_000, second],
+          [3_600_001, 0n],
+        ] as const) {
+          expect(await grant("c", cap - used, elapsed, "CHECK")).toBe(cap - used);
+          expect(await grant("c", cap - used + 1n, elapsed, "CHECK")).toBe(0n);
+        }
+      });
+    });
+  });
 
   test("symptom: NaN, Infinity, fractional, negative, or out-of-range inputs bypass quota, subsidy, tombstone, and edge IP guards", async () => {
     await runOnBothBackends("validation", async (qg) => {

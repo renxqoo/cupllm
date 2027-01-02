@@ -558,63 +558,110 @@ describe("Gateway CompiledRatingPlan pricing, FX, and budget clamping", () => {
     }
   });
 
-  test("regression: raising model max_output_tokens/context_window above stale price_versions ceilings succeeds instead of throwing billing_ceiling", () => {
-    const staleCard: RateCard = {
-      id: "rc-deepseek-stale",
-      side: "CUSTOMER",
-      currency: "USD",
-      basis: "PROVIDER_USAGE",
-      model: "deepseek-flash",
-      operation: "*",
-      rates: {
-        input_tokens: perMillionRateToAtomRational("0.30", "USD"),
-        output_tokens: perMillionRateToAtomRational("1.20", "USD"),
-        cached_input_tokens: perMillionRateToAtomRational("0.006", "USD"),
-      },
-      ceilings: {
-        input_tokens: "128000",
-        output_tokens: "8192",
-        cached_input_tokens: "128000",
-      },
-    };
-    const hydrated = backfillCardCeilings(staleCard, {
-      contextWindow: 500_000,
-      maxOutputTokens: 65_536,
-    });
-    expect(hydrated.ceilings.output_tokens).toBe("65536");
-    expect(hydrated.ceilings.input_tokens).toBe("500000");
-    expect(hydrated.ceilings.cached_input_tokens).toBe("500000");
+  for (const [contextWindow, maxOutputTokens] of [
+    [500_000, 65_536],
+    [200_000_001, 131_072],
+    [2_147_483_647, 10_000_000],
+  ] as const) {
+    const ceilings: [number, number, number, number][] = [
+      [128_000, 8_192, contextWindow, maxOutputTokens],
+      [contextWindow - 1, maxOutputTokens + 1, contextWindow, maxOutputTokens + 1],
+      [contextWindow, maxOutputTokens, contextWindow, maxOutputTokens],
+      [contextWindow + 1, maxOutputTokens - 1, contextWindow + 1, maxOutputTokens],
+    ];
+    if (contextWindow === 500_000) ceilings.push([1_000_000, 131_072, 1_000_000, 131_072]);
 
-    const plan = compileRatingPlan({
-      rateCards: [hydrated],
-      currencyDecimals: DEFAULT_CURRENCY_DECIMALS,
-    });
-    const snap = resolveCustomerPricingSnapshot({
-      plan,
-      modelPublicId: "deepseek-flash",
-      operation: "responses",
-      currency: "USD",
-      ratedAtIso: RATED_AT,
-      organizationId: "org-1",
-    })!;
+    for (const [inputCeiling, outputCeiling, expectedInput, expectedOutput] of ceilings) {
+      test(`regression: model ${contextWindow}/${maxOutputTokens} raises only stale price ceilings in ${inputCeiling}/${outputCeiling}`, () => {
+        const hydrated = backfillCardCeilings(
+          {
+            id: "rc-deepseek-stale",
+            side: "CUSTOMER",
+            currency: "USD",
+            basis: "PROVIDER_USAGE",
+            model: "deepseek-flash",
+            operation: "*",
+            rates: {
+              input_tokens: perMillionRateToAtomRational("0.30", "USD"),
+              output_tokens: perMillionRateToAtomRational("1.20", "USD"),
+              cached_input_tokens: perMillionRateToAtomRational("0.006", "USD"),
+            },
+            ceilings: {
+              input_tokens: String(inputCeiling),
+              output_tokens: String(outputCeiling),
+              cached_input_tokens: String(inputCeiling),
+            },
+          },
+          { contextWindow, maxOutputTokens },
+        );
+        expect(hydrated.ceilings.output_tokens).toBe(String(expectedOutput));
+        expect(hydrated.ceilings.input_tokens).toBe(String(expectedInput));
+        expect(hydrated.ceilings.cached_input_tokens).toBe(String(expectedInput));
 
-    const atoms = quoteReservationAtoms(snap, { estimatedInputTokens: 350_000 }, 65_536);
-    expect(atoms).toBe(350_000n * 300n + 65_536n * 1200n);
+        const plan = compileRatingPlan({
+          rateCards: [hydrated],
+          currencyDecimals: DEFAULT_CURRENCY_DECIMALS,
+        });
+        const snap = resolveCustomerPricingSnapshot({
+          plan,
+          modelPublicId: "deepseek-flash",
+          operation: "responses",
+          currency: "USD",
+          ratedAtIso: RATED_AT,
+          organizationId: "org-1",
+        })!;
 
-    const higherExplicit = backfillCardCeilings(
-      {
-        ...staleCard,
-        ceilings: {
-          input_tokens: "1000000",
-          output_tokens: "131072",
-          cached_input_tokens: "1000000",
-        },
-      },
-      { contextWindow: 500_000, maxOutputTokens: 65_536 },
-    );
-    expect(higherExplicit.ceilings.input_tokens).toBe("1000000");
-    expect(higherExplicit.ceilings.output_tokens).toBe("131072");
-  });
+        const atoms = quoteReservationAtoms(snap, { estimatedInputTokens: 350_000 }, 65_536);
+        expect(atoms).toBe(350_000n * 300n + 65_536n * 1200n);
+
+        const bounds: [number, number][] = [
+          [contextWindow - 1, maxOutputTokens - 1],
+          [contextWindow, maxOutputTokens],
+        ];
+        if (expectedInput > contextWindow || expectedOutput > maxOutputTokens) {
+          bounds.push([expectedInput, expectedOutput]);
+        }
+        for (const [input, output] of bounds) {
+          const measurement = { estimatedInputTokens: input, visibleInputTokens: input };
+          const quote = quoteReservationAtoms(snap, measurement, output);
+          const outputAtoms = BigInt(output) * 1200n;
+          expect(quote, `input=${input}, output=${output}`).toBe(
+            BigInt(input) * 300n + outputAtoms,
+          );
+          for (const cached of [0, 1, input - 1, input]) {
+            const actual = evaluateSnapshotAtoms(snap, {
+              input_tokens: String(input - cached),
+              cached_input_tokens: String(cached),
+              output_tokens: String(output),
+            });
+            expect(actual, `input=${input}, cached=${cached}, output=${output}`).toBe(
+              BigInt(input - cached) * 300n + BigInt(cached) * 6n + outputAtoms,
+            );
+          }
+        }
+        expect(() =>
+          quoteReservationAtoms(
+            snap,
+            {
+              estimatedInputTokens: expectedInput + 1,
+              visibleInputTokens: expectedInput + 1,
+            },
+            expectedOutput,
+          ),
+        ).toThrow(expect.objectContaining({ code: "input_reservation_ceiling" }));
+        expect(() =>
+          quoteReservationAtoms(
+            snap,
+            {
+              estimatedInputTokens: expectedInput,
+              visibleInputTokens: expectedInput,
+            },
+            expectedOutput + 1,
+          ),
+        ).toThrow(expect.objectContaining({ code: "billing_ceiling" }));
+      });
+    }
+  }
 
   test("regression: formatErrorResponse maps DomainError ceiling violations to 400 instead of 500", async () => {
     const res = formatErrorResponse(

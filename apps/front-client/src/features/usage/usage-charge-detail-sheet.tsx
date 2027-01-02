@@ -2,6 +2,7 @@ import { Amount } from '@gateway/console-ui/display/amount'
 import { CopyableText } from '@gateway/console-ui/display/copyable-text'
 import { DetailList } from '@gateway/console-ui/display/detail-list'
 import { DetailSheet } from '@gateway/console-ui/display/detail-sheet'
+import { formatCacheWrites } from '@gateway/console-ui/lib/cache-usage'
 import { formatDateTime } from '@gateway/console-ui/lib/datetime'
 import { type UsageCharge } from '@/api/billing'
 import { formatOperationLabel } from '@/lib/operations'
@@ -90,7 +91,7 @@ export function UsageChargeDetailSheet({
           },
           {
             label: 'Token 统计',
-            value: `输入 ${formatUsageCount(charge.input_tokens)} · 输出 ${formatUsageCount(charge.output_tokens)} · 缓存读 ${formatUsageCount(charge.cache_read_tokens)} · 推理 ${formatUsageCount(charge.reasoning_tokens)}`,
+            value: `输入 ${formatUsageCount(charge.input_tokens)} · 输出 ${formatUsageCount(charge.output_tokens)} · 缓存读 ${formatUsageCount(charge.cache_read_tokens)} · ${formatCacheWrites(charge)} · 推理 ${formatUsageCount(charge.reasoning_tokens)}`,
           },
           {
             label: '延迟 / 首字耗时',

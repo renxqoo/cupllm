@@ -49,7 +49,10 @@ function createBaseGatewayConfig() {
 describe("gateway boundary and exception security regressions", () => {
   test("symptom BV-01: pricing cache key serialization prevents \\x1f and pipe delimiter collisions and putBounded evicts oldest instead of clearing all", () => {
     for (const separator of ["|", "\u001f", ",", "=", ":", '"', "\u0000"]) {
-      for (const value of [1, true, "true", "1", separator]) {
+      const values = [1, true, "true", "1", separator];
+      const keys = values.map((value) => serializeAttrsCacheKey({ a: value, b: separator }));
+      expect(new Set(keys).size, separator).toBe(values.length);
+      for (const value of values) {
         const left = { a: value, b: separator };
         expect(serializeAttrsCacheKey(left)).toBe(
           serializeAttrsCacheKey({ b: separator, a: value }),
@@ -69,11 +72,16 @@ describe("gateway boundary and exception security regressions", () => {
       putBounded(map, `k${i}`, i);
     }
     expect(map.size).toBe(4096);
-    putBounded(map, "k4096", 4096);
-    expect(map.size).toBe(4096);
-    expect(map.has("k0")).toBe(false);
-    expect(map.has("k1")).toBe(true);
-    expect(map.has("k4096")).toBe(true);
+    putBounded(map, "k1024", -1);
+    expect(map.has("k0")).toBe(true);
+    expect(map.get("k1024")).toBe(-1);
+    for (let i = 0; i < 16; i++) {
+      putBounded(map, "k" + (4096 + i), 4096 + i);
+      expect(map.size).toBe(4096);
+      expect(map.has("k" + i)).toBe(false);
+      expect(map.has("k" + (i + 1))).toBe(true);
+      expect(map.get("k" + (4096 + i))).toBe(4096 + i);
+    }
   });
 
   test("symptom BV-03: acceptUsage rejects runaway upstream media input/output counts and clamps fake audio_output_tokens on text-only output", () => {
@@ -219,47 +227,49 @@ describe("gateway boundary and exception security regressions", () => {
       batchSize: 10,
       maxSize: 100,
     });
-    writer.enqueue({
-      request_id: "req\0-\uD800-1",
-      started_at: "2026-12-24T00:00:00.000Z",
-      charge_id: null,
-      organization_id: "01960000-0000-7000-8000-000000000041",
-      api_key_id: "01960000-0000-7000-8000-000000000031",
-      operation: "chat",
-      model_public_id: "gpt\0-5",
-      channel_id: null,
-      http_status: 200,
-      duration_ms: 10,
-      ttft_ms: null,
-      error_code: "err\0\uDC00",
-      error_message: "bad\0\uD800msg",
-      response_id: "resp\0\uD800",
-      app_referer: "https://ref.test/\0",
-      app_title: "title\0\uDC00",
-      tags: ["tag\0\uD800"],
-      attempts: [],
-      notices: [],
-    });
+    const cases = [
+      ["\0", ""],
+      ["\0\uDC00", "�"],
+      ["\0\uD800", "�"],
+      ["💡\0商", "💡商"],
+    ] as const;
+    for (const [index, [raw]] of cases.entries())
+      writer.enqueue({
+        request_id: "req" + raw + index,
+        started_at: "2026-12-24T00:00:00.000Z",
+        charge_id: null,
+        organization_id: "01960000-0000-7000-8000-000000000041",
+        api_key_id: "01960000-0000-7000-8000-000000000031",
+        operation: "chat",
+        model_public_id: "gpt" + raw + "-5",
+        channel_id: null,
+        http_status: 200,
+        duration_ms: 10,
+        ttft_ms: null,
+        error_code: "err" + raw,
+        error_message: "bad" + raw + "msg",
+        response_id: "resp" + raw,
+        app_referer: "https://ref.test/" + raw,
+        app_title: "title" + raw,
+        tags: ["tag" + raw, "x".repeat(63) + "💡"],
+        attempts: [],
+        notices: [],
+      });
     await writer.close();
 
-    expect(persisted).toHaveLength(1);
-    const row = persisted[0]!;
-    for (const field of [
-      "request_id",
-      "model_public_id",
-      "error_code",
-      "error_message",
-      "response_id",
-      "app_referer",
-      "app_title",
-    ]) {
-      const value = String(row[field] ?? "");
-      expect(value).not.toContain("\0");
-      expect(value).toBe(value.toWellFormed());
+    expect(persisted).toHaveLength(cases.length);
+    for (const [index, [, clean]] of cases.entries()) {
+      expect(persisted[index]).toMatchObject({
+        request_id: "req" + clean + index,
+        model_public_id: "gpt" + clean + "-5",
+        error_code: "err" + clean,
+        error_message: "bad" + clean + "msg",
+        response_id: "resp" + clean,
+        app_referer: "https://ref.test/" + clean,
+        app_title: "title" + clean,
+        tags: ["tag" + clean, "x".repeat(63) + "�"],
+      });
     }
-    const tags = row.tags as string[];
-    expect(tags[0]).not.toContain("\0");
-    expect(tags[0]).toBe(tags[0]!.toWellFormed());
   });
 
   test("symptom BV-08: multipart upload rejects File part on non-binary text field and duplicate string+File fields", async () => {
@@ -278,30 +288,35 @@ describe("gateway boundary and exception security regressions", () => {
       config: createBaseGatewayConfig(),
     });
     try {
-      const badForm = new FormData();
-      badForm.append("model", new File(["whisper-1"], "model.txt", { type: "text/plain" }));
-      badForm.append("file", new File(["audio"], "a.wav", { type: "audio/wav" }));
-      const res1 = await gw.app.fetch(
-        new Request("http://gw.local/v1/audio/transcriptions", {
-          method: "POST",
-          headers: { authorization: `Bearer ${TEST_RAW_KEY}` },
-          body: badForm,
-        }),
-      );
-      expect(res1.status).toBe(400);
-
-      const dupForm = new FormData();
-      dupForm.append("model", "whisper-1");
-      dupForm.append("file", "not-a-file");
-      dupForm.append("file", new File(["audio"], "a.wav", { type: "audio/wav" }));
-      const res2 = await gw.app.fetch(
-        new Request("http://gw.local/v1/audio/transcriptions", {
-          method: "POST",
-          headers: { authorization: `Bearer ${TEST_RAW_KEY}` },
-          body: dupForm,
-        }),
-      );
-      expect(res2.status).toBe(400);
+      const model = ["model", "whisper-1"] as const;
+      const audio = ["file", new File(["audio"], "a.wav", { type: "audio/wav" })] as const;
+      const upload = async (...parts: (readonly [string, string | File])[]) => {
+        const form = new FormData();
+        for (const [name, value] of parts) form.append(name, value);
+        const result = await gw.app.fetch(
+          new Request("http://gw.local/v1/audio/transcriptions", {
+            method: "POST",
+            headers: { authorization: "Bearer " + TEST_RAW_KEY },
+            body: form,
+          }),
+        );
+        return { status: result.status, body: await result.json() };
+      };
+      expect(await upload(model, audio)).toMatchObject({
+        status: 404,
+        body: { error: { code: "model_not_found" } },
+      });
+      const invalid = { status: 400, body: { error: { code: "invalid_request" } } };
+      for (const field of ["model", "language", "prompt"]) {
+        const text = new File(["whisper-1"], "model.txt", { type: "text/plain" });
+        const extra = field === "model" ? [] : [model];
+        expect(await upload(...extra, [field, text], audio), field).toMatchObject(invalid);
+      }
+      for (const value of ["not-a-file", "", audio[1]]) {
+        const duplicate = ["file", value] as const;
+        expect(await upload(model, duplicate, audio)).toMatchObject(invalid);
+        expect(await upload(audio, model, duplicate)).toMatchObject(invalid);
+      }
     } finally {
       await gw.close();
     }
@@ -459,6 +474,8 @@ describe("gateway boundary and exception security regressions", () => {
   }
 
   test("symptom BV-22 and EB-13(1): videos list rejects invalid huge offset with 400 and generation strips unknown pricing_snapshot fields", async () => {
+    const publicFields = { rc: "rc-1", cc: "cc-1", mods: [], fx: null, tier: "standard" };
+    let storedSnapshot: unknown;
     const mockDb = Object.assign(
       async (strings: TemplateStringsArray) => {
         const q = strings.join("?");
@@ -481,15 +498,7 @@ describe("gateway boundary and exception security regressions", () => {
               customer_currency: "USD",
               latency_ms: 10,
               ttft_ms: 5,
-              pricing_snapshot: {
-                rc: "rc-1",
-                cc: "cc-1",
-                mods: [],
-                fx: null,
-                tier: "standard",
-                supplier_metrics: { internal_cost: 999 },
-                internal_secret: "do-not-expose",
-              },
+              pricing_snapshot: storedSnapshot,
               created_at: "2026-12-24T00:00:00.000Z",
             },
           ];
@@ -515,19 +524,28 @@ describe("gateway boundary and exception security regressions", () => {
         expect(await response.json()).toMatchObject({ error: { code: "invalid_request" } });
       }
 
-      const genRes = await gw.app.fetch(
-        new Request("http://gw.local/v1/generation?id=chatcmpl-gen-eb13", {
-          headers: { authorization: `Bearer ${TEST_RAW_KEY}` },
-        }),
-      );
-      expect(genRes.status).toBe(200);
-      const genBody = (await genRes.json()) as {
-        data: { pricing_snapshot: Record<string, unknown> };
-      };
-      expect("supplier_metrics" in genBody.data.pricing_snapshot).toBe(false);
-      expect("internal_secret" in genBody.data.pricing_snapshot).toBe(false);
-      expect(genBody.data.pricing_snapshot.rc).toBe("rc-1");
-      expect(genBody.data.pricing_snapshot.tier).toBe("standard");
+      for (const internal of [
+        { supplier_metrics: { internal_cost: 999 }, internal_secret: "do-not-expose" },
+        { sc: "supplier", sc_error: "invalid_formula", reported_usage: { output_tokens: "123" } },
+        { ["__proto__"]: { sc: "hidden" }, constructor: "hidden", usage_conflict: "internal" },
+      ]) {
+        const snapshot = { ...internal, ...publicFields };
+        for (storedSnapshot of [snapshot, JSON.stringify(snapshot)]) {
+          for (const path of [
+            "/v1/generation?id=chatcmpl-gen-eb13",
+            "/v1/generations/chatcmpl-gen-eb13",
+          ]) {
+            const result = await gw.app.fetch(
+              new Request("http://gw.local" + path, {
+                headers: { authorization: "Bearer " + TEST_RAW_KEY },
+              }),
+            );
+            expect(result.status).toBe(200);
+            const body = (await result.json()) as { data: { pricing_snapshot: unknown } };
+            expect(body.data.pricing_snapshot, path).toEqual(publicFields);
+          }
+        }
+      }
     } finally {
       await gw.close();
     }

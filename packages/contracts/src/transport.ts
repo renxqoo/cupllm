@@ -44,6 +44,28 @@ export class UpstreamPreDispatchError extends GatewayError {
   }
 }
 
+const BODY_BLOCK_BYTES = 64 * 1024;
+
+function appendBodyChunk(chunks: Uint8Array<ArrayBuffer>[], value: Uint8Array): void {
+  if (chunks.length < 8 || value.byteLength >= BODY_BLOCK_BYTES) {
+    chunks.push(new Uint8Array(value));
+    return;
+  }
+  const tail = chunks[chunks.length - 1]!;
+  const offset = tail.byteLength;
+  const end = offset + value.byteLength;
+  if (end <= tail.buffer.maxByteLength) {
+    tail.buffer.resize(end);
+    tail.set(value, offset);
+    return;
+  }
+  const block = new Uint8Array(
+    new ArrayBuffer(value.byteLength, { maxByteLength: BODY_BLOCK_BYTES }),
+  );
+  block.set(value);
+  chunks.push(block);
+}
+
 export async function readBounded(
   body: ReadableStream<Uint8Array> | null,
   maxBytes: number,
@@ -53,7 +75,7 @@ export async function readBounded(
 ): Promise<Uint8Array> {
   if (!body) return new Uint8Array();
   const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
   let size = 0;
   const abort = () => {
     void reader.cancel().catch(() => undefined);
@@ -64,13 +86,14 @@ export async function readBounded(
       signal?.throwIfAborted();
       const result = await reader.read();
       if (result.done) break;
+      if (result.value.byteLength === 0) continue;
       size += result.value.byteLength;
       if (size > maxBytes) {
         onLimit?.(size);
         throw new GatewayError(413, "body_too_large", "Payload exceeds the configured size limit");
       }
       onBytes?.(result.value.byteLength);
-      chunks.push(result.value);
+      appendBodyChunk(chunks, result.value);
     }
     signal?.throwIfAborted();
     if (chunks.length === 1) return chunks[0]!;
@@ -85,7 +108,7 @@ export async function readBounded(
     onBytes?.(-size);
     return output;
   } catch (error) {
-    await reader.cancel().catch(() => undefined);
+    abort();
     throw error;
   } finally {
     signal?.removeEventListener("abort", abort);

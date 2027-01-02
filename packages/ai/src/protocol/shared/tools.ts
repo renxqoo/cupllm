@@ -39,8 +39,11 @@ export function dropToolHints(tool: JsonObject, { mode, recordDrop }: Loss): Jso
   const rest = { ...tool };
   for (const hint of toolHints) {
     const value = tool[hint];
-    if (hint === "allowed_callers" && Array.isArray(value) && !value.includes("direct")) continue;
-    if (value !== undefined && value !== null) recordDrop(`tools.${hint}`);
+    if (value !== undefined && value !== null) {
+      if (hint === "allowed_callers" && (!Array.isArray(value) || !value.includes("direct")))
+        continue;
+      recordDrop(`tools.${hint}`);
+    }
     delete rest[hint];
   }
   return copyExact(tool, rest);

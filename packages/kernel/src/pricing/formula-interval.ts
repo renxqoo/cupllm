@@ -1,11 +1,13 @@
-import { dimensions, hostedToolDimensions, type Dimension } from "@gateway/ai/values";
+import { hostedToolDimensions, type Dimension } from "@gateway/ai/values";
 import { DomainError } from "../errors.ts";
 import type { ReservationOutputBound } from "../reservation.ts";
 import { compareRational, multiplyRational, UNIT_RATIONAL, ZERO_RATIONAL } from "./rational.ts";
 import { isAffineNonDecreasingInTextDims } from "./formula-affine.ts";
-import { TEXT_INPUT_DIMENSION_SET, TEXT_INPUT_DIMENSIONS } from "./text-dimensions.ts";
+import { TEXT_INPUT_DIMENSION_SET, reservableInputDimensions } from "./text-dimensions.ts";
 import type { CompiledFormulaExpr, CompiledFormulaSpec } from "./formula-ast.ts";
-import { parseQtyString } from "./formula-eval.ts";
+import { MEDIA_OUTPUT_DIMENSIONS } from "./media-partition.ts";
+import { defaultCeilingForDimension } from "./ceilings.ts";
+import { assertUnderCeiling, parseQtyString } from "./formula-eval.ts";
 import {
   evalIntervalExpr,
   pointInterval,
@@ -22,23 +24,12 @@ import type {
 export { isAffineNonDecreasingInTextDims };
 
 const HOSTED_TOOL_SET = new Set<string>(hostedToolDimensions);
-const DIMENSION_SET = new Set<string>(dimensions);
 
 function countRational(count: number, label: string, allowZero = true): ExactRational {
   if (!Number.isSafeInteger(count) || count < (allowZero ? 0 : 1)) {
     throw new DomainError("billing_ceiling", `Invalid reservation measurement for ${label}`);
   }
   return { numerator: BigInt(count), denominator: 1n };
-}
-
-function assertUnderCeiling(
-  value: ExactRational,
-  ceilingRaw: string | undefined,
-  label: string,
-): void {
-  if (ceilingRaw !== undefined && compareRational(value, parseQtyString(ceilingRaw)) > 0) {
-    throw new DomainError("billing_ceiling", `Requested ${label} exceeds reservation ceiling`);
-  }
 }
 
 function upTo(hi: ExactRational): NumInterval {
@@ -49,46 +40,20 @@ function defaultReserveCeiling(
   dim: string,
   ceilings: Partial<Record<Dimension, string>>,
 ): ExactRational {
-  if (DIMENSION_SET.has(dim)) {
-    const raw = ceilings[dim as Dimension];
-    if (raw !== undefined) return parseQtyString(raw);
-  }
-  if (HOSTED_TOOL_SET.has(dim)) return { numerator: 100n, denominator: 1n };
-  switch (dim) {
-    case "output_tokens":
-    case "reasoning_tokens":
-      return { numerator: 16_384n, denominator: 1n };
-    case "images":
-      return { numerator: 10n, denominator: 1n };
-    case "video_seconds":
-      return { numerator: 600n, denominator: 1n };
-    case "audio_seconds":
-      return { numerator: 3_600n, denominator: 1n };
-    case "audio_ms":
-    case "video_ms":
-    case "music_ms":
-      return { numerator: 3_600_000n, denominator: 1n };
-    case "characters":
-      return { numerator: 1_000_000n, denominator: 1n };
-    case "requests":
-      return UNIT_RATIONAL;
-    case "pages":
-      return { numerator: 1_000n, denominator: 1n };
-    case "search_units":
-      return { numerator: 100n, denominator: 1n };
-    default:
-      return { numerator: 128_000n, denominator: 1n };
-  }
+  const key = dim === "reasoning_tokens" ? dim : (dim as Dimension);
+  const raw = key === "reasoning_tokens" ? undefined : ceilings[key];
+  return parseQtyString(raw ?? defaultCeilingForDimension(key));
 }
 
 function buildTextDimDomains(
   activeExpr: CompiledFormulaExpr,
   baseDims: Map<string, NumInterval>,
   ceilings: Partial<Record<Dimension, string>>,
-  estimatedInputTokens: number | undefined,
+  { estimatedInputTokens, cacheWrites }: SnapshotReservationMeasurement,
 ): Map<string, NumInterval>[] {
-  const referencedTextDims = TEXT_INPUT_DIMENSIONS.filter((d) =>
-    activeExpr.referencedDimensions.includes(d),
+  const referencedTextDims = reservableInputDimensions(
+    activeExpr.referencedDimensions,
+    cacheWrites,
   );
   if (referencedTextDims.length === 0) return [baseDims];
 
@@ -152,10 +117,12 @@ export function evaluateFormulaReservationMajor(input: {
     outputBound === "ceiling"
       ? defaultReserveCeiling("output_tokens", ceilings)
       : countRational(outputBound, "outputBound", true);
-  const outCap = multiplyRational(
-    perOutputCap,
-    countRational(measurement.candidates ?? measurement.images ?? 1, "candidates", false),
+  const outputs = countRational(
+    measurement.candidates ?? measurement.images ?? 1,
+    "candidates",
+    false,
   );
+  const outCap = multiplyRational(perOutputCap, outputs);
   const baseDims = new Map<string, NumInterval>();
   baseDims.set("requests", pointInterval(UNIT_RATIONAL));
   baseDims.set("output_tokens", { lo: ZERO_RATIONAL, hi: outCap });
@@ -243,7 +210,11 @@ export function evaluateFormulaReservationMajor(input: {
       continue;
     }
     if (!baseDims.has(dim) && !TEXT_INPUT_DIMENSION_SET.has(dim)) {
-      baseDims.set(dim, { lo: ZERO_RATIONAL, hi: defaultReserveCeiling(dim, ceilings) });
+      const ceiling = defaultReserveCeiling(dim, ceilings);
+      const hi = MEDIA_OUTPUT_DIMENSIONS.some((key) => key === dim)
+        ? multiplyRational(ceiling, outputs)
+        : ceiling;
+      baseDims.set(dim, { lo: ZERO_RATIONAL, hi });
     }
   }
 
@@ -282,12 +253,7 @@ export function evaluateFormulaReservationMajor(input: {
     }
   }
 
-  const domains = buildTextDimDomains(
-    activeExpr,
-    baseDims,
-    ceilings,
-    measurement.estimatedInputTokens,
-  );
+  const domains = buildTextDimDomains(activeExpr, baseDims, ceilings, measurement);
   const supplierInterval = supplierReserveMajor
     ? { lo: ZERO_RATIONAL, hi: supplierReserveMajor }
     : undefined;

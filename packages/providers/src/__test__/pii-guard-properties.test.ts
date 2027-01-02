@@ -97,6 +97,35 @@ describe("a guarded stream", () => {
       }
     });
 
+  test.each(["redact", "block"] as const)(
+    "property: repeated spaces and tabs before a token preserve %s findings at every boundary",
+    (mode) => {
+      const guard = createPiiGuard({ mode });
+      for (const count of [63, 64, 65, 16_000]) {
+        const whitespace = " \t".repeat(count).slice(0, count);
+        for (const token of ["", "x".repeat(19), "x".repeat(20)]) {
+          const stream = guard.openStream();
+          const prefix = "Bearer" + whitespace;
+          expect(stream.push(prefix).text).toBe("");
+          for (const part of [" ", "\t", " \t"]) {
+            expect(stream.push(part)).toEqual({ action: "pass", text: "", findings: [] });
+          }
+          expect(stream.push(token).text).toBe("");
+          expect(stream.end()).toEqual(guard.inspect(prefix + " \t \t" + token));
+        }
+      }
+    },
+  );
+
+  test("a continuing whitespace run still releases text past the unbroken span limit", () => {
+    const stream = createPiiGuard({ mode: "redact" }).openStream();
+    const prefix = "Bearer" + " ".repeat(16_384 - 6);
+    expect(stream.push(prefix).text).toBe("");
+    const released = stream.push("\t").text;
+    expect(stream.pendingLength).toBeLessThanOrEqual(16_384);
+    expect(released + stream.end().text).toBe(prefix + "\t");
+  });
+
   test("ordinary prose is not held back past the current word", () => {
     const stream = createPiiGuard({ mode: "redact" }).openStream();
     for (const word of ["In ", "2026 ", "we ", "shipped ", "中文，"]) stream.push(word);

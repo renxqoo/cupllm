@@ -382,6 +382,14 @@ describe("Module 5B-1: channel probe auth/redaction, unified SLA CTE, timeseries
             currency: "CNY",
             operation: "chat",
           }),
+          ...["organization_id", "billing_account_id", "attrs", "region", "service_tier"].flatMap(
+            (key) =>
+              [null, [], 42].map((value, i) =>
+                makeModRow(`invalid-${key}-${i}`, "Invalid", 2, { currency: "CNY", [key]: value }),
+              ),
+          ),
+          makeModRow("mod-model-id", "Specific", 2, { model_id: MODEL_ID }),
+          makeModRow("unknown-model-id", "Missing", 2, { model_id: "unknown" }),
           makeModRow("mod-wrong-currency", "USD Only Promo", 2, {
             side: "CUSTOMER",
             currency: "USD",
@@ -435,13 +443,84 @@ describe("Module 5B-1: channel probe auth/redaction, unified SLA CTE, timeseries
 
     const chatOnly = body.items.find((i) => i.public_id === "chat-only")!;
     expect(chatOnly.pricing?.customer_rates?.input).toBe("5");
-    expect(chatOnly.pricing?.time_window_modifiers.map((m) => m.id)).toEqual(["mod-match"]);
+    expect(chatOnly.pricing?.time_window_modifiers.map((m) => m.id)).toEqual([
+      "mod-match",
+      "mod-model-id",
+    ]);
 
     const wildcardModel = body.items.find((i) => i.public_id === "wildcard-fallback-model")!;
     expect(wildcardModel.pricing?.customer_rates?.input).toBe("2");
     expect(wildcardModel.pricing?.time_window_modifiers.map((m) => m.id)).toEqual(["mod-match"]);
     await apps.close();
   });
+
+  test.each(["preview", "apply"])(
+    "onboarding %s keeps 200M+ windows through INTEGER_MAX and rejects overflow",
+    async (action) => {
+      const db = createMockSql((q, vals) => {
+        if (q.includes("FROM public.sessions s")) {
+          return [
+            makeSessionRow({ userId: USER_ADMIN, email: "admin@example.com", audience: "admin" }),
+          ];
+        }
+        if (q.includes("FROM public.channels WHERE id =")) {
+          return [{ id: CHANNEL_ID, name: "Ch", provider_preset: "openai" }];
+        }
+        if (q.startsWith("INSERT INTO public.models")) {
+          return (vals[1] as string[]).map((public_id, index) => ({
+            id: (vals[0] as string[])[index],
+            public_id,
+            context_window: (vals[6] as number[])[index],
+            max_output_tokens: (vals[7] as number[])[index],
+          }));
+        }
+        return [];
+      });
+      const apps = createTestConsoleApps(db);
+      const submit = (items: unknown[]) =>
+        adminReq(apps.adminApp, "POST", "/admin/v1/models/onboarding/" + action, {
+          channel_id: CHANNEL_ID,
+          items,
+        });
+      try {
+        const valid = await submit([
+          { upstream_model_id: "default" },
+          { upstream_model_id: "long", context_window: 200_000_001 },
+          { upstream_model_id: "max", context_window: 2 ** 31 - 1, max_output_tokens: 10_000_000 },
+        ]);
+        expect(valid.status).toBe(200);
+        const body = (await valid.json()) as Record<
+          string,
+          { context_window: number; max_output_tokens: number }[]
+        >;
+        expect(
+          body[action === "preview" ? "items" : "models"]?.map((item) => [
+            item.context_window,
+            item.max_output_tokens,
+          ]),
+        ).toEqual([
+          [128_000, 8192],
+          [200_000_001, 8192],
+          [2 ** 31 - 1, 10_000_000],
+        ]);
+        for (const [field, value] of [
+          ["context_window", 2 ** 31],
+          ["max_output_tokens", 10_000_001],
+        ] as const) {
+          const invalid = await submit([{ upstream_model_id: "max", [field]: value }]);
+          expect(invalid.status).toBe(400);
+          expect(await invalid.json()).toMatchObject({
+            error: {
+              code: "validation_error",
+              details: { issues: [{ path: ["items", "0", field], code: "too_big" }] },
+            },
+          });
+        }
+      } finally {
+        await apps.close();
+      }
+    },
+  );
 
   test("currencies PATCH blocks disabling default_settlement_currency, FX cancel clears stale points_per_usd, channel keys 404s missing channel, and onboarding returns default limits", async () => {
     let deletedPointsPerUsd = false;

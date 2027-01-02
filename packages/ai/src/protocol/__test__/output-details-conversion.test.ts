@@ -507,3 +507,41 @@ test("Chat verbosity reaches Responses and is reported where no equivalent exist
     "verbosity",
   ]);
 });
+
+test("property: Gemini scores stay with their text across Unicode part boundaries in Responses", () => {
+  const tokens = ["é", "茶", "🌟", "!"];
+  const chosenCandidates = tokens.map((token, i) => ({ token, logProbability: -(i + 1) }));
+  for (let cut = 1; cut < tokens.length; cut++) {
+    const groups = [tokens.slice(0, cut), tokens.slice(cut)];
+    const body = {
+      candidates: [
+        {
+          content: {
+            role: "model",
+            parts: [
+              { text: "", thought: false },
+              ...groups.map((group) => ({ text: group.join("") })),
+            ],
+          },
+          logprobsResult: { chosenCandidates },
+          finishReason: "STOP",
+        },
+      ],
+    };
+    const expected = groups.map((group) => [group.join(""), group]);
+    const scores = (item: Json) => (item.logprobs ?? []).map((entry: Json) => entry.token);
+    const output = reply("gemini", "responses", body).output;
+    expect(
+      output.flatMap((message: Json) =>
+        message.content.map((part: Json) => [part.text, scores(part)]),
+      ),
+    ).toEqual(expected);
+    const events = stream("gemini", "responses", [body]);
+    expect(
+      events
+        .filter((event) => event.type === "response.output_text.delta" && event.delta)
+        .map((event) => [event.delta, scores(event)]),
+    ).toEqual(expected);
+    expect(scores(events.at(-1)!.response.output[0].content[0])).toEqual(tokens);
+  }
+});

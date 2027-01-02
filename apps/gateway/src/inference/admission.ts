@@ -138,7 +138,28 @@ export async function admitInferenceRequest(input: {
     decoded.reservationMeasurement,
     heldOutputBound,
   );
-  let admittedModels: readonly CatalogModel[] = distinctModels;
+  let admittedModelIds: Set<string> | undefined;
+  const affordableModelIds = () => {
+    const ids = new Set<string>();
+    for (const m of distinctModels) {
+      if (
+        isModelAffordableWithinBudget({
+          modelId: m.id,
+          budgetAtoms: maxEstAtoms,
+          outputBound: heldOutputBound,
+          decoded,
+          primaryCandidate,
+          primaryRouteSnap,
+          distinctRouteCandidates,
+          customerSnapshotsByCandidate,
+          customerSnapshotsByModelId,
+        })
+      ) {
+        ids.add(m.id);
+      }
+    }
+    return ids;
+  };
 
   const effectiveLimits = resolveEffectiveRateLimits(apiKey, model, snapshot);
   const overdraftLimitAtoms = session?.cacheEnforced
@@ -201,31 +222,14 @@ export async function admitInferenceRequest(input: {
       availableBudgetAtoms,
       heldOutputBound,
       allPricedSnapshots,
-      distinctModels,
-      distinctRouteCandidates,
-      primaryCandidate,
       primaryRouteSnap,
-      customerSnapshotsByCandidate,
-      customerSnapshotsByModelId,
     });
 
     if (plan.retryEstAtoms !== null) {
       if (plan.retryOutputBound !== heldOutputBound) effectiveOutputBound = plan.retryOutputBound;
       heldOutputBound = plan.retryOutputBound;
       maxEstAtoms = plan.retryEstAtoms;
-      admittedModels = plan.retryModels.filter((m) =>
-        isModelAffordableWithinBudget({
-          modelId: m.id,
-          budgetAtoms: maxEstAtoms,
-          outputBound: heldOutputBound,
-          decoded,
-          primaryCandidate,
-          primaryRouteSnap,
-          distinctRouteCandidates,
-          customerSnapshotsByCandidate,
-          customerSnapshotsByModelId,
-        }),
-      );
+      admittedModelIds = affordableModelIds();
       result = await admitWithHydration(
         deps.db,
         deps.quotaGuard,
@@ -244,28 +248,8 @@ export async function admitInferenceRequest(input: {
     throw new GatewayError(503, "quota_unavailable", "Quota admission could not be completed");
   }
 
-  const admittedModelIds = new Set<string>();
-  if (admittedModels.length === 1 && distinctModels.length === 1) {
-    admittedModelIds.add(admittedModels[0]!.id);
-  } else {
-    for (const m of admittedModels) {
-      if (
-        isModelAffordableWithinBudget({
-          modelId: m.id,
-          budgetAtoms: maxEstAtoms,
-          outputBound: heldOutputBound,
-          decoded,
-          primaryCandidate,
-          primaryRouteSnap,
-          distinctRouteCandidates,
-          customerSnapshotsByCandidate,
-          customerSnapshotsByModelId,
-        })
-      ) {
-        admittedModelIds.add(m.id);
-      }
-    }
-  }
+  admittedModelIds ??=
+    distinctModels.length === 1 ? new Set([distinctModels[0]!.id]) : affordableModelIds();
 
   const stopRenew = registerSharedHoldRenewal(
     deps.quotaGuard,

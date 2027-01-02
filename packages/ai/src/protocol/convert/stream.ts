@@ -16,7 +16,6 @@ import { NativeRelay } from "../native/relay.ts";
 import { type ToolBindings } from "../ir/request.ts";
 import { hasMediaUsage } from "../usage/modalities.ts";
 import { emptyPlaintextStats, type PlaintextStats } from "../usage/plaintext.ts";
-import { isUsageConflict } from "../usage/recover.ts";
 import { StreamUsage } from "../usage/stream.ts";
 import {
   blockedPrompt,
@@ -40,6 +39,8 @@ export type { StreamDelta } from "../ir/stream.ts";
 type StreamFrame = {
   chunks: Uint8Array[];
   terminal: boolean;
+  splitTerminalText?: true;
+  ignored?: true;
   hasSourceText?: boolean;
   hasSourceContent?: boolean;
   hasTargetText?: boolean;
@@ -108,8 +109,13 @@ export class StreamTranslator {
   }
   terminal = false;
   private streamFailed = false;
+  private inputEnded = false;
   get failed(): boolean {
     return this.streamFailed || this.metering.failed;
+  }
+
+  get ended(): boolean {
+    return this.terminal && (this.inputEnded || !this.codec.allowsTrailer);
   }
 
   get protocolComplete(): boolean {
@@ -140,8 +146,10 @@ export class StreamTranslator {
       toolNames?: ToolNames | undefined;
       thinkingDisplay?: ThinkingDisplay | undefined;
       includeChatUsage?: boolean;
+      splitTerminalText?: boolean | undefined;
       estimatedInputTokens?: number | undefined;
       candidates?: number | undefined;
+      observeResponse?: ((body: Record<string, unknown>) => void) | undefined;
     } = {},
   ) {
     const { maxAggregate = 1_048_576, includeChatUsage = false } = options;
@@ -155,7 +163,7 @@ export class StreamTranslator {
         includeChatUsage,
         cachePartition: options.cachePartition,
       });
-    else this.output = new StreamOutput(maxAggregate, this.adaptations);
+    else this.output = new StreamOutput(maxAggregate, this.adaptations, options.toolNames);
     const id = `gen_${crypto.randomUUID()}`;
     const created = Math.floor(Date.now() / 1000);
     this.lanes = new CandidateLanes(source, options.candidates ?? 1, (candidate) => {
@@ -198,22 +206,6 @@ export class StreamTranslator {
     this.metering.guardUsage(read);
   }
 
-  private meter(
-    body: Record<string, unknown>,
-    event: Parameters<StreamUsage["consume"]>[1],
-  ): ReturnType<StreamUsage["consume"]> {
-    if (this.usageConflict) {
-      return this.metering.recover(body, event);
-    }
-    try {
-      return this.metering.consume(body, event);
-    } catch (error) {
-      if (!isUsageConflict(error)) throw error;
-      this.metering.reportUsageConflict(error);
-      return this.metering.recover(body, event);
-    }
-  }
-
   hasUnmeteredNonTextOutput(usage: Usage | undefined): boolean {
     return Boolean(
       this.nonTextOutput.other ||
@@ -231,15 +223,19 @@ export class StreamTranslator {
     aliasedCacheWrites?: Usage,
     aliasedUsage?: Usage,
   ): StreamFrame {
-    const ended = this.terminal && !this.codec.allowsTrailer;
     if (event.repaired) this.adaptations.add("repaired_event");
     if (isNamedStreamFailure(event.event)) return this.reportFailure();
-    if (!event.data || ended) return { chunks: [], terminal: this.terminal };
-    if (event.data === "[DONE]") return this.endBySentinel(hasExplicitAliasedOutput);
+    if (!event.data || this.ended) return { chunks: [], terminal: this.terminal };
+    if (event.data === "[DONE]") {
+      const frame = this.endBySentinel(hasExplicitAliasedOutput);
+      this.inputEnded = frame.terminal;
+      return frame;
+    }
     const received = parsedBody ?? parseProviderSseObject(event);
     if (!received) return this.skipEvent();
     const rawType = text(received.type, event.event);
     if (reportsError(received.error) || isNamedStreamFailure(rawType)) return this.reportFailure();
+    this.options.observeResponse?.(received);
     const errorless = withoutEmptyError(received);
     const { frames, body, changed } = this.lanes.split(errorless);
     if (changed) this.adaptations.add("candidate_index");
@@ -261,7 +257,7 @@ export class StreamTranslator {
       }
     }
     if (this.terminal && isConversationTrailer(this.source, body, this.kind)) {
-      const metering = this.meter(body, {
+      const metering = this.metering.consume(body, {
         terminal: true,
         messageStopUsage: false,
         ignoreOutputUsage: false,
@@ -288,6 +284,13 @@ export class StreamTranslator {
       (this.lanes.count === 1
         ? hasConversationCompletion(this.source, body, rawType)
         : marksFinish && this.lanes.complete);
+    const splitTerminalText =
+      finishes &&
+      !this.holdTerminal &&
+      !this.terminal &&
+      this.options.splitTerminalText === true &&
+      isSingleFrame &&
+      this.lanes.count === 1;
     this.holdTerminal ||= finishes;
     const providerError = frames[0]!.lane.decoder.providerError?.(rawType, body);
     if (providerError) {
@@ -342,8 +345,7 @@ export class StreamTranslator {
               )
                 return;
               pushesTool ||= delta.type === "tool" && Boolean(delta.text || delta.id || delta.name);
-              const name = delta.name && this.options.toolNames?.get(delta.name);
-              deltas.push(name ? { ...delta, name } : delta);
+              deltas.push(delta);
             }
           : noopPushDelta;
         const result = lane.decoder.decode(event, part, rawType, trackSourceContent, push);
@@ -374,7 +376,7 @@ export class StreamTranslator {
     const replaceOutputUsage = hasNewOutput || (this.codec.repeatsOutput && decoded.terminal);
     if (replaceOutputUsage)
       this.metering.resetOutput(decoded.addsThought, chatWasCompleted, nonTextOutput);
-    const metering = this.meter(body, {
+    const metering = this.metering.consume(body, {
       type: rawType,
       terminal: decoded.terminal,
       messageStopUsage: decoded.usageDelta === true && this.holdTerminal,
@@ -392,6 +394,7 @@ export class StreamTranslator {
       this.metering.usage,
       !this.usageConflict && metering?.finalOutputUsageFrame === true,
       !this.usageConflict && (metering?.inlineChatUsageFrame === true || decoded.terminal),
+      splitTerminalText && !frames[0]!.lane.called && !this.hasNonTextOutput && !this.usageConflict,
     );
     if (native?.withheld) return { chunks: [], terminal: decoded.terminal, ...metering };
     let convertedChunks: Uint8Array[] | undefined;
@@ -408,6 +411,7 @@ export class StreamTranslator {
     this.terminal ||= decoded.terminal;
     return {
       chunks: native?.chunks ?? convertedChunks ?? [],
+      ...(native?.splitTerminalText && { splitTerminalText: true }),
       terminal: this.terminal,
       hasSourceText: decoded.hasSourceText,
       hasTargetText: this.output ? convertedText : decoded.hasSourceText,
@@ -453,10 +457,10 @@ export class StreamTranslator {
     };
   }
 
-  private reportFailure(): StreamFrame {
+  reportFailure(): StreamFrame {
     if (this.answered) {
       this.adaptations.add("late_error");
-      return { chunks: [], terminal: this.terminal };
+      return { chunks: [], terminal: this.terminal, ignored: true };
     }
     this.streamFailed = true;
     throw new ModelError(502, "provider_stream_error", "Provider reported a stream error");
@@ -490,7 +494,7 @@ export class StreamTranslator {
   private settle(): void {
     this.terminal = true;
     if (this.lastUsage)
-      this.meter(this.lastUsage, {
+      this.metering.consume(this.lastUsage, {
         terminal: true,
         messageStopUsage: false,
         ignoreOutputUsage: false,
@@ -513,9 +517,11 @@ export class StreamTranslator {
           : "stream_truncated",
         "Cannot finalize incomplete stream",
       );
+    this.inputEnded = true;
   }
 
   assertUsageTotal(usage: Usage | undefined): void {
+    if (this.terminal && !this.ended) return;
     this.metering.assertUsageTotal(usage);
   }
 
@@ -523,15 +529,15 @@ export class StreamTranslator {
     return this.protocolComplete ? this.metering.completeUsage(usage) : usage;
   }
 
-  finalize(usage: Usage | undefined = this.usage): Uint8Array[] {
+  finalize(readUsage: () => Usage | undefined = () => this.usage): Uint8Array[] {
     this.assertComplete();
     if (this.native)
-      return this.native.complete(usage, this.finalOutputUsage, this.lanes.unfinished());
+      return this.native.complete(readUsage(), this.finalOutputUsage, this.lanes.unfinished());
     const lanes = this.lanes.delivered();
     const chunks = lanes.flatMap(
       ({ converted, decoder }, position) =>
         converted?.complete(
-          usage,
+          readUsage,
           decoder.citations() ?? [],
           this.metering.usage,
           position === lanes.length - 1,

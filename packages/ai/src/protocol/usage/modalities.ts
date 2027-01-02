@@ -27,10 +27,17 @@ export function hasMediaUsage(kind: "image" | "audio" | "other", usage?: Usage):
   return false;
 }
 
-const inputMedia = ["image_input_tokens", "audio_input_tokens", "video_input_tokens"] as const;
-const outputMedia = ["image_output_tokens", "audio_output_tokens"] as const;
-type InputMedia = (typeof inputMedia)[number];
-type OutputMedia = (typeof outputMedia)[number];
+const inputMedia = [
+  ["image_input_tokens", "image"],
+  ["audio_input_tokens", "audio"],
+  ["video_input_tokens", "video"],
+] as const;
+const outputMedia = [
+  ["image_output_tokens", "image"],
+  ["audio_output_tokens", "audio"],
+] as const;
+type InputMedia = (typeof inputMedia)[number][0];
+type OutputMedia = (typeof outputMedia)[number][0];
 export type NativeMedia = {
   input?: ReadonlySet<InputMedia>;
   output?: ReadonlySet<OutputMedia>;
@@ -81,15 +88,20 @@ function openAIModalityCount(
   direction: "input" | "output",
   modality: string,
 ) {
+  const details = direction === "input" ? raw.input_tokens_details : raw.output_tokens_details;
+  const fallback =
+    direction === "input" ? raw.prompt_tokens_details : raw.completion_tokens_details;
+  const transcription =
+    raw.type === "tokens" && direction === "input" && modality === "audio"
+      ? raw.input_token_details
+      : undefined;
+  if (!details && !fallback && !transcription) return undefined;
   const field = `${modality}_tokens`;
-  const fallback = direction === "input" ? "prompt_tokens_details" : "completion_tokens_details";
   const tokens = agree(
-    quantity(optionalObject(raw[`${direction}_tokens_details`]), field),
-    quantity(optionalObject(raw[fallback]), field),
+    quantity(optionalObject(details), field),
+    quantity(optionalObject(fallback), field),
   );
-  return raw.type === "tokens" && direction === "input" && modality === "audio"
-    ? agree(tokens, quantity(optionalObject(raw.input_token_details), field))
-    : tokens;
+  return transcription ? agree(tokens, quantity(optionalObject(transcription), field)) : tokens;
 }
 
 export function readModalityUsage(
@@ -134,8 +146,7 @@ export function readModalityUsage(
   const usage: Usage = {};
   let nativeInput: Set<InputMedia> | undefined;
   let nativeOutput: Set<OutputMedia> | undefined;
-  for (const dimension of inputMedia) {
-    const modality = dimension.split("_", 1)[0]!;
+  for (const [dimension, modality] of inputMedia) {
     const value =
       dialect === "openai" && modality !== "video"
         ? modalityCount("input", modality)
@@ -144,8 +155,7 @@ export function readModalityUsage(
     const tokens = agree(reported(dimension), value);
     if (tokens !== undefined) usage[dimension] = tokens;
   }
-  for (const dimension of outputMedia) {
-    const modality = dimension.split("_", 1)[0]!;
+  for (const [dimension, modality] of outputMedia) {
     const value =
       dialect === "openai"
         ? modalityCount("output", modality)

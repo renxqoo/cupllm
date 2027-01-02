@@ -1,4 +1,5 @@
 import '@/styles/index.css'
+import { emptyCache } from '@/test-utils/cache-usage'
 import { clientServer, testSession } from '@/test-utils/client-server'
 import { renderApp } from '@/test-utils/render-app'
 import { resetCurrencyRegistry } from '@gateway/console-ui/lib/currency-registry'
@@ -149,9 +150,7 @@ describe('field trial billing batch drill-down and gateway rejection visibility'
             status: 'SETTLED',
             input_tokens: '1000',
             output_tokens: '200',
-            cache_read_tokens: '0',
-            cache_write_5m_tokens: '0',
-            cache_write_1h_tokens: '0',
+            ...emptyCache,
             reasoning_tokens: '0',
             media_units: '0',
             customer_currency: 'USD',
@@ -177,9 +176,7 @@ describe('field trial billing batch drill-down and gateway rejection visibility'
             status: 'SETTLED',
             input_tokens: '2000',
             output_tokens: '400',
-            cache_read_tokens: '0',
-            cache_write_5m_tokens: '0',
-            cache_write_1h_tokens: '0',
+            ...emptyCache,
             reasoning_tokens: '0',
             media_units: '0',
             customer_currency: 'USD',
@@ -205,9 +202,7 @@ describe('field trial billing batch drill-down and gateway rejection visibility'
             status: 'SETTLED',
             input_tokens: '500',
             output_tokens: '100',
-            cache_read_tokens: '0',
-            cache_write_5m_tokens: '0',
-            cache_write_1h_tokens: '0',
+            ...emptyCache,
             reasoning_tokens: '0',
             media_units: '0',
             customer_currency: 'USD',
@@ -269,6 +264,7 @@ describe('field trial billing batch drill-down and gateway rejection visibility'
           total_error_count: '4',
           input_tokens: '100',
           output_tokens: '50',
+          ...emptyCache,
           customer_cost_atoms: '10000000',
           refunded_atoms: '0',
           net_cost_atoms: '10000000',

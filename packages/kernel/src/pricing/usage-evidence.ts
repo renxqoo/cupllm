@@ -1,3 +1,4 @@
+import { usageDimension } from "./text-dimensions.ts";
 import { DomainError } from "../errors.ts";
 import { completeCacheWriteUsage } from "../validation.ts";
 import type { Dimension, Usage } from "@gateway/ai/values";
@@ -8,10 +9,10 @@ import type { ExactRational, PricingSnapshot } from "./types.ts";
 export function computeCliffDriverSum(
   usage: Usage,
   driver: readonly Dimension[],
-  hasAggregateCacheWrite: boolean,
+  preferAggregate: boolean,
 ): bigint {
   let aggregate: bigint | undefined;
-  if (hasAggregateCacheWrite) {
+  if (preferAggregate) {
     const { cache_write_tokens, cache_write_5m_tokens, cache_write_1h_tokens } = usage;
     if (cache_write_tokens !== undefined) {
       aggregate = BigInt(cache_write_tokens);
@@ -28,7 +29,7 @@ export function computeCliffDriverSum(
       }
       if (dim === "cache_write_5m_tokens" || dim === "cache_write_1h_tokens") continue;
     }
-    const raw = usage[dim];
+    const raw = usageDimension(usage, dim);
     if (raw !== undefined) sum += BigInt(raw);
   }
   return sum;
@@ -102,7 +103,12 @@ export function hasRequiredTokenCounts(
 
 export function withTtlCliffEvidence(usage: Usage, card: CompiledRateCard): Usage {
   const cliff = card.cliff;
-  if (!cliff?.hasTtlCacheWrite || cliff.hasAggregateCacheWrite) return usage;
+  if (
+    !cliff?.hasTtlCacheWrite ||
+    cliff.hasAggregateCacheWrite ||
+    usage.cache_write_12h_tokens !== undefined
+  )
+    return usage;
   let complete = usage;
   for (const dim of cliff.driver) {
     if (dim !== "cache_write_5m_tokens" && dim !== "cache_write_1h_tokens") continue;
@@ -137,7 +143,7 @@ export function hasCliffDimensionEvidence(
     return (reported5m && reported1h) || (!requireCacheEvidence && !reported5m && !reported1h);
   }
   if (dim === "cache_write_5m_tokens" || dim === "cache_write_1h_tokens") {
-    return hasAggregateCacheWrite;
+    return hasAggregateCacheWrite || usage.cache_write_12h_tokens !== undefined;
   }
   return dim === "cached_input_tokens" && !requireCacheEvidence;
 }

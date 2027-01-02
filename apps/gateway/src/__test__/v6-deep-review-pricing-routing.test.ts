@@ -382,6 +382,7 @@ describe("v6 deep-review pricing, cooldown persistence, and deployment config re
       expect(admitted.maxEstAtoms).toBe(225_000n);
 
       const accounting = createRequestAccounting(deps, {
+        startedAtMs: decodedBatch.startedAtMs,
         requestId: decodedBatch.requestId,
         apiKey: fx.apiKeyRecord,
         snapshot: snapshotWithPlan,

@@ -58,6 +58,28 @@ test.each(targets)(
       ],
     });
     const plain = convert("chat", target, history(0));
+    const id = "call_1";
+    const name = "get_weather";
+    const args = { city: "Paris" };
+    if (target === "responses") {
+      expect(plain.payload.input).toMatchObject([
+        { role: "user" },
+        { type: "function_call", call_id: id, name, arguments: JSON.stringify(args) },
+        { type: "function_call_output", call_id: id, output: "18C" },
+      ]);
+    } else if (target === "messages") {
+      expect(plain.payload.messages).toMatchObject([
+        { role: "user" },
+        { role: "assistant", content: [{ type: "tool_use", id, name, input: args }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "18C" }] },
+      ]);
+    } else {
+      expect(plain.payload.contents).toMatchObject([
+        { role: "user" },
+        { role: "model", parts: [{ functionCall: { id, name, args } }] },
+        { role: "user", parts: [{ functionResponse: { id, name, response: { result: "18C" } } }] },
+      ]);
+    }
     for (let mask = 0; mask < 2 ** fields.length; mask++) {
       const { payload, droppedFields } = convert("chat", target, history(mask));
       expect(payload, `${target} mask=${mask}`).toEqual(plain.payload);
@@ -153,43 +175,50 @@ test("symptom: an OpenAI cache breakpoint fails instead of becoming a Claude cac
   expect(JSON.stringify(convert("chat", "gemini", body("explicit")).payload)).toContain("doc");
 });
 
-test.each(targets)("symptom: optional tool loading hints make %s refuse the request", (target) => {
-  const { payload, droppedFields } = convert("chat", target, {
-    messages: [{ role: "user", content: "hi" }],
-    tools: [
-      {
-        type: "function",
-        defer_loading: true,
-        allowed_callers: ["direct"],
-        function: { name: "get_weather", parameters },
-      },
-    ],
-  });
-  expect(JSON.stringify(payload)).toContain("get_weather");
-  expect(new Set(droppedFields)).toEqual(new Set(["tools.defer_loading", "tools.allowed_callers"]));
-});
-
-test("symptom: Claude tools limited to direct callers cannot move to another provider", () => {
-  const { droppedFields } = convert("messages", "chat", {
+for (const source of ["chat", "messages"] as const) {
+  const tool =
+    source === "chat"
+      ? { type: "function", function: { name: "get_weather", parameters } }
+      : { name: "get_weather", input_schema: parameters };
+  const request = (hints: Json) => ({
     max_tokens: 64,
     messages: [{ role: "user", content: "hi" }],
-    tools: [{ name: "get_weather", input_schema: parameters, allowed_callers: ["direct"] }],
+    tools: [{ ...tool, ...hints }],
   });
-  expect(droppedFields).toEqual(["tools.allowed_callers"]);
-});
-
-test("a tool only callable from code execution is refused when that caller cannot exist", () => {
-  expect(() =>
-    convert("messages", "chat", {
-      max_tokens: 64,
-      messages: [{ role: "user", content: "hi" }],
-      tools: [
-        {
-          name: "get_weather",
-          input_schema: parameters,
-          allowed_callers: ["code_execution_20260120"],
-        },
-      ],
-    }),
-  ).toThrow(loss);
-});
+  for (const target of ["chat", "messages", "responses", "gemini"] as const) {
+    if (target === source) continue;
+    test(`property: optional loading hints keep the ${source} tool usable via ${target} only with direct access`, () => {
+      const plain = convert(source, target, request({}));
+      expect(JSON.stringify(plain.payload)).toContain("get_weather");
+      expect(plain.droppedFields).toEqual([]);
+      expect(convert(source, target, request({}), "strict").payload).toEqual(plain.payload);
+      const code = "code_execution_20260120";
+      for (const defer of [undefined, false, true]) {
+        for (const examples of [undefined, [{ city: "Oslo" }]]) {
+          const hints = {
+            ...(defer !== undefined && { defer_loading: defer }),
+            ...(examples && { input_examples: examples }),
+          };
+          for (const callers of [undefined, ["direct"], [code, "direct"], ["direct", code]]) {
+            const fields = { ...hints, ...(callers && { allowed_callers: callers }) };
+            const label = JSON.stringify(fields);
+            const result = convert(source, target, request(fields));
+            expect(result.payload, label).toEqual(plain.payload);
+            expect(result.droppedFields.sort(), label).toEqual(
+              Object.keys(fields)
+                .map((key) => `tools.${key}`)
+                .sort(),
+            );
+            if (Object.keys(fields).length)
+              expect(() => convert(source, target, request(fields), "strict"), label).toThrow(loss);
+          }
+          for (const callers of [[], [code], [code, code], code, { code }, false])
+            expect(
+              () => convert(source, target, request({ ...hints, allowed_callers: callers })),
+              JSON.stringify({ hints, callers }),
+            ).toThrow(loss);
+        }
+      }
+    });
+  }
+}

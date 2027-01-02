@@ -10,7 +10,7 @@ import type { StreamDecoder, StreamDecoderContext, StreamNonTextOutput } from ".
 import { type Completion } from "../ir/response.ts";
 import { messagesTextCitations } from "./search.ts";
 import { characterCount, readSearchQuery, type UrlCitation } from "../shared/citations.ts";
-import { observePlaintext } from "../usage/plaintext.ts";
+import { createTextFields, observePlaintext } from "../usage/plaintext.ts";
 import { parseCallArguments } from "../shared/output-parts.ts";
 import { readMessagesText, readUnknownText } from "../wire/conversation-text.ts";
 import { stringifyExact } from "../wire/json.ts";
@@ -30,6 +30,7 @@ export function createMessagesStreamDecoder({
   adaptations,
 }: StreamDecoderContext): StreamDecoder {
   const convert = sink !== undefined;
+  const fields = createTextFields();
   const citations: UrlCitation[] = [];
   const textBlocks = new Map<number, { start: number; sources: unknown[] }>();
   const searches = new Map<number, { id: string; input: string }>();
@@ -90,9 +91,10 @@ export function createMessagesStreamDecoder({
         } else if (content?.value) {
           hasSourceText = content.type === "text";
           addsThought = content.type === "reasoning";
-          observePlaintext(observed, content.value);
+          const textField = fields.get(index);
+          observePlaintext(observed, content.value, textField);
           if (hasSourceText) advance(content.value);
-          pushDelta({ type: content.type, index, text: content.value });
+          pushDelta({ type: content.type, index, text: content.value, textField });
         } else if (block.type === "redacted_thinking") {
           const redacted = text(block.data);
           if (redacted) {
@@ -127,15 +129,12 @@ export function createMessagesStreamDecoder({
         const delta = optionalObject(body.delta);
         const content = readMessagesText(delta, true);
         if (content) {
-          if (content.type === "text") {
-            hasSourceText = content.value.length > 0;
-            if (hasSourceText) observePlaintext(observed, content.value);
-          } else {
-            addsThought = content.value.length > 0;
-            observePlaintext(observed, content.value);
-          }
+          const textField = fields.get(index);
+          if (content.type === "text") hasSourceText = content.value.length > 0;
+          else addsThought = content.value.length > 0;
+          observePlaintext(observed, content.value, textField);
           if (content.type === "text") advance(content.value);
-          pushDelta({ type: content.type, index, text: content.value });
+          pushDelta({ type: content.type, index, text: content.value, textField });
         } else if (delta.type === "signature_delta") {
           const signature = text(delta.signature);
           if (signature) pushDelta({ type: "reasoning", index, text: "", signature });
@@ -159,12 +158,13 @@ export function createMessagesStreamDecoder({
             adaptations.add("tool_arguments");
           else {
             if (dt) toolInputs?.delete(index);
-            observePlaintext(observed, dt);
+            observePlaintext(observed, dt, fields.get(index));
             pushDelta({ type: "tool", index, text: dt });
           }
         } else if (convert && delta.type !== "input_json_delta") pushUnknown(delta);
       }
       if (type === "content_block_stop") {
+        fields.close(index);
         const block = textBlocks.get(index);
         if (block) {
           citations.push(

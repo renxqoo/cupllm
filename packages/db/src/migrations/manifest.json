@@ -197,6 +197,33 @@
           "checksum": "81f9cab75833efa81ab145ab98bcc49d08d7cdae4beabe468912af69b8f3af3c"
         }
       ]
+    },
+    {
+      "version": 2026123102,
+      "files": [
+        {
+          "path": "./migrations/0023_v6_cache_writes.sql",
+          "checksum": "e02fb959cde5837661d16d0ca03ca95bb6c3a220734bc0cfe187814ce406b913"
+        }
+      ]
+    },
+    {
+      "version": 2026123103,
+      "files": [
+        {
+          "path": "./migrations/0024_v6_settlement_hot_path.sql",
+          "checksum": "921da7b8fc8969a29a1c6fdd513a22bc0bad9b6ab18d655bb5957483e8546099"
+        }
+      ]
+    },
+    {
+      "version": 2027010201,
+      "files": [
+        {
+          "path": "./migrations/0025_v6_settlement_atom_bounds.sql",
+          "checksum": "2119f67ed54aaaaebd67f0e34238618eee9c7450dac82c86acc3ebb7f7e0a6bc"
+        }
+      ]
     }
   ]
 }

@@ -721,9 +721,13 @@ describe("V13 Enterprise Risk Control: multi-dimensional rate limits, TPM refund
       maxConcurrency: 256,
     });
     h.mock.reset();
-    const parseEvalSha = (info: string) => {
-      const m = info.match(/cmdstat_evalsha:calls=(\d+)/);
-      return m ? Number(m[1]) : 0;
+    const scriptCalls = async () => {
+      const info = String(await h.redis.send("INFO", ["commandstats"]));
+      expect(info).toContain("# Commandstats");
+      return [...info.matchAll(/^cmdstat_eval(?:sha)?:calls=(\d+)/gm)].reduce(
+        (sum, match) => sum + Number(match[1]),
+        0,
+      );
     };
     const sendTogether = async (count: number) => {
       const answers = await Promise.all(
@@ -738,11 +742,11 @@ describe("V13 Enterprise Risk Control: multi-dimensional rate limits, TPM refund
     };
     await sendTogether(50);
     await h.gateway1.deps.settlementBatcher.drain();
-    const beforeCalls = parseEvalSha(String(await h.redis.send("INFO", ["commandstats"])));
+    const beforeCalls = await scriptCalls();
     for (let batch = 0; batch < 10; batch++) await sendTogether(50);
-    const afterCalls = parseEvalSha(String(await h.redis.send("INFO", ["commandstats"])));
-    const deltaEvalSha = afterCalls - beforeCalls;
-    expect(deltaEvalSha).toBeLessThanOrEqual(50);
+    const afterCalls = await scriptCalls();
+    expect(afterCalls - beforeCalls).toBeGreaterThan(0);
+    expect(afterCalls - beforeCalls).toBeLessThanOrEqual(50);
 
     await h.gateway1.deps.settlementBatcher.drain();
     await h.gateway2.deps.settlementBatcher.drain();

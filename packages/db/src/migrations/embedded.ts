@@ -20,6 +20,9 @@ import m0019 from "./0019_v6_delivery_receipts.sql" with { type: "text" };
 import m0020 from "./0020_v6_settlement_recovery.sql" with { type: "text" };
 import m0021 from "./0021_v6_compact_settlements.sql" with { type: "text" };
 import m0022 from "./0022_v6_refund_receipts.sql" with { type: "text" };
+import m0023 from "./0023_v6_cache_writes.sql" with { type: "text" };
+import m0024 from "./0024_v6_settlement_hot_path.sql" with { type: "text" };
+import m0025 from "./0025_v6_settlement_atom_bounds.sql" with { type: "text" };
 
 export const EMBEDDED_MIGRATION_SOURCES: Readonly<Record<string, string>> = {
   "./migrations/0001_v6_baseline.sql": m0001,
@@ -44,4 +47,7 @@ export const EMBEDDED_MIGRATION_SOURCES: Readonly<Record<string, string>> = {
   "./migrations/0020_v6_settlement_recovery.sql": m0020,
   "./migrations/0021_v6_compact_settlements.sql": m0021,
   "./migrations/0022_v6_refund_receipts.sql": m0022,
+  "./migrations/0023_v6_cache_writes.sql": m0023,
+  "./migrations/0024_v6_settlement_hot_path.sql": m0024,
+  "./migrations/0025_v6_settlement_atom_bounds.sql": m0025,
 };

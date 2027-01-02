@@ -176,20 +176,8 @@ export async function collectEffectiveCandidateSnapshots(input: {
   } = input;
 
   const effective: CompiledSnapshot[] = [];
-  if (distinctRouteCandidates.length === 1 && distinctRouteCandidates[0] === primaryCandidate) {
-    const onlySnap = customerSnapshotsByCandidate.get(distinctRouteCandidates[0]!) ?? null;
-    if (onlySnap) effective.push(onlySnap);
-    return effective;
-  }
-
-  if (distinctRouteCandidates.length > 1) {
-    const primaryEstAtRequested = primaryRouteSnap
-      ? quoteReservationAtoms(
-          primaryRouteSnap,
-          decoded.reservationMeasurement,
-          decoded.requestedOutputBound,
-        )
-      : 0n;
+  if (distinctRouteCandidates.length > 0) {
+    let primaryEstAtRequested: bigint | undefined;
     for (let idx = 0; idx < distinctRouteCandidates.length; idx++) {
       const cand = distinctRouteCandidates[idx]!;
       const snap = customerSnapshotsByCandidate.get(cand) ?? null;
@@ -201,6 +189,11 @@ export async function collectEffectiveCandidateSnapshots(input: {
           apiKey.organizationId,
         );
         if (sub) {
+          primaryEstAtRequested ??= quoteReservationAtoms(
+            primaryRouteSnap,
+            decoded.reservationMeasurement,
+            decoded.requestedOutputBound,
+          );
           const candEst = quoteReservationAtoms(
             snap,
             decoded.reservationMeasurement,

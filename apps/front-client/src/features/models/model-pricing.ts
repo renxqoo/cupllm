@@ -436,6 +436,8 @@ export function buildDisplayFallbackCard(
   setPerMillion('cached_input_tokens', cr.cache_read)
   setPerMillion('cache_write_5m_tokens', cr.cache_write_5m)
   setPerMillion('cache_write_1h_tokens', cr.cache_write_1h)
+  setPerMillion('cache_write_tokens', cr.cache_write)
+  setPerMillion('cache_write_12h_tokens', cr.cache_write_12h)
   setPerUnit('images', cr.image)
   setPerUnit('video_seconds', cr.video_second)
   setPerUnit('audio_seconds', cr.audio_second)

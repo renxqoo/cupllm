@@ -185,6 +185,8 @@ export function createSharedIdleTimeoutWheel(
 
 export const sharedStreamIdleWheel: SharedIdleTimeoutWheel = createSharedIdleTimeoutWheel();
 
+const YIELD_AFTER_BYTES = 1024 * 1024;
+
 export type StreamReadResult = Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>>;
 
 export type StreamReadGuard = {
@@ -195,7 +197,9 @@ export type StreamReadGuard = {
 
 export function createStreamReadGuard(input: {
   readonly reader: ReadableStreamDefaultReader<Uint8Array>;
+  readonly maxReadBytes?: number | undefined;
   readonly clientSignal?: AbortSignal | undefined;
+  readonly canEndOnReadFailure?: (() => boolean) | undefined;
   readonly disconnectGraceMs?: (() => number) | undefined;
   readonly drainSignal?: AbortSignal | undefined;
   readonly wheel?: SharedIdleTimeoutWheel | undefined;
@@ -203,14 +207,25 @@ export function createStreamReadGuard(input: {
 }): StreamReadGuard {
   const { reader, clientSignal, drainSignal, abortUpstream } = input;
   const wheel = input.wheel ?? sharedStreamIdleWheel;
+  const maxReadBytes = Math.max(1, Math.trunc(input.maxReadBytes ?? Infinity));
+  let buffered: Uint8Array | undefined;
+  let processedBytes = 0;
   let abortError: ModelError | null = null;
   let idleEntry: IdleTimeoutEntry | null = null;
   let disposed = false;
   let graceTimer: ReturnType<typeof setTimeout> | undefined;
 
+  const takeBatch = (bytes: Uint8Array): StreamReadResult => {
+    const value = new Uint8Array(bytes.subarray(0, maxReadBytes));
+    buffered = bytes.byteLength > maxReadBytes ? bytes.subarray(maxReadBytes) : undefined;
+    processedBytes += value.byteLength;
+    return { done: false, value };
+  };
+
   const triggerAbort = (error: ModelError): void => {
     if (abortError !== null) return;
     abortError = error;
+    buffered = undefined;
     if (idleEntry !== null) {
       wheel.unregister(idleEntry);
       idleEntry = null;
@@ -245,14 +260,22 @@ export function createStreamReadGuard(input: {
   }
 
   const onFirstTimeout = () => triggerAbort(firstContentTimeout());
-  const readUntil = async (deadlineMs: number, first: boolean): Promise<StreamReadResult> => {
+  const readUntil = async (limitMs: number, first: boolean): Promise<StreamReadResult> => {
+    if (processedBytes >= YIELD_AFTER_BYTES) {
+      processedBytes = 0;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
     if (abortError) throw abortError;
-    const remaining = deadlineMs - performance.now();
+    if (disposed) return { done: true, value: undefined };
+    const now = performance.now();
+    const deadlineMs = first ? limitMs : now + limitMs;
+    const remaining = deadlineMs - now;
     const expire = first ? onFirstTimeout : onIdleTimeout;
     if (!Number.isFinite(remaining) || remaining <= 0) {
       expire();
       throw abortError;
     }
+    if (buffered) return takeBatch(buffered);
     let timer: ReturnType<typeof setTimeout> | undefined;
     if (first) {
       timer = setTimeout(expire, Math.ceil(remaining));
@@ -266,8 +289,14 @@ export function createStreamReadGuard(input: {
       const result = await reader.read();
       if (performance.now() >= deadlineMs) expire();
       if (abortError) throw abortError;
+      if (!result.done && !disposed) {
+        if (result.value.byteLength > maxReadBytes) return takeBatch(result.value);
+        processedBytes += result.value.byteLength;
+      }
       return result;
     } catch (error) {
+      if (!clientSignal?.aborted && !drainSignal?.aborted && input.canEndOnReadFailure?.())
+        return { done: true, value: undefined };
       if (abortError) throw abortError;
       if (error instanceof ModelError) throw error;
       throw new ModelError(
@@ -283,10 +312,11 @@ export function createStreamReadGuard(input: {
   };
   return {
     readFirst: (deadlineMs) => readUntil(deadlineMs, true),
-    read: (timeoutMs) => readUntil(performance.now() + timeoutMs, false),
+    read: (timeoutMs) => readUntil(timeoutMs, false),
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      buffered = undefined;
       clearTimeout(graceTimer);
       if (idleEntry !== null) {
         wheel.unregister(idleEntry);

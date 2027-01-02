@@ -237,15 +237,18 @@ async function openRequest(input: OpenRequestInput) {
     );
   }
   if (!input.countsTokens) validateProtocolRequest(operation, rawBody);
-  const clientBody = await applyRequestContentPolicies({
-    deps,
-    requestId,
-    apiKey,
-    operation,
-    modelName: model.publicId,
-    body: rawBody,
-    signal: request.signal,
-  });
+  const clientBody =
+    deps.config.piiGuardMode !== "off" || deps.moderationWebhook !== null
+      ? await applyRequestContentPolicies({
+          deps,
+          requestId,
+          apiKey,
+          operation,
+          modelName: model.publicId,
+          body: rawBody,
+          signal: request.signal,
+        })
+      : rawBody;
   return { clientBody, multipartEntries, storedTurn, rawModel, routing, model };
 }
 

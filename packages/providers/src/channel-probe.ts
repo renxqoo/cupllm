@@ -1,5 +1,10 @@
 import { sanitizeProviderHeaders, type DeclarativeProviderConfig } from "@gateway/ai";
-import { GatewayError, geminiModelRoutePrefixes, publicInferencePaths } from "@gateway/contracts";
+import {
+  GatewayError,
+  geminiModelRoutePrefixes,
+  modelContextWindowSchema,
+  publicInferencePaths,
+} from "@gateway/contracts";
 import {
   authenticatesWithKey,
   joinProviderUrl,
@@ -148,16 +153,22 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>;
 }
 
-function readPositiveInt(value: unknown, min: number, max: number): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    const rounded = Math.trunc(value);
-    if (rounded >= min && rounded <= max) return rounded;
-  }
-  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
-    const parsed = Number(value.trim());
-    if (Number.isSafeInteger(parsed) && parsed >= min && parsed <= max) return parsed;
-  }
-  return null;
+function readTokenCount(value: unknown): number | undefined {
+  if (typeof value === "number") return value;
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) return Number(value);
+  return undefined;
+}
+
+function readContextWindow(value: unknown): number | undefined {
+  const count = readTokenCount(value);
+  return count === undefined ? undefined : modelContextWindowSchema.safeParse(count).data;
+}
+
+function readOutputLimit(value: unknown): number | undefined {
+  const count = readTokenCount(value);
+  if (count === undefined) return undefined;
+  const rounded = Math.trunc(count);
+  return rounded >= 1 && rounded <= 10_000_000 ? rounded : undefined;
 }
 
 function inferModelCapabilities(id: string, raw: Record<string, unknown>): string[] {
@@ -249,16 +260,16 @@ function parseDiscoveredModelsPayload(
 
     const topProvider = asRecord(rec.top_provider);
     const contextWindow =
-      readPositiveInt(rec.context_window, 1, 100_000_000) ??
-      readPositiveInt(rec.context_length, 1, 100_000_000) ??
-      readPositiveInt(rec.inputTokenLimit, 1, 100_000_000) ??
-      readPositiveInt(rec.max_context_length, 1, 100_000_000) ??
+      readContextWindow(rec.context_window) ??
+      readContextWindow(rec.context_length) ??
+      readContextWindow(rec.inputTokenLimit) ??
+      readContextWindow(rec.max_context_length) ??
       128_000;
     const maxOutputTokens =
-      readPositiveInt(rec.max_output_tokens, 1, 10_000_000) ??
-      readPositiveInt(rec.outputTokenLimit, 1, 10_000_000) ??
-      readPositiveInt(topProvider?.max_completion_tokens, 1, 10_000_000) ??
-      readPositiveInt(rec.max_completion_tokens, 1, 10_000_000) ??
+      readOutputLimit(rec.max_output_tokens) ??
+      readOutputLimit(rec.outputTokenLimit) ??
+      readOutputLimit(topProvider?.max_completion_tokens) ??
+      readOutputLimit(rec.max_completion_tokens) ??
       8_192;
 
     out.push({

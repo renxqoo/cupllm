@@ -2,11 +2,13 @@ import { expect, test } from "bun:test";
 import { RedisClient, type SQL } from "bun";
 import {
   createSettlementBatcher,
+  settleChargeBatch,
   reconcileAsyncTaskRefund,
   refundUsageCharge,
   recoverPendingSettlements,
   type QuotaGuard,
   type SettlementItem,
+  type SettlementBatcher,
 } from "@gateway/billing";
 import { fastUuidV7 } from "@gateway/db";
 import { runOrphanHoldsSweep } from "../../apps/worker/src/orphan-holds-job.ts";
@@ -26,6 +28,42 @@ async function seedFailedVideo(db: SQL, item: SettlementItem) {
   return taskId;
 }
 
+export async function settleWithWalletLocked(
+  db: SQL,
+  gateway: SettlementBatcher,
+  orgId: string,
+  items: readonly SettlementItem[],
+) {
+  const submitted: ReturnType<typeof gateway.submit>[] = [];
+  try {
+    await db.begin(async (tx) => {
+      await tx`SELECT 1 FROM public.wallets WHERE organization_id=${orgId}::uuid FOR UPDATE`;
+      await Promise.all(
+        items.map((item) => {
+          const ack = Promise.withResolvers<void>();
+          const payment = gateway.submit(item, ack.resolve);
+          submitted.push(payment);
+          return Promise.race([
+            ack.promise,
+            payment.then(() => {
+              throw new Error("Payment ended before the recovery receipt");
+            }),
+          ]);
+        }),
+      );
+      const rows =
+        await tx`SELECT request_id FROM public.pending_settlements WHERE organization_id=${orgId}::uuid AND state='final'`;
+      expect(rows.map((r: { request_id: string }) => r.request_id).sort()).toEqual(
+        items.map((item) => item.requestId).sort(),
+      );
+    });
+    return await Promise.all(submitted);
+  } catch (error) {
+    await Promise.allSettled(submitted);
+    throw error;
+  }
+}
+
 export function registerSettlementRetryCases(
   setup: () => Promise<{
     item: SettlementItem;
@@ -37,6 +75,47 @@ export function registerSettlementRetryCases(
     recover: (nowMs: number) => ReturnType<typeof recoverPendingSettlements>;
   }>,
 ) {
+  test("property: one malformed field in a valid journal envelope cannot debit the wallet or block its neighbor", async () => {
+    const { item, state, charge, infra, guard, recover, prefix } = await setup();
+    const client = new RedisClient(infra.redisUrl);
+    const pending = prefix + ":settlements:pending";
+    const unreadable = prefix + ":settlements:unreadable";
+    const corruptions = [
+      [item.modelId, null],
+      [item.operation, { value: item.operation }],
+      [item.operation, ""],
+      [item.status, null],
+      [item.customerCurrency, null],
+      [item.customerCostAtoms.toString(), "-1"],
+      [item.inputTokens!.toString(), "1.5"],
+      [item.outputTokens!.toString(), 11],
+    ] as const;
+    const bad = new Map<string, string>();
+    try {
+      await guard.settlementJournal!.record([item], 0);
+      const valid = String(await client.send("HGET", [pending, item.requestId]));
+      for (const [value, replacement] of corruptions) {
+        const id = fastUuidV7();
+        const copy = valid.replace(item.requestId, id).replace(item.id!, fastUuidV7());
+        const raw = copy.replace(JSON.stringify(value), JSON.stringify(replacement));
+        expect(raw, value).not.toBe(copy);
+        bad.set(id, raw);
+        await client.send("HSET", [pending, id, raw]);
+      }
+      expect(await recover(Date.now())).toEqual({ recovered: 1, refused: 0 });
+      expect(await recover(Date.now() + 3_600_001)).toEqual({ recovered: 0, refused: 0 });
+      expect(await state()).toEqual({ cash: "700", held: 0n, charges: [charge] });
+      expect(await client.send("HKEYS", [pending])).toEqual([]);
+      for (const [id, raw] of bad) expect(await client.send("HGET", [unreadable, id])).toBe(raw);
+    } finally {
+      if (bad.size) {
+        await client.send("HDEL", [unreadable, ...bad.keys()]);
+        await guard.settlementJournal!.forget([...bad.keys()]);
+      }
+      client.close();
+    }
+  });
+
   test.each([1, 2, 4])(
     "a failed video reconciled %i times before its charge arrives receives exactly one refund",
     async (attempts) => {
@@ -181,7 +260,12 @@ export function registerSettlementRetryCases(
           };
         },
       });
-      const batcher = createSettlementBatcher(denied, guard, { retryWindowMs: 0, lanes: 1 });
+      const batcher = createSettlementBatcher(denied, guard, {
+        retryWindowMs: 0,
+        lanes: 1,
+        highLoadThreshold: 2,
+        maxBatchSize: 3,
+      });
       const ids = jobs.map(({ item }) => item.requestId);
       const accepted = ids.filter((id) => id !== rejected);
       const signals: string[] = [];
@@ -211,6 +295,141 @@ export function registerSettlementRetryCases(
   );
 
   test.each([1, 3])(
+    "property: blocked quota synchronization permits the next %i wallet commits without releasing holds early",
+    async (count) => {
+      const jobs = await Promise.all(Array.from({ length: count * 2 }, () => setup()));
+      const { infra, guard } = jobs[0]!;
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let waiting = true;
+      let overlapping = false;
+      const batcher = createSettlementBatcher(
+        infra.gatewayDb,
+        {
+          ...guard,
+          async syncSettleBatch(requests) {
+            if (requests.some((request) => request.requestId === jobs.at(-1)!.item.requestId))
+              overlapping = waiting;
+            entered.resolve();
+            await release.promise;
+            return guard.syncSettleBatch(requests);
+          },
+        },
+        { lanes: 1, maxBatchSize: count },
+      );
+      const complete: string[] = [];
+      const submit = ({ item }: (typeof jobs)[number]) =>
+        batcher.submit(item).then((result) => complete.push(result.status));
+      const active = jobs.slice(0, count).map(submit);
+      try {
+        await entered.promise;
+        active.push(...jobs.slice(count).map(submit));
+        await waitFor(
+          async () => ((await jobs.at(-1)!.state()).charges.length ? true : null),
+          1500,
+        );
+        expect(complete).toEqual([]);
+        for (const { state, charge } of jobs)
+          expect(await state()).toEqual({ cash: "700", held: 300n, charges: [charge] });
+      } finally {
+        waiting = false;
+        release.resolve();
+        await batcher.drain();
+        await Promise.all(active);
+      }
+      expect(overlapping).toBe(false);
+      expect(complete).toEqual(jobs.map(() => "COMMITTED"));
+      for (const { state, charge } of jobs)
+        expect(await state()).toEqual({ cash: "700", held: 0n, charges: [charge] });
+    },
+  );
+
+  test.each([1, 3])(
+    "property: %i committed answers can be delivered while both Redis receipts are outstanding",
+    async (count) => {
+      const jobs = await Promise.all(Array.from({ length: count }, () => setup()));
+      const { infra, guard } = jobs[0]!;
+      const journal = guard.settlementJournal!;
+      const release = Promise.withResolvers<void>();
+      const entered = Promise.withResolvers<void>();
+      const batcher = createSettlementBatcher(
+        infra.gatewayDb,
+        {
+          ...guard,
+          settlementJournal: {
+            ...journal,
+            async record(items, deadline) {
+              await journal.record(items, deadline);
+              await release.promise;
+            },
+          },
+          async syncSettleBatch(requests) {
+            entered.resolve();
+            await release.promise;
+            return guard.syncSettleBatch(requests);
+          },
+        },
+        { lanes: 1, maxBatchSize: count },
+      );
+      const receipts: string[] = [];
+      const pending = jobs.map(({ item }) =>
+        batcher.submit(item, () => receipts.push(item.requestId)),
+      );
+      const ids = jobs.map(({ item }) => item.requestId).sort();
+      try {
+        await entered.promise;
+        for (const { state, charge } of jobs) expect((await state()).charges).toEqual([charge]);
+        expect([...receipts].sort()).toEqual(ids);
+      } finally {
+        release.resolve();
+        await batcher.drain();
+        await Promise.all(pending);
+      }
+      expect(receipts.sort()).toEqual(ids);
+    },
+  );
+
+  test.each([1, 3, 8])(
+    "property: a late Redis receipt for %i committed charges causes no redundant pending inserts",
+    async (count) => {
+      const jobs = await Promise.all(Array.from({ length: count }, () => setup()));
+      const { infra, guard } = jobs[0]!;
+      const journal = guard.settlementJournal!;
+      const release = Promise.withResolvers<void>();
+      let received = 0;
+      let inserts = 0;
+      const db = new Proxy(infra.gatewayDb, {
+        apply(target, self, args) {
+          if (/^\s*INSERT\s+INTO\s+public\.pending_settlements/i.test(args[0][0])) inserts++;
+          return Reflect.apply(target, self, args);
+        },
+      });
+      const batcher = createSettlementBatcher(db, {
+        ...guard,
+        settlementJournal: {
+          ...journal,
+          async record(items, deadline) {
+            await journal.record(items, deadline);
+            received += items.length;
+            await release.promise;
+          },
+        },
+      });
+      try {
+        const results = await Promise.all(jobs.map(({ item }) => batcher.submit(item)));
+        expect(results.map(({ status }) => status)).toEqual(jobs.map(() => "COMMITTED"));
+      } finally {
+        release.resolve();
+        await batcher.drain();
+      }
+      expect(received).toBe(count);
+      for (const { state, charge } of jobs)
+        expect(await state()).toEqual({ cash: "700", held: 0n, charges: [charge] });
+      expect(inserts).toBe(0);
+    },
+  );
+
+  test.each([1, 3])(
     "property: %i final answers acknowledged during a blocked wallet commit survive Redis loss",
     async (count) => {
       const jobs = await Promise.all(Array.from({ length: count }, () => setup()));
@@ -229,7 +448,11 @@ export function registerSettlementRetryCases(
           };
         },
       });
-      const batcher = createSettlementBatcher(delayed, guard);
+      const batcher = createSettlementBatcher(delayed, guard, {
+        highLoadThreshold: 2,
+        maxBatchSize: 3,
+        lanes: 1,
+      });
       const submit = () =>
         jobs.map(({ item }) =>
           batcher.submit(item, () => {
@@ -324,6 +547,7 @@ export function registerSettlementRetryCases(
         supplierCostUsdAtoms: 9007199254740993n,
         cacheWrite5mTokens: 13n,
         cacheWrite1hTokens: 17n,
+        cacheWrite12hTokens: 11n,
         cacheReadTokens: 0n,
         reasoningTokens: 3n,
         latencyMs: 128,
@@ -361,6 +585,8 @@ export function registerSettlementRetryCases(
           held: 0n,
           charges: [{ ...charge, supplier_cost_usd_atoms: "9007199254740993" }],
         });
+        const replay = await settleChargeBatch(infra.gatewayDb, [item]);
+        expect(replay.items).toMatchObject([{ status: "ALREADY_SETTLED", settledTokens: 59n }]);
         expect(bytes).toBeGreaterThan(0);
         expect(bytes).toBeLessThan(700);
       } finally {
@@ -377,14 +603,55 @@ export function registerSettlementRetryCases(
       const { item, state, charge, infra, guard, prefix, recover } = await setup();
       const redis = new RedisClient(infra.redisUrl);
       const due = Date.now() + delay;
-      const payload = JSON.stringify({ item, recoverAfterMs: delay === 0 ? 0 : due }, (_, v) =>
-        typeof v === "bigint" ? v.toString() : v,
+      const usage = { cache_write_tokens: "10", cache_write_12h_tokens: "3" };
+      const pending =
+        delay === 1
+          ? [
+              item.requestId,
+              item.organizationId,
+              item.id,
+              null,
+              item.apiKeyId,
+              item.modelId,
+              null,
+              null,
+              item.operation,
+              item.status,
+              item.customerCurrency,
+              null,
+              null,
+              null,
+              item.spendWindowKey,
+              null,
+              null,
+              { usage },
+              "7",
+              "11",
+              null,
+              "10",
+              "0",
+              null,
+              null,
+              "300",
+              "200",
+              "200",
+              "50",
+              null,
+              null,
+            ]
+          : { ...item, pricingSnapshot: { usage }, cacheWrite5mTokens: 10n };
+      const payload = JSON.stringify(
+        { item: pending, recoverAfterMs: delay === 0 ? 0 : due },
+        (_, v) => (typeof v === "bigint" ? v.toString() : v),
       );
       try {
         await redis.send("HSET", [prefix + ":settlements:pending", item.requestId, payload]);
         if (delay) expect(await recover(due - 1)).toEqual({ recovered: 0, refused: 0 });
         expect(await recover(due)).toEqual({ recovered: 1, refused: 0 });
         expect(await recover(due + 60_000)).toEqual({ recovered: 0, refused: 0 });
+        const [row] =
+          await infra.db`SELECT cache_write_5m_tokens::text AS standard,cache_write_12h_tokens::text AS extended FROM public.usage_charges WHERE request_id=${item.requestId}`;
+        expect(row).toEqual({ standard: "7", extended: "3" });
         expect(await state()).toEqual({ cash: "700", held: 0n, charges: [charge] });
       } finally {
         redis.close();

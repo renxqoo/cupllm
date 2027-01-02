@@ -6,12 +6,14 @@ import {
   createRedisQuotaGuard,
   createSettlementBatcher,
   creditTopup,
+  drainUsageDailyRollups,
   hydrateOrgBalance,
   recoverPendingSettlements,
   type QuotaGuard,
   type SettlementItem,
 } from "@gateway/billing";
 import { createDbPool, fastUuidV7, migrateDatabase } from "@gateway/db";
+import { settleWithWalletLocked } from "./settlement-retry-cases.ts";
 import { seedBillingOrg, startIsolatedPgRedis } from "./v6-test-infra.ts";
 
 let infra: Awaited<ReturnType<typeof startIsolatedPgRedis>>;
@@ -70,67 +72,77 @@ async function makeGroup(count: number) {
   return { items, orgId };
 }
 
-test("a resumed writer cannot acknowledge a new prefix while the worker owns the previous one", async () => {
-  const {
-    items: [item],
-  } = await makeGroup(1);
+async function checkpointPrefix(before: bigint, after: bigint) {
+  const { items } = await makeGroup(1);
+  const item = { ...items[0]!, outputTokens: before, customerCostAtoms: before * 10n };
   const gateway = createSettlementBatcher(infra.gatewayDb, guard);
-  expect(await gateway.checkpoint(item!)).toBe(true);
-  const entered = Promise.withResolvers<void>();
-  const resume = Promise.withResolvers<void>();
-  const workerDb = new Proxy(infra.workerDb, {
-    get: (db, k) =>
-      k === "begin"
-        ? async (...args: unknown[]) => {
-            entered.resolve();
-            await resume.promise;
-            return Reflect.apply(db.begin, db, args);
-          }
-        : Reflect.get(db, k),
-  });
-  const work = recoverPendingSettlements(workerDb, guard, Date.now() + 60_000);
-  const later = { ...item!, outputTokens: 50n, customerCostAtoms: 500n };
-  let whileClaimed;
-  let lateFinal;
-  try {
-    await Promise.race([
-      entered.promise,
-      work.then(() => {
-        throw new Error("worker did not start settlement");
-      }),
-    ]);
-    whileClaimed = await gateway.checkpoint(later);
-    lateFinal = await gateway.submit({ ...later, errorCode: null }, undefined, "stream");
-    await gateway.drain();
-  } finally {
-    resume.resolve();
-    await work;
-  }
-  expect(whileClaimed).toBe(false);
-  expect(lateFinal).toMatchObject({ status: "ERROR", errorCode: "settlement_claimed" });
-  expect(await gateway.checkpoint(later)).toBe(false);
-  const rows =
-    await infra.db`SELECT output_tokens::text AS tokens FROM public.usage_charges WHERE request_id=${item!.requestId}::uuid`;
-  expect(rows.map((r: { tokens: string }) => r.tokens)).toEqual(["1"]);
-});
+  expect(await gateway.checkpoint(item)).toBe(true);
+  const later = { ...item, outputTokens: after, customerCostAtoms: after * 10n };
+  return { item, gateway, later };
+}
 
-test("a checkpoint cannot replace a final charge left for recovery", async () => {
-  const {
-    items: [item],
-  } = await makeGroup(1);
-  const gateway = createSettlementBatcher(infra.gatewayDb, guard);
-  expect(await gateway.checkpoint(item!)).toBe(true);
-  await guard.settlementJournal!.record(
-    [{ ...item!, outputTokens: 99n, customerCostAtoms: 990n, errorCode: null }],
-    0,
-  );
-  const accepted = await gateway.checkpoint(item!);
-  await recoverPendingSettlements(infra.workerDb, guard, Date.now() + 60_000);
-  expect(accepted).toBe(false);
+async function expectPrefix({ requestId, organizationId }: SettlementItem, tokens: bigint) {
   const rows =
-    await infra.db`SELECT output_tokens::text AS tokens FROM public.usage_charges WHERE request_id=${item!.requestId}::uuid`;
-  expect(rows.map((r: { tokens: string }) => r.tokens)).toEqual(["99"]);
-});
+    await infra.db`SELECT output_tokens::text AS tokens FROM public.usage_charges WHERE request_id=${requestId}::uuid`;
+  expect([...rows]).toEqual([{ tokens: String(tokens) }]);
+  const wallet = await hydrateOrgBalance(infra.db, organizationId);
+  expect(wallet.cashAtoms).toBe(1_000_000n - tokens * 10n);
+  expect((await guard.inspectOrgState(organizationId))?.holdsCount).toBe(0);
+}
+
+const prefixes = [1n, 50n, 99n].flatMap((before) =>
+  [1n, 50n, 99n].map((after) => ({ before, after })),
+);
+
+test.each(prefixes)(
+  "a resumed writer cannot overwrite a claimed prefix ($before → $after)",
+  async ({ before, after }) => {
+    const { item, gateway, later } = await checkpointPrefix(before, after);
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const workerDb = new Proxy(infra.workerDb, {
+      get: (db, k) =>
+        k === "begin"
+          ? async (...args: unknown[]) => {
+              entered.resolve();
+              await resume.promise;
+              return Reflect.apply(db.begin, db, args);
+            }
+          : Reflect.get(db, k),
+    });
+    const work = recoverPendingSettlements(workerDb, guard, Date.now() + 60_000);
+    try {
+      await Promise.race([
+        entered.promise,
+        work.then(() => {
+          throw new Error("worker did not start settlement");
+        }),
+      ]);
+      expect(await gateway.checkpoint(later)).toBe(false);
+      const lateFinal = await gateway.submit({ ...later, errorCode: null }, undefined, "stream");
+      expect(lateFinal).toMatchObject({ status: "ERROR", errorCode: "settlement_claimed" });
+    } finally {
+      resume.resolve();
+      await work;
+    }
+    expect(await gateway.checkpoint(later)).toBe(false);
+    await gateway.drain();
+    await expectPrefix(item, before);
+  },
+);
+
+test.each(prefixes)(
+  "a checkpoint cannot replace a final charge left for recovery ($before → $after)",
+  async ({ before, after }) => {
+    const { item, gateway, later } = await checkpointPrefix(before, after);
+    await guard.settlementJournal!.record([{ ...later, errorCode: null }], 0);
+    const accepted = await gateway.checkpoint(item);
+    await recoverPendingSettlements(infra.workerDb, guard, Date.now() + 60_000);
+    expect(accepted).toBe(false);
+    await gateway.drain();
+    await expectPrefix(item, after);
+  },
+);
 
 test.each([1, 8, 64, 256])(
   "with %i concurrent streams, each delivered prefix replaces the previous amount and only one debit survives replay",
@@ -192,27 +204,21 @@ test.each([1, 8, 64, 256])(
   },
 );
 
-test("a lost Redis connection cannot let a final submission bypass stream ownership checks", async () => {
-  const {
-    items: [item],
-  } = await makeGroup(1);
-  const gateway = createSettlementBatcher(infra.gatewayDb, guard);
-  expect(await gateway.checkpoint(item!)).toBe(true);
-  const isolated = createRedisQuotaGuard(infra.redisUrl, { keyPrefix });
-  await isolated.close();
-  const resumed = createSettlementBatcher(infra.gatewayDb, isolated);
-  const late = await resumed.submit(
-    { ...item!, outputTokens: 77n, customerCostAtoms: 770n, errorCode: null },
-    undefined,
-    "stream",
-  );
-  await resumed.drain();
-  await recoverPendingSettlements(infra.workerDb, guard, Date.now() + 60_000);
-  expect(late).toMatchObject({ status: "ERROR", errorCode: "billing_unavailable" });
-  const rows =
-    await infra.db`SELECT output_tokens::text AS tokens FROM public.usage_charges WHERE request_id=${item!.requestId}::uuid`;
-  expect(rows.map((r: { tokens: string }) => r.tokens)).toEqual(["1"]);
-});
+test.each([...prefixes, { before: 1n, after: 77n }])(
+  "loss of Redis cannot bypass stream ownership ($before → $after)",
+  async ({ before, after }) => {
+    const { item, gateway, later } = await checkpointPrefix(before, after);
+    await gateway.drain();
+    const isolated = createRedisQuotaGuard(infra.redisUrl, { keyPrefix });
+    await isolated.close();
+    const resumed = createSettlementBatcher(infra.gatewayDb, isolated);
+    const late = await resumed.submit({ ...later, errorCode: null }, undefined, "stream");
+    await resumed.drain();
+    await recoverPendingSettlements(infra.workerDb, guard, Date.now() + 60_000);
+    expect(late).toMatchObject({ status: "ERROR", errorCode: "billing_unavailable" });
+    await expectPrefix(item, before);
+  },
+);
 
 test.each(["empty", "stale"] as const)(
   "a crashed gateway and %s Redis must not lose the last acknowledged stream prefix",
@@ -615,57 +621,62 @@ test("mixed checkpoints with and without a charge ID preserve ownership and allo
   expect((await hydrateOrgBalance(infra.db, orgId)).cashAtoms).toBe(999950n);
 });
 
-test("replaying paid requests between Redis and PostgreSQL cleanup cannot debit a second time", async () => {
-  const { items, orgId } = await makeGroup(8);
-  const journal = guard.settlementJournal!;
-  const entered = Promise.withResolvers<void>();
-  const resume = Promise.withResolvers<void>();
-  const paused = {
-    ...guard,
-    settlementJournal: {
-      ...journal,
-      async forget(ids: readonly string[]) {
-        await journal.forget(ids);
-        entered.resolve();
-        await resume.promise;
+test.each([1, 3, 8])(
+  "replaying %i payments between Redis and PostgreSQL cleanup cannot debit twice",
+  async (count) => {
+    const { items, orgId } = await makeGroup(count);
+    const journal = guard.settlementJournal!;
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const paused = {
+      ...guard,
+      settlementJournal: {
+        ...journal,
+        async forget(ids: readonly string[]) {
+          await journal.forget(ids);
+          entered.resolve();
+          await resume.promise;
+        },
       },
-    },
-  };
-  const gateway = createSettlementBatcher(infra.gatewayDb, paused, { maxBatchSize: 8 });
-  const payments = await Promise.all(items.map((item) => gateway.submit(item)));
-  const draining = gateway.drain();
-  try {
-    expect(payments.map((payment) => payment.status)).toEqual(Array(8).fill("COMMITTED"));
-    await Promise.race([
-      entered.promise,
-      draining.then(() => {
-        throw new Error("Shutdown returned before cleanup");
-      }),
-    ]);
-    expect(await recoverPendingSettlements(infra.workerDb, guard, Date.now() + 60_000)).toEqual({
-      recovered: 8,
-      refused: 0,
-    });
-  } finally {
-    resume.resolve();
-    await draining;
-  }
-  const [row] = await infra.db`
+    };
+    const gateway = createSettlementBatcher(infra.gatewayDb, paused, { maxBatchSize: count });
+    let draining: Promise<void> | undefined;
+    try {
+      const payments = await settleWithWalletLocked(infra.db, gateway, orgId, items);
+      draining = gateway.drain();
+      expect(payments.map((payment) => payment.status)).toEqual(Array(count).fill("COMMITTED"));
+      await Promise.race([
+        entered.promise,
+        draining.then(() => {
+          throw new Error("Shutdown returned before cleanup");
+        }),
+      ]);
+      expect(await recoverPendingSettlements(infra.workerDb, guard, Date.now() + 60_000)).toEqual({
+        recovered: count,
+        refused: 0,
+      });
+    } finally {
+      resume.resolve();
+      await (draining ?? gateway.drain());
+    }
+    const [row] = await infra.db`
     SELECT count(*)::int AS charges, count(DISTINCT request_id)::int AS requests,
       sum(customer_cost_atoms)::text AS total FROM public.usage_charges WHERE organization_id=${orgId}::uuid
   `;
-  expect(row).toMatchObject({ charges: 8, requests: 8, total: "360" });
-  expect((await hydrateOrgBalance(infra.db, orgId)).cashAtoms).toBe(999640n);
-  expect(await guard.inspectOrgState(orgId)).toMatchObject({
-    availAtoms: 999640n,
-    reservedAtoms: 0n,
-    holdsCount: 0,
-  });
-  expect(await recoverPendingSettlements(infra.workerDb, guard, Date.now() + 120_000)).toEqual({
-    recovered: 0,
-    refused: 0,
-  });
-});
+    const total = BigInt(5 * count * (count + 1));
+    expect(row).toMatchObject({ charges: count, requests: count, total: String(total) });
+    expect((await hydrateOrgBalance(infra.db, orgId)).cashAtoms).toBe(1_000_000n - total);
+    expect(await guard.inspectOrgState(orgId)).toMatchObject({
+      availAtoms: 1_000_000n - total,
+      reservedAtoms: 0n,
+      holdsCount: 0,
+    });
+    expect(await recoverPendingSettlements(infra.workerDb, guard, Date.now() + 120_000)).toEqual({
+      recovered: 0,
+      refused: 0,
+    });
+  },
+);
 
 test("0021 cannot move a mismatched 0020 payload to a different request or wallet", async () => {
   await infra.db.unsafe("CREATE DATABASE settlement_conflict");
@@ -723,4 +734,64 @@ test("recovering a backlog does not scan every due charge again for each page", 
   expect(cost.visits).toBeGreaterThanOrEqual(count);
   expect(cost.visits).toBeLessThan(count * 6);
   expect((await hydrateOrgBalance(infra.db, orgId)).cashAtoms).toBe(959040n);
+});
+
+test("property: migration splits only verified 12h writes and never replays the rolled prefix", async () => {
+  await infra.db.unsafe("CREATE DATABASE ttl_history");
+  const db = createDbPool(new URL("/ttl_history", infra.databaseUrl).toString(), "migration");
+  try {
+    await migrateDatabase(db, 2026123101);
+    const { orgId } = await seedBillingOrg(db, 1, "USD");
+    const day = new Date().toISOString().slice(0, 10);
+    const cases = [
+      [10, 3, 3],
+      [6, 6, 6],
+      [7, 8, 0],
+      [4, 0, 0],
+      [9, 2, 0],
+    ] as const;
+    const ids = [];
+    for (const [w, l] of cases) {
+      const usage = {
+        cache_write_tokens: String(w === 9 ? 8 : w),
+        cache_write_12h_tokens: String(l),
+      };
+      const snapshot = { usage, reported_usage: { ...usage, cache_write_12h_tokens: "1" } };
+      const id = fastUuidV7();
+      ids.push(id);
+      const [row] =
+        await db`INSERT INTO public.pricing_snapshots(digest,snapshot) VALUES (uuid_send(${id}::uuid),${db.json(snapshot)}) RETURNING id`;
+      await db`INSERT INTO public.usage_charges (id,request_id,organization_id,model_id,operation,status,customer_currency,customer_cost_atoms,cash_deducted_atoms,cache_write_5m_tokens,pricing_snapshot_id,pricing_snapshot,created_at)
+        VALUES (${id},${fastUuidV7()},${orgId},${modelId},'chat','SETTLED','USD',29,29,${w},${w === 6 ? null : row.id},${w === 6 ? db.json(snapshot) : null},${day}::date::timestamp AT TIME ZONE 'UTC')`;
+    }
+    await db`INSERT INTO public.usage_daily_rollups(day,organization_id,api_key_id,model_id,channel_id,customer_currency,request_count,customer_cost_atoms)
+      VALUES (${day},${orgId},'00000000-0000-0000-0000-000000000000',${modelId},'00000000-0000-0000-0000-000000000000','USD',1,29)`;
+    await db`UPDATE public.platform_settings SET value=(SELECT jsonb_build_object('last_commit_xid',commit_xid::text,'last_id',id::text) FROM public.usage_charges WHERE id=${ids[0]!}) WHERE key='usage_rollup_watermark'`;
+    const pendingId = fastUuidV7();
+    const payload = Array<unknown>(28).fill(null);
+    payload[14] = { usage: { cache_write_tokens: "10", cache_write_12h_tokens: "3" } };
+    payload[18] = "10";
+    payload[22] = "29";
+    await db`INSERT INTO public.pending_settlements (request_id,organization_id,state,payload,recover_after_ms) VALUES (${pendingId},${orgId},'refused',${JSON.stringify(payload)},0)`;
+    await migrateDatabase(db);
+    const [upgraded] =
+      await db`SELECT state,payload::json->>18 AS standard,payload::json->>28 AS extended,payload::json->>22 AS cost FROM public.pending_settlements WHERE request_id=${pendingId}`;
+    expect(upgraded).toEqual({ state: "refused", standard: "7", extended: "3", cost: "29" });
+    const totals = async () =>
+      (
+        await db`SELECT cache_write_5m_tokens::text AS standard,cache_write_12h_tokens::text AS extended,customer_cost_atoms::text AS cost FROM public.usage_daily_rollups`
+      )[0];
+    expect(await totals()).toEqual({ standard: "7", extended: "3", cost: "29" });
+    await drainUsageDailyRollups(db, 1);
+    await drainUsageDailyRollups(db);
+    expect(await totals()).toEqual({ standard: "27", extended: "9", cost: "145" });
+    for (const [index, [w, , l]] of cases.entries()) {
+      const [charge] =
+        await db`SELECT cache_write_5m_tokens::text AS standard,cache_write_12h_tokens::text AS extended,customer_cost_atoms::text AS cost FROM public.usage_charges WHERE id=${ids[index]!}`;
+      expect(charge).toEqual({ standard: String(w - l), extended: String(l), cost: "29" });
+    }
+  } finally {
+    await db.close({ timeout: 2 });
+    await infra.db.unsafe("DROP DATABASE ttl_history");
+  }
 });

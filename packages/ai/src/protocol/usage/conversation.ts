@@ -1,4 +1,5 @@
-import { cacheMarkOwners, CACHE_MARK_FIELDS, requestedCacheWrites } from "./controls.ts";
+import { visitCacheMarkOwners, CACHE_MARK_FIELDS, requestedCacheWrites } from "./controls.ts";
+import { exactJsonReplacer } from "../wire/json.ts";
 import { optionalObject } from "../../values/errors.ts";
 import type { Operation } from "../../values/vocabulary.ts";
 
@@ -84,16 +85,35 @@ export type ConversationHistory = {
   }[];
 };
 
+const EMPTY_CONTEXT_BY_OP: Partial<Record<Operation, string>> = {
+  chat: '["chat",[]]',
+  messages: '["messages",[]]',
+  responses: '["responses",[]]',
+  gemini: '["gemini",[]]',
+};
+
 function historyWriter(body: Record<string, unknown>) {
-  const marked = new Set(
-    Array.from(cacheMarkOwners(body)).filter((owner) =>
-      CACHE_MARK_FIELDS.some((field) => field in owner),
-    ),
-  );
-  function omitMark(this: Record<string, unknown>, key: string, child: unknown) {
-    return marked.has(this) && CACHE_MARK_FIELDS.some((field) => field === key) ? undefined : child;
+  const markedOwners: Record<string, unknown>[] = [];
+  visitCacheMarkOwners(body, (owner) => {
+    if ("cache_control" in owner || "prompt_cache_breakpoint" in owner) {
+      markedOwners.push(owner);
+    }
+    return false;
+  });
+  const exact = exactJsonReplacer(body);
+  if (markedOwners.length === 0 && !exact) {
+    return (value: unknown) => JSON.stringify(value) ?? "null";
   }
-  return (value: unknown) => JSON.stringify(value, marked.size ? omitMark : undefined) ?? "null";
+  if (markedOwners.length === 0) {
+    return (value: unknown) => JSON.stringify(value, exact) ?? "null";
+  }
+  const markedSet = new Set(markedOwners);
+  function omitMark(this: Record<string, unknown>, key: string, child: unknown) {
+    if (markedSet.has(this) && (key === "cache_control" || key === "prompt_cache_breakpoint"))
+      return undefined;
+    return exact ? exact.call(this, key, child) : child;
+  }
+  return (value: unknown) => JSON.stringify(value, omitMark) ?? "null";
 }
 
 export function conversationHistory(
@@ -102,22 +122,52 @@ export function conversationHistory(
 ): ConversationHistory | undefined {
   const conversation = conversationTurns(operation, body);
   if (!conversation || conversation.turns.length === 0) return undefined;
-  if (
-    REWRITES_CONTEXT.some(
-      (field) => body[field] !== undefined && body[field] !== null && body[field] !== "disabled",
-    )
-  )
-    return undefined;
+  for (let i = 0; i < REWRITES_CONTEXT.length; i++) {
+    const val = body[REWRITES_CONTEXT[i]!];
+    if (val !== undefined && val !== null && val !== "disabled") return undefined;
+  }
   const stableText = historyWriter(body);
-  const context = Object.entries(body).filter(
-    ([field]) => !UNMEASURED_FIELDS.has(field) && !CACHE_MARK_FIELDS.some((mark) => mark === field),
-  );
-  return {
-    context: stableText([operation, context]),
-    turns: conversation.turns.map((value) => ({
+  let contextEntries: [string, unknown][] | null = null;
+  for (const field in body) {
+    if (!Object.hasOwn(body, field)) continue;
+    if (
+      UNMEASURED_FIELDS.has(field) ||
+      field === CACHE_MARK_FIELDS[0] ||
+      field === CACHE_MARK_FIELDS[1]
+    )
+      continue;
+    contextEntries ??= [];
+    contextEntries.push([field, body[field]]);
+  }
+  let contextText: string;
+  if (!contextEntries) {
+    contextText = EMPTY_CONTEXT_BY_OP[operation] ?? stableText([operation, []]);
+  } else {
+    const exact = exactJsonReplacer(body);
+    if (exact) {
+      for (let i = 0; i < contextEntries.length; i++) {
+        const entry = contextEntries[i]!;
+        entry[1] = exact.call(body, entry[0], entry[1]);
+      }
+    }
+    contextText = stableText([operation, contextEntries]);
+  }
+  const rawTurns = conversation.turns;
+  const turns: {
+    readonly value: unknown;
+    readonly text: string;
+    readonly fromModel: boolean;
+  }[] = [];
+  for (let i = 0; i < rawTurns.length; i++) {
+    const value = rawTurns[i];
+    turns.push({
       value,
       text: stableText(value),
       fromModel: isModelTurn(value),
-    })),
+    });
+  }
+  return {
+    context: contextText,
+    turns,
   };
 }

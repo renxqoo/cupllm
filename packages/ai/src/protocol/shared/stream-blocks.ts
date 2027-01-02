@@ -4,6 +4,20 @@ import type { StreamDelta, StreamTool, StreamWriterContext } from "../ir/stream.
 
 const maxBlocks = 4096;
 
+export class FragmentSize {
+  bytes = 0;
+  private high = false;
+
+  append(text: string): number {
+    if (!text) return 0;
+    const paired = this.high && (text.charCodeAt(0) & 0xfc00) === 0xdc00;
+    this.high = (text.charCodeAt(text.length - 1) & 0xfc00) === 0xd800;
+    const delta = Buffer.byteLength(text) - (paired ? 2 : 0);
+    this.bytes += delta;
+    return delta;
+  }
+}
+
 export interface StreamBlock {
   index: number;
   readonly type: StreamDelta["type"];
@@ -11,7 +25,17 @@ export interface StreamBlock {
 }
 
 export type ContentBlock = StreamBlock & { readonly tool?: undefined };
-export type ToolBlock = StreamBlock & { readonly tool: StreamTool };
+export type ToolBlock = StreamBlock & {
+  readonly tool: StreamTool;
+  argumentSize: FragmentSize | undefined;
+  readonly nameSize: FragmentSize;
+  alias?: string | undefined;
+};
+
+export function publishTool(tool: StreamTool): StreamTool {
+  tool.id ||= newCallId();
+  return tool;
+}
 
 interface BlockOptions {
   readonly positional: boolean;
@@ -26,7 +50,7 @@ export class StreamBlocks {
   private count = 0;
 
   constructor(
-    private readonly ctx: Pick<StreamWriterContext, "delivery" | "output">,
+    private readonly ctx: Pick<StreamWriterContext, "output">,
     private readonly options: BlockOptions,
   ) {}
 
@@ -58,33 +82,54 @@ export class StreamBlocks {
     return { block, first: true };
   }
 
-  openTool(delta: StreamDelta): { block: ToolBlock; first: boolean } {
-    const { delivery, output } = this.ctx;
-    output.retain(
-      Buffer.byteLength(delta.text) +
-        (delta.name ? Buffer.byteLength(delta.name) : 0) +
-        (delta.id ? Buffer.byteLength(delta.id) : 0),
-    );
+  openTool(delta: StreamDelta, published?: ToolBlock): { block: ToolBlock; first: boolean } {
+    const { output } = this.ctx;
     let block = this.toolsBySource.get(delta.index);
     const first = !block;
     if (!block) {
       const tool = { id: "", name: "", args: "" };
       if (this.options.defersTools) this.countBlock();
       block = {
-        index: this.options.defersTools ? -1 : this.reserve(),
+        index: this.options.defersTools ? (delta.toolOrder ?? delta.index) : this.reserve(),
         type: "tool",
         text: "",
         tool,
+        argumentSize: new FragmentSize(),
+        nameSize: new FragmentSize(),
       };
       this.toolsBySource.set(delta.index, block);
       if (!this.options.defersTools) this.last = block;
     }
     const { tool } = block;
-    if (delta.id) tool.id = delta.id;
-    else if (delivery !== "interleaved") tool.id ||= newCallId();
-    if (delta.name) tool.name += delta.name;
-    tool.args += delta.text;
+    if (block.argumentSize) tool.args += delta.text;
+    if (block === published) {
+      if (delta.name || (delta.id && delta.id !== tool.id)) output.adaptations.add("tool_identity");
+      return { block, first };
+    }
+    if (delta.id && delta.id !== tool.id) {
+      output.retain(Buffer.byteLength(delta.id));
+      tool.id = delta.id;
+    }
+    if (delta.name) {
+      output.retain(block.nameSize.append(delta.name));
+      const raw = (block.alias ?? tool.name) + delta.name;
+      tool.name = output.restoreToolName(raw);
+      block.alias = tool.name === raw ? undefined : raw;
+      if (block.alias)
+        output.retain(Math.max(0, Buffer.byteLength(tool.name) - Buffer.byteLength(raw)));
+    }
     return { block, first };
+  }
+
+  retainArguments(block: ToolBlock, text: string): void {
+    if (block.argumentSize && text) this.ctx.output.retain(block.argumentSize.append(text));
+  }
+
+  releaseArguments(block: ToolBlock): void {
+    if (!block.argumentSize) return;
+    this.ctx.output.release(block.argumentSize.bytes);
+    block.argumentSize = undefined;
+    block.tool.args = "";
   }
 
   private countBlock(): void {
@@ -93,11 +138,11 @@ export class StreamBlocks {
   }
 
   placeDeferredTools(): ToolBlock[] {
-    return [...this.toolsBySource]
-      .sort(([left], [right]) => left - right)
-      .map(([, block]) => {
+    return [...this.toolsBySource.values()]
+      .sort((left, right) => left.index - right.index)
+      .map((block) => {
         block.index = this.nextIndex++;
-        block.tool.id ||= newCallId();
+        publishTool(block.tool);
         return block;
       });
   }

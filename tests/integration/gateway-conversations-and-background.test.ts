@@ -167,8 +167,34 @@ describe("background responses", () => {
     expect(JSON.stringify(upstream.requests[1].messages)).toContain("claude says hi");
   });
 
-  test("a dropped stream resumes after the last event, on another gateway, without gaps", async () => {
-    const { rawKey } = await seedCustomer();
+  async function checkReplay(rawKey: string, all: Json[]) {
+    const id = all[0].response.id;
+    for (const instance of [0, 1]) {
+      for (const cursor of [
+        undefined,
+        ...all.map((event) => event.sequence_number),
+        Number.MAX_SAFE_INTEGER,
+      ]) {
+        const query = cursor === undefined ? "" : `&starting_after=${cursor}`;
+        const replay = await call(
+          rawKey,
+          "GET",
+          `/v1/responses/${id}?stream=true${query}`,
+          undefined,
+          instance,
+        );
+        const wire = await replay.text();
+        expect(replay.status, wire).toBe(200);
+        const expected = all.filter(
+          (event) => cursor === undefined || event.sequence_number > cursor,
+        );
+        expect(events(wire), `gateway ${instance}, cursor ${cursor}`).toEqual(expected);
+      }
+    }
+  }
+
+  test("property: a dropped stream resumes on either gateway with exactly the suffix after every cursor", async () => {
+    const { rawKey, orgId } = await seedCustomer();
     const release = holdUpstream();
     const abort = new AbortController();
     const response = await call(
@@ -181,13 +207,20 @@ describe("background responses", () => {
     );
     const reader = response.body!.getReader();
     let wire = "";
-    while (!wire.includes('"first "'))
-      wire += new TextDecoder().decode((await reader.read()).value);
-    abort.abort();
+    try {
+      while (!wire.includes('"first "')) {
+        const part = await reader.read();
+        if (part.done) throw new Error("Background stream ended before first content");
+        wire += new TextDecoder().decode(part.value);
+      }
+    } finally {
+      abort.abort();
+      reader.releaseLock();
+      release();
+    }
     const seen = events(wire.slice(0, wire.lastIndexOf("\n\n") + 2));
     const last = seen.at(-1);
     const id = seen[0].response.id;
-    release();
     const resumed = await call(
       rawKey,
       "GET",
@@ -202,13 +235,48 @@ describe("background responses", () => {
       .filter((event) => event.type === "response.output_text.delta")
       .map((event) => event.delta);
     expect(text.join("")).toBe("first second");
-    const replay = await call(rawKey, "GET", `/v1/responses/${id}?stream=true`);
-    expect(events(await replay.text())).toHaveLength(all.length);
+    await checkReplay(rawKey, all);
+    const { db } = infra!;
+    await db`
+      DELETE FROM public.stored_response_events e USING public.stored_responses r
+      WHERE e.response_id = r.id AND r.organization_id = ${orgId}::uuid
+        AND e.first_sequence > ${last.sequence_number}
+    `;
+    await db`
+      UPDATE public.stored_responses SET status = 'in_progress', heartbeat_at = now() - interval '2 minutes'
+      WHERE organization_id = ${orgId}::uuid
+    `;
+    const interrupted = await call(rawKey, "GET", `/v1/responses/${id}?stream=true`);
+    const partial = events(await interrupted.text());
+    expect(partial.slice(0, -1)).toEqual(seen);
+    expect(partial.at(-1)).toMatchObject({
+      type: "response.failed",
+      sequence_number: last.sequence_number + 1,
+      response: { id, status: "failed" },
+    });
+    await checkReplay(rawKey, partial);
+    await db`DELETE FROM public.stored_response_events e USING public.stored_responses r
+      WHERE e.response_id = r.id AND r.organization_id = ${orgId}::uuid`;
+    const path = `/v1/responses/${id}?stream=true`;
+    const empty = await call(rawKey, "GET", path);
+    const first = events(await empty.text());
+    expect(empty.status).toBe(200);
+    expect(first).toMatchObject([
+      { type: "response.failed", sequence_number: 0, response: { id, status: "failed" } },
+    ]);
+    await checkReplay(rawKey, first);
+    await db`UPDATE public.stored_responses SET created_at = now() - interval '2 days', heartbeat_at = now() - interval '2 days' WHERE organization_id=${orgId}::uuid`;
+    const expired = await call(rawKey, "GET", path);
+    expect(expired.status).toBe(400);
+    expect(await expired.text()).toContain("response_stream_expired");
   });
 
-  test("symptom: events that could not be saved at once were missing when the stream was resumed", async () => {
-    const { db } = infra!;
-    await db.unsafe(`
+  test.each([200, 400])(
+    "property: temporary event write failures preserve the exact replay after upstream HTTP %i",
+    async (status) => {
+      const { db } = infra!;
+      upstream.status = status;
+      await db.unsafe(`
       CREATE SEQUENCE public.refused_event_writes;
       GRANT USAGE ON SEQUENCE public.refused_event_writes TO PUBLIC;
       CREATE FUNCTION public.refuse_event_write() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -221,35 +289,41 @@ describe("background responses", () => {
       CREATE TRIGGER refuse_event_write BEFORE INSERT ON public.stored_response_events
         FOR EACH ROW EXECUTE FUNCTION public.refuse_event_write();
     `);
-    try {
-      const { rawKey } = await seedCustomer();
-      const response = await call(rawKey, "POST", "/v1/responses", {
-        model: CLAUDE,
-        background: true,
-        stream: true,
-        input: "hi",
-      });
-      const received = events(await response.text());
-      expect(received.map((event) => event.sequence_number)).toEqual(
-        received.map((_, index) => index),
-      );
-      expect(received.at(-1)).toMatchObject({ type: "response.completed" });
-      const [writes] = await db<{ last_value: string }[]>`
+      try {
+        const { rawKey } = await seedCustomer();
+        const response = await call(rawKey, "POST", "/v1/responses", {
+          model: CLAUDE,
+          background: true,
+          stream: true,
+          input: "hi",
+        });
+        const received = events(await response.text());
+        expect(received.map((event) => event.sequence_number)).toEqual(
+          received.map((_, index) => index),
+        );
+        expect(received.at(-1)).toMatchObject({
+          type: status === 200 ? "response.completed" : "response.failed",
+        });
+        await checkReplay(rawKey, received);
+        const [writes] = await db<{ last_value: string }[]>`
         SELECT last_value::text FROM public.refused_event_writes
       `;
-      expect(Number(writes!.last_value)).toBeGreaterThan(2);
-    } finally {
-      await db.unsafe(`
+        expect(Number(writes!.last_value)).toBeGreaterThan(2);
+      } finally {
+        await db.unsafe(`
         DROP TRIGGER refuse_event_write ON public.stored_response_events;
         DROP FUNCTION public.refuse_event_write();
         DROP SEQUENCE public.refused_event_writes;
       `);
-    }
-  });
+      }
+    },
+  );
 
-  test("symptom: a paid background answer was lost when the database refused it at first", async () => {
-    const { db } = infra!;
-    await db.unsafe(`
+  test.each([false, true])(
+    "property: a paid background answer survives refused writes exactly once (stream=%s)",
+    async (stream) => {
+      const { db } = infra!;
+      await db.unsafe(`
       CREATE SEQUENCE public.refused_results;
       GRANT USAGE ON SEQUENCE public.refused_results TO PUBLIC;
       CREATE FUNCTION public.refuse_result() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -263,63 +337,89 @@ describe("background responses", () => {
         FOR EACH ROW WHEN (NEW.status IN ('completed', 'failed') AND OLD.status = 'in_progress')
         EXECUTE FUNCTION public.refuse_result();
     `);
-    try {
-      const { orgId, rawKey } = await seedCustomer();
-      const response = await call(rawKey, "POST", "/v1/responses", {
-        model: CLAUDE,
-        background: true,
-        input: "hi",
-      });
-      const { id } = (await response.json()) as Json;
-      expect(await settledStatus(rawKey, id)).toMatchObject({ status: "completed" });
-      const stored = await (await call(rawKey, "GET", `/v1/responses/${id}`, undefined, 1)).json();
-      expect(JSON.stringify(stored)).toContain("claude says hi");
-      expect(await charges(orgId)).toHaveLength(1);
-    } finally {
-      await db.unsafe(`
+      try {
+        const { orgId, rawKey } = await seedCustomer();
+        const response = await call(rawKey, "POST", "/v1/responses", {
+          model: CLAUDE,
+          background: true,
+          stream,
+          input: "hi",
+        });
+        const { id } = stream
+          ? events(await response.text()).at(-1).response
+          : ((await response.json()) as Json);
+        expect(await settledStatus(rawKey, id)).toMatchObject({ status: "completed" });
+        const stored = await (
+          await call(rawKey, "GET", `/v1/responses/${id}`, undefined, 1)
+        ).json();
+        expect(stored).toMatchObject({
+          id,
+          status: "completed",
+          output: [{ content: [{ text: stream ? "first second" : "claude says hi" }] }],
+        });
+        expect([...(await charges(orgId))]).toEqual([{ response_id: id, output_tokens: "5" }]);
+        const [writes] = await db<{ last_value: string }[]>`
+        SELECT last_value::text FROM public.refused_results
+      `;
+        expect(Number(writes!.last_value)).toBeGreaterThan(2);
+      } finally {
+        await db.unsafe(`
         DROP TRIGGER refuse_result ON public.stored_responses;
         DROP FUNCTION public.refuse_result();
         DROP SEQUENCE public.refused_results;
       `);
-    }
-  });
-
-  test("a background answer saved just before the connection broke is added to its conversation once", async () => {
-    const { rawKey } = await seedCustomer();
-    const created = (await (await call(rawKey, "POST", "/v1/conversations", {})).json()) as Json;
-    const db = infra!.gatewayDb;
-    const begin = db.begin;
-    let broken = 0;
-    db.begin = (async (...args: unknown[]) => {
-      const result = await Reflect.apply(begin, db, args);
-      if (typeof args[0] === "function" && broken === 0) {
-        broken += 1;
-        throw Object.assign(new Error("closed"), { code: "ERR_POSTGRES_CONNECTION_CLOSED" });
       }
-      return result;
-    }) as typeof db.begin;
-    try {
-      const response = await call(rawKey, "POST", "/v1/responses", {
-        model: CLAUDE,
-        background: true,
-        stream: true,
-        conversation: created.id,
-        input: "hi",
-      });
-      const received = events(await response.text());
-      expect(received.at(-1)).toMatchObject({
-        type: "response.completed",
-        response: { store: true },
-      });
-      expect(broken).toBe(1);
-      const items = (await (
-        await call(rawKey, "GET", `/v1/conversations/${created.id}/items`)
-      ).json()) as Json;
-      expect(items.data).toHaveLength(2);
-    } finally {
-      db.begin = begin;
-    }
-  });
+    },
+  );
+
+  test.each([false, true])(
+    "property: losing the commit acknowledgement adds a background turn only once (stream=%s)",
+    async (stream) => {
+      const { rawKey, orgId } = await seedCustomer();
+      const created = (await (await call(rawKey, "POST", "/v1/conversations", {})).json()) as Json;
+      const db = infra!.gatewayDb;
+      const begin = db.begin;
+      let broken = 0;
+      db.begin = (async (...args: unknown[]) => {
+        const result = await Reflect.apply(begin, db, args);
+        if (typeof args[0] === "function" && broken === 0) {
+          broken += 1;
+          throw Object.assign(new Error("closed"), { code: "ERR_POSTGRES_CONNECTION_CLOSED" });
+        }
+        return result;
+      }) as typeof db.begin;
+      try {
+        const response = await call(rawKey, "POST", "/v1/responses", {
+          model: CLAUDE,
+          background: true,
+          stream,
+          conversation: created.id,
+          input: "hi",
+        });
+        const turn = stream ? events(await response.text()).at(-1) : undefined;
+        if (stream)
+          expect(turn).toMatchObject({ type: "response.completed", response: { store: true } });
+        const { id } = stream ? turn.response : ((await response.json()) as Json);
+        expect(await settledStatus(rawKey, id)).toMatchObject({ status: "completed" });
+        await waitFor(async () => {
+          const [finished] = await infra!.db`
+            SELECT id FROM public.stored_responses
+            WHERE organization_id = ${orgId}::uuid AND heartbeat_at IS NULL
+          `;
+          return finished ?? null;
+        });
+        expect(broken).toBe(1);
+        const items = (await (
+          await call(rawKey, "GET", `/v1/conversations/${created.id}/items`)
+        ).json()) as Json;
+        expect(items.data).toHaveLength(2);
+        expect(items.data.map((item: Json) => item.role).sort()).toEqual(["assistant", "user"]);
+        expect([...(await charges(orgId))]).toEqual([{ response_id: id, output_tokens: "5" }]);
+      } finally {
+        db.begin = begin;
+      }
+    },
+  );
 
   test.each([0, 1])(
     "property: cancellation on gateway %i stops delivery and stays terminal across retries",
@@ -362,8 +462,8 @@ describe("background responses", () => {
     },
   );
 
-  test("an upstream failure is reported by the stored response and its stream", async () => {
-    const { rawKey } = await seedCustomer();
+  test("property: a failure before the first event remains replayable exactly once across gateways", async () => {
+    const { rawKey, orgId } = await seedCustomer();
     upstream.status = 400;
     const queued = await respond(rawKey, { background: true, input: "x" });
     const failed = await settledStatus(rawKey, queued.id);
@@ -374,9 +474,15 @@ describe("background responses", () => {
       stream: true,
       input: "x",
     });
-    expect(events(await stream.text())).toMatchObject([
-      { type: "response.failed", response: { status: "failed" } },
+    const failure = events(await stream.text());
+    expect(failure).toMatchObject([
+      { type: "response.failed", sequence_number: 0, response: { status: "failed" } },
     ]);
+    await checkReplay(rawKey, failure);
+    await infra!
+      .db`UPDATE public.stored_responses SET status = 'in_progress', heartbeat_at = now() - interval '2 minutes'
+      WHERE organization_id = ${orgId}::uuid AND streamed`;
+    await checkReplay(rawKey, failure);
   });
 
   test("a response whose gateway died is reported as failed instead of running forever", async () => {
@@ -437,28 +543,34 @@ describe("background responses", () => {
     expect(await remaining(true)).toBeGreaterThan(60 * 24 * 29);
   });
 
-  test.each([3, 35])(
-    "property: a running store:false response renews with %i seconds remaining and finishes normally",
-    async (seconds) => {
+  test.each(
+    [3, 35, 1200].flatMap((seconds) => [false, true].map((store) => [seconds, store] as const)),
+  )(
+    "property: a heartbeat with %i seconds remaining extends short deadlines and never shortens longer ones (store=%s)",
+    async (seconds, store) => {
       const { orgId, rawKey } = await seedCustomer();
       const release = holdUpstream();
-      const queued = await respond(rawKey, { background: true, store: false, input: "slow" });
+      const queued = await respond(rawKey, { background: true, store, input: "slow" });
       try {
-        await infra!.db`
-      UPDATE public.stored_responses SET expires_at = now() + make_interval(secs => ${seconds})
-      WHERE organization_id = ${orgId}::uuid
-    `;
-        await waitFor(async () => {
-          const [row] = await infra!.db<{ extended: boolean }[]>`
-        SELECT expires_at > now() + interval '1 minute' AS extended
-        FROM public.stored_responses WHERE organization_id = ${orgId}::uuid
-      `;
-          return row!.extended ? true : null;
+        const [before] = await infra!.db<{ deadline: string; observed: string }[]>`
+          UPDATE public.stored_responses SET expires_at = now() + make_interval(secs => ${seconds})
+          WHERE organization_id = ${orgId}::uuid
+          RETURNING expires_at::text AS deadline, heartbeat_at::text AS observed
+        `;
+        const renewed = await waitFor(async () => {
+          const [row] = await infra!.db<{ retained: boolean; extended: boolean }[]>`
+            SELECT expires_at >= ${before!.deadline}::timestamptz AS retained,
+              expires_at >= heartbeat_at + interval '10 minutes' AS extended
+            FROM public.stored_responses WHERE organization_id = ${orgId}::uuid
+              AND heartbeat_at > ${before!.observed}::timestamptz
+          `;
+          return row ?? null;
         });
+        expect(renewed).toEqual({ retained: true, extended: true });
       } finally {
         release();
       }
-      expect(await settledStatus(rawKey, queued.id)).toMatchObject({ status: "completed" });
+      expect(await settledStatus(rawKey, queued.id)).toMatchObject({ status: "completed", store });
     },
   );
 
@@ -534,15 +646,19 @@ describe("files written by hosted code", () => {
 });
 
 describe("uploaded files", () => {
-  async function upload(rawKey: string, text = "my notes") {
-    const form = new FormData();
-    form.set("model", CLAUDE);
-    form.set("file", new File([text], "notes.txt", { type: "text/plain" }));
-    const response = await fetch(`http://127.0.0.1:${servers[0]!.port}/v1/files`, {
+  const submit = (rawKey: string, form: FormData) =>
+    fetch(`http://127.0.0.1:${servers[0]!.port}/v1/files`, {
       method: "POST",
       headers: { authorization: `Bearer ${rawKey}` },
       body: form,
     });
+  async function upload(rawKey: string, content: string | FormData = "my notes") {
+    const form = typeof content === "string" ? new FormData() : content;
+    if (typeof content === "string") {
+      form.set("model", CLAUDE);
+      form.set("file", new File([content], "notes.txt", { type: "text/plain" }));
+    }
+    const response = await submit(rawKey, form);
     const body = (await response.json()) as Json;
     expect(response.status, JSON.stringify(body)).toBe(200);
     return body.id as string;
@@ -558,12 +674,43 @@ describe("uploaded files", () => {
     ],
   });
 
+  test("property: another binary part cannot replace the uploaded file's bytes or MIME type in cost estimates", async () => {
+    const { rawKey, orgId } = await seedCustomer();
+    const bytes = Uint8Array.from({ length: 256 }, (_, i) => i);
+    const parts = [
+      ["model", CLAUDE],
+      ["file", new File([bytes], "payload.bin", { type: "application/octet-stream" })],
+      ["image", new File(["x"], "other.jpg", { type: "image/jpeg" })],
+    ] as const;
+    for (const a of parts)
+      for (const b of parts) {
+        if (a === b) continue;
+        const order = [a, b, parts.find((item) => item !== a && item !== b)!];
+        const form = new FormData();
+        for (const [key, value] of order) form.set(key, value);
+        const id = await upload(rawKey, form);
+        const fields = order.map(([key]) => key).join(",");
+        expect(upstream.files.get(id), fields).toEqual(bytes);
+        const rows = await infra!.db`
+        SELECT bytes::int, mime FROM public.provider_files
+        WHERE organization_id = ${orgId}::uuid AND file_id = ${id}
+      `;
+        expect(rows, fields).toEqual([{ bytes: bytes.length, mime: "application/octet-stream" }]);
+        const dispatched = upstream.fileKeys.length;
+        form.append("file", new File(["extra"], "duplicate.txt"));
+        const duplicate = await submit(rawKey, form);
+        expect(duplicate.status, fields).toBe(400);
+        expect(await duplicate.json()).toMatchObject({ error: { code: "invalid_request" } });
+        expect(upstream.fileKeys, fields).toHaveLength(dispatched);
+      }
+  });
+
   test("property: all length-three file schedules retain their provider key across gateways", async () => {
     const { rawKey } = await seedCustomer();
     const first = await upload(rawKey, "first");
     const second = await upload(rawKey, "第二份");
-    expect(upstream.files.get(first)).toBe("first");
-    expect(upstream.files.get(second)).toBe("第二份");
+    expect(upstream.files.get(first)).toEqual(new TextEncoder().encode("first"));
+    expect(upstream.files.get(second)).toEqual(new TextEncoder().encode("第二份"));
     expect(upstream.fileKeys[0]).not.toBe(upstream.fileKeys[1]!);
     const keys = upstream.fileKeys.slice();
     const expected = [];
@@ -626,6 +773,11 @@ describe("uploaded files", () => {
       const { orgId, rawKey } = await seedCustomer();
       const small = await upload(rawKey, "x".repeat(smallBytes));
       const large = await upload(rawKey, "x".repeat(largeBytes));
+      const form = new FormData();
+      form.set("model", CLAUDE);
+      form.set("image", new File(["x"], "small.png", { type: "image/png" }));
+      form.set("file", new File(["x".repeat(largeBytes)], "big.txt", { type: "text/plain" }));
+      const withImage = await upload(rawKey, form);
       const limitedKey = `sk-limited-${crypto.randomUUID()}`;
       await infra!.db`
       INSERT INTO public.api_keys (
@@ -637,9 +789,11 @@ describe("uploaded files", () => {
       )
     `;
       await send(limitedKey, "POST", "/v1/messages", question(small));
-      const refused = await call(limitedKey, "POST", "/v1/messages", question(large));
-      expect(refused.status).toBe(402);
-      expect((await refused.json()).error.message).toContain("limit");
+      for (const id of [large, withImage]) {
+        const refused = await call(limitedKey, "POST", "/v1/messages", question(id));
+        expect(refused.status, id).toBe(402);
+        expect((await refused.json()).error.message).toContain("limit");
+      }
       expect(upstream.messageKeys).toHaveLength(1);
     },
   );

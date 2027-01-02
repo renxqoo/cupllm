@@ -335,28 +335,25 @@ test("symptom: upstream responses with more than 3 Content-Encoding layers are a
   const { brotliCompressSync, deflateSync } = await import("node:zlib");
   const tripleBody = deflateSync(brotliCompressSync(gzipSync(Buffer.from("triple-ok"))));
   let mode: "quad" | "triple" | "ok" = "quad";
-  const server = createServer((socket) => {
-    socket.on("data", () => {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      await request.arrayBuffer();
       if (mode === "quad") {
-        socket.end(
-          "HTTP/1.1 200 OK\r\nContent-Encoding: gzip, gzip, gzip, gzip\r\nContent-Length: 4\r\n\r\ntest",
-        );
-      } else if (mode === "triple") {
-        socket.write(
-          `HTTP/1.1 200 OK\r\nContent-Encoding: gzip, br, deflate\r\nContent-Length: ${tripleBody.byteLength}\r\nConnection: close\r\n\r\n`,
-        );
-        socket.end(tripleBody);
-      } else {
-        socket.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        return new Response("test", { headers: { "Content-Encoding": "gzip, gzip, gzip, gzip" } });
       }
-    });
+      if (mode === "triple") {
+        return new Response(tripleBody, {
+          headers: { "Content-Encoding": "gzip, br, deflate", Connection: "close" },
+        });
+      }
+      return new Response("ok", { headers: { Connection: "close" } });
+    },
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const address = server.address();
-  const port = typeof address === "object" && address ? address.port : 0;
   const transport = createTransport(1);
   try {
-    const url = new URL(`http://127.0.0.1:${port}/`);
+    const url = new URL(`http://127.0.0.1:${server.port}/`);
     mode = "quad";
     await expect(
       transport.fetch(url, { signal: AbortSignal.timeout(1500) }, true),
@@ -400,7 +397,7 @@ test("symptom: upstream responses with more than 3 Content-Encoding layers are a
     expect(await after.text()).toBe("ok");
   } finally {
     transport.close();
-    server.close();
+    await server.stop(true);
   }
 });
 

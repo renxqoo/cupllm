@@ -169,6 +169,8 @@ export function emptyChartPoint(bucket: string): UsageChartPoint {
     input_tokens: 0,
     output_tokens: 0,
     cached_input_tokens: 0,
+    cache_write_tokens: 0,
+    cache_write_12h_tokens: 0,
     reasoning_tokens: 0,
     customer_atoms: '0',
     customer_decimal: '0',

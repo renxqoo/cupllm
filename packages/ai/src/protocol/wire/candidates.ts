@@ -1,4 +1,4 @@
-import { isPlainObject, optionalObject } from "../../values/errors.ts";
+import { isPlainObject } from "../../values/errors.ts";
 import type { Operation } from "../../values/vocabulary.ts";
 import { copyExact } from "./json.ts";
 
@@ -20,8 +20,9 @@ function candidateField(operation: Operation): "candidates" | "choices" | undefi
 export class CandidateSlots {
   private readonly placed = new Map<string, number>();
   private readonly taken = new Set<number>();
+  private nextFree = 0;
 
-  constructor(private readonly count = Infinity) {}
+  constructor(readonly count = Infinity) {}
 
   place(key: string, preferred: number): number | undefined {
     const known = this.placed.get(key);
@@ -40,10 +41,26 @@ export class CandidateSlots {
   }
 
   private firstFree(): number | undefined {
-    let slot = 0;
-    while (this.taken.has(slot)) slot++;
-    return slot < this.count ? slot : undefined;
+    while (this.taken.has(this.nextFree)) this.nextFree++;
+    return this.nextFree < this.count ? this.nextFree : undefined;
   }
+}
+
+function reportedIndices(entries: readonly unknown[]): Set<number> | undefined {
+  if (
+    entries.length < 2 ||
+    !entries.some(
+      (entry) => isPlainObject(entry) && (entry.index === undefined || entry.index === null),
+    )
+  )
+    return;
+  const indices = new Set<number>();
+  for (const entry of entries) {
+    if (!isPlainObject(entry)) continue;
+    if (typeof entry.index === "number" || typeof entry.index === "string")
+      indices.add(Number(entry.index));
+  }
+  return indices;
 }
 
 export function placeCandidates(
@@ -55,32 +72,39 @@ export function placeCandidates(
   const field = candidateField(operation);
   const entries = field && body[field];
   if (!field || !Array.isArray(entries)) return { body, parts: [], changed: false };
-  if (entries.length === 1) {
-    const raw = entries[0];
-    if (isPlainObject(raw)) {
-      const index = Number(raw.index ?? 0);
-      const slot = slots.place(index === 0 ? "0" : String(index), index);
-      if (slot !== undefined && (raw.index ?? slot) === slot) {
-        return { body, parts: [{ index: slot, body }], changed: false };
-      }
-    }
-  }
-  const indexed = entries.some((entry) => typeof optionalObject(entry).index === "number");
-  const seen = new Set<string>();
+  const explicit = reportedIndices(entries);
+  const singleStream = !complete && slots.count === 1;
+  const occurrences =
+    entries.length > 1 && (complete || slots.count > 1) ? new Map<number, number>() : undefined;
   const parts: CandidatePart[] = [];
   let changed = false;
-  for (const [position, raw] of entries.entries()) {
-    const entry = optionalObject(raw);
-    const index = Number(entry.index ?? (indexed && !complete ? 0 : position));
-    let key = String(index);
-    if (complete) while (seen.has(key)) key += "+";
-    seen.add(key);
-    const slot = slots.place(key, index);
-    if (slot === undefined || entry !== raw) {
+  let position = 0;
+  for (const entry of entries) {
+    if (!isPlainObject(entry)) {
       changed = true;
       continue;
     }
-    const renumbered = (entry.index ?? slot) !== slot;
+    const missing = entry.index === undefined || entry.index === null;
+    if (missing && !singleStream) {
+      while (explicit?.has(position)) position++;
+    }
+    if (missing && singleStream && !explicit?.size && position > 0) {
+      changed = true;
+      continue;
+    }
+    const raw = entry.index ?? position++;
+    const index = typeof raw === "number" || typeof raw === "string" ? Number(raw) : NaN;
+    const occurrence = occurrences?.get(index) ?? 0;
+    occurrences?.set(index, occurrence + 1);
+    const key = occurrence === 0 ? String(index) : `${index}:${occurrence}`;
+    const slot = singleStream && missing ? 0 : slots.place(key, index);
+    if (slot === undefined) {
+      changed = true;
+      continue;
+    }
+    const renumbered = missing
+      ? !complete && (!singleStream || Boolean(explicit?.size))
+      : entry.index !== slot;
     if (entries.length === 1 && !renumbered)
       return { body, parts: [{ index: slot, body }], changed: false };
     changed ||= renumbered;

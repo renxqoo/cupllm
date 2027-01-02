@@ -1,6 +1,8 @@
 import { RedisClient } from "bun";
 
 const TTL_SECONDS = 86_400;
+const RECORD_FLUSH_MS = 5;
+const RECORD_BATCH_MAX = 128;
 const LOOKUP_TIMEOUT_MS = 50;
 const DISTRUST_TTL_SECONDS = 30 * 86_400;
 const CREDIT_CACHE_HIT = `if redis.call('EXISTS', KEYS[1]) == 1 and redis.call('DECR', KEYS[1]) <= 0 then
@@ -8,6 +10,14 @@ const CREDIT_CACHE_HIT = `if redis.call('EXISTS', KEYS[1]) == 1 and redis.call('
 end
 return 1`;
 const CREDIT_CACHE_HIT_SHA1 = new Bun.CryptoHasher("sha1").update(CREDIT_CACHE_HIT).digest("hex");
+const RECORD_EVIDENCE_BATCH = `local ttl = tonumber(ARGV[1])
+for i = 2, #ARGV, 2 do
+  redis.call('SET', ARGV[i], ARGV[i + 1], 'EX', ttl)
+end
+return 1`;
+const RECORD_EVIDENCE_BATCH_SHA1 = new Bun.CryptoHasher("sha1")
+  .update(RECORD_EVIDENCE_BATCH)
+  .digest("hex");
 
 export type SessionEvidence = {
   input: number;
@@ -88,18 +98,69 @@ export function createSessionEvidenceStore(
   const client = new RedisClient(redisUrl, {
     connectionTimeout: 2_000,
     enableOfflineQueue: false,
+    enableAutoPipelining: true,
     maxRetries: 2,
   });
+  let connP: Promise<void> | null = null;
+  let closed = false;
+  const pendingWrites = new Map<string, SessionEvidence>();
+  let pendingWaiters: { resolve: () => void; reject: (error: unknown) => void }[] = [];
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
   const distrustKeyOf = (organizationId: string) =>
     `${keyPrefix}:session:cache-distrust:${organizationId}`;
   const keyOf = (digest: string) => `${keyPrefix}:session:evidence:${digest}`;
   const send = async (command: string, args: string[]): Promise<unknown> => {
-    if (!client.connected) await client.connect();
+    if (!client.connected) {
+      if (!connP) {
+        connP = client.connect().finally(() => {
+          connP = null;
+        });
+      }
+      await connP;
+    }
     return client.send(command, args);
+  };
+  const flushRecords = (): Promise<void> => {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (pendingWrites.size === 0) return Promise.resolve();
+    const entries = [...pendingWrites.entries()];
+    const waiters = pendingWaiters;
+    pendingWrites.clear();
+    pendingWaiters = [];
+    const args: string[] = [String(TTL_SECONDS)];
+    for (let i = 0; i < entries.length; i++) {
+      const [digest, evidence] = entries[i]!;
+      args.push(keyOf(digest), JSON.stringify(evidence));
+    }
+    return (async () => {
+      try {
+        try {
+          await send("EVALSHA", [RECORD_EVIDENCE_BATCH_SHA1, "0", ...args]);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : "";
+          if (!msg.includes("NOSCRIPT")) throw error;
+          await send("EVAL", [RECORD_EVIDENCE_BATCH, "0", ...args]);
+        }
+        for (let i = 0; i < waiters.length; i++) waiters[i]!.resolve();
+      } catch (error) {
+        for (let i = 0; i < waiters.length; i++) waiters[i]!.reject(error);
+      }
+    })();
   };
   return {
     async findLatest(organizationId, digests) {
       if (digests.length === 0) return null;
+      if (pendingWrites.size > 0) {
+        for (let i = 0; i < digests.length; i++) {
+          if (pendingWrites.has(digests[i]!)) {
+            void flushRecords();
+            break;
+          }
+        }
+      }
       const { promise: expired, resolve } = Promise.withResolvers<null>();
       const timer = setTimeout(() => resolve(null), LOOKUP_TIMEOUT_MS);
       try {
@@ -117,8 +178,20 @@ export function createSessionEvidenceStore(
         clearTimeout(timer);
       }
     },
-    async record(digest, evidence) {
-      await send("SET", [keyOf(digest), JSON.stringify(evidence), "EX", String(TTL_SECONDS)]);
+    record(digest, evidence) {
+      if (closed) return Promise.resolve();
+      pendingWrites.set(digest, evidence);
+      return new Promise<void>((resolve, reject) => {
+        pendingWaiters.push({ resolve, reject });
+        if (pendingWrites.size >= RECORD_BATCH_MAX) {
+          void flushRecords();
+        } else if (!flushTimer) {
+          flushTimer = setTimeout(() => {
+            void flushRecords();
+          }, RECORD_FLUSH_MS);
+          flushTimer.unref();
+        }
+      });
     },
     async recordCacheOutcome(organizationId, hit, recoverHits) {
       const key = distrustKeyOf(organizationId);
@@ -134,6 +207,17 @@ export function createSessionEvidenceStore(
         await send("SET", [key, String(recoverHits), "EX", String(DISTRUST_TTL_SECONDS)]);
       }
     },
-    close: () => client.close(),
+    close: () => {
+      closed = true;
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      pendingWrites.clear();
+      const waiters = pendingWaiters;
+      pendingWaiters = [];
+      for (let i = 0; i < waiters.length; i++) waiters[i]!.resolve();
+      client.close();
+    },
   };
 }

@@ -4,12 +4,12 @@ import type { StreamDecoder, StreamDecoderContext, StreamNonTextOutput } from ".
 import { signedGeminiCallId } from "./call-id.ts";
 import { readGrounding } from "./grounding.ts";
 import { GeminiCodeRuns } from "./code-execution.ts";
-import { readGeminiLogprobs } from "./logprobs.ts";
+import { geminiPartLogprobs } from "./logprobs.ts";
 import { isGeminiThoughtMetadata, readGeminiAudio, readGeminiImage } from "./response.ts";
 import type { CodeRun } from "../ir/output-details.ts";
 import { newCallId, type Completion } from "../ir/response.ts";
 import { geminiMediaKind } from "../usage/modalities.ts";
-import { observePlaintext } from "../usage/plaintext.ts";
+import { createTextField, observePlaintext } from "../usage/plaintext.ts";
 import { readUnknownText } from "../wire/conversation-text.ts";
 import { blockedPrompt, hasConversationCompletion } from "../wire/finish.ts";
 import { stringifyExact } from "../wire/json.ts";
@@ -29,6 +29,8 @@ export function createGeminiStreamDecoder({
   const searches = new Set<string>();
   const runs = new GeminiCodeRuns();
   let detailIndex = 0;
+  const visible = createTextField();
+  const thought = createTextField();
   return {
     citations: () => (grounding ? readGrounding(grounding, answer).citations : undefined),
     decode(_event, body, _rawType, _trackSourceContent, pushDelta) {
@@ -46,33 +48,35 @@ export function createGeminiStreamDecoder({
       for (const raw of candidates) {
         const candidate = optionalObject(raw);
         const content = optionalObject(candidate.content);
-        let logprobs = convert
-          ? readGeminiLogprobs(candidate.logprobsResult, adaptations)
-          : undefined;
+        const scores =
+          convert && Array.isArray(content.parts)
+            ? geminiPartLogprobs(candidate.logprobsResult, content.parts, adaptations)
+            : undefined;
         if (Array.isArray(content.parts))
           for (let index = 0; index < content.parts.length; index++) {
             const part = optionalObject(content.parts[index]);
             if (part.thought === true && typeof part.text === "string") {
               if (part.text.length > 0) {
                 addsThought = true;
-                observePlaintext(observed, part.text);
+                observePlaintext(observed, part.text, thought);
               }
-              pushDelta({ type: "reasoning", index: 0, text: part.text });
+              pushDelta({ type: "reasoning", index: 0, text: part.text, textField: thought });
               continue;
             }
             if (typeof part.text === "string") {
               if (part.text.length > 0) {
                 hasSourceText = true;
-                observePlaintext(observed, part.text);
+                observePlaintext(observed, part.text, visible);
               }
               if (convert && answer.length + part.text.length <= maxAggregate) answer += part.text;
+              const logprobs = scores?.get(index);
               pushDelta({
                 type: "text",
                 index: 0,
                 text: part.text,
+                textField: visible,
                 ...(logprobs ? { logprobs } : {}),
               });
-              if (part.text) logprobs = undefined;
             } else if (part.functionCall || part.function_call) {
               const call = optionalObject(part.functionCall ?? part.function_call);
               const args = stringifyExact(call.args ?? {});

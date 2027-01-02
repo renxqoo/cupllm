@@ -129,6 +129,7 @@ export type RecordRequestLogInput = {
 };
 
 export type RequestContext = {
+  readonly startedAtMs: number;
   readonly requestId: string;
   readonly apiKey: AuthenticatedApiKey;
   readonly snapshot: GatewaySnapshot;
@@ -137,7 +138,7 @@ export type RequestContext = {
   readonly admitted: AdmittedRequest;
   readonly clientSignal: AbortSignal;
   readonly drainSignal: AbortSignal;
-  readonly handoffStreamLifecycle: (done: Promise<void>) => void;
+  readonly handoffStreamLifecycle: (done: Promise<void>, owner?: "stream" | "settlement") => void;
   readonly attempts: InferenceLogAttempt[];
   readonly notices: RequestNotice[];
   readonly recordRequestLog: (input: RecordRequestLogInput) => void;

@@ -28,6 +28,8 @@ export const modelPricingRatesSchema = z
     cache_read: ratePerMillionStringSchema.optional(),
     cache_write_5m: ratePerMillionStringSchema.optional(),
     cache_write_1h: ratePerMillionStringSchema.optional(),
+    cache_write: ratePerMillionStringSchema.optional(),
+    cache_write_12h: ratePerMillionStringSchema.optional(),
     reasoning: ratePerMillionStringSchema.optional(),
     image: ratePerMillionStringSchema.optional(),
   })
@@ -164,6 +166,8 @@ export const channelKeySchema = z
 
 export type ChannelKeyView = z.infer<typeof channelKeySchema>;
 
+export const modelContextWindowSchema = z.number().int().min(1).max(2_147_483_647);
+
 export const createModelInputSchema = z
   .object({
     public_id: z.string().trim().min(1).max(150),
@@ -171,7 +175,7 @@ export const createModelInputSchema = z
     provider_family: z.string().trim().min(1).max(64),
     capabilities: z.array(z.string().trim().min(1).max(64)).max(32).default([]),
     allowed_operations: z.array(z.enum(operations)).max(32).default([]),
-    context_window: z.number().int().min(1).max(100_000_000).default(128_000),
+    context_window: modelContextWindowSchema.default(128_000),
     max_output_tokens: z.number().int().min(1).max(10_000_000).default(8_192),
     default_rpm_limit: modelDefaultRpmLimitSchema.optional(),
     default_tpm_limit: modelDefaultTpmLimitSchema.optional(),
@@ -188,7 +192,7 @@ export const updateModelInputSchema = z
     provider_family: z.string().trim().min(1).max(64).optional(),
     capabilities: z.array(z.string().trim().min(1).max(64)).max(32).optional(),
     allowed_operations: z.array(z.enum(operations)).max(32).optional(),
-    context_window: z.number().int().min(1).max(100_000_000).optional(),
+    context_window: modelContextWindowSchema.optional(),
     max_output_tokens: z.number().int().min(1).max(10_000_000).optional(),
     default_rpm_limit: modelDefaultRpmLimitSchema.optional(),
     default_tpm_limit: modelDefaultTpmLimitSchema.optional(),

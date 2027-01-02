@@ -39,6 +39,8 @@ const EXPECTED_KEYS = [
   "cerebras",
   "sambanova",
   "novita",
+  "nvidia",
+  "huggingface",
   "ollama",
   "openai_compatible",
   "http_api",
@@ -79,13 +81,13 @@ const testSigner: RequestSigner = {
 };
 
 describe("built-in declarative provider presets", () => {
-  test("exposes all 31 unique declarative presets with usable names and URLs", () => {
+  test("exposes all unique declarative presets with usable names and URLs", () => {
     const presets = listProviderPresets();
-    expect(presets).toHaveLength(31);
-    expect(PROVIDER_PRESETS).toHaveLength(31);
+    expect(presets).toHaveLength(EXPECTED_KEYS.length);
+    expect(PROVIDER_PRESETS).toHaveLength(EXPECTED_KEYS.length);
 
     const keys = presets.map((preset) => preset.key);
-    expect(new Set(keys).size).toBe(31);
+    expect(new Set(keys).size).toBe(EXPECTED_KEYS.length);
     expect(keys).toEqual(EXPECTED_KEYS);
 
     for (const preset of presets) {
@@ -146,16 +148,19 @@ describe("built-in declarative provider presets", () => {
 
   async function plan(
     preset: string,
-    baseUrl: string,
+    channelUrl: string | undefined,
     operation: Operation,
     clientBody: Record<string, unknown>,
     isStream = false,
+    upstreamModel = "dep@1",
   ) {
-    const { provider } = resolveChannelProvider(preset, { base_url: baseUrl })!;
+    const resolved = resolveChannelProvider(preset, { base_url: channelUrl });
+    expect(resolved, preset).not.toBeNull();
+    const { provider, baseUrl } = resolved!;
     const prepared = await prepareUpstreamRequest({
       binding: compileProviderBinding(provider, {
         baseUrl,
-        upstreamModel: "dep@1",
+        upstreamModel,
         channelAdapterConfig: undefined,
         routeAdapterOverrides: undefined,
         requestPolicy: { conversion_mode: "compat" },
@@ -168,8 +173,60 @@ describe("built-in declarative provider presets", () => {
     });
     const body =
       typeof prepared.body === "string" ? prepared.body : new TextDecoder().decode(prepared.body);
-    return { url: prepared.url, body: JSON.parse(body) as Record<string, unknown> };
+    return {
+      url: prepared.url,
+      headers: new Headers(prepared.headers),
+      body: JSON.parse(body) as Record<string, unknown>,
+    };
   }
+
+  test.each([
+    ["nvidia", "https://integrate.api.nvidia.com", "minimaxai/minimax-m3.1-flash"],
+    ["huggingface", "https://router.huggingface.co", "reflection/Beam-1.0-501B-A23B:baseten"],
+    ["openai_compatible", "https://api.openai.com", "custom/model"],
+  ] as const)(
+    "property: %s keeps the selected model and bearer auth across streaming modes and channel URL overrides",
+    async (preset, origin, model) => {
+      const messages = [{ role: "user", content: "hello" }];
+      for (const [base, target] of [
+        [undefined, origin],
+        ["https://custom.example/tenant/v1/", "https://custom.example/tenant"],
+      ] as const) {
+        for (const stream of [false, true]) {
+          const { url, headers, body } = await plan(
+            preset,
+            base,
+            "chat",
+            { messages, stream },
+            stream,
+            model,
+          );
+          expect(url.href).toBe(target + "/v1/chat/completions");
+          expect(headers.get("authorization")).toBe("Bearer test-api-key");
+          expect(headers.get("accept")).toBe(stream ? "text/event-stream" : null);
+          expect(body).toMatchObject({ model, messages, stream });
+          if (stream) expect(body.stream_options).toMatchObject({ include_usage: true });
+          else expect(body.stream_options).toBeUndefined();
+        }
+      }
+    },
+  );
+
+  test.each(["nvidia", "huggingface"])(
+    "property: %s forwards Chat output limits as max_tokens without changing an explicit cap",
+    async (preset) => {
+      const messages = [{ role: "user", content: "hello" }];
+      for (const [limits, cap] of [
+        [{ max_completion_tokens: 1 }, 1],
+        [{ max_tokens: 19 }, 19],
+        [{ max_tokens: 17, max_completion_tokens: 23 }, 17],
+      ] as const) {
+        const { body } = await plan(preset, undefined, "chat", { messages, ...limits });
+        expect(body.max_tokens).toBe(cap);
+        expect(body.max_completion_tokens).toBeUndefined();
+      }
+    },
+  );
 
   test.each(["anthropic", "openai", "openai_compatible", "azure"])(
     "property: multipart uploads for %s keep the file and use the file endpoint regardless of model",
@@ -177,30 +234,39 @@ describe("built-in declarative provider presets", () => {
       const baseUrl = "https://upstream.example";
       const { provider } = resolveChannelProvider(preset, { base_url: baseUrl })!;
       for (const upstreamModel of ["model-one", "dep@2"]) {
-        const prepared = await prepareUpstreamRequest({
-          binding: compileProviderBinding(provider, {
-            baseUrl,
-            upstreamModel,
-            channelAdapterConfig: undefined,
-            routeAdapterOverrides: undefined,
-            requestPolicy: {},
-          }),
-          signer: testSigner,
-          operation: "files",
-          clientBody: { model: "public" },
-          multipartEntries: [
-            ["model", "public"],
-            ["file", new File(["a 文档"], "notes.txt")],
-          ],
-          isStream: false,
-          signal: new AbortController().signal,
-        });
-        expect(prepared.url.pathname).toBe(preset === "azure" ? "/openai/v1/files" : "/v1/files");
-        const form = await new Response(prepared.body as BodyInit, {
-          headers: prepared.headers,
-        }).formData();
-        expect(form.has("model")).toBe(false);
-        expect(await (form.get("file") as File).text()).toBe("a 文档");
+        for (const content of [
+          "a 文档",
+          Uint8Array.of(0xff),
+          Uint8Array.of(0, 0x80, 0xc3, 0x28, 0xff),
+          Uint8Array.from({ length: 256 }, (_, i) => i),
+        ]) {
+          const prepared = await prepareUpstreamRequest({
+            binding: compileProviderBinding(provider, {
+              baseUrl,
+              upstreamModel,
+              channelAdapterConfig: undefined,
+              routeAdapterOverrides: undefined,
+              requestPolicy: {},
+            }),
+            signer: testSigner,
+            operation: "files",
+            clientBody: { model: "public" },
+            multipartEntries: [
+              ["model", "public"],
+              ["file", new File([content], "notes.txt")],
+            ],
+            isStream: false,
+            signal: new AbortController().signal,
+          });
+          expect(prepared.url.pathname).toBe(preset === "azure" ? "/openai/v1/files" : "/v1/files");
+          const form = await new Response(prepared.body as BodyInit, {
+            headers: prepared.headers,
+          }).formData();
+          expect(form.has("model")).toBe(false);
+          const file = form.get("file") as File;
+          if (typeof content === "string") expect(await file.text()).toBe(content);
+          else expect(new Uint8Array(await file.arrayBuffer())).toEqual(content);
+        }
       }
     },
   );

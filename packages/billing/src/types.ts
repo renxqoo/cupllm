@@ -614,7 +614,10 @@ export type SettlementItem = R<"requestId" | "organizationId" | "modelId" | "ope
   PR<"apiKeyId" | "spendWindowKey" | "channelId" | "channelKeyId", NU<string>> &
   PR<"fxRateSnapshot" | "errorCode" | "memberUserId" | "responseId", NU<string>> &
   PR<"inputTokens" | "outputTokens" | "cacheReadTokens" | "reasoningTokens", U<bigint>> &
-  PR<"cacheWrite5mTokens" | "cacheWrite1hTokens" | "mediaUnits", U<bigint>> & {
+  PR<
+    "cacheWrite5mTokens" | "cacheWrite1hTokens" | "cacheWrite12hTokens" | "mediaUnits",
+    U<bigint>
+  > & {
     status: UsageChargeStatus;
     customerCurrency: SettlementCurrency;
     customerCostAtoms: bigint;
@@ -654,13 +657,13 @@ export type SettlementBatcherOptions = PR<
   | "retryWindowMs"
   | "drainRetryMs",
   U<number>
->;
+> & { readonly onWalletTiming?: (queuedMs: number, transactionMs: number) => void };
 export type SettlementBatcher = {
   readonly pendingCount?: number;
   acceptsAsyncDelivery?: () => boolean;
   submit(
     item: SettlementItem,
-    onRecorded?: () => void,
+    onDurable?: () => void,
     source?: "stream",
   ): Promise<SettlementItemResult>;
   checkpoint(item: SettlementItem): Promise<boolean>;

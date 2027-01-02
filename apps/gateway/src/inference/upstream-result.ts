@@ -73,7 +73,7 @@ export async function readUpstreamError(
         break;
       }
     }
-    if (!reachedEof) await reader.cancel().catch(() => undefined);
+    if (!reachedEof) void reader.cancel().catch(() => undefined);
   } catch (error) {
     void reader.cancel().catch(() => undefined);
     if (signal.aborted) throw signal.reason ?? error;

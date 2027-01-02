@@ -21,19 +21,43 @@ import { recordedQuantity, totalInput } from "./usage-bounds.ts";
 const LOOKUP_TURNS = 32;
 const BPS = 10_000;
 const OTHER_CHANNEL_BPS = 11_000;
+const MAX_CONTEXT_HASH_CACHE = 1_024;
+const contextHashCache = new Map<string, string>();
+
+function cachedContextHash(organizationId: string, context: string, secret: string): string {
+  if (context.length > 256) {
+    return new Bun.CryptoHasher("sha256", secret)
+      .update(`${organizationId}\n${context}`)
+      .digest("hex");
+  }
+  const cacheKey = `${secret}\0${organizationId}\0${context}`;
+  const hit = contextHashCache.get(cacheKey);
+  if (hit !== undefined) return hit;
+  const hash = new Bun.CryptoHasher("sha256", secret)
+    .update(`${organizationId}\n${context}`)
+    .digest("hex");
+  if (contextHashCache.size >= MAX_CONTEXT_HASH_CACHE) {
+    const oldest = contextHashCache.keys().next().value;
+    if (oldest !== undefined) contextHashCache.delete(oldest);
+  }
+  contextHashCache.set(cacheKey, hash);
+  return hash;
+}
 
 function digestChain(
   { context, turns }: ConversationHistory,
   organizationId: string,
   secret: string,
 ): string[] {
-  let previous = new Bun.CryptoHasher("sha256", secret)
-    .update(`${organizationId}\n${context}`)
-    .digest("hex");
-  return turns.map(({ text }) => {
-    previous = new Bun.CryptoHasher("sha256").update(`${previous}\n${text}`).digest("hex");
-    return previous;
-  });
+  let previous = cachedContextHash(organizationId, context, secret);
+  const out: string[] = [];
+  for (let i = 0; i < turns.length; i++) {
+    previous = new Bun.CryptoHasher("sha256")
+      .update(`${previous}\n${turns[i]!.text}`)
+      .digest("hex");
+    out.push(previous);
+  }
+  return out;
 }
 
 export async function readSessionInput(input: {

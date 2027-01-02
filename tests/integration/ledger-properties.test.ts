@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import {
   activateOrResetSubscription,
   adminAdjustWallet,
+  admitWithHydration,
   auditBillingConservation,
   cancelOrExpireSubscription,
   createMemoryQuotaGuard,
@@ -10,6 +11,9 @@ import {
   creditTopup,
   expireDueGrants,
   grantCredit,
+  grantCreditInTx,
+  hydrateOrgBalance,
+  settleChargeBatch,
   refundUsageCharge,
   type HydratedOrgBalance,
   type QuotaGuard,
@@ -60,7 +64,10 @@ type Ledger = {
 };
 type Operation = { name: string; run: () => Promise<unknown>; repeatable: boolean };
 
-function charge(ledger: Ledger, random: Random): SettlementItem {
+function charge(
+  ledger: Pick<Ledger, "organizationId" | "apiKeyId">,
+  customerCostAtoms: bigint,
+): SettlementItem {
   return {
     requestId: fastUuidV7(),
     organizationId: ledger.organizationId,
@@ -69,7 +76,7 @@ function charge(ledger: Ledger, random: Random): SettlementItem {
     operation: "chat.completions",
     status: "SETTLED",
     customerCurrency: "USD",
-    customerCostAtoms: BigInt(random.pick([0, random.int(1, 50), random.int(1, 900)])),
+    customerCostAtoms,
   };
 }
 
@@ -156,7 +163,7 @@ function ledgerOperation(ledger: Ledger, random: Random): Operation {
   const batch = random.times(1, 4, () =>
     ledger.settled.length && random.chance(0.2)
       ? random.pick(ledger.settled)
-      : charge(ledger, random),
+      : charge(ledger, BigInt(random.pick([0, random.int(1, 50), random.int(1, 900)]))),
   );
   const settle: Operation = {
     name: "settle",
@@ -270,6 +277,131 @@ test("property: concurrent settlements, refunds and credits of one organization 
     expect(ledger.charges.length).toBeGreaterThan(0);
   });
 }, 120_000);
+
+async function fundedAccount() {
+  const { orgId, keyId } = await seedBillingOrg(infra.db, ++organizations, "USD");
+  await creditTopup(infra.consoleDb, redis, {
+    organizationId: orgId,
+    cashAtoms: 1000n,
+    idempotencyKey: fastUuidV7(),
+  });
+  return { organizationId: orgId, apiKeyId: keyId };
+}
+
+test.each([1n, 299n, 300n, 301n])(
+  "property: settlement queued behind a new %s atom grant sees it before spending cash",
+  async (amountAtoms) => {
+    const { db } = infra;
+    const account = await fundedAccount();
+    const { organizationId: orgId } = account;
+
+    const item = charge(account, 300n);
+    expect(
+      (
+        await admitWithHydration(db, redis, {
+          ...account,
+          maxEstAtoms: 300n,
+          requestId: item.requestId,
+        })
+      ).status,
+    ).toBe("OK");
+
+    let payment: ReturnType<typeof batcher.submit> | undefined;
+    await db.begin(async (tx) => {
+      await grantCreditInTx(tx, {
+        organizationId: orgId,
+        source: "ADMIN_GRANT",
+        amountAtoms,
+        idempotencyKey: `grant-${orgId}`,
+      });
+      payment = batcher.submit(item);
+      await waitFor(async () => {
+        const [waiter] = await tx`SELECT 1 FROM pg_locks
+              WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`;
+        return waiter;
+      });
+    });
+    const used = amountAtoms < 300n ? amountAtoms : 300n;
+    expect(await payment).toMatchObject({
+      status: "COMMITTED",
+      grantDeductedAtoms: used,
+      cashDeductedAtoms: 300n - used,
+    });
+    expect((await batcher.submit(item)).status).toBe("ALREADY_SETTLED");
+    expect((await auditBillingConservation(db, redis)).violations).toEqual([]);
+  },
+);
+
+test.each([null, "LIFETIME"])(
+  "property: interleaved organizations keep their first 50 request IDs in order and debit every charge (key window %s)",
+  async (spendWindowKey) => {
+    const hot = await fundedAccount();
+    const other = await fundedAccount();
+    const first = Array.from({ length: 50 }, () => charge(hot, 7n)).reverse();
+    const start = charge(other, 13n);
+    const end = charge(other, 27n);
+    const items = [start, ...first.slice(0, 25), end, ...first.slice(25), charge(hot, 19n)];
+    const result = await settleChargeBatch(
+      infra.gatewayDb,
+      items.map((item) => ({ ...item, spendWindowKey })),
+    );
+    for (const balance of result.orgSnapshots.values()) await redis.syncBalance(balance);
+    for (const key of result.keySpendSnapshots.values()) await redis.hydrateKey(key);
+    expect(result.items.filter((item) => item.status === "COMMITTED")).toHaveLength(53);
+    for (const [account, ids, count, spent] of [
+      [hot, first.map((item) => item.requestId), 51, 369],
+      [other, [start.requestId, end.requestId], 2, 40],
+    ] as const) {
+      const rows = await infra.db`
+        SELECT t.batch_request_ids, t.batch_count, t.cash_delta_atoms::text AS delta,
+               w.cash_atoms::text AS cash, k.window_key, k.spent_atoms::text AS spent
+        FROM public.wallet_transactions t
+        JOIN public.wallets w USING (organization_id)
+        LEFT JOIN public.api_key_spend_buckets k ON k.api_key_id = ${account.apiKeyId}::uuid
+        WHERE t.organization_id = ${account.organizationId}::uuid AND t.kind = 'USAGE_BATCH'`;
+      expect([...rows]).toEqual([
+        {
+          batch_request_ids: ids,
+          batch_count: count,
+          delta: String(-spent),
+          cash: String(1000 - spent),
+          window_key: spendWindowKey,
+          spent: spendWindowKey ? String(spent) : null,
+        },
+      ]);
+    }
+    expect((await auditBillingConservation(infra.db, redis)).violations).toEqual([]);
+  },
+);
+
+test("property: same-month mixed retries preserve the original charge and debit only new siblings", async () => {
+  const { db } = infra;
+  const account = await fundedAccount();
+  const { organizationId: orgId } = account;
+
+  const original = charge(account, 103n);
+  const [first] = (await settleChargeBatch(db, [original])).items;
+  expect(first!.status).toBe("COMMITTED");
+  let remaining = 897n;
+  for (const index of [0, 1, 2]) {
+    const items = [charge(account, 7n), charge(account, 13n)];
+    items.splice(index, 0, { ...original, customerCostAtoms: 211n });
+    const { items: results } = await settleChargeBatch(db, items);
+    expect(results.map((r) => r.requestId)).toEqual(items.map((r) => r.requestId));
+    expect(results[index]).toMatchObject({
+      chargeId: first!.chargeId,
+      status: "ALREADY_SETTLED",
+      cashDeductedAtoms: 103n,
+    });
+    expect(results.filter((r) => r.status === "COMMITTED").map((r) => r.cashDeductedAtoms)).toEqual(
+      [7n, 13n],
+    );
+    remaining -= 20n;
+    expect((await hydrateOrgBalance(db, orgId)).cashAtoms).toBe(remaining);
+  }
+  await redis.syncBalance(await hydrateOrgBalance(db, orgId));
+  expect((await auditBillingConservation(db, redis)).violations).toEqual([]);
+});
 
 const guardOrganizations = ["o1", "o2"];
 const guardUsers = ["u1", "u2"];
@@ -528,4 +660,86 @@ test("counted requests and reservations share one rate in both quota guards", as
     await remote.close();
     await memory.close();
   }
+});
+
+const safeAtoms = (1n << 52n) - 1n;
+
+async function cashState({
+  organizationId,
+  apiKeyId,
+}: {
+  organizationId: string;
+  apiKeyId: string;
+}) {
+  const [state] = await infra.db`
+    SELECT w.cash_atoms::text AS cash, w.balance_version::text, k.spent_atoms::text AS spent,
+           k.spend_version::text, (SELECT count(*)::int FROM public.usage_charges
+             WHERE organization_id = w.organization_id) AS charges,
+           (SELECT sum(cash_delta_atoms)::text FROM public.wallet_transactions
+             WHERE organization_id = w.organization_id AND kind = 'USAGE_BATCH') AS delta
+    FROM public.wallets w
+    LEFT JOIN public.api_key_spend_buckets k ON k.api_key_id = ${apiKeyId}::uuid
+    WHERE w.organization_id = ${organizationId}::uuid`;
+  return state;
+}
+
+test("property: a key spend overflow rolls back the charge and wallet even on retry", async () => {
+  await forEachSeed(6, async (random, seed) => {
+    const { orgId, keyId } = await seedBillingOrg(infra.db, ++organizations, "USD");
+    const account = { organizationId: orgId, apiKeyId: keyId };
+    const topup = (cashAtoms: bigint) =>
+      creditTopup(infra.consoleDb, null, {
+        organizationId: orgId,
+        cashAtoms,
+        idempotencyKey: fastUuidV7(),
+      });
+    const debit = (amount: bigint) => ({ ...charge(account, amount), spendWindowKey: "LIFETIME" });
+    const room = BigInt(random.int(1, 200));
+    const excess = seed === 1 ? 1n : BigInt(random.int(2, 500));
+    await topup(safeAtoms);
+    expect(
+      (await settleChargeBatch(infra.gatewayDb, [debit(safeAtoms - room)])).items[0]?.status,
+    ).toBe("COMMITTED");
+    await topup(1000n);
+    const before = await cashState(account);
+    expect(before).toMatchObject({
+      cash: String(room + 1000n),
+      spent: String(safeAtoms - room),
+      charges: 1,
+    });
+    const rejected = debit(room + excess);
+    for (let i = 0; i < 2; i++) {
+      const { items } = await settleChargeBatch(infra.gatewayDb, [rejected]);
+      expect(items[0]).toMatchObject({ status: "ERROR", errorCode: "ATOMS_OVERFLOW" });
+      expect(await cashState(account)).toEqual(before);
+    }
+    expect((await settleChargeBatch(infra.gatewayDb, [debit(room)])).items[0]?.status).toBe(
+      "COMMITTED",
+    );
+    expect(await cashState(account)).toMatchObject({
+      cash: "1000",
+      spent: String(safeAtoms),
+      charges: 2,
+      delta: String(-safeAtoms),
+    });
+  });
+});
+
+test("property: a wallet still above 52 bits after settlement cannot commit a partial debit", async () => {
+  await forEachSeed(4, async (random, seed) => {
+    const { orgId, keyId } = await seedBillingOrg(infra.db, ++organizations, "USD");
+    const account = { organizationId: orgId, apiKeyId: keyId };
+    const cost = BigInt(random.int(1, 1000));
+    const initial = safeAtoms + cost + (seed === 1 ? 1n : BigInt(random.int(2, 500)));
+    await infra.db`UPDATE public.wallets SET cash_atoms = ${initial.toString()}::bigint WHERE organization_id = ${orgId}::uuid`;
+    try {
+      const before = await cashState(account);
+      expect(before).toMatchObject({ cash: String(initial), charges: 0 });
+      const { items } = await settleChargeBatch(infra.gatewayDb, [charge(account, cost)]);
+      expect(items[0]).toMatchObject({ status: "ERROR", errorCode: "ATOMS_OVERFLOW" });
+      expect(await cashState(account)).toEqual(before);
+    } finally {
+      await infra.db`UPDATE public.wallets SET cash_atoms = 0 WHERE organization_id = ${orgId}::uuid`;
+    }
+  });
 });

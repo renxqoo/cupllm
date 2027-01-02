@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { SSEParser } from "../wire/sse.ts";
 import { StreamTranslator } from "../convert/stream.ts";
-import { emptyPlaintextStats, estimateTokensFromPlaintext } from "../../index.ts";
-import { observeCompletionsPlaintext } from "../usage/plaintext.ts";
+import { createProviderRelayStream, estimateTokensFromPlaintext } from "../../index.ts";
+import { emptyOverrides, frame } from "../../../../../tests/support/provider-stream.ts";
 
 function feedEvents(translator: StreamTranslator, raw: string) {
   const parser = new SSEParser();
@@ -126,11 +126,16 @@ test("SSE byte boundaries preserve observed output and distinguish a temporary z
 });
 
 test("Completions chunks count each choice's text as output plaintext", () => {
-  const stats = emptyPlaintextStats();
-  observeCompletionsPlaintext(stats, { choices: [{ index: 0, text: "héllo" }] });
-  observeCompletionsPlaintext(stats, { choices: [{ index: 0, text: "" }], usage: {} });
-  observeCompletionsPlaintext(stats, { id: "no-choices" });
-  expect(stats).toEqual({ asciiChars: 4, nonAsciiChars: 1, chunks: 1, reservedTokens: 4.5 });
+  const relay = createProviderRelayStream("completions", "openai", emptyOverrides, 200);
+  relay.observe(frame({ choices: [{ index: 0, text: "héllo" }] }));
+  relay.observe(frame({ choices: [{ index: 0, text: "" }], usage: {} }));
+  relay.observe(frame({ id: "no-choices" }));
+  expect(relay.outputStats).toEqual({
+    asciiChars: 4,
+    nonAsciiChars: 1,
+    chunks: 1,
+    reservedTokens: 4.5,
+  });
 });
 
 test("a Gemini function call without args counts its name and an empty argument object", () => {
@@ -151,4 +156,126 @@ test("a Gemini function call without args counts its name and an empty argument 
     chunks: 2,
     reservedTokens: 3.5,
   });
+});
+
+const dialects = {
+  chat: "openai",
+  responses: "openai",
+  messages: "anthropic",
+  gemini: "gemini",
+} as const;
+const protocols = ["chat", "responses", "messages", "gemini"] as const;
+
+function deltaFrame(source: keyof typeof dialects, value: string) {
+  const body = {
+    chat: { choices: [{ index: 0, delta: { content: value } }] },
+    messages: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: value } },
+    responses: {
+      type: "response.output_text.delta",
+      output_index: 0,
+      content_index: 0,
+      delta: value,
+    },
+    gemini: { candidates: [{ index: 0, content: { parts: [{ text: value }] } }] },
+  }[source];
+  const event = "type" in body ? body.type : "message";
+  return { event, data: JSON.stringify(body), id: "", wire: "" };
+}
+
+test.each(protocols)(
+  "property: %s text split inside a word or surrogate pair retains the same reservation after conversion",
+  (source) => {
+    const sample = "Abcdefghi🌍7中a";
+    const weights = [1.5, 1.5, 1.5, 2, 2.5, 3, 3.5, 4, 6.75, 9.75, 10.75, 11.75, 13.75, 15.25];
+    for (const target of protocols) {
+      for (let step = 1; step <= sample.length; step++) {
+        const stream = new StreamTranslator(source, target, dialects[source], "m");
+        for (let offset = 0; offset < sample.length; offset += step) {
+          const part = sample.slice(offset, offset + step);
+          stream.consume(deltaFrame(source, part));
+          const end = offset + part.length;
+          for (const stats of [stream.observedOutput, stream.targetOutput]) {
+            expect(stats.reservedTokens, `${source} to ${target}, step ${step}, end ${end}`).toBe(
+              weights[end - 1]!,
+            );
+            expect(stats.asciiChars + stats.nonAsciiChars).toBe(end);
+          }
+        }
+      }
+    }
+  },
+);
+
+test("property: interleaved candidates and reasoning cannot extend each other's letter runs", () => {
+  for (const target of protocols) {
+    const count = target === "chat" || target === "gemini" ? 2 : 1;
+    const stream = new StreamTranslator("chat", target, "openai", "m", {
+      candidates: count,
+      reasoningPath: ["reasoning_content"],
+    });
+    for (const value of ["a", "b", "c", "d"]) {
+      const choices = Array.from({ length: count }, (_, index) => ({
+        index,
+        delta: { content: value, reasoning_content: value },
+      }));
+      feedEvents(stream, "data: " + JSON.stringify({ choices }) + "\n\n");
+    }
+    for (const stats of [stream.observedOutput, stream.targetOutput]) {
+      expect(stats).toMatchObject({
+        asciiChars: 8 * count,
+        nonAsciiChars: 0,
+        reservedTokens: 4 * count,
+      });
+    }
+  }
+});
+
+test("property: splitting a streamed tool name and argument string cannot change their reservation", () => {
+  const args = '{"q":"abcdefghi"}';
+  const name = "test";
+  for (const step of [1, 2, 4, 8, args.length]) {
+    const stream = new StreamTranslator("chat", "chat", "openai", "m");
+    for (let offset = 0; offset < args.length; offset += step) {
+      const fn = {
+        name: name.slice(offset, offset + step),
+        arguments: args.slice(offset, offset + step),
+      };
+      const delta = { tool_calls: [{ index: 0, function: fn }] };
+      feedEvents(stream, "data: " + JSON.stringify({ choices: [{ index: 0, delta }] }) + "\n\n");
+    }
+    expect(stream.observedOutput.reservedTokens, `step ${step}`).toBe(17.25);
+  }
+});
+
+test("property: interleaved Chat IDs keep separate letter runs when tool indices are missing", () => {
+  const args = '{"q":"abcdefghi"}';
+  for (let cut = 1; cut < args.length; cut++) {
+    const stream = new StreamTranslator("chat", "chat", "openai", "m");
+    for (const [i, part] of [args.slice(0, cut), args.slice(cut)].entries()) {
+      const tool_calls = ["a", "b"].map((id) => ({
+        id,
+        function: { ...(i === 0 && { name: "test" }), arguments: part },
+      }));
+      feedEvents(
+        stream,
+        "data: " + JSON.stringify({ choices: [{ index: 0, delta: { tool_calls } }] }) + "\n\n",
+      );
+    }
+    expect(stream.observedOutput.reservedTokens, `cut=${cut}`).toBe(2 * 17.25);
+  }
+});
+
+test("property: Completions text has a separate reservation for each interleaved choice", () => {
+  for (const length of [1, 2, 3, 6]) {
+    const relay = createProviderRelayStream("completions", "openai", emptyOverrides, 200, 2);
+    for (let i = 0; i < 6; i += length) {
+      const choices = [0, 1].map((index) => ({ index, text: "a".repeat(Math.min(length, 6 - i)) }));
+      relay.observe(frame({ choices }));
+    }
+    expect(relay.outputStats).toMatchObject({
+      asciiChars: 12,
+      nonAsciiChars: 0,
+      reservedTokens: 6,
+    });
+  }
 });

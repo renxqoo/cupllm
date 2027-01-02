@@ -2,6 +2,7 @@ import type { ApiKeySpendWindow } from "@gateway/db";
 import { RedisClient } from "bun";
 import { BILLING_LUA_SCRIPTS, type BillingLuaScriptName } from "./lua-scripts.ts";
 import {
+  type LuaRunner,
   type NormalizedReserve,
   type SyncSettleEntry,
   buildReserveBatchArgs,
@@ -21,6 +22,7 @@ export type RedisQuotaGuardOptions = Partial<
 > &
   Partial<Record<"defaultHoldTtlMs" | "connectionTimeoutMs", number | undefined>> & {
     ownsClient?: boolean | undefined;
+    onReserveTiming?: ((queueMs: number, roundTripMs: number) => void) | undefined;
   };
 
 const RESERVE_BATCH_MAX = 256;
@@ -51,11 +53,8 @@ function asMap(raw: unknown): Record<string, string> {
 
 type SocketChannel = {
   send: (cmd: string, args: readonly (string | number)[]) => Promise<unknown>;
-  runLua: (
-    name: BillingLuaScriptName,
-    keys: readonly string[],
-    args: readonly (string | number)[],
-  ) => Promise<unknown>;
+  runLua: LuaRunner;
+  evalLua: LuaRunner;
   luaFlag: (
     name: BillingLuaScriptName,
     keys: readonly string[],
@@ -84,18 +83,16 @@ function createSocketChannel(client: RedisClient, isClosed: () => boolean): Sock
       throw toErr(e, `Redis ${cmd}`);
     }
   };
-  const runLua = async (
-    name: BillingLuaScriptName,
-    keys: readonly string[],
-    args: readonly (string | number)[],
-  ): Promise<unknown> => {
+  const evalLua: LuaRunner = (name, keys, args) =>
+    send("EVAL", [BILLING_LUA_SCRIPTS[name].source, keys.length, ...keys, ...args]);
+  const runLua: LuaRunner = async (name, keys, args) => {
     const def = BILLING_LUA_SCRIPTS[name];
     try {
       return await send("EVALSHA", [def.sha1, keys.length, ...keys, ...args]);
     } catch (e) {
       const msg = e instanceof Error ? e.message : "";
       if (!msg.includes("NOSCRIPT")) throw toErr(e, name);
-      return send("EVAL", [def.source, keys.length, ...keys, ...args]);
+      return evalLua(name, keys, args);
     }
   };
   const luaFlag = async (
@@ -103,12 +100,13 @@ function createSocketChannel(client: RedisClient, isClosed: () => boolean): Sock
     keys: readonly string[],
     args: readonly (string | number)[],
   ) => B.toNum(await runLua(name, keys, args), name) === 1;
-  return { send, runLua, luaFlag };
+  return { send, runLua, evalLua, luaFlag };
 }
 
 type PendingReserve = {
   req: B.ReserveRequest;
   n: NormalizedReserve;
+  enqueuedAt: number;
   resolve: (r: B.ReserveResult) => void;
   reject: (e: unknown) => void;
 };
@@ -154,22 +152,38 @@ export function createRedisQuotaGuard(
     actK,
   ];
 
+  const onReserveTiming = opts?.onReserveTiming;
   let pendingReserves: PendingReserve[] = [];
   let activeReserves = 0;
+  let syncFirst = false;
   let cancelReserveTimer: (() => void) | undefined;
 
   const scheduleReserves = () => {
     if (cancelReserveTimer || !pendingReserves.length) return;
     if (activeReserves > 0) {
-      const timer = setTimeout(flushReserves, RESERVE_COALESCE_MS);
+      const timer = setTimeout(flushPending, RESERVE_COALESCE_MS);
       cancelReserveTimer = () => clearTimeout(timer);
-    } else {
-      const immediate = setImmediate(flushReserves);
-      cancelReserveTimer = () => clearImmediate(immediate);
+      return;
+    }
+    const immediate = setImmediate(() => {
+      if (pendingReserves.length < 2) return flushPending();
+      const next = setImmediate(flushPending);
+      cancelReserveTimer = () => clearImmediate(next);
+    });
+    cancelReserveTimer = () => clearImmediate(immediate);
+  };
+
+  const reportReserveTimings = (entries: PendingReserve[], sentAt: number) => {
+    if (!onReserveTiming) return;
+    const roundTripMs = performance.now() - sentAt;
+    for (const entry of entries) {
+      try {
+        onReserveTiming(sentAt - entry.enqueuedAt, roundTripMs);
+      } catch {}
     }
   };
 
-  const dispatchReserveSlice = (slice: PendingReserve[]) => {
+  const dispatchReserveSlice = (slice: PendingReserve[], runLua: LuaRunner) => {
     const byOrg = new Map<string, PendingReserve[]>();
     for (let i = 0; i < slice.length; i++) {
       const ent = slice[i]!;
@@ -181,27 +195,28 @@ export function createRedisQuotaGuard(
       list.push(ent);
     }
     let ordered: PendingReserve[];
-    let work: Promise<unknown>;
-    let scriptLabel: string;
+    let keys: string[];
+    let args: string[];
+    let scriptLabel: "RESERVE_BATCH" | "RESERVE_MULTI";
     if (byOrg.size === 1) {
       const [orgId, list] = byOrg.entries().next().value!;
       ordered = list;
       scriptLabel = "RESERVE_BATCH";
-      work = ch.runLua(
-        "RESERVE_BATCH",
-        [...orgK(orgId), epK],
-        buildReserveBatchArgs(p, orgId, list),
-      );
+      keys = [...orgK(orgId), epK];
+      args = buildReserveBatchArgs(p, orgId, list);
     } else {
       const built = buildReserveMultiArgs(p, byOrg);
       ordered = built.ordered;
       scriptLabel = "RESERVE_MULTI";
-      work = ch.runLua("RESERVE_MULTI", [actK, epK], built.args);
+      keys = [actK, epK];
+      args = built.args;
     }
     activeReserves += 1;
-    work
+    const sentAt = onReserveTiming ? performance.now() : 0;
+    runLua(scriptLabel, keys, args)
       .then(
         (raw) => {
+          reportReserveTimings(slice, sentAt);
           if (!Array.isArray(raw) || raw.length !== ordered.length) {
             const err = new B.QuotaUnavailableError(`Bad ${scriptLabel} reply`);
             for (const ent of ordered) ent.reject(err);
@@ -216,25 +231,26 @@ export function createRedisQuotaGuard(
           }
         },
         (e) => {
+          reportReserveTimings(slice, sentAt);
           for (const ent of ordered) ent.reject(e);
         },
       )
       .finally(() => {
         activeReserves -= 1;
         if (!closed && activeReserves === 0 && pendingReserves.length > 0) {
-          flushReserves();
+          flushPending();
         }
       });
   };
 
-  const flushReserves = () => {
+  const flushReserves = (runLua: LuaRunner) => {
     cancelReserveTimer?.();
     cancelReserveTimer = undefined;
     if (!pendingReserves.length) return;
     const batch = pendingReserves;
     pendingReserves = [];
     for (let off = 0; off < batch.length; off += RESERVE_BATCH_MAX) {
-      dispatchReserveSlice(batch.slice(off, off + RESERVE_BATCH_MAX));
+      dispatchReserveSlice(batch.slice(off, off + RESERVE_BATCH_MAX), runLua);
     }
   };
 
@@ -246,15 +262,15 @@ export function createRedisQuotaGuard(
   const scheduleSyncs = () => {
     if (cancelSyncTimer || !pendingSyncs.length) return;
     if (activeSyncs > 0) {
-      const timer = setTimeout(flushSyncs, SYNC_COALESCE_MS);
+      const timer = setTimeout(flushPending, SYNC_COALESCE_MS);
       cancelSyncTimer = () => clearTimeout(timer);
     } else {
-      const immediate = setImmediate(flushSyncs);
+      const immediate = setImmediate(flushPending);
       cancelSyncTimer = () => clearImmediate(immediate);
     }
   };
 
-  const flushSyncs = () => {
+  const flushSyncs = (runLua: LuaRunner) => {
     cancelSyncTimer?.();
     cancelSyncTimer = undefined;
     if (!pendingSyncs.length) return;
@@ -262,10 +278,8 @@ export function createRedisQuotaGuard(
     pendingSyncs = [];
     pendingSyncCount = 0;
     const byOrg = new Map<string, SyncSettleEntry[]>();
-    const offsets: number[] = [];
     let flatIdx = 0;
     for (let c = 0; c < callers.length; c++) {
-      offsets.push(flatIdx);
       const reqs = callers[c]!.reqs;
       for (let i = 0; i < reqs.length; i++) {
         const req = reqs[i]!;
@@ -278,15 +292,14 @@ export function createRedisQuotaGuard(
       }
     }
     activeSyncs += 1;
-    runMultiOrgSyncSettleBatch(ch.runLua, p, orgK, actK, byOrg)
+    runMultiOrgSyncSettleBatch(runLua, p, orgK, actK, byOrg)
       .then(
         (resolved) => {
-          for (let c = 0; c < callers.length; c++) {
-            const caller = callers[c]!;
-            const base = offsets[c]!;
-            const out = Array.from<B.SyncSettleResult>({ length: caller.reqs.length });
-            for (let i = 0; i < caller.reqs.length; i++) out[i] = resolved.get(base + i)!;
-            caller.resolve(out);
+          let offset = 0;
+          for (const caller of callers) {
+            const end = offset + caller.reqs.length;
+            caller.resolve(callers.length === 1 ? resolved : resolved.slice(offset, end));
+            offset = end;
           }
         },
         (err) => {
@@ -296,10 +309,17 @@ export function createRedisQuotaGuard(
       .finally(() => {
         activeSyncs -= 1;
         if (!closed && activeSyncs === 0 && pendingSyncs.length > 0) {
-          flushSyncs();
+          flushPending();
         }
       });
   };
+
+  function flushPending() {
+    const runLua = pendingReserves.length && pendingSyncCount ? ch.evalLua : ch.runLua;
+    if (syncFirst && pendingSyncCount) flushSyncs(runLua);
+    if (pendingReserves.length) flushReserves(runLua);
+    if (pendingSyncCount) flushSyncs(runLua);
+  }
 
   const syncBalance = async (s: B.HydratedOrgBalance) => {
     B.assertOrgBalance(s);
@@ -323,10 +343,13 @@ export function createRedisQuotaGuard(
     async reserve(req: B.ReserveRequest): Promise<B.ReserveResult> {
       if (closed) throw new B.QuotaUnavailableError("Redis quota client is closed");
       const n = B.normalizeReserveRequest(req, defTtl, defGw, req.nowMs ?? Date.now());
+      if (pendingReserves.length && pendingSyncCount && !syncFirst) flushPending();
+      if (!pendingReserves.length) syncFirst = pendingSyncCount > 0;
       return new Promise<B.ReserveResult>((resolve, reject) => {
-        pendingReserves.push({ req, n, resolve, reject });
+        const enqueuedAt = onReserveTiming ? performance.now() : 0;
+        pendingReserves.push({ req, n, enqueuedAt, resolve, reject });
         if (pendingReserves.length >= RESERVE_BATCH_MAX) {
-          flushReserves();
+          flushPending();
         } else if (pendingReserves.length === 1) {
           scheduleReserves();
         }
@@ -404,11 +427,12 @@ export function createRedisQuotaGuard(
       for (let i = 0; i < reqs.length; i++) {
         B.assertSyncSettleRequest(reqs[i]!);
       }
+      if (pendingReserves.length && pendingSyncCount && syncFirst) flushPending();
       return new Promise<B.SyncSettleResult[]>((resolve, reject) => {
-        pendingSyncs.push({ reqs, resolve, reject });
+        pendingSyncs.push({ reqs: reqs.slice(), resolve, reject });
         pendingSyncCount += reqs.length;
         if (pendingSyncCount >= SYNC_COALESCE_MAX) {
-          flushSyncs();
+          flushPending();
         } else if (pendingSyncs.length === 1) {
           scheduleSyncs();
         }
@@ -476,7 +500,17 @@ export function createRedisQuotaGuard(
         holdsSwept: counts.reduce<number>((s, c) => s + c, 0),
       };
     },
-    settlementJournal: createRedisSettlementJournal(ch.send, ch.runLua, p),
+    settlementJournal: createRedisSettlementJournal(
+      (command, args) => {
+        flushPending();
+        return ch.send(command, args);
+      },
+      (name, keys, args) => {
+        flushPending();
+        return ch.runLua(name, keys, args);
+      },
+      p,
+    ),
     applySubsidy: async (req) => {
       const nowMs = B.assertSubsidyRequest(req);
       const key = `${p}:subsidy:${req.budgetKey}`;

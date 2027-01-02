@@ -1,10 +1,4 @@
-import {
-  BillingError,
-  assertLuaSafeAtoms,
-  lockWalletsAsc,
-  minBig,
-  toBigInt,
-} from "@gateway/billing";
+import { BillingError, assertLuaSafeAtoms, lockWalletsAsc, toBigInt } from "@gateway/billing";
 import type { PaymentOrderView, PlanView } from "@gateway/contracts";
 import type { FiatCurrency, PlanBillingCycle, PlanResetInterval } from "@gateway/db";
 import type { SettlementCurrency } from "@gateway/kernel";
@@ -54,25 +48,6 @@ export function computeNextResetIso(
   if (interval !== "DAILY") return periodEndIso;
   const plusOneDay = new Date(Date.parse(startIso) + 86_400_000).toISOString();
   return plusOneDay < periodEndIso ? plusOneDay : periodEndIso;
-}
-
-export function computeProportionalCreditAtoms(
-  order: Pick<
-    OrderRow,
-    "kind" | "fiat_amount_cents" | "refunded_fiat_cents" | "credit_atoms" | "refunded_credit_atoms"
-  >,
-  fiatCents: number,
-): bigint {
-  if (order.kind === "SUBSCRIPTION") return 0n;
-  const totalCreditAtoms = toBigInt(order.credit_atoms, "credit_atoms");
-  const remainingFiatCents = order.fiat_amount_cents - order.refunded_fiat_cents;
-  const remainingCreditAtoms =
-    totalCreditAtoms - toBigInt(order.refunded_credit_atoms, "refunded_credit_atoms");
-  if (remainingFiatCents <= 0 || remainingCreditAtoms <= 0n) return 0n;
-  if (fiatCents >= remainingFiatCents) return remainingCreditAtoms;
-  const proportionalAtoms =
-    (totalCreditAtoms * BigInt(fiatCents)) / BigInt(order.fiat_amount_cents);
-  return minBig(proportionalAtoms, remainingCreditAtoms);
 }
 
 function validateCheckoutUrls(urls: CheckoutUrlParams): void {

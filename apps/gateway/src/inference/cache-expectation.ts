@@ -24,14 +24,12 @@ type CacheEvidence = Pick<
 export function cacheEvidence(usage: Usage, cacheMarked: boolean): CacheEvidence {
   const writes = splitCacheWrites(usage);
   const cacheRead = recordedQuantity(usage.cached_input_tokens);
+  const written = totalInput(usage) - cacheRead - recordedQuantity(usage.input_tokens);
   return {
     cacheRead: Number(cacheRead),
-    cacheWritten: Number(totalInput(usage) - cacheRead - recordedQuantity(usage.input_tokens)),
+    cacheWritten: Number(written),
     cacheMarked,
-    hourlyCache:
-      recordedQuantity(writes.cache_write_1h_tokens) > 0n &&
-      recordedQuantity(writes.cache_write_5m_tokens) === 0n &&
-      recordedQuantity(writes.cache_write_tokens) === 0n,
+    hourlyCache: written > 0n && recordedQuantity(writes.cache_write_1h_tokens) === written,
   };
 }
 

@@ -109,7 +109,7 @@ export class GatewayRouter {
     const eligible = this.selectSortedRoutes(input, true, nowMs);
     const expanded: DispatchCandidate[] = [];
     for (const route of eligible) {
-      const keys = this.health.selectHealthyKeys(route.channel, nowMs, input.conversation);
+      const keys = this.health.selectHealthyKeys(route.channel, nowMs, input);
       for (const channelKey of keys) {
         expanded.push({ model: input.model, route, channelKey });
       }

@@ -272,6 +272,7 @@ describe("v6 billing & commerce contracts", () => {
       cache_read_tokens: "0",
       cache_write_5m_tokens: "0",
       cache_write_1h_tokens: "0",
+      cache_write_12h_tokens: "0",
       reasoning_tokens: "0",
       media_units: "0",
       customer_currency: "USD" as const,

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { StreamTranslator } from "../convert/stream.ts";
+import { emptyOverrides, frame, sse } from "../../../../../tests/support/provider-stream.ts";
+import { createProviderStream } from "../../index.ts";
 import { SSEParser } from "../wire/sse.ts";
 
 type Json = ReturnType<typeof JSON.parse>;
@@ -7,15 +8,18 @@ type Target = "chat" | "messages" | "responses" | "gemini";
 
 function convert(source: "chat" | "messages" | "responses", target: Target, events: Json[]) {
   const dialect = source === "messages" ? "anthropic" : "openai";
-  const translator = new StreamTranslator(source, target, dialect, "m");
-  const chunks = events.flatMap(
-    (event) =>
-      translator.consume({ event: event.type ?? "", id: "", data: JSON.stringify(event), wire: "" })
-        .chunks,
-  );
-  if (source === "chat")
-    chunks.push(...translator.consume({ event: "", id: "", data: "[DONE]", wire: "" }).chunks);
-  chunks.push(...translator.finalize());
+  const stream = createProviderStream({
+    source,
+    target,
+    usageDialect: dialect,
+    model: "m",
+    overrides: emptyOverrides,
+    upstreamStatus: 200,
+    includeChatUsage: false,
+  });
+  const chunks = events.flatMap((event) => stream.consume(frame(event), true).chunks);
+  if (source === "chat") chunks.push(...stream.consume(sse("[DONE]"), true).chunks);
+  chunks.push(...stream.finalize());
   return new SSEParser(1 << 24)
     .feed(Buffer.concat(chunks), true)
     .filter((event) => event.data !== "[DONE]")
@@ -46,7 +50,7 @@ function readCalls(target: Target, events: Json[]) {
   ]);
 }
 
-const call = (id: string, name: string, args: string, index?: number) => ({
+const call = (id: string | undefined, name: string, args: string, index?: number) => ({
   id,
   type: "function",
   function: { name, arguments: args },
@@ -73,7 +77,162 @@ describe("parallel calls from a Chat provider that does not number them", () => 
         ]);
       });
 
-    test(`${target}: a provider that repeats the name or ID on every chunk still sends one call`, () => {
+    test(`property: ${target} keeps interleaved arguments with their Chat call ID even when indices collide`, () => {
+      const first = '{"q":"🌍"}';
+      const second = '{"n":1234}';
+      for (const [a, b] of [
+        [undefined, undefined],
+        [0, 0],
+        [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
+        [1, 0],
+      ] as const) {
+        for (let cut = 1; cut < first.length; cut++) {
+          for (const reverse of [false, true]) {
+            const tail = [call("a", "", first.slice(cut), a), call("b", "", second.slice(cut), b)];
+            const events = convert("chat", target, [
+              chat({
+                tool_calls: [
+                  call("a", "f1", first.slice(0, cut), a),
+                  call("b", "f2", second.slice(0, cut), b),
+                ],
+              }),
+              chat({ tool_calls: reverse ? tail.reverse() : tail }),
+              chat({}, "tool_calls"),
+            ]);
+            const expected = [
+              ["a", "f1", { q: "🌍" }],
+              ["b", "f2", { n: 1234 }],
+            ];
+            if (target === "responses" && a === 1) expected.reverse();
+            expect(
+              readCalls(target, events),
+              `indices=${a},${b}, cut=${cut}, reverse=${reverse}`,
+            ).toEqual(expected);
+          }
+        }
+      }
+    });
+
+    test(`property: ${target} separates parallel Chat calls with missing or late IDs in aligned arrays`, () => {
+      for (const count of [2, 3, 5]) {
+        const names = Array.from({ length: count }, (_, i) => "find_" + i);
+        for (const index of [undefined, 0, Number.MAX_SAFE_INTEGER]) {
+          for (const arrival of ["never", "start", "end"]) {
+            for (let cut = 1; cut < names[0]!.length; cut++) {
+              const events = convert("chat", target, [
+                chat({
+                  tool_calls: names.map((name, i) =>
+                    call(
+                      arrival === "start" ? "c" + i : undefined,
+                      name.slice(0, cut),
+                      '{"n":',
+                      index,
+                    ),
+                  ),
+                }),
+                chat({
+                  tool_calls: names.map((name, i) =>
+                    call(arrival === "end" ? "c" + i : undefined, name.slice(cut), i + "}", index),
+                  ),
+                }),
+                chat({}, "tool_calls"),
+              ]);
+              const calls: Json[] = readCalls(target, events);
+              const label = `count=${count} index=${index} arrival=${arrival} cut=${cut}`;
+              expect(
+                calls.map(([, name, args]) => [name, args]),
+                label,
+              ).toEqual(names.map((name, n) => [name, { n }]));
+              const ids = calls.map(([id]) => id);
+              if (arrival === "never") {
+                expect(new Set(ids).size, label).toBe(count);
+                for (const id of ids) expect(id, label).toMatch(/\S/);
+              } else expect(ids, label).toEqual(names.map((_, i) => "c" + i));
+            }
+          }
+        }
+      }
+    });
+
+    test(`property: ${target} keeps the original ID across index changes and splits a new ID-only header`, () => {
+      const args = '{"v":"雪"}';
+      for (const index of [undefined, 0, 7]) {
+        for (let cut = 1; cut < args.length; cut++) {
+          const events = convert("chat", target, [
+            chat({ tool_calls: [call("a", "find", args.slice(0, cut), index)] }),
+            chat({ tool_calls: [call("a", "", args.slice(cut), 3)] }),
+            chat({ tool_calls: [{ index, id: "b", type: "function" }] }),
+            chat({ tool_calls: [call(undefined, "other", "{}", index)] }),
+            chat({}, "tool_calls"),
+          ]);
+          expect(readCalls(target, events), `index=${index} cut=${cut}`).toEqual([
+            ["a", "find", { v: "雪" }],
+            ["b", "other", {}],
+          ]);
+        }
+      }
+    });
+
+    test(`property: ${target} treats repeated blank Chat IDs as missing across independent calls`, () => {
+      for (const blank of ["  ", "\t", "\u3000"]) {
+        const events = convert("chat", target, [
+          chat({ tool_calls: [call(blank, "find", "{}", 0), call(blank, "other", "{}", 1)] }),
+          chat({}, "tool_calls"),
+        ]);
+        const calls = readCalls(target, events);
+        expect(calls, JSON.stringify(blank)).toEqual([
+          [expect.stringMatching(/\S/), "find", {}],
+          [expect.stringMatching(/\S/), "other", {}],
+        ]);
+        expect(calls[0][0]).not.toBe(calls[1][0]);
+      }
+    });
+
+    test(`property: ${target} routes anonymous fragments after a stable Chat ID moves to a free index`, () => {
+      const args = '{"n":1234}';
+      for (const moved of [3, 7, Number.MAX_SAFE_INTEGER]) {
+        for (let cut = 1; cut < args.length; cut++) {
+          const events = convert("chat", target, [
+            chat({ tool_calls: [call("a", "find", "", 0), call("b", "other", "{}", 1)] }),
+            chat({ tool_calls: [call("a", "", args.slice(0, cut), moved)] }),
+            chat({ tool_calls: [call(undefined, "", args.slice(cut), moved)] }),
+            chat({}, "tool_calls"),
+          ]);
+          expect(readCalls(target, events), `moved=${moved} cut=${cut}`).toEqual([
+            ["a", "find", { n: 1234 }],
+            ["b", "other", {}],
+          ]);
+        }
+      }
+    });
+
+    test(`property: ${target} keeps aligned Chat calls when one array omits all indices`, () => {
+      for (const count of [2, 3, 5]) {
+        for (const numberedFirst of [true, false]) {
+          const ids = Array.from({ length: count }, (_, i) => "c" + i);
+          const events = convert("chat", target, [
+            chat({
+              tool_calls: ids.map((id, i) =>
+                call(id, "find", '{"n":', numberedFirst ? i : undefined),
+              ),
+            }),
+            chat({
+              tool_calls: ids.map((_, i) =>
+                call(undefined, "_" + i, String(i + 1), numberedFirst ? undefined : i),
+              ),
+            }),
+            ...ids.map((_, i) => chat({ tool_calls: [call(undefined, "", i + "}", i)] })),
+            chat({}, "tool_calls"),
+          ]);
+          expect(
+            readCalls(target, events),
+            `count=${count} numberedFirst=${numberedFirst}`,
+          ).toEqual(ids.map((id, i) => [id, "find_" + i, { n: i * 11 + 10 }]));
+        }
+      }
+    });
+
+    test(`${target}: a provider that repeats the ID on every chunk still sends one call`, () => {
       const events = convert("chat", target, [
         chat({ tool_calls: [call("a", "f1", '{"n":', 0)] }),
         chat({ tool_calls: [{ index: 0, id: "a", function: { arguments: "1}" } }] }),
@@ -180,4 +339,52 @@ test("text scores held back behind an open tool call are merged in linear time",
   };
   run(2_000);
   expect(run(40_000) / run(10_000)).toBeLessThan(9);
+});
+
+test("property: an anonymous Chat argument does not consume another call's explicit ID from the same array", () => {
+  for (const index of [undefined, 0, 63]) {
+    for (let n = 2; n <= 5; n++) {
+      const ids = Array.from({ length: n }, (_, i) => "id" + i);
+      for (let anonymous = 0; anonymous < n; anonymous++) {
+        const heads = ids.map((id, i) => call(id, "f" + i, '{"x":', index));
+        const tails = ids
+          .map((id, i) => call(i === anonymous ? undefined : id, "", i + "}", index))
+          .reverse();
+        const events = convert("chat", "messages", [
+          chat({ tool_calls: heads }),
+          chat({ tool_calls: tails }),
+          chat({}, "tool_calls"),
+        ]);
+        expect(
+          readCalls("messages", events),
+          `index=${index} n=${n} anonymous=${anonymous}`,
+        ).toEqual(ids.map((id, i) => [id, "f" + i, { x: i }]));
+      }
+    }
+  }
+});
+
+test("property: interleaved Chat arrays keep each colliding index's own parallel positions", () => {
+  for (const order of [
+    [0, 1],
+    [1, 0],
+  ]) {
+    const heads = [0, 1].map((index) =>
+      chat({
+        tool_calls: [0, 1].map((i) => call("c" + index + i, "find", '{"n":', index)),
+      }),
+    );
+    const tails = order.map((index) =>
+      chat({
+        tool_calls: [0, 1].map((i) => call(undefined, "", 2 * index + i + "}", index)),
+      }),
+    );
+    const events = convert("chat", "gemini", [...heads, ...tails, chat({}, "tool_calls")]);
+    expect(readCalls("gemini", events), String(order)).toEqual([
+      ["c00", "find", { n: 0 }],
+      ["c01", "find", { n: 1 }],
+      ["c10", "find", { n: 2 }],
+      ["c11", "find", { n: 3 }],
+    ]);
+  }
 });

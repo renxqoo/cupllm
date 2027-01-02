@@ -1,3 +1,4 @@
+import { sumCacheUsage } from "../lib/cache-usage.ts";
 import { hydrateOrgBalance } from "@gateway/billing";
 import {
   GatewayError,
@@ -85,6 +86,7 @@ const TX_CHARGE_SELECT_COLUMNS = `
   uc.cache_read_tokens::text,
   uc.cache_write_5m_tokens::text,
   uc.cache_write_1h_tokens::text,
+  uc.cache_write_12h_tokens::text,
   uc.reasoning_tokens::text,
   uc.media_units::text,
   uc.customer_currency,
@@ -380,6 +382,7 @@ export function registerClientBillingRoutes(app: Hono<ConsoleEnv>, deps: Console
         cache_read_tokens::text,
         cache_write_5m_tokens::text,
         cache_write_1h_tokens::text,
+        cache_write_12h_tokens::text,
         reasoning_tokens::text,
         media_units::text,
         customer_currency,
@@ -450,6 +453,9 @@ export function registerClientBillingRoutes(app: Hono<ConsoleEnv>, deps: Console
               coalesce(sum(input_tokens), 0)::text AS input_tokens,
               coalesce(sum(output_tokens), 0)::text AS output_tokens,
               coalesce(sum(cache_read_tokens), 0)::text AS cache_read_tokens,
+              coalesce(sum(cache_write_5m_tokens), 0)::text AS cache_write_5m_tokens,
+              coalesce(sum(cache_write_1h_tokens), 0)::text AS cache_write_1h_tokens,
+              coalesce(sum(cache_write_12h_tokens), 0)::text AS cache_write_12h_tokens,
               coalesce(sum(reasoning_tokens), 0)::text AS reasoning_tokens,
               coalesce(sum(customer_cost_atoms), 0)::text AS customer_cost_atoms,
               coalesce(sum(refunded_atoms), 0)::text AS refunded_atoms
@@ -475,6 +481,9 @@ export function registerClientBillingRoutes(app: Hono<ConsoleEnv>, deps: Console
               sum(input_tokens)::text AS input_tokens,
               sum(output_tokens)::text AS output_tokens,
               sum(cache_read_tokens)::text AS cache_read_tokens,
+              sum(cache_write_5m_tokens)::text AS cache_write_5m_tokens,
+              sum(cache_write_1h_tokens)::text AS cache_write_1h_tokens,
+              sum(cache_write_12h_tokens)::text AS cache_write_12h_tokens,
               sum(reasoning_tokens)::text AS reasoning_tokens,
               sum(customer_cost_atoms)::text AS customer_cost_atoms,
               sum(refunded_atoms)::text AS refunded_atoms
@@ -540,6 +549,7 @@ export function registerClientBillingRoutes(app: Hono<ConsoleEnv>, deps: Console
         total_error_count: (errorCount + gatewayRejectedCount).toString(),
         input_tokens: inputTokens.toString(),
         output_tokens: outputTokens.toString(),
+        ...sumCacheUsage(rows),
         customer_cost_atoms: customerCostAtoms.toString(),
         refunded_atoms: refundedAtoms.toString(),
         net_cost_atoms: (customerCostAtoms - refundedAtoms).toString(),

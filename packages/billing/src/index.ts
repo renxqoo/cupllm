@@ -69,11 +69,8 @@ export {
   parseRollupWatermark,
   refreshUsageDailyRollups,
 } from "./rollups.ts";
-export {
-  createSettlementBatcher,
-  recoverPendingSettlements,
-  settleChargeBatch,
-} from "./settlement.ts";
+export { settleChargeBatch } from "./settlement-batch.ts";
+export { createSettlementBatcher, recoverPendingSettlements } from "./settlement.ts";
 export {
   BillingError,
   DEFAULT_GATEWAY_HEARTBEAT_TTL_SEC,

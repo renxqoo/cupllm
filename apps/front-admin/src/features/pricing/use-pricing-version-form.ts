@@ -120,6 +120,8 @@ export function usePricingVersionForm({
     Boolean(
       initialVersion?.rates.cache_write_5m_tokens ||
       initialVersion?.rates.cache_write_1h_tokens ||
+      initialVersion?.rates.cache_write_tokens ||
+      initialVersion?.rates.cache_write_12h_tokens ||
       initialVersion?.pricing_spec.reasoning_rate ||
       initialVersion?.pricing_spec.cliff ||
       initialVersion?.pricing_spec.min_charge_atoms ||
@@ -172,6 +174,9 @@ export function usePricingVersionForm({
   function convertCurrentSimpleToFormula(): FormulaFormState {
     return convertSimpleValuesToFormula({
       operation,
+      currency,
+      initialCurrency: initialVersion?.currency,
+      registry,
       textFields,
       extraRates,
       cliffEnabled,

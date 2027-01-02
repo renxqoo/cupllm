@@ -19,7 +19,7 @@ import { readUnknownText } from "../wire/conversation-text.ts";
 import { blockedPrompt } from "../wire/finish.ts";
 import { trackExactChild } from "../wire/json.ts";
 import { GeminiCodeRuns, geminiCodeParts } from "./code-execution.ts";
-import { geminiLogprobs, readGeminiLogprobs } from "./logprobs.ts";
+import { geminiLogprobs, geminiPartLogprobs } from "./logprobs.ts";
 import { signedGeminiCallId } from "./call-id.ts";
 import { geminiFinishes, geminiFinishReason } from "./finish.ts";
 import { groundingMetadata, readGrounding } from "./grounding.ts";
@@ -130,11 +130,13 @@ export const geminiResponseCodec: ResponseCodec = {
     const candidate = optionalObject(candidates[0]);
     const runs = new GeminiCodeRuns();
     const { parts } = optionalObject(candidate.content);
-    for (const raw of Array.isArray(parts) ? parts : []) {
+    const items = Array.isArray(parts) ? parts : [];
+    const scores = geminiPartLogprobs(candidate.logprobsResult, items, adaptations);
+    for (const [index, raw] of items.entries()) {
       const part = optionalObject(raw);
       if (typeof part.text === "string") {
         if (part.thought === true) output.reasoning(part.text);
-        else output.text(part.text);
+        else output.text(part.text, undefined, scores?.get(index));
       } else if (part.functionCall || part.function_call) {
         const call = optionalObject(part.functionCall ?? part.function_call);
         const id = text(call.id);
@@ -151,9 +153,6 @@ export const geminiResponseCodec: ResponseCodec = {
       }
     }
     for (const run of runs.unanswered()) output.parts.push({ type: "code", ...run });
-    const logprobs = readGeminiLogprobs(candidate.logprobsResult, adaptations);
-    const answer = output.parts.find((part) => part.type === "text");
-    if (logprobs && answer?.type === "text") answer.logprobs = logprobs;
     applyGrounding(output.parts, candidate.groundingMetadata);
     const answered = output.parts.length > 0;
     return {

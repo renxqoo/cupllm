@@ -517,3 +517,80 @@ test.each(["lookup", "plugin.lookup", "x".repeat(78)])(
     }
   },
 );
+
+test.each(["plugin.lookup", "x".repeat(78)])(
+  "property: every Chat name split restores %s before eager or deferred delivery",
+  (name) => {
+    const { payload, names } = convert("messages", "chat", {
+      messages: [hi],
+      max_tokens: 32,
+      tools: [{ name, input_schema: parameters }],
+    });
+    const sent: string = payload.tools[0].function.name;
+    expect(sent).not.toBe(name);
+    for (let cut = 0; cut <= sent.length; cut++) {
+      for (const eager of [true, false]) {
+        const stream = new StreamTranslator("chat", "messages", "openai", "m", {
+          toolNames: names,
+          eagerInputTools: eager ? new Set([name]) : undefined,
+        });
+        const send = (fragment: string, args: string) => {
+          const delta = {
+            tool_calls: [{ id: "c", index: 0, function: { name: fragment, arguments: args } }],
+          };
+          const data = JSON.stringify({ choices: [{ index: 0, delta }] });
+          return stream.consume({ event: "", id: "", wire: "", data }).chunks;
+        };
+        const chunks = [...send(sent.slice(0, cut), ""), ...send(sent.slice(cut), "{}")];
+        const read = () =>
+          new SSEParser()
+            .feed(Buffer.concat(chunks), true)
+            .map(({ data }) => JSON.parse(data).content_block)
+            .filter((block) => block?.type === "tool_use");
+        const label = `cut=${cut}, eager=${eager}`;
+        if (eager) expect(read(), label).toMatchObject([{ name, id: "c" }]);
+        stream.consume({ event: "", id: "", wire: "", data: "[DONE]" });
+        chunks.push(...stream.finalize());
+        expect(read(), label).toMatchObject([{ name, id: "c" }]);
+        expect(stream.targetOutput.asciiChars, label).toBe(name.length + 2);
+      }
+    }
+  },
+);
+
+test("property: splitting an alias cannot bypass the retained byte limit of the restored name", () => {
+  const name = "x".repeat(78);
+  const { payload, names } = convert("messages", "chat", {
+    messages: [hi],
+    max_tokens: 32,
+    tools: [{ name, input_schema: parameters }],
+  });
+  const alias: string = payload.tools[0].function.name;
+  for (const cut of [1, alias.length - 1, alias.length]) {
+    for (const spare of [-1, 0]) {
+      const stream = new StreamTranslator("chat", "responses", "openai", "m", {
+        toolNames: names,
+        maxAggregate: Buffer.byteLength(name) + spare,
+      });
+      const feed = () => {
+        for (const part of [alias.slice(0, cut), alias.slice(cut)]) {
+          const delta = { tool_calls: [{ index: 0, function: { name: part } }] };
+          stream.consume({
+            event: "",
+            wire: "",
+            id: "",
+            data: JSON.stringify({ choices: [{ index: 0, delta }] }),
+          });
+        }
+      };
+      const label = `cut=${cut} spare=${spare}`;
+      if (spare < 0)
+        expect(feed, label).toThrow(expect.objectContaining({ code: "conversion_limit" }));
+      else {
+        feed();
+        stream.consume({ event: "", id: "", wire: "", data: "[DONE]" });
+        expect(Buffer.concat(stream.finalize()).toString(), label).toContain(name);
+      }
+    }
+  }
+});

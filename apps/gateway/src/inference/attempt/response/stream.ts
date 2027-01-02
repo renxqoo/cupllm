@@ -1,4 +1,3 @@
-import type { SSEEvent } from "@gateway/ai";
 import { isConversationalOperation, ModelError } from "@gateway/ai/values";
 import { CLIENT_ABORTED } from "../../failures.ts";
 import type { AttemptResult } from "../../types.ts";
@@ -35,7 +34,7 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
     abortUpstream,
   } = input;
   const pipeline = createConversationStreamPipeline(input);
-  const { decoder, providerStream, policy, policyActive, terminalChunks, responseId } = pipeline;
+  const { providerStream, policy, terminalChunks, responseId } = pipeline;
   const headers = baseStreamHeaders(ctx, candidate, prepared.droppedFields);
 
   if (fastResult.fast) {
@@ -51,18 +50,11 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
     const outChunks: Uint8Array[] = [];
     const policyState: { error: PolicyBlockError | null } = { error: null };
     try {
-      const { events, error } = decoder.read(fastResult.body, true);
-      if (policyActive) {
-        await pipeline.consumeEventsAsync(events, outChunks, {
-          allowFallback: true,
-          catchPolicyBlock: policyState,
-        });
-      } else {
-        pipeline.consumeEventsSync(events, true, outChunks);
-      }
-      if (error) throw error;
+      await pipeline.consumeBytes(fastResult.body, true, outChunks, {
+        allowFallback: true,
+        catchPolicyBlock: policyState,
+      });
       return await pipeline.completeBufferedStream({
-        streamInput: input,
         chunks: outChunks,
         headers,
         policyError: policyState.error,
@@ -106,8 +98,10 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
   const reader = upstreamBody.getReader();
   const readGuard = createStreamReadGuard({
     reader,
+    maxReadBytes: Math.min(64 * 1024, deps.config.maxBodyBytes),
     clientSignal: ctx.clientSignal,
     drainSignal: ctx.drainSignal,
+    canEndOnReadFailure: () => providerStream.protocolComplete || providerStream.holdTerminal,
     disconnectGraceMs: () => (hasBillableEvidence(providerStream) ? 0 : DISCONNECT_GRACE_MS),
     abortUpstream,
   });
@@ -120,23 +114,28 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
 
   const trackInitialBytes = (byteLength: number): void => {
     initialBytes += byteLength;
-    if (initialBytes > deps.config.maxBodyBytes) {
+    if (initialBytes > deps.config.maxBodyBytes && !providerStream.hasTargetOutput) {
       throw new ModelError(502, "stream_interrupted", "Upstream initial frames exceed limit");
     }
   };
 
-  const consumeInitialEvents = async (events: readonly SSEEvent[]) => {
-    await pipeline.consumeEventsAsync(events, initialOutChunks, {
+  const consumeInitialBytes = async (bytes: Uint8Array, flush: boolean) => {
+    await pipeline.consumeBytes(bytes, flush, initialOutChunks, {
       allowFallback: !sawFirstByte,
       onOutputBytes: trackInitialBytes,
     });
-    if (!sawUpstreamContent && (hasBillableEvidence(providerStream) || policy.hasPending)) {
+    if (
+      !sawUpstreamContent &&
+      (providerStream.observedOutput.chunks > 0 ||
+        hasBillableEvidence(providerStream) ||
+        policy.hasPending)
+    ) {
       sawUpstreamContent = true;
       ttftMs = performance.now() - attemptStartedAtMs;
     }
     if (
       !sawFirstByte &&
-      (initialOutChunks.length > 0 || (!policyActive && terminalChunks.length > 0)) &&
+      (initialOutChunks.length > 0 || (!policy.active && terminalChunks.length > 0)) &&
       hasBillableEvidence(providerStream)
     ) {
       sawFirstByte = true;
@@ -147,28 +146,24 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
   const timeouts = resolveRouteTimeouts(candidate.route, deps.config);
   try {
     const firstByteDeadlineMs = attemptStartedAtMs + timeouts.firstContentTimeoutMs;
-    while (!sawFirstByte) {
+    while (!sawFirstByte && !providerStream.ended) {
       const readRes = sawUpstreamContent
         ? await readGuard.read(timeouts.streamIdleTimeoutMs)
         : await readGuard.readFirst(firstByteDeadlineMs);
       if (readRes.done) {
         upstreamDone = true;
-        const { events, error } = decoder.read(EMPTY_BYTES, true);
-        await consumeInitialEvents(events);
-        if (error) throw error;
+        await consumeInitialBytes(EMPTY_BYTES, true);
         break;
       }
-      const { events, error } = decoder.read(readRes.value, false);
-      await consumeInitialEvents(events);
-      if (error) throw error;
+      await consumeInitialBytes(readRes.value, false);
       if (ctx.clientSignal.aborted && hasBillableEvidence(providerStream))
         throw new ModelError(CLIENT_ABORTED.status, CLIENT_ABORTED.code, CLIENT_ABORTED.message);
     }
 
-    if (upstreamDone) {
+    if (upstreamDone || !sawFirstByte) {
       readGuard.dispose();
+      if (!upstreamDone) void reader.cancel().catch(() => undefined);
       return await pipeline.completeBufferedStream({
-        streamInput: input,
         chunks: initialOutChunks,
         headers,
         ttftMs,
@@ -178,7 +173,7 @@ async function handleConversationStream(input: HandleStreamInput): Promise<Attem
   } catch (error) {
     readGuard.dispose();
     abortUpstream?.(error);
-    await reader.cancel().catch(() => undefined);
+    void reader.cancel().catch(() => undefined);
     try {
       reader.releaseLock();
     } catch {}

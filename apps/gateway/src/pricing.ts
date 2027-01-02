@@ -84,6 +84,20 @@ function buildPricingScopeKey(
     input.costMultiplierBps !== undefined && cache.hasNonUsdSupplierCards
       ? serializeDecimalsCacheKey(input.currencyDecimals)
       : "";
+  if (
+    !orgKey &&
+    !groupKey &&
+    !channelKey &&
+    !execModeKey &&
+    !tierKey &&
+    !regionKey &&
+    !upstreamAcctKey &&
+    !attrsKey &&
+    !decKey &&
+    !input.modelPublicId.includes("\x1f")
+  ) {
+    return `${input.modelPublicId}\x1f${input.operation}\x1f${input.currency ?? ""}\x1f${input.costMultiplierBps ?? ""}\x1f${timeKey}`;
+  }
   return JSON.stringify([
     input.modelPublicId,
     input.operation,

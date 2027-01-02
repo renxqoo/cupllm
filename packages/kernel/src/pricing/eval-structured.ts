@@ -1,3 +1,4 @@
+import { standardCacheWriteTokens } from "./text-dimensions.ts";
 import { DomainError } from "../errors.ts";
 import {
   partitionLongCacheWrites,
@@ -122,7 +123,30 @@ export function evaluateStructuredSnapshot(
   const isPriced = (dim: Dimension) =>
     activeRates[dim] !== undefined || card.progressive[dim] !== undefined;
 
-  if (snapshot.basis === "PROVIDER_USAGE" && !options?.skipRequiredTokenCheck) {
+  const checkUsage = snapshot.basis === "PROVIDER_USAGE" && !options?.skipRequiredTokenCheck;
+  if (checkUsage && card.raw.media_pricing === "partitioned") {
+    effectiveUsage = partitionMediaUsage(effectiveUsage, isPriced, activeReasoningRate !== null);
+  }
+
+  if (
+    effectiveUsage.cache_write_12h_tokens !== undefined &&
+    (isPriced("cache_write_5m_tokens") || isPriced("cache_write_1h_tokens"))
+  ) {
+    const standard = standardCacheWriteTokens(effectiveUsage);
+    const { cache_write_12h_tokens, ...rest } = effectiveUsage;
+    effectiveUsage = {
+      ...rest,
+      cache_write_tokens: standard,
+      cache_write_5m_tokens: standard,
+      cache_write_1h_tokens: "0",
+    };
+    if (rest.input_tokens !== undefined && isPriced("input_tokens"))
+      effectiveUsage.input_tokens = String(
+        BigInt(rest.input_tokens) + BigInt(cache_write_12h_tokens),
+      );
+  }
+
+  if (checkUsage) {
     if (!hasRequiredTokenCounts(effectiveUsage, card, cliffTier)) {
       throw new DomainError(
         "invalid_upstream_usage",
@@ -140,9 +164,6 @@ export function evaluateStructuredSnapshot(
       !hasRatedDimensionUsage(effectiveUsage, card, activeRates, cliffTier, false)
     ) {
       throw new DomainError("invalid_upstream_usage", "Upstream omitted usage required by pricing");
-    }
-    if (card.raw.media_pricing === "partitioned") {
-      effectiveUsage = partitionMediaUsage(effectiveUsage, isPriced, activeReasoningRate !== null);
     }
   }
 

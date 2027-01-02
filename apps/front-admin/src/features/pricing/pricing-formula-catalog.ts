@@ -39,6 +39,7 @@ export const EXTRA_SIMPLE_DIMENSIONS: readonly {
   { value: 'mcp_calls', label: 'MCP 调用 (mcp_calls)' },
   { value: 'pages', label: '文档页数 (pages)' },
   { value: 'search_units', label: '检索单元 (search_units)' },
+  { value: 'cache_write_tokens', label: '缓存写入基础价 (cache_write_tokens)' },
   {
     value: 'cache_write_12h_tokens',
     label: '12h 缓存写入 (cache_write_12h_tokens)',
@@ -254,6 +255,8 @@ export const FORMULA_VARIABLE_GROUPS: readonly {
       { token: 'output_tokens', hint: '输出 Token' },
       { token: 'cached_input_tokens', hint: '缓存命中' },
       { token: 'reasoning_tokens', hint: '思考 Token' },
+      { token: 'cache_write_tokens', hint: '总写入（含 12h）' },
+      { token: 'cache_write_12h_tokens', hint: '12h 写入子集' },
       { token: 'cache_write_5m_tokens', hint: '5m 缓存写' },
       { token: 'cache_write_1h_tokens', hint: '1h 缓存写' },
     ],

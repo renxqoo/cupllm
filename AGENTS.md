@@ -24,7 +24,7 @@
   - `packages/db` 负责单一 PostgreSQL 17 基线迁移（`0001_v6_baseline.sql`）、Drizzle Schema、连接池/超时装配、按月分区与校验式冷月归档卸载。
   - `packages/billing` 负责客户账本、Redis Lua ZSET+HASH `QuotaGuard`（内存实现仅供测试与文档脚本，服务必须连接 Redis）、自适应同步微批结算、单调 `balance_version` 校准、退款/拒付回冲与 `auditBillingConservation`（I1–I6）。
   - `packages/payments` 负责统一 Payment SPI（Stripe、支付宝 RSA2、微信支付 v3、易支付主动核单）、发票与推广返佣编排。
-  - `packages/providers` 负责 31 个内置纯 TS Provider 预设、纯 TS PII 防护脱敏、可选审核 Webhook 客户端与社区价格目录同步解析。
+  - `packages/providers` 负责 33 个内置纯 TS Provider 预设、纯 TS PII 防护脱敏、可选审核 Webhook 客户端与社区价格目录同步解析。
 - `scripts/` 存放本地开发、迁移、归档、构建、代码行数门禁、基准（`bench-prod*.ts`）和验收脚本（`verify-quickstart.ts`、`verify-artifact.ts`、`verify-durability.ts`）。
 - `tests/` 存放跨模块测试和测试夹具。
   - `tests/compatibility` 存放主流客户端与 Agent（Claude Code、Codex、Cursor/Cline、Gemini/多模态/无损切换）兼容矩阵测试。

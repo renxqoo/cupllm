@@ -7,6 +7,7 @@ import {
   settlementCurrencySchema,
   signedAtomsSchema,
 } from "./billing.ts";
+import { modelContextWindowSchema } from "./catalog.ts";
 import {
   modifierKindSchema,
   modifierLayerSchema,
@@ -43,7 +44,7 @@ export const simulatePricingSchema = z
     usage: usageSchema.default({}),
     input_characters: atomsSchema.optional(),
     output_bound: z.number().int().min(0).max(10_000_000).optional(),
-    estimated_input_tokens: z.number().int().min(1).max(100_000_000).optional(),
+    estimated_input_tokens: modelContextWindowSchema.optional(),
     images: z.number().int().min(1).max(100).optional(),
     pages: z.number().int().min(1).max(100_000).optional(),
     search_units: z.number().int().min(1).max(100_000).optional(),

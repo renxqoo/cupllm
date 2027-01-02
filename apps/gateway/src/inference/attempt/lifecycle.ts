@@ -17,6 +17,7 @@ export function openAttempt({ clientSignal, drainSignal }: RequestContext, timeo
   timer.unref();
   let graceMs = 0;
   let graceTimer: ReturnType<typeof setTimeout> | undefined;
+  let clientDetached = false;
   const abandon = () => controller.abort(clientSignal.reason);
   const onClientAbort = () => {
     if (graceMs === 0) return abandon();
@@ -24,7 +25,12 @@ export function openAttempt({ clientSignal, drainSignal }: RequestContext, timeo
     graceTimer.unref();
   };
   const detachClient = () => {
-    clearTimeout(graceTimer);
+    if (clientDetached) return;
+    clientDetached = true;
+    if (graceTimer !== undefined) {
+      clearTimeout(graceTimer);
+      graceTimer = undefined;
+    }
     clientSignal.removeEventListener("abort", onClientAbort);
   };
   const onDrainAbort = () => controller.abort(drainSignal.reason);

@@ -3,13 +3,17 @@ import { type QueryClient } from '@tanstack/react-query'
 import { billingApi, observabilityApi } from '@/api'
 import { type PlaygroundUsage } from '@gateway/ai/playground'
 import {
+  totalCacheWrites,
+  type CacheWrites,
+} from '@gateway/console-ui/lib/cache-usage'
+import {
   formatCurrencyAtoms,
   type CurrencyCatalog,
 } from '@gateway/console-ui/lib/money'
 import { type SettlementCurrency } from '@gateway/kernel'
 import { type MessageTurn, type RunResult } from './playground-types'
 
-export type SettledChargeSummary = {
+export type SettledChargeSummary = CacheWrites & {
   request_id: string
   input_tokens: string
   output_tokens: string
@@ -80,10 +84,24 @@ function usageFromSettledCharge(charge: SettledChargeSummary): PlaygroundUsage {
   const reasoningTokens = charge.reasoning_tokens
     ? Number(charge.reasoning_tokens)
     : 0
+  const cacheWriteTokens = Number(totalCacheWrites(charge))
+  const cacheWrite12hTokens = Number(charge.cache_write_12h_tokens)
   return {
     inputTokens,
+    ...(cacheWriteTokens > 0
+      ? {
+          cacheWriteTokens,
+          ...(cacheWrite12hTokens > 0
+            ? { cacheWrite12hTokens }
+            : {
+                cacheWrite5mTokens: Number(charge.cache_write_5m_tokens),
+                cacheWrite1hTokens: Number(charge.cache_write_1h_tokens),
+              }),
+        }
+      : {}),
     outputTokens,
-    totalTokens: inputTokens + outputTokens,
+    totalTokens:
+      inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens,
     ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
     ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
   }
@@ -123,7 +141,7 @@ export function scheduleSettledChargeHydration({
               ...prev,
               cost: settledCost,
               costEstimated: false,
-              usage: prev.usage ?? chargeUsage,
+              usage: chargeUsage,
             }
           : prev
       )
@@ -135,7 +153,7 @@ export function scheduleSettledChargeHydration({
                   ...turn,
                   cost: settledCost,
                   costEstimated: false,
-                  usage: turn.usage ?? chargeUsage,
+                  usage: chargeUsage,
                 }
               : turn
           )

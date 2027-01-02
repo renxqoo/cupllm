@@ -79,17 +79,23 @@ test("symptom: an eager Chat tool starts with a name prefix or delays its first 
   ]);
 });
 
-test("symptom: Chat argument fragments are lost when the eager tool identity arrives late", () => {
-  const send = chatToolStream();
-  expect(send(0, { arguments: '{"path":' })).toEqual([]);
-  expect(send(0, { name: "read" })).toEqual([]);
-  expect(send(0, {}, "real_id")).toMatchObject([
-    { content_block: { id: "real_id", name: "read" } },
-    { delta: { partial_json: '{"path":' } },
-  ]);
-  expect(send(0, { arguments: '"other"}' }, "other_id")).toMatchObject([
-    { delta: { partial_json: '"other"}' } },
-  ]);
+test("property: a late Chat tool identity releases the prefix and never delays a nameless continuation", () => {
+  const args = '{"path":"other"}';
+  for (let cut = 1; cut < args.length; cut++) {
+    for (const id of ["real_id", "other_id", undefined]) {
+      const send = chatToolStream();
+      const label = `cut=${cut} id=${id}`;
+      expect(send(0, { arguments: args.slice(0, cut) }), label).toEqual([]);
+      expect(send(0, { name: "read" }), label).toEqual([]);
+      expect(send(0, {}, "real_id"), label).toMatchObject([
+        { content_block: { id: "real_id", name: "read" } },
+        { delta: { partial_json: args.slice(0, cut) } },
+      ]);
+      expect(send(0, { arguments: args.slice(cut) }, id), label).toMatchObject([
+        { delta: { partial_json: args.slice(cut) } },
+      ]);
+    }
+  }
 });
 
 function toolStream() {
@@ -165,3 +171,43 @@ test.each([true, false])(
     );
   },
 );
+
+test("property: a late name suffix cannot reopen a delivered eager block or count its arguments twice", () => {
+  const args = '{"path":"file"}';
+  for (let cut = 1; cut < args.length; cut++) {
+    for (const suffix of ["_file", "read"]) {
+      const stream = new StreamTranslator("chat", "messages", "openai", "m", {
+        eagerInputTools: new Set(["read"]),
+      });
+      const send = (name: string, value: string) => {
+        const delta = { tool_calls: [{ index: 0, id: "c", function: { name, arguments: value } }] };
+        const data = JSON.stringify({ choices: [{ index: 0, delta }] });
+        return stream.consume({ event: "", id: "", data, wire: "" }).chunks;
+      };
+      const parser = new SSEParser();
+      const read = (chunks: Uint8Array[]) =>
+        parser
+          .feed(Buffer.concat(chunks))
+          .map(({ data }) => JSON.parse(data))
+          .filter((event) => event.type.startsWith("content_block_"));
+      const label = `cut=${cut} suffix=${suffix}`;
+      expect(read(send("read", args.slice(0, cut))), label).toMatchObject([
+        { type: "content_block_start", index: 0, content_block: { name: "read", id: "c" } },
+        { type: "content_block_delta", index: 0, delta: { partial_json: args.slice(0, cut) } },
+      ]);
+      expect(read(send(suffix, args.slice(cut))), label).toEqual([
+        {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "input_json_delta", partial_json: args.slice(cut) },
+        },
+      ]);
+      const done = stream.consume({ event: "", id: "", wire: "", data: "[DONE]" }).chunks;
+      expect(read([...done, ...stream.finalize()]), label).toEqual([
+        { type: "content_block_stop", index: 0 },
+      ]);
+      expect([...stream.adaptations], label).toContain("tool_identity");
+      expect(stream.targetOutput.asciiChars, label).toBe("read".length + args.length);
+    }
+  }
+});

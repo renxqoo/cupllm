@@ -7,6 +7,7 @@ import {
   type Usage,
   type UsageDialect,
 } from "../../values/vocabulary.ts";
+import { promptCacheWrites, publicPromptTokens } from "../usage/public.ts";
 import { extractStreamUsage, openAIStreamUsageTotal, providerUsageTotal } from "../usage/usage.ts";
 import { hasConversationCompletion, isNamedStreamFailure } from "../wire/finish.ts";
 import { SSEParser } from "../wire/sse.ts";
@@ -70,6 +71,7 @@ export type PlaygroundUsage = {
   cacheWriteTokens?: number;
   cacheWrite5mTokens?: number;
   cacheWrite1hTokens?: number;
+  cacheWrite12hTokens?: number;
 };
 
 const MAX_ERROR_BODY_BYTES = 65_536;
@@ -338,16 +340,17 @@ export function extractPlaygroundUsage(
   const outputTokens = toSafeUsageCount(acc?.output_tokens);
   const reasoningTokens = toSafeUsageCount(acc?.reasoning_tokens);
   const cacheReadTokens = toSafeUsageCount(acc?.cached_input_tokens);
-  const cacheWriteTokens = toSafeUsageCount(acc?.cache_write_tokens);
+  const cacheWriteTokens = toSafeUsageCount(acc && promptCacheWrites(acc)?.toString());
   const cacheWrite5mTokens = toSafeUsageCount(acc?.cache_write_5m_tokens);
   const cacheWrite1hTokens = toSafeUsageCount(acc?.cache_write_1h_tokens);
+  const cacheWrite12hTokens = toSafeUsageCount(acc?.cache_write_12h_tokens);
   if (inputTokens === undefined && outputTokens === undefined && reportedTotal === undefined) {
     return undefined;
   }
   const totalTokens =
     reportedTotal ??
-    (inputTokens !== undefined && outputTokens !== undefined
-      ? inputTokens + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0) + outputTokens
+    (acc && inputTokens !== undefined && outputTokens !== undefined
+      ? toSafeUsageCount((publicPromptTokens(acc) + BigInt(outputTokens)).toString())
       : undefined);
   return {
     ...(inputTokens !== undefined ? { inputTokens } : {}),
@@ -358,5 +361,6 @@ export function extractPlaygroundUsage(
     ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
     ...(cacheWrite5mTokens !== undefined ? { cacheWrite5mTokens } : {}),
     ...(cacheWrite1hTokens !== undefined ? { cacheWrite1hTokens } : {}),
+    ...(cacheWrite12hTokens !== undefined ? { cacheWrite12hTokens } : {}),
   };
 }

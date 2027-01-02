@@ -126,3 +126,24 @@ test("an upstream error object without a matching rule fails as a 502 stream err
   );
   expect(stream.failedFrame).toEqual(failed);
 });
+
+test.each(["native", "vendor"] as const)(
+  "a late %s error cannot drop the valid usage trailer from a finished Completions relay",
+  (source) => {
+    const stream = relay("completions", [
+      { path: "vendor_code", equals: "rejected", retry_kind: "client_error" },
+    ]);
+    stream.observe(frame({ choices: [{ index: 0, text: "ok", finish_reason: "stop" }] }));
+    const error =
+      source === "native" ? { error: { message: "too late" } } : { vendor_code: "rejected" };
+    expect(stream.observe(frame({ ...error, usage: { completion_tokens: 100 } })).skip).toBe(true);
+    expect(
+      stream.observe(frame({ choices: [], usage: { prompt_tokens: 9, completion_tokens: 4 } }))
+        .skip,
+    ).toBe(false);
+    stream.observe(done);
+    stream.assertComplete();
+    expect(stream.failedFrame).toBeUndefined();
+    expect(stream.media.usage).toMatchObject({ input_tokens: "9", output_tokens: "4" });
+  },
+);

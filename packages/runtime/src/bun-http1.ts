@@ -101,6 +101,7 @@ export function createBunHttp1Pool(
         reject,
       );
 
+      if (built.upload) ex.upload = built.upload;
       const taken = outbound?.take();
       if (outbound && !taken) {
         releaseSlot();
@@ -148,7 +149,7 @@ export function createBunHttp1Pool(
         const err = !ex.canHaveDispatched
           ? notDispatched("Upstream request cancelled before obtaining a connection")
           : (reason ?? new Error("Upstream request aborted"));
-        failExchange(conn, ex, err);
+        failExchange(conn, ex, err, "cancel");
       };
       if (onCancelRegister) {
         const detach = onCancelRegister(triggerAbort);
@@ -343,7 +344,7 @@ export function createBunHttp1Pool(
       return sendExchange<FastUpstreamResult>(options, true);
     },
     close() {
-      closeAll(failExchange);
+      closeAll((conn, ex, err) => failExchange(conn, ex, err, "cancel"));
     },
   };
 }

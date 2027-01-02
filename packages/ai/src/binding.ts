@@ -40,7 +40,8 @@ export type ProviderBinding = {
   readonly extraHeadersValidated: boolean;
   readonly authHeaderValidated: boolean;
   readonly staticEndpoints: Map<string, URL>;
-  readonly upstreamProtocols: Map<string, Protocol | null>;
+  readonly unaryProtocols: Map<Operation, Protocol | null>;
+  readonly streamProtocols: Map<Operation, Protocol | null>;
   readonly conversionMode: ConversionMode;
   readonly requestPolicy: RequestPolicy | undefined;
   readonly payloadPreservesMetering: boolean;
@@ -88,7 +89,8 @@ export function compileProviderBinding(
     authHeaderValidated,
     streamFraming: getProviderStreamFraming(resolved.config.stream_framing),
     staticEndpoints: new Map(),
-    upstreamProtocols: new Map(),
+    unaryProtocols: new Map(),
+    streamProtocols: new Map(),
     conversionMode: policy?.conversion_mode ?? "strict",
     requestPolicy: policy && Object.keys(policy).length > 0 ? policy : undefined,
     payloadPreservesMetering,
@@ -100,8 +102,8 @@ export function plannedProtocol(
   operation: Operation,
   isStream: boolean,
 ): Protocol | null {
-  const key = `${operation}:${isStream ? 1 : 0}`;
-  const cached = plan.upstreamProtocols.get(key);
+  const map = isStream ? plan.streamProtocols : plan.unaryProtocols;
+  const cached = map.get(operation);
   if (cached !== undefined) return cached;
   const protocol = upstreamProtocolFor(
     plan.resolved,
@@ -112,7 +114,7 @@ export function plannedProtocol(
     plan.overrides.query_params,
     plan.overrides.upstream_protocol,
   );
-  plan.upstreamProtocols.set(key, protocol);
+  map.set(operation, protocol);
   return protocol;
 }
 

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ResponseEventRecorder } from "../../index.ts";
 import { SSEParser } from "../wire/sse.ts";
 import { StreamTranslator } from "../convert/stream.ts";
 
@@ -208,3 +209,45 @@ test("Responses top-level error and response.failed events abort stream on first
     }
   }
 });
+
+for (const native of [true, false]) {
+  test(`property: large upstream sequence numbers cannot merge text and failure cursors (native=${native})`, () => {
+    for (const start of [
+      0,
+      37,
+      Number.MAX_SAFE_INTEGER - 2,
+      Number.MAX_SAFE_INTEGER,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      const recorder = new ResponseEventRecorder();
+      const translator = new StreamTranslator("responses", "responses", "openai", "r");
+      const parts = ["你", "好", "🌐"];
+      const sequences: number[] = [];
+      for (const [index, delta] of parts.entries()) {
+        const event = "response.output_text.delta";
+        const data = JSON.stringify({
+          type: event,
+          output_index: 0,
+          delta,
+          ...(index === 0 && { sequence_number: start }),
+        });
+        const wire = `event: ${event}\ndata: ${data}\n\n`;
+        const frames = native
+          ? translator.consume({ event, id: "", data, wire }).chunks
+          : [new TextEncoder().encode(wire)];
+        const recorded = frames.flatMap((frame) => recorder.read(frame));
+        expect(recorded, String(start)).toHaveLength(1);
+        const { sequence, wire: stored } = recorded[0]!;
+        const [sent] = parseTranslatedSse(native ? frames : [new TextEncoder().encode(stored)]);
+        expect(JSON.parse(sent!.data)).toMatchObject({ delta, sequence_number: sequence });
+        sequences.push(sequence);
+      }
+      if (start === 37) expect(sequences[0]).toBe(37);
+      sequences.push(recorder.failureSequence!);
+      for (const [i, cursor] of sequences.entries()) {
+        expect(Number.isSafeInteger(cursor), String(start)).toBe(true);
+        expect(cursor).toBeGreaterThan(sequences[i - 1] ?? -1);
+      }
+    }
+  });
+}

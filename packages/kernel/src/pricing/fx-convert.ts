@@ -61,6 +61,8 @@ export type DisplayPricingRates = {
   cache_read?: string | undefined;
   cache_write_5m?: string | undefined;
   cache_write_1h?: string | undefined;
+  cache_write?: string | undefined;
+  cache_write_12h?: string | undefined;
   image?: string | undefined;
   reasoning?: string | undefined;
 };
@@ -277,19 +279,15 @@ export function convertDisplayRatesToPriceVersionPayload(
       decimalsMap,
     );
   }
-  if (rates.cache_write_5m !== undefined) {
-    dimRates.cache_write_5m_tokens = perMillionRateToAtomRational(
-      rates.cache_write_5m,
-      currency,
-      decimalsMap,
-    );
-  }
-  if (rates.cache_write_1h !== undefined) {
-    dimRates.cache_write_1h_tokens = perMillionRateToAtomRational(
-      rates.cache_write_1h,
-      currency,
-      decimalsMap,
-    );
+  for (const key of [
+    "cache_write",
+    "cache_write_5m",
+    "cache_write_1h",
+    "cache_write_12h",
+  ] as const) {
+    const rate = rates[key];
+    if (rate !== undefined)
+      dimRates[`${key}_tokens`] = perMillionRateToAtomRational(rate, currency, decimalsMap);
   }
   if (rates.image !== undefined) {
     dimRates.images = perUnitRateToAtomRational(rates.image, currency, decimalsMap);
@@ -342,6 +340,8 @@ export function extractDisplayRatesFromPriceVersion(
   const cacheRead = fmt(rates?.cached_input_tokens, true);
   const cacheWrite5m = fmt(rates?.cache_write_5m_tokens, true);
   const cacheWrite1h = fmt(rates?.cache_write_1h_tokens, true);
+  const cacheWrite = fmt(rates?.cache_write_tokens, true);
+  const cacheWrite12h = fmt(rates?.cache_write_12h_tokens, true);
   const image = fmt(rates?.images, false);
   const reasoning = fmt(spec?.reasoning_rate, true);
   if (input !== undefined) out.input = input;
@@ -349,6 +349,8 @@ export function extractDisplayRatesFromPriceVersion(
   if (cacheRead !== undefined) out.cache_read = cacheRead;
   if (cacheWrite5m !== undefined) out.cache_write_5m = cacheWrite5m;
   if (cacheWrite1h !== undefined) out.cache_write_1h = cacheWrite1h;
+  if (cacheWrite !== undefined) out.cache_write = cacheWrite;
+  if (cacheWrite12h !== undefined) out.cache_write_12h = cacheWrite12h;
   if (image !== undefined) out.image = image;
   if (reasoning !== undefined) out.reasoning = reasoning;
   return Object.keys(out).length > 0 ? out : null;

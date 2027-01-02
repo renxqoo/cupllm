@@ -15,7 +15,7 @@ import type { RequestFailure } from "../error-response.ts";
 import type { DispatchCandidate } from "../routing.ts";
 import type { SubsidyReservationToken } from "../subsidy.ts";
 import { createHoldLedger } from "./accounting/hold-ledger.ts";
-import { createRequestValuation } from "./accounting/valuation.ts";
+import { createRequestValuation, type RequestValuation } from "./accounting/valuation.ts";
 import { BILLING_UNAVAILABLE } from "./failures.ts";
 import { learnFromTurn } from "./session-input.ts";
 import type {
@@ -28,6 +28,7 @@ import type {
 export type RequestAccounting = {
   readonly isFinalized: boolean;
   readonly coveredAtoms: bigint;
+  readonly openStreamMetrics: RequestValuation["openStreamMetrics"];
   isCoveredByHold(input: SettleSuccessInput): boolean;
   growHold(deltaAtoms: bigint, minBalanceAtoms?: bigint): Promise<TopUpHoldResult>;
   getCustomerSnapshot(candidate: DispatchCandidate): CompiledSnapshot | null;
@@ -96,13 +97,13 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
     settlement: Promise<SettlementItemResult>,
     item: SettlementItem,
     recordMetric: boolean,
-    isJournalRecorded: () => boolean,
+    isDurable: () => boolean,
   ): Promise<void> => {
     try {
       const result = await settlement;
       if (recordMetric) deps.metrics.recordSettlementBatch(result.status !== "ERROR");
       if (result.status === "ERROR") {
-        if (!recoveryOwnsHold(result) && !isJournalRecorded()) {
+        if (!recoveryOwnsHold(result) && !isDurable()) {
           await releaseHold();
         }
         reportSystemEvent(deps.db, {
@@ -119,7 +120,7 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
       }
     } catch (error) {
       if (recordMetric) deps.metrics.recordSettlementBatch(false);
-      if (!streamRecorded && !isJournalRecorded()) {
+      if (!streamRecorded && !isDurable()) {
         await releaseHold();
       }
       reportSystemEvent(deps.db, {
@@ -165,6 +166,7 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
     growHold: holdLedger.growHold,
     getCustomerSnapshot: valuation.getCustomerSnapshot,
     requestPricingContext: valuation.requestPricingContext,
+    openStreamMetrics: valuation.openStreamMetrics,
     estimateCustomerCostAtoms: valuation.estimateCustomerCostAtoms,
 
     setSubsidyReservation(token: SubsidyReservationToken | null) {
@@ -223,7 +225,7 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
       let metricRecorded = false;
       let pending = false;
       let preserveHold = false;
-      let journalRecorded = false;
+      let durablyRecorded = false;
       try {
         const { item, price, supplier, usage } = await valuation.buildCharge({
           answer: input,
@@ -245,24 +247,30 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
         const canDeliverAsync =
           typeof deps.settlementBatcher.acceptsAsyncDelivery === "function" &&
           deps.settlementBatcher.acceptsAsyncDelivery();
-        const journaled = Promise.withResolvers<null>();
+        const submitStarted = performance.now();
+        const durable = Promise.withResolvers<null>();
         const settlement = deps.settlementBatcher.submit(
           item,
           () => {
-            journalRecorded = true;
-            journaled.resolve(null);
+            durablyRecorded = true;
+            durable.resolve(null);
           },
           streamRecorded ? "stream" : undefined,
         );
-        const result = canDeliverAsync
-          ? await Promise.race([settlement, journaled.promise])
+        const deliverOnReceipt = canDeliverAsync || ctx.decoded.isStream;
+        const result = deliverOnReceipt
+          ? await Promise.race([settlement, durable.promise])
           : ((await settledWithin(settlement, deps.config.settlementTimeoutMs)) ??
-            (await Promise.race([settlement, journaled.promise])));
+            (await Promise.race([settlement, durable.promise])));
+        if (durablyRecorded || (result && result.status !== "ERROR" && !recoveryOwnsHold(result)))
+          deps.metrics.recordPhase("settlement_receipt", performance.now() - submitStarted);
         if (!result) {
           pending = true;
-          if (!canDeliverAsync) deps.metrics.recordSettlementBatch(false);
+          if (!deliverOnReceipt) deps.metrics.recordSettlementBatch(false);
           metricRecorded = true;
-          const completion = finishLater(settlement, item, canDeliverAsync, () => journalRecorded);
+          const completion = finishLater(settlement, item, deliverOnReceipt, () => durablyRecorded);
+          if (!canDeliverAsync && ctx.decoded.isStream)
+            ctx.handoffStreamLifecycle(completion, "settlement");
           deps.trackPendingSettlement?.(completion);
           return { chargeId: item.id ?? null, ...costs };
         }
@@ -287,7 +295,7 @@ export function createRequestAccounting(deps: GatewayDeps, ctx: RequestContext):
         return { chargeId: result.chargeId ?? item.id ?? null, ...costs };
       } catch (error) {
         if (!metricRecorded) deps.metrics.recordSettlementBatch(false);
-        if (!pending && !preserveHold && !journalRecorded && !streamRecorded) await releaseHold();
+        if (!pending && !preserveHold && !durablyRecorded && !streamRecorded) await releaseHold();
         if (error instanceof BillingError) throw error;
         throw new BillingError(
           BILLING_UNAVAILABLE.code,

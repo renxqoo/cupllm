@@ -7,6 +7,7 @@ import {
   applyCostMultiplierBps,
   assertRecordableCost,
   assertRecordableUsage,
+  cacheWriteBuckets,
   compileSnapshot,
   applyUsdAtomRate,
   parseDerivedPositiveRational,
@@ -69,6 +70,7 @@ const TOKEN_DIMENSIONS = [
   "cache_write_tokens",
   "cache_write_5m_tokens",
   "cache_write_1h_tokens",
+  "cache_write_12h_tokens",
   "reasoning_tokens",
   "images",
   "characters",
@@ -329,6 +331,12 @@ export async function calibrateSucceededAsyncTask(
   const result = await calibrateAsyncTaskCharge(db, quotaGuard, {
     taskId: task.id,
     actualCustomerCostAtoms,
+    ...((actualCustomerCostAtoms !== null || adjustment?.actualSupplierCostAtoms !== undefined) &&
+    (usage.cache_write_tokens !== undefined ||
+      usage.cache_write_5m_tokens !== undefined ||
+      usage.cache_write_1h_tokens !== undefined)
+      ? { writes: cacheWriteBuckets(usage) }
+      : {}),
     ...(customerError && { customerError }),
     ...adjustment,
   });

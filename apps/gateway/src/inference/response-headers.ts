@@ -80,11 +80,6 @@ function droppedFieldNames(fields: readonly string[]): string {
   return fields.filter((field) => /^[A-Za-z0-9_.*-]+$/.test(field)).join(",");
 }
 
-export function droppedFieldsHeader(fields: readonly string[]): Record<string, string> {
-  const names = droppedFieldNames(fields);
-  return names ? { "x-gateway-dropped-fields": names } : {};
-}
-
 export function noteDroppedFields({ notices }: RequestContext, fields: readonly string[]): void {
   const known = notices.findIndex(({ code }) => code === "request_fields_dropped");
   if (known >= 0) notices.splice(known, 1);
@@ -98,13 +93,20 @@ export function buildBaseResponseHeaders(input: {
   readonly contentType: string;
   readonly droppedFields?: readonly string[] | undefined;
 }): Record<string, string> {
-  return {
+  const headers: Record<string, string> = {
     "content-type": input.contentType,
     "x-request-id": input.ctx.requestId,
     "x-gateway-channel": formatChannelHeaderValue(input.candidate.route.channel.name),
-    ...(input.droppedFields ? droppedFieldsHeader(input.droppedFields) : {}),
-    ...buildRateLimitResponseHeaders(input.ctx.admitted.rateLimit, false),
   };
+  if (input.droppedFields && input.droppedFields.length > 0) {
+    const names = droppedFieldNames(input.droppedFields);
+    if (names) headers["x-gateway-dropped-fields"] = names;
+  }
+  const rl = input.ctx.admitted.rateLimit;
+  if (rl) {
+    Object.assign(headers, buildRateLimitResponseHeaders(rl, false));
+  }
+  return headers;
 }
 
 export function buildCostHeaders(

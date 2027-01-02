@@ -5,6 +5,7 @@ import type { StreamDelta, StreamWriter, StreamWriterContext } from "../ir/strea
 import { characterCount, offsetCitation, type UrlCitation } from "../shared/citations.ts";
 import { encodeOpenAILogprobs } from "../shared/logprobs.ts";
 import {
+  publishTool,
   StreamBlocks,
   type ContentBlock,
   type StreamBlock,
@@ -47,7 +48,9 @@ export function createResponsesStreamWriter(ctx: StreamWriterContext): StreamWri
 
   const writeTool = (delta: StreamDelta) => {
     const { block, first } = blocks.openTool(delta);
+    blocks.retainArguments(block, delta.text);
     if (defersTools) return [];
+    if (first) publishTool(block.tool);
     const item = toolItem(block, "in_progress");
     const chunks: Uint8Array[] = [];
     if (first) {
@@ -62,7 +65,8 @@ export function createResponsesStreamWriter(ctx: StreamWriterContext): StreamWri
           delta: delta.text,
         }),
       );
-    if (chunks.length) output.toolDelta(block.tool, delta.name, delta.text);
+    if (chunks.length)
+      output.toolDelta(block.tool, first ? block.tool.name : undefined, delta.text);
     return chunks;
   };
 
@@ -181,8 +185,7 @@ export function createResponsesStreamWriter(ctx: StreamWriterContext): StreamWri
     }
     output.retain(Buffer.byteLength(delta.text));
     block.text += delta.text;
-    if (delta.type === "reasoning") output.reasoning(delta.text);
-    else output.text(delta.text);
+    output.content(delta);
     chunks.push(contentDelta(delta, block.index));
     return chunks;
   };
@@ -295,7 +298,7 @@ export function createResponsesStreamWriter(ctx: StreamWriterContext): StreamWri
     ],
     tool: (index) => blocks.tool(index),
     write: (delta) => (delta.type === "tool" ? writeTool(delta) : writeContent(delta)),
-    complete(finish, usage, citations) {
+    complete(finish, readUsage, citations) {
       if (defersTools) written.push(...blocks.placeDeferredTools());
       const chunks: Uint8Array[] = [];
       if (files.length && !written.some(({ type }) => type === "text")) {
@@ -338,7 +341,7 @@ export function createResponsesStreamWriter(ctx: StreamWriterContext): StreamWri
       }
       if (files.length) parts.push({ type: "files", files });
       const response = responsesResponseCodec.encode(
-        { id, parts, finish, usage },
+        { id, parts, finish, usage: readUsage() },
         { model, created, toolBindings: bindings, adaptations: output.adaptations },
       );
       const items = Array.isArray(response.output) ? response.output : [];

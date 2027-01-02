@@ -97,6 +97,19 @@ export function deriveCardFxAtomRatio(
         card.rates.cached_input_tokens ?? firstCliff?.rates.cached_input_tokens,
       perMillion: true,
     },
+    ...(
+      [
+        'cache_write',
+        'cache_write_12h',
+        'cache_write_5m',
+        'cache_write_1h',
+      ] as const
+    ).map((key) => ({
+      display: customerRates[key],
+      cardRate:
+        card.rates[`${key}_tokens`] ?? firstCliff?.rates[`${key}_tokens`],
+      perMillion: true,
+    })),
     {
       display: customerRates.reasoning,
       cardRate: card.pricing_spec.reasoning_rate ?? firstCliff?.reasoning_rate,

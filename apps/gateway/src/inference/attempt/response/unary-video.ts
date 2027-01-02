@@ -21,9 +21,9 @@ export function videoDurationFields(
 ): Partial<Usage> {
   if (!isVideo || rawUsage?.video_seconds !== undefined) return {};
   const sec =
-    positiveSeconds(rawJson.seconds) ??
-    positiveSeconds(clientBody.seconds) ??
-    positiveSeconds(clientBody.duration);
+    positiveSeconds(rawJson, "seconds") ??
+    positiveSeconds(clientBody, "seconds") ??
+    positiveSeconds(clientBody, "duration");
   if (sec === undefined) return {};
   const ms = Math.round(Number(sec) * 1000);
   return {

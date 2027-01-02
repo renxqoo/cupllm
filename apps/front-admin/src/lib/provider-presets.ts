@@ -222,6 +222,20 @@ export const BUILTIN_PROVIDER_PRESETS: readonly ProviderPresetSummary[] = [
     description: 'Novita AI 无服务器 GPU 推理接口',
   },
   {
+    key: 'nvidia',
+    display_name: 'NVIDIA NIM',
+    category: 'inference_cloud',
+    default_base_url: 'https://integrate.api.nvidia.com',
+    description: 'NVIDIA 托管 NIM 对话接口',
+  },
+  {
+    key: 'huggingface',
+    display_name: 'Hugging Face Inference Providers',
+    category: 'inference_cloud',
+    default_base_url: 'https://router.huggingface.co',
+    description: 'Hugging Face 多供应商对话路由',
+  },
+  {
     key: 'ollama',
     display_name: 'Ollama (Local)',
     category: 'generic',

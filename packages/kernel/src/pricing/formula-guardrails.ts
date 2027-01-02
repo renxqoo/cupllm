@@ -1,9 +1,12 @@
 import type { Operation } from "@gateway/ai/values";
 import { currencyDecimals, type CurrencyDecimalsMap } from "../money.ts";
+import { fillCeilings, formulaTokenDimensions } from "./ceilings.ts";
 import { compileFormulaSpec, type CompiledFormulaSpec } from "./formula-ast.ts";
 import {
+  assertUnderCeiling,
   evaluateCompiledFormula,
   formatSignedDecimalRational,
+  parseQtyString,
   scaleMajorRationalToAtoms,
 } from "./formula-eval.ts";
 import { evaluateFormulaReservationMajor } from "./formula-interval.ts";
@@ -42,6 +45,10 @@ export function previewAndValidateFormula(input: {
   let compiled: CompiledFormulaSpec;
   try {
     compiled = compileFormulaSpec(input.spec, input.side);
+    for (const { name, default_value, ceiling } of compiled.customExtractors) {
+      if (default_value !== undefined)
+        assertUnderCeiling(parseQtyString(default_value), ceiling, `Default value for ${name}`);
+    }
   } catch (error) {
     return {
       valid: false,
@@ -66,12 +73,11 @@ export function previewAndValidateFormula(input: {
   const ctxWindow = Math.max(1, input.contextWindow ?? 128_000);
   const maxOut = Math.max(1, input.maxOutputTokens ?? 16_384);
   const decimals = currencyDecimals(input.currency, input.currencyDecimalsMap);
-  const ceilings: RateCard["ceilings"] = {
-    input_tokens: String(ctxWindow),
-    output_tokens: String(maxOut),
-    cached_input_tokens: String(ctxWindow),
-    ...input.ceilings,
-  };
+  const configured = input.ceilings ?? {};
+  const ceilings = fillCeilings(configured, formulaTokenDimensions(configured), {
+    contextWindow: ctxWindow,
+    maxOutputTokens: maxOut,
+  });
   const runtimeContext: FormulaRuntimeContext = {
     model: input.modelPublicId ?? "*",
     operation: input.operation === "*" ? "chat" : input.operation,

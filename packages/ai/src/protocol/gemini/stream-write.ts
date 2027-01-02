@@ -32,12 +32,12 @@ export function createGeminiStreamWriter(ctx: StreamWriterContext): StreamWriter
           return [encodeSSE(candidate([{ inlineData: { mimeType: mime, data } }]))];
         }
         if (delta.type !== "reasoning") {
-          output.text(delta.text);
+          output.content(delta);
           return [
             encodeSSE(candidate([{ text: delta.text }], geminiLogprobs(delta.logprobs ?? []))),
           ];
         }
-        output.reasoning(delta.text);
+        output.content(delta);
         const thoughtSignature = sealReasoning(thinking.observe(delta), delta);
         return [
           encodeSSE(
@@ -73,17 +73,19 @@ export function createGeminiStreamWriter(ctx: StreamWriterContext): StreamWriter
       refused = true;
       return ordered.write({ ...delta, type: "text" });
     },
-    complete(reason, usage, citations, endsStream) {
+    complete(reason, readUsage, citations, endsStream) {
       const finish = refused ? "content_filter" : reason;
       const grounding = groundingMetadata(queries, citations, answer);
+      const pending = ordered.finish(finish);
+      const usage = endsStream ? readUsage() : undefined;
       return [
-        ...ordered.finish(finish),
+        ...pending,
         encodeSSE({
           ...candidate([], {
             finishReason: geminiFinishReason(finish),
             ...(grounding ? { groundingMetadata: grounding } : {}),
           }),
-          ...(endsStream && usage ? { usageMetadata: publicUsage(usage, "gemini") } : {}),
+          ...(usage ? { usageMetadata: publicUsage(usage, "gemini") } : {}),
         }),
       ];
     },

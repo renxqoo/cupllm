@@ -21,6 +21,8 @@ export interface StreamDelta {
   type: "text" | "reasoning" | "tool" | "refusal" | "search" | "code" | "files" | "image" | "audio";
   index: number;
   text: string;
+  textField?: object;
+  toolOrder?: number;
   id?: string;
   name?: string;
   signature?: string;
@@ -110,7 +112,7 @@ export interface StreamWriter {
   closeTool?(sourceIndex: number): Uint8Array[];
   complete(
     finish: Finish,
-    usage: Usage | undefined,
+    readUsage: () => Usage | undefined,
     citations: readonly UrlCitation[],
     endsStream: boolean,
   ): Uint8Array[];

@@ -4,13 +4,23 @@ import {
   type Adaptations,
   type OutputAdaptation,
 } from "../ir/adaptations.ts";
-import type { StreamTool } from "../ir/stream.ts";
-import { emptyPlaintextStats, observePlaintext, type PlaintextStats } from "../usage/plaintext.ts";
+import type { ToolNames } from "../ir/request.ts";
+import type { StreamDelta, StreamTool } from "../ir/stream.ts";
+import {
+  createToolFields,
+  observeToolPlaintext,
+  createTextField,
+  emptyPlaintextStats,
+  observePlaintext,
+  type PlaintextStats,
+} from "../usage/plaintext.ts";
 
 const maxDetailBytes = 32 * 1024 * 1024;
 
 export class StreamOutput {
   readonly stats: PlaintextStats = emptyPlaintextStats();
+  private readonly fields = new WeakMap<object, ReturnType<typeof createTextField>>();
+  private readonly toolFields = new WeakMap<StreamTool, ReturnType<typeof createToolFields>>();
   private retained = 0;
   private wroteText = false;
   private details = 0;
@@ -18,10 +28,21 @@ export class StreamOutput {
   private omitted: string | undefined;
   private sent = false;
 
+  private readonly longestAlias: number = 0;
+
   constructor(
     readonly limit: number,
     readonly adaptations: Adaptations,
-  ) {}
+    private readonly toolNames?: ToolNames,
+  ) {
+    if (toolNames)
+      for (const alias of toolNames.keys())
+        this.longestAlias = Math.max(this.longestAlias, alias.length);
+  }
+
+  restoreToolName(name: string): string {
+    return name.length <= this.longestAlias ? (this.toolNames?.get(name) ?? name) : name;
+  }
 
   omit(detail: OutputAdaptation): [] {
     this.omitted ??= detail;
@@ -48,29 +69,34 @@ export class StreamOutput {
     this.assertWithinLimit((this.retained += bytes));
   }
 
+  release(bytes: number): void {
+    this.retained -= bytes;
+  }
+
   retainDetail(bytes: number): boolean {
     if (this.details + bytes > maxDetailBytes) return false;
     this.details += bytes;
     return true;
   }
 
-  assertBuffered(bytes: number): void {
-    this.assertWithinLimit(this.retained + bytes);
-  }
-
-  text(value: string): void {
-    this.wroteText ||= value.length > 0;
-    observePlaintext(this.stats, value);
-  }
-
-  reasoning(value: string): void {
-    observePlaintext(this.stats, value);
+  content({ text, type, textField }: StreamDelta): void {
+    this.wroteText ||= type !== "reasoning" && text.length > 0;
+    let continuation = textField && this.fields.get(textField);
+    if (textField && !continuation) {
+      continuation = createTextField();
+      this.fields.set(textField, continuation);
+    }
+    observePlaintext(this.stats, text, continuation);
   }
 
   toolDelta(tool: StreamTool, name: string | undefined, args: string): void {
     if (!tool.name.trim()) return;
-    if (name) observePlaintext(this.stats, name);
-    observePlaintext(this.stats, args);
+    let fields = this.toolFields.get(tool);
+    if (!fields) {
+      fields = createToolFields();
+      this.toolFields.set(tool, fields);
+    }
+    observeToolPlaintext(this.stats, fields, name, args);
   }
 
   tool(tool: StreamTool): void {

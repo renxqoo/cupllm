@@ -283,6 +283,8 @@ export function createApiKeyCache(db: SQL, options: ApiKeyCacheOptions = {}): Ap
   const orgPaymentCache = new Map<string, OrgPaymentCacheEntry>();
   const orgPaymentInFlight = new Map<string, Promise<OrgPaymentCacheEntry>>();
   const mruPromoteThreshold = Math.floor(maxEntries / 2);
+  const effectiveTtlMs = () =>
+    ttlMs >= 5_000 ? ttlMs - Math.floor(Math.random() * Math.floor(ttlMs * 0.2)) : ttlMs;
 
   function setOrgPayment(
     cacheKey: string,
@@ -295,7 +297,7 @@ export function createApiKeyCache(db: SQL, options: ApiKeyCacheOptions = {}): Ap
       const oldest = orgPaymentCache.keys().next().value;
       if (oldest !== undefined) orgPaymentCache.delete(oldest);
     }
-    const entry: OrgPaymentCacheEntry = { summary, expiresAtMs: nowMs + ttlMs };
+    const entry: OrgPaymentCacheEntry = { summary, expiresAtMs: nowMs + effectiveTtlMs() };
     orgPaymentCache.set(cacheKey, entry);
     return entry;
   }
@@ -364,7 +366,7 @@ export function createApiKeyCache(db: SQL, options: ApiKeyCacheOptions = {}): Ap
         deleteRawByHash(oldest);
       }
     }
-    const defaultExpiry = completedAtMs + ttlMs;
+    const defaultExpiry = completedAtMs + effectiveTtlMs();
     const expiresAtMs =
       paymentExpiresAtMs === undefined
         ? defaultExpiry

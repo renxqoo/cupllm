@@ -10,17 +10,17 @@ import {
   type V14Harness,
 } from "./v6-customer-domain-fixture.ts";
 
-let h!: V14Harness;
+describe("V14-1 ~ V14-2: migration 0007 backfill and L2 admin isolation", () => {
+  let h!: V14Harness;
 
-beforeAll(async () => {
-  h = await startV14Harness("iso");
-}, 40_000);
+  beforeAll(async () => {
+    h = await startV14Harness("iso");
+  }, 40_000);
 
-afterAll(async () => {
-  await h?.stop();
-});
+  afterAll(async () => {
+    await h?.stop();
+  });
 
-describe("V14-1 ~ V14-3: migration 0007 backfill, L2 admin isolation, and reporting purity", () => {
   test("V14-1a~1c: 0006 -> 0007 backfill precision, schema parity, idempotent migrate, and bootstrap vs register is_internal", async () => {
     const pgAdminUrl = new URL("/postgres", h.databaseUrl).toString();
     const pgAdmin = createDbPool(pgAdminUrl, "migration");
@@ -222,7 +222,9 @@ describe("V14-1 ~ V14-3: migration 0007 backfill, L2 admin isolation, and report
       200,
     );
   });
+});
 
+describe("V14-3: reporting purity", () => {
   test("V14-3a~3d: internal sandbox zero contamination across /orgs, /dashboard/overview, /analytics/timeseries, /overview/action-items, and I1-I6=0", async () => {
     const r = await startV14Harness("rpt");
     try {

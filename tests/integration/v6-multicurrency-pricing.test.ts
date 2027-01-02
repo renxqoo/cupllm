@@ -1,3 +1,4 @@
+import { buildOpenAiUsagePayload, type MockBehavior } from "./v6-multicurrency-usage.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createSign, generateKeyPairSync } from "node:crypto";
 import {
@@ -24,16 +25,6 @@ const KEY_PEPPER = "v6-multicurrency-pepper";
 const REDIS_PREFIX = "stg_mc";
 const sha256 = (s: string) => new Bun.CryptoHasher("sha256").update(s).digest("hex");
 const rat = (n: string, d = "1") => ({ numerator: n, denominator: d });
-
-type MockBehavior = {
-  readonly promptTokens?: number;
-  readonly cachedTokens?: number;
-  readonly cacheWrite5m?: number;
-  readonly cacheWrite1h?: number;
-  readonly completionTokens?: number;
-  readonly reasoningTokens?: number;
-  readonly onMidStream?: () => void;
-};
 
 type ChargeAuditRow = {
   request_id: string;
@@ -157,33 +148,6 @@ async function assertConservationClean() {
   const audit = await auditBillingConservation(db, quotaGuard);
   expect(audit.violations).toEqual([]);
   expect(audit.ok).toBe(true);
-}
-
-function buildOpenAiUsagePayload(b: MockBehavior) {
-  const [uncached, cached, w5m, w1h] = [
-    b.promptTokens ?? 100,
-    b.cachedTokens ?? 0,
-    b.cacheWrite5m ?? 0,
-    b.cacheWrite1h ?? 0,
-  ];
-  const writeTotal = w5m + w1h;
-  const promptTotal = uncached + cached + writeTotal;
-  const comp = b.completionTokens ?? 50;
-  const details: Record<string, unknown> = {};
-  if (cached > 0) details.cached_tokens = cached;
-  if (writeTotal > 0) {
-    details.cache_creation_input_tokens = writeTotal;
-    details.cache_creation = { ephemeral_5m_input_tokens: w5m, ephemeral_1h_input_tokens: w1h };
-  }
-  const compDetails: Record<string, unknown> = {};
-  if (b.reasoningTokens !== undefined) compDetails.reasoning_tokens = b.reasoningTokens;
-  return {
-    prompt_tokens: promptTotal,
-    completion_tokens: comp,
-    total_tokens: promptTotal + comp,
-    ...(Object.keys(details).length > 0 ? { prompt_tokens_details: details } : {}),
-    ...(Object.keys(compDetails).length > 0 ? { completion_tokens_details: compDetails } : {}),
-  };
 }
 
 beforeAll(async () => {
@@ -752,4 +716,66 @@ describe("T6.2 Golden Verification Vectors V1, V2, V3 + B7 multi-currency conser
 
     await assertConservationClean();
   });
+});
+
+test("property: 12h counts and prices agree across delivery, generation lookup, both ledgers and daily totals", async () => {
+  const model = "ttl-meter";
+  const modelId = await seedModel(model, openaiChannelId);
+  const org = await seedOrgWithKey("ttl-meter", "USD", 50_000_000_000n);
+  for (const side of ["SUPPLIER", "CUSTOMER"] as const) {
+    await insertPriceVersion({
+      modelId,
+      side,
+      currency: "USD",
+      rates: {
+        input_tokens: rat("100"),
+        output_tokens: rat("300"),
+        cache_write_tokens: rat("200"),
+        cache_write_12h_tokens: rat(side === "CUSTOMER" ? "500" : "0"),
+      },
+    });
+  }
+  await gateway.deps.snapshotStore.reload();
+  for (const stream of [false, true])
+    for (const long of [0, 3, 10]) {
+      nextMock = {
+        promptTokens: 10,
+        completionTokens: 5,
+        cacheWrite5m: 10 - long,
+        cacheWrite12h: long,
+      };
+      const { charge } = await postAndCharge("/v1/chat/completions", org.rawKey, {
+        stream,
+        model,
+        messages: [{ role: "user", content: "hello" }],
+      });
+      const customer = String(4500 + 300 * long);
+      expect(charge.customer_cost_atoms).toBe(customer);
+      expect(charge.supplier_cost_atoms).toBe(String(4500 - 200 * long));
+      const res = await fetch(`${gatewayBaseUrl}/v1/generations/${charge.request_id}`, {
+        headers: { authorization: `Bearer ${org.rawKey}` },
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        data: {
+          tokens_prompt: 10,
+          tokens_completion: 5,
+          cache_write_5m_tokens: String(10 - long),
+          cache_write_1h_tokens: "0",
+          cache_write_12h_tokens: String(long),
+          total_cost_atoms: customer,
+        },
+      });
+    }
+  await drainUsageDailyRollups(db);
+  const [row] =
+    await db`SELECT sum(request_count)::text AS n,sum(cache_write_5m_tokens)::text AS standard,sum(cache_write_12h_tokens)::text AS extended,sum(customer_cost_atoms)::text AS customer,sum(supplier_cost_usd_atoms)::text AS supplier FROM public.usage_daily_rollups WHERE organization_id=${org.orgId}`;
+  expect(row).toEqual({
+    n: "6",
+    standard: "34",
+    extended: "26",
+    customer: "34800",
+    supplier: "21800",
+  });
+  await assertConservationClean();
 });

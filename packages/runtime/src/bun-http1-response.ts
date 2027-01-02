@@ -6,6 +6,8 @@ import {
   HEADER_END,
   MAX_HEADER_BYTES,
   MAX_INFORMATIONAL,
+  SSE_CONTENT_TYPE_PATTERN,
+  STREAM_HIGH_WATER_BYTES,
   parseHeadersBlock,
   type ActiveExchange,
   type PooledConn,
@@ -16,9 +18,6 @@ import {
   parseContentEncodings,
 } from "./http-response-decode.ts";
 import { markUpstream } from "./transport-timing.ts";
-
-const STREAM_HIGH_WATER_BYTES = 256 * 1024;
-const SSE_CONTENT_TYPE_PATTERN = /^text\/event-stream(?:\s*;|$)/i;
 
 type ParsedHeadersBlock = ReturnType<typeof parseHeadersBlock>;
 
@@ -385,8 +384,12 @@ export function createHttp1ResponseHandler({
         start(controller) {
           ex.streamController = controller;
         },
-        pull() {
-          if (!ex.finished && conn.exchange === ex) resumeSocket(conn);
+        pull(controller) {
+          if (ex.finished) {
+            if (ex.pendingStreamFailure && controller.desiredSize === STREAM_HIGH_WATER_BYTES) {
+              controller.error(ex.pendingStreamFailure.error);
+            }
+          } else if (conn.exchange === ex) resumeSocket(conn);
         },
         cancel() {
           cancelActiveExchange(conn, ex);

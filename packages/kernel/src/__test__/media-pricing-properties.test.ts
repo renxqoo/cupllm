@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import {
   compileRatingPlan,
+  compileRatingPlanFromRows,
+  previewAndValidateFormula,
   evaluateSnapshotAtoms,
   resolvePricingSnapshot,
   type RateCard,
@@ -107,3 +109,85 @@ test("property: partitioned media token prices exclude those tokens from ordinar
     }
   }
 });
+
+for (const field of [
+  "audio_input_tokens",
+  "image_input_tokens",
+  "video_input_tokens",
+  "audio_output_tokens",
+  "image_output_tokens",
+] as const) {
+  test.each(["formula", "structured"])(
+    "property: %s prices for " + field + " reserve the whole model window for every output",
+    (kind) => {
+      const model = {
+        id: "m",
+        publicId: "long",
+        contextWindow: 200_000_001,
+        maxOutputTokens: 1_000_000,
+      };
+      const { pricingPlan } = compileRatingPlanFromRows({
+        modelsById: new Map([[model.id, model]]),
+        activePriceRows: [
+          {
+            id: "media",
+            model_id: null,
+            operation: "chat",
+            side: "CUSTOMER",
+            currency: "USD",
+            basis: "PROVIDER_USAGE",
+            rates: kind === "formula" ? {} : { [field]: R("2") },
+            ceilings: {},
+            pricing_spec:
+              kind === "formula"
+                ? { formula: { version: 1, mode: "expression", expr: field + " * 0.000000002" } }
+                : {},
+          },
+        ],
+      });
+      const snapshot = resolvePricingSnapshot(pricingPlan, {
+        side: "CUSTOMER",
+        currency: "USD",
+        model: model.publicId,
+        operation: "chat",
+        rated_at: "2026-12-11T10:00:00Z",
+      });
+      for (const candidates of [1, 3]) {
+        const output = field.endsWith("_output_tokens");
+        const amount = String(output ? model.maxOutputTokens * candidates : model.contextWindow);
+        const usage = { [field]: amount, [output ? "output_tokens" : "input_tokens"]: amount };
+        const quote = quoteSnapshotReservation(snapshot, { candidates }, "ceiling");
+        expect(quote.amount_atoms, "candidates=" + candidates).toBe(String(BigInt(amount) * 2n));
+        expect(evaluateSnapshotAtoms(snapshot, usage)).toBe(BigInt(amount) * 2n);
+      }
+    },
+  );
+}
+
+test.each(["image_input_tokens", "cache_write_tokens", "audio_output_tokens"])(
+  "property: formula preview must cover a model-sized %s probe without explicit ceilings",
+  (field) => {
+    const count = field === "audio_output_tokens" ? 1_000_000 : 200_000_001;
+    const preview = previewAndValidateFormula({
+      side: "CUSTOMER",
+      currency: "USD",
+      operation: "chat",
+      spec: { version: 1, mode: "expression", expr: field + " * 0.000000002" },
+      contextWindow: 200_000_001,
+      maxOutputTokens: 1_000_000,
+      customProbes: [
+        {
+          label: "full",
+          usage: { [field]: String(count) },
+          measurement: {},
+          outputBound: 1_000_000,
+        },
+      ],
+    });
+    expect(preview.valid, preview.errors.join(", ")).toBe(true);
+    expect(preview.samples[0]).toMatchObject({
+      actual_atoms: String(count * 2),
+      reserve_atoms: String(count * 2),
+    });
+  },
+);

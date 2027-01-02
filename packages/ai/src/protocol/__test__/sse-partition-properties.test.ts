@@ -121,3 +121,53 @@ test("property: SSE events and the byte limit are independent of transport parti
   }
   expect(limited).toBeGreaterThan(300);
 });
+
+test("property: EOF cannot add synthetic bytes to a full-size SSE event or drop the last delta", () => {
+  for (const separator of ["\n", "\r", "\r\n"]) {
+    for (const suffix of ["", separator, separator + separator]) {
+      const data = '{"delta":"最后🌍"}';
+      const bytes = encoder.encode(`event: result${separator}data: ${data}${suffix}`);
+      for (let cut = 0; cut <= bytes.length; cut++) {
+        for (const spare of [-1, 0, 1]) {
+          const parser = new SSEParser(bytes.length + spare);
+          const frames = [
+            parser.read(bytes.subarray(0, cut)),
+            parser.read(bytes.subarray(cut), true),
+          ];
+          const label = JSON.stringify({ separator, suffix, cut, spare });
+          const events = frames.flatMap((frame) => frame.events);
+          const error = frames.find((frame) => frame.error)?.error;
+          if (spare < 0) {
+            expect(error?.code, label).toBe("invalid_upstream");
+            expect(events, label).toHaveLength(0);
+          } else {
+            expect(error, label).toBeUndefined();
+            expect(events, label).toMatchObject([{ event: "result", data }]);
+            expect(parser.bufferedBytes, label).toBe(0);
+            expect(parser.incomplete, label).toBe(false);
+          }
+        }
+      }
+    }
+  }
+});
+
+test("property: an oversized packet cannot pin its backing store through a preceding small valid event", () => {
+  for (const limit of [64, 4096, 65536]) {
+    for (const lead of ["data: ok\n\n", "event: t\ndata: ok\n\n"]) {
+      const bytes = Buffer.alloc(3 * 65536, 97);
+      bytes.write(lead + "data: ");
+      for (const cut of [0, lead.length, 65537]) {
+        const parser = new SSEParser(limit);
+        const first = parser.read(bytes.subarray(0, cut));
+        const last = parser.read(bytes.subarray(cut), true);
+        expect(last.error?.code).toBe("invalid_upstream");
+        const events = [...first.events, ...last.events];
+        expect(events.map((event) => event.data)).toEqual(["ok"]);
+        expect(events[0]!.wire).toBe(lead);
+        expect(events[0]!.wireBytes?.buffer.byteLength ?? 0).toBeLessThanOrEqual(65536);
+        expect(parser.bufferedBytes).toBe(0);
+      }
+    }
+  }
+});

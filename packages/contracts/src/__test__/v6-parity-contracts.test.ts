@@ -6,15 +6,18 @@ import {
   createCurrencyInputSchema,
   createFxRateVersionInputSchema,
   createMemberAllocationInputSchema,
+  createModelInputSchema,
   createOrgPricingOverrideInputSchema,
   createPriceVersionInputSchema,
   createPricingModifierInputSchema,
   fallbackSubsidyPolicySchema,
+  previewFormulaProbeSchema,
   sessionViewSchema,
   simulatePricingResponseSchema,
   simulatePricingSchema,
   timeWindowSchema,
   updateCurrencyInputSchema,
+  updateModelInputSchema,
   updateProfilePasswordInputSchema,
   upsertChannelRuntimeOverrideInputSchema,
   upsertOrgBillingProfileInputSchema,
@@ -197,6 +200,57 @@ describe("currencies & FX contracts", () => {
       }).success,
     ).toBe(false);
   });
+});
+
+describe("model context and pricing estimates", () => {
+  test.each([
+    [
+      "model creation",
+      createModelInputSchema,
+      { public_id: "m", display_name: "M", provider_family: "p" },
+      "context_window",
+      "max_output_tokens",
+    ],
+    ["model update", updateModelInputSchema, {}, "context_window", "max_output_tokens"],
+    [
+      "pricing simulation",
+      simulatePricingSchema,
+      { model: "m", operation: "chat", currency: "USD" },
+      "estimated_input_tokens",
+      "output_bound",
+    ],
+    [
+      "formula preview",
+      previewFormulaProbeSchema,
+      { label: "context" },
+      "estimated_input_tokens",
+      "output_bound",
+    ],
+  ] as const)(
+    "%s preserves token counts above 100M through the positive PostgreSQL INTEGER range without raising output limits",
+    (_name, schema, base, input, output) => {
+      const cutoffs = [
+        0,
+        100_000_000,
+        200_000_000,
+        ...Array.from({ length: 32 }, (_, i) => 2 ** i),
+      ];
+      for (const cutoff of cutoffs) {
+        for (const value of [cutoff - 1, cutoff, cutoff + 1, cutoff + 0.5]) {
+          const result = schema.safeParse({ ...base, [input]: value });
+          if (Number.isInteger(value) && value > 0 && value < 2 ** 31) {
+            expect(result.success, input + "=" + value).toBe(true);
+            expect(result.data, input + "=" + value).toMatchObject({ [input]: value });
+          } else {
+            expect(result.success, input + "=" + value).toBe(false);
+          }
+        }
+      }
+      const large = { ...base, [input]: 200_000_001 };
+      expect(schema.safeParse({ ...large, [output]: 10_000_000 }).success).toBe(true);
+      expect(schema.safeParse({ ...large, [output]: 10_000_001 }).success).toBe(false);
+    },
+  );
 });
 
 describe("standard pricing, modifiers, overrides, and simulation contracts", () => {

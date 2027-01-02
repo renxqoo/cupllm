@@ -19,7 +19,7 @@ Designed for **3-minute self-hosted deployment**, **zero-error compatibility wit
   - `api.<domain>` → `gateway:8080` (public inference `/v1/*`, `/v1beta/models/*`)
   - `app.<domain>` → `front-client` + `console-api:8092` (developer portal `/api/v1/*`)
   - `admin.<domain>` → `front-admin` + `console-api:8093` (admin console `/admin/v1/*`)
-- **31 Built-In Pure-TS Provider Presets & Smart Routing**: Multi-key channel pools with per-key 429 cooldown isolation, 4 routing strategies (`priority`, `cost`, `latency`, `throughput`), OpenRouter-compatible routing extensions (`models[]`, `:floor`, `:nitro`, `:thinking`, `provider.order`, `provider.only`, `provider.ignore`, `provider.zdr`, `provider.data_collection`), pre-first-byte lossless failover, pure-TS PII guard, and community price catalog sync (`openrouter` / `litellm`).
+- **33 Built-In Pure-TS Provider Presets & Smart Routing**: Multi-key channel pools with per-key 429 cooldown isolation, 4 routing strategies (`priority`, `cost`, `latency`, `throughput`), OpenRouter-compatible routing extensions (`models[]`, `:floor`, `:nitro`, `:thinking`, `provider.order`, `provider.only`, `provider.ignore`, `provider.zdr`, `provider.data_collection`), pre-first-byte lossless failover, pure-TS PII guard, and community price catalog sync (`openrouter` / `litellm`).
 - **Zero-Error Agent & SDK Compatibility (`56/56` Matrix)**: Verified protocol fidelity across **Claude Code** (`/v1/messages`, 5m & 1h prompt caching, extended thinking + `signature`, streaming tool use, `count_tokens`, `anthropic-beta`), **Codex** (`/v1/responses`, reasoning items, streaming `function_call`, strict structured outputs, `input_tokens`), **Cursor / Cline / OpenAI Chat**, **Gemini / Multimodal**, and **OpenRouter ecosystem & async videos**, including cross-protocol translation and verbatim upstream 400/422 preservation.
 - **Provable Billing Consistency (`I1–I6 === 0`)**: Atomic Redis Lua ZSET+HASH quota holds (30s renewable leases + gateway heartbeats), monotonic `balance_version` fencing, adaptive synchronous PostgreSQL micro-batch settlement, upstream `max_tokens` budget clamping, client-disconnect anti-free-riding, and O(1) verified cold-month partition archival & drop.
 - **Complete Commercialization Out of the Box**: Multi-currency settlement (`USD` at 9 decimals, `POINTS` at 6 decimals, plus custom currencies & FX versions), **GitHub & Google OAuth 2.0** (PKCE + anti-pre-registration hijack + strict `__Host-` cookies & `Origin`/`Sec-Fetch-Site` CSRF), unified Payment SPI (**Stripe**, **Alipay RSA2**, **WeChat Pay v3**, **EPay** active order verification), subscriptions, tiered deduction (`subscription → earliest-expiry grant → cash`), refunds & chargeback clawbacks, invoices, redeem codes, enterprise member sub-quotas, and cross-currency referral rewards.
@@ -113,7 +113,7 @@ flowchart LR
 - `packages/db` — Single PostgreSQL 17 schema (13 checksummed migrations, 53 tables), Drizzle schema, monthly partitions & verified archive drop
 - `packages/billing` — Redis Lua ZSET+HASH `QuotaGuard`, adaptive micro-batch settlement, wallet mutations, `auditBillingConservation`
 - `packages/payments` — Unified Payment SPI (`stripe`, `alipay`, `wechat`, `epay`), invoices, and referral payouts
-- `packages/providers` — 31 built-in pure-TS provider presets, pure-TS PII guard, moderation webhook client, community price catalog parser
+- `packages/providers` — 33 built-in pure-TS provider presets, pure-TS PII guard, moderation webhook client, community price catalog parser
 - `packages/console-ui` — Shared UI components, forms, tables, and API error helpers for both frontends
 
 ---
@@ -157,7 +157,7 @@ Browse the complete [Documentation Index](./docs/README.md):
 | [Deployment Guide](./docs/deployment.md)                                 | Docker Compose HTTPS, Caddy 3-subdomain TLS, systemd, PG 17 roles & Redis     |
 | [Configuration Reference](./docs/configuration.md)                       | Complete environment variable reference across all services, OAuth & payments |
 | [Client & Agent Integration](./docs/client-integration.md)               | Claude Code, Codex, Cursor, Cline, OpenAI / Anthropic / Gemini SDKs           |
-| [Providers & Smart Routing](./docs/providers-and-routing.md)             | All 31 presets, routing strategies, OpenRouter extensions, PII guard & sync   |
+| [Providers & Smart Routing](./docs/providers-and-routing.md)             | All 33 presets, routing strategies, OpenRouter extensions, PII guard & sync   |
 | [API Reference](./docs/api-reference.md)                                 | Public inference, Developer Portal & Admin APIs, headers, errors & OpenAPI    |
 | [Architecture Overview](./docs/architecture.md)                          | Topology, request/settlement lifecycle, package DAG & architectural guards    |
 | [Billing & Database Design](./docs/billing-and-database.md)              | Single PG 17 schema, multi-currency pricing, QuotaGuard & I1–I6 conservation  |

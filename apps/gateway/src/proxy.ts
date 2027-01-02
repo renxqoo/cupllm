@@ -10,7 +10,6 @@ import { resolveRouteTimeouts } from "./inference/attempt/lifecycle.ts";
 import {
   candidatesForModel,
   collectCandidateModels,
-  conversationIdentity,
   filterAdmittedCandidates,
   resolveNominalPrimaryCandidate,
   selectDispatchCandidates,
@@ -154,21 +153,24 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
   const releaseLifecycle = deps.lifecycle.enter();
   const drainSignal = deps.lifecycle.drainSignal;
   const bodyLease = deps.bodyBudget.open();
-  const releaseSlot = () => {
-    bodyLease.release();
-    releaseLifecycle();
+  let owners = 1;
+  const releaseOwner = () => {
+    if (--owners === 0) releaseLifecycle();
   };
   let streamHandoff = false;
-  const handoffStreamLifecycle = (done: Promise<void>) => {
-    if (streamHandoff) {
-      deps.lifecycle.track(done);
-      return;
-    }
-    streamHandoff = true;
-    const tracked = done.finally(() => {
-      releaseSlot();
-    });
-    deps.lifecycle.track(tracked);
+  const handoffStreamLifecycle: RequestContext["handoffStreamLifecycle"] = (
+    done,
+    owner = "stream",
+  ) => {
+    const ownsBody = owner === "stream" && !streamHandoff;
+    if (ownsBody) streamHandoff = true;
+    owners++;
+    deps.lifecycle.track(
+      done.finally(() => {
+        if (ownsBody) bodyLease.release();
+        releaseOwner();
+      }),
+    );
   };
   let requestId: string = fastUuidV7();
   let statusForMetrics = 500;
@@ -234,6 +236,8 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
         authedKey = key;
       },
     });
+    const authenticatedAt = performance.now();
+    deps.metrics.recordPhase("authentication", authenticatedAt - startedAtMs);
     const snapshot = deps.snapshotStore.get();
     const bodyInput = { onBodyBytes: bodyLease.track, drainSignal };
     const decoded = service
@@ -276,12 +280,7 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
       isStream: decoded.isStream,
       routing: decoded.routing,
       filePin: decoded.filePin,
-      conversation: conversationIdentity({
-        snapshot,
-        apiKey,
-        operation,
-        body: decoded.clientBody,
-      }),
+      body: decoded.clientBody,
     });
 
     const candidateModels = collectCandidateModels(candidates);
@@ -309,6 +308,8 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
       candidates,
     });
 
+    const admissionStart = performance.now();
+    deps.metrics.recordPhase("decode_route", admissionStart - authenticatedAt);
     const admitted = await admitInferenceRequest({
       deps,
       apiKey,
@@ -319,6 +320,7 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
       primaryCandidate: requestedPrimary,
       decoded,
     });
+    deps.metrics.recordPhase("admission", performance.now() - admissionStart);
     const primaryCandidateRef = admitted.primaryCandidate ?? requestedPrimary;
 
     const admittedCandidates = filterAdmittedCandidates({
@@ -337,6 +339,7 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
 
     const background = decoded.storedTurn?.background ? new AbortController() : undefined;
     const ctx: RequestContext = {
+      startedAtMs,
       requestId: decoded.requestId,
       apiKey,
       snapshot,
@@ -420,9 +423,8 @@ export async function proxyInferenceRequest(input: ProxyInferenceInput): Promise
   } catch (error) {
     return fail(error);
   } finally {
-    if (!streamHandoff) {
-      releaseSlot();
-    }
+    if (!streamHandoff) bodyLease.release();
+    releaseOwner();
     deps.metrics.recordRequest(operation, statusForMetrics, performance.now() - startedAtMs);
   }
 }

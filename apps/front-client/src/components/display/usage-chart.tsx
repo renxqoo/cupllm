@@ -189,6 +189,8 @@ export function UsageChart({
               请求 {hovered.point.request_count} · 输入{' '}
               {BigInt(hovered.point.input_tokens).toLocaleString('zh-CN')} ·
               输出 {BigInt(hovered.point.output_tokens).toLocaleString('zh-CN')}
+              {BigInt(hovered.point.cache_write_tokens ?? 0) > 0n &&
+                ` · 缓存写入 ${BigInt(hovered.point.cache_write_tokens ?? 0).toLocaleString('zh-CN')}（其中 12h ${BigInt(hovered.point.cache_write_12h_tokens ?? 0).toLocaleString('zh-CN')}）`}
               {BigInt(hovered.point.cached_input_tokens) > 0n
                 ? ` · 缓存 ${BigInt(hovered.point.cached_input_tokens).toLocaleString('zh-CN')}`
                 : ''}

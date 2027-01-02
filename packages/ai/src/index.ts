@@ -13,6 +13,7 @@ export {
 export { extractRequestPricingMetrics, positiveSeconds } from "./pricing-metrics.ts";
 export { isMultipartOperation, type PreparedUpstreamRequest } from "./payload.ts";
 export { readProviderTokenCount } from "./provider/token-count.ts";
+export { nestedStreamPayload } from "./protocol/usage/extract.ts";
 export { createProviderStream, type ProviderStream } from "./provider/stream.ts";
 export { isRelaxableStaticProfileError } from "./parameter-diagnostics.ts";
 export { prepareUpstreamRequest } from "./plan.ts";

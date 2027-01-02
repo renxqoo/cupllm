@@ -61,6 +61,8 @@ export type SimulatorUsageFieldsState = {
   reasoningTokens: string
   cacheWrite5mTokens: string
   cacheWrite1hTokens: string
+  cacheWriteTokens: string
+  cacheWrite12hTokens: string
   searchUnits: string
   pagesCount: string
   requestsCount: string
@@ -131,6 +133,8 @@ export function usePricingSimulator() {
     reasoningTokens: '',
     cacheWrite5mTokens: '',
     cacheWrite1hTokens: '',
+    cacheWriteTokens: '',
+    cacheWrite12hTokens: '',
     searchUnits: '1',
     pagesCount: '',
     requestsCount: '',
@@ -182,6 +186,12 @@ export function usePricingSimulator() {
         }
         if (usageFields.cacheWrite1hTokens.trim()) {
           usage.cache_write_1h_tokens = usageFields.cacheWrite1hTokens.trim()
+        }
+        if (usageFields.cacheWrite12hTokens.trim()) {
+          usage.cache_write_12h_tokens = usageFields.cacheWrite12hTokens.trim()
+        }
+        if (usageFields.cacheWriteTokens.trim()) {
+          usage.cache_write_tokens = usageFields.cacheWriteTokens.trim()
         }
         if (operation === 'rerank' && usageFields.searchUnits.trim()) {
           usage.search_units = usageFields.searchUnits.trim()

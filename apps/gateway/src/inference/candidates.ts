@@ -20,25 +20,14 @@ type SelectionInput = {
   readonly isStream: boolean;
   readonly routing: ParsedRoutingRequest;
   readonly filePin: FilePin | undefined;
-  readonly conversation?: string | undefined;
 };
 
-export function conversationIdentity(input: {
-  readonly snapshot: GatewaySnapshot;
-  readonly apiKey: AuthenticatedApiKey;
-  readonly operation: Operation;
-  readonly body: Record<string, unknown>;
-}): string | undefined {
-  const { snapshot, apiKey, operation, body } = input;
-  if (!snapshot.settings.sessionKeyAffinityEnabled) return undefined;
-  const seed = conversationSeed(operation, body);
-  return seed === undefined
-    ? undefined
-    : new Bun.CryptoHasher("sha256").update(`${apiKey.organizationId}\n${seed}`).digest("hex");
-}
-
 export function candidatesForModel(
-  input: SelectionInput & { readonly model: CatalogModel; readonly ignorePreferences?: boolean },
+  input: SelectionInput & {
+    readonly model: CatalogModel;
+    readonly ignorePreferences?: boolean;
+    readonly readConversation?: () => string | undefined;
+  },
 ): DispatchCandidate[] {
   const { router, snapshot, model, operation, isStream, routing, filePin } = input;
   const selected = router.selectCandidatesForModel({
@@ -50,7 +39,9 @@ export function candidatesForModel(
     isStream,
     strategy: routing.strategy,
     providerPrefs: input.ignorePreferences ? undefined : routing.providerPrefs,
-    conversation: input.conversation,
+    get conversation() {
+      return input.readConversation?.();
+    },
   });
   return filePin
     ? selected.filter(({ channelKey }) => channelKey.id === filePin.channelKeyId)
@@ -62,6 +53,7 @@ export function selectDispatchCandidates(
     readonly apiKey: AuthenticatedApiKey;
     readonly primaryModel: CatalogModel;
     readonly service: ServiceCall | undefined;
+    readonly body: Record<string, unknown>;
   },
 ): DispatchCandidate[] {
   const { snapshot, apiKey, primaryModel, operation, routing, filePin } = input;
@@ -76,7 +68,24 @@ export function selectDispatchCandidates(
           (model.allowedOperations.length === 0 || model.allowedOperations.includes(operation));
         return usable ? [model] : [];
       });
-  const candidates = models.flatMap((model) => candidatesForModel({ ...input, model }));
+  let identity: string | null | undefined = snapshot.settings.sessionKeyAffinityEnabled
+    ? undefined
+    : null;
+  const readConversation = () => {
+    if (identity === undefined) {
+      const seed = conversationSeed(operation, input.body);
+      identity =
+        seed === undefined
+          ? null
+          : new Bun.CryptoHasher("sha256")
+              .update(`${apiKey.organizationId}\n${seed}`)
+              .digest("hex");
+    }
+    return identity ?? undefined;
+  };
+  const select = (model: CatalogModel, ignorePreferences = false) =>
+    candidatesForModel({ ...input, model, ignorePreferences, readConversation });
+  const candidates = models.flatMap((model) => select(model));
   if (candidates.length > 0) return candidates;
   const routes = snapshot.routesByModelId.get(primaryModel.id) ?? [];
   if (filePin && !routes.some(({ channelId }) => channelId === filePin.channelId))
@@ -85,12 +94,7 @@ export function selectDispatchCandidates(
       "file_model_mismatch",
       `The referenced file is stored with a provider that does not serve ${primaryModel.publicId}. Upload it again with this model`,
     );
-  if (
-    routing.hasRequestProviderPrefs &&
-    models.some(
-      (model) => candidatesForModel({ ...input, model, ignorePreferences: true }).length > 0,
-    )
-  )
+  if (routing.hasRequestProviderPrefs && models.some((model) => select(model, true).length > 0))
     throw new GatewayError(
       404,
       "no_matching_provider",
@@ -120,22 +124,24 @@ export function resolveNominalPrimaryCandidate(
     input;
   const fallbackPrimary = candidates[0]!;
   const primaryRoutes = snapshot.routesByModelId.get(primaryModel.id) ?? [];
-  const nominalPrimary =
-    primaryRoutes.length <= 1
-      ? fallbackPrimary
-      : router.selectNominalPrimaryCandidate({
-          model: primaryModel,
-          routes: primaryRoutes,
-          pricingPlan: snapshot.pricingPlan,
-          currencyDecimals: snapshot.currencyDecimals,
-          operation,
-          isStream,
-          strategy: routing.strategy,
-          providerPrefs: routing.providerPrefs,
-        });
+  if (
+    filePin ||
+    primaryRoutes.length <= 1 ||
+    primaryRoutes.every((route) => router.hasHealthyKey(route.channel))
+  )
+    return fallbackPrimary;
+  const nominalPrimary = router.selectNominalPrimaryCandidate({
+    model: primaryModel,
+    routes: primaryRoutes,
+    pricingPlan: snapshot.pricingPlan,
+    currencyDecimals: snapshot.currencyDecimals,
+    operation,
+    isStream,
+    strategy: routing.strategy,
+    providerPrefs: routing.providerPrefs,
+  });
   if (
     nominalPrimary &&
-    !filePin &&
     nominalPrimary.route.id !== fallbackPrimary.route.id &&
     !router.hasHealthyKey(nominalPrimary.route.channel)
   ) {

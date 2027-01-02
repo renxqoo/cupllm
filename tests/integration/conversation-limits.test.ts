@@ -135,6 +135,50 @@ describe("conversation limits", () => {
     expect(after.counted).toBe(after.actual);
   });
 
+  test("property: every prefix of append, metadata and removal schedules preserves byte accounting and item order", async () => {
+    const { orgId, rawKey } = await seedCustomer();
+    const actions = ["append", "metadata", "remove"] as const;
+    for (const first of actions)
+      for (const second of actions)
+        for (const third of actions) {
+          const { id } = await send(rawKey, "POST", "/v1/conversations", {});
+          const path = `/v1/conversations/${id}`;
+          const items = `${path}/items`;
+          const initial = await send(rawKey, "POST", items, {
+            items: ["one", "二", "🍵"].map(message),
+          });
+          const ids = initial.data.map((item: Json) => item.id) as string[];
+          expect(ids).toHaveLength(3);
+          const schedule = [first, second, third];
+          for (const [step, action] of schedule.entries()) {
+            const label = `${schedule.join(",")} step ${step}`;
+            if (action === "append") {
+              const added = await send(rawKey, "POST", items, {
+                items: [message("杯".repeat(step + 1))],
+              });
+              expect(added.data, label).toHaveLength(1);
+              ids.push(added.data[0].id);
+            } else if (action === "metadata") {
+              const metadata = { label: "茶".repeat(step === 1 ? 1 : 10 + step) };
+              expect((await send(rawKey, "POST", path, { metadata })).metadata, label).toEqual(
+                metadata,
+              );
+            } else {
+              await send(rawKey, "DELETE", `${items}/${ids.shift()}`);
+            }
+            const { counted, actual } = await usage(orgId);
+            expect(counted, label).toBe(actual);
+            const page = await send(rawKey, "GET", `${items}?order=asc`);
+            expect(
+              page.data.map((item: Json) => item.id),
+              label,
+            ).toEqual(ids);
+          }
+          await send(rawKey, "DELETE", path);
+          expect(await usage(orgId)).toEqual({ counted: 0, actual: 0 });
+        }
+  });
+
   test("the counted bytes follow every change to a conversation", async () => {
     const { orgId, rawKey } = await seedCustomer();
     const check = async () => {

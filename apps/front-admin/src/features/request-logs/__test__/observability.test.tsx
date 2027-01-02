@@ -88,6 +88,7 @@ describe('Global Request Logs, Charges CSV/Refund & Async Tasks Manual Review', 
       cache_read_tokens: '0',
       cache_write_5m_tokens: '0',
       cache_write_1h_tokens: '0',
+      cache_write_12h_tokens: '9007199254740993',
       reasoning_tokens: '0',
       media_units: '0',
       customer_currency: 'USD',
@@ -141,6 +142,9 @@ describe('Global Request Logs, Charges CSV/Refund & Async Tasks Manual Review', 
       .element(screen.getByText('流式数据不完整，已自动拼接 等 2 项'))
       .toBeVisible()
     await userEvent.click(screen.getByRole('button', { name: '诊断详情' }))
+    await expect
+      .element(screen.getByText(/12h 9,007,199,254,740,993/))
+      .toBeVisible()
     const notices = screen.getByRole('region', { name: '网关处理说明' })
     await expect.element(notices.getByText('上游用量不可信')).toBeVisible()
     await expect

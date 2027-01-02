@@ -450,6 +450,27 @@ describe("AI protocol, validation, streaming, and usage boundary hardening", () 
     expect(savedId).toBe(identity.id);
   });
 
+  test("video pricing cannot hide a malformed or conflicting duration behind a valid alias", () => {
+    for (const value of [1, 7.5, 10]) {
+      for (const valid of [
+        { seconds: value },
+        { duration: String(value) },
+        { seconds: String(value), duration: value },
+      ])
+        expect(extractRequestPricingMetrics("videos", valid).seconds).toBe(String(value));
+      for (const other of ["", 0, -1, "1s", value / 2]) {
+        for (const body of [
+          { seconds: other, duration: value },
+          { seconds: value, duration: other },
+        ]) {
+          expect(() => extractRequestPricingMetrics("videos", body), JSON.stringify(body)).toThrow(
+            expect.objectContaining({ status: 400, code: "invalid_request" }),
+          );
+        }
+      }
+    }
+  });
+
   test("symptom: stream native payload, nested reasoning path, NaN values, and conflict recovery output floor allow zero/regressed billing", async () => {
     expect(hasNonEmptyValue(Number.NaN)).toBe(false);
     expect(hasNonEmptyValue(Number.POSITIVE_INFINITY)).toBe(false);
@@ -561,17 +582,6 @@ describe("AI protocol, validation, streaming, and usage boundary hardening", () 
         ),
       ).toThrow(expect.objectContaining({ status: 502, code: "invalid_upstream_usage" }));
     }
-
-    expect(() => extractRequestPricingMetrics("videos", { seconds: "", duration: 10 })).toThrow(
-      expect.objectContaining({ status: 400, code: "invalid_request" }),
-    );
-    expect(() => extractRequestPricingMetrics("videos", { seconds: 0, duration: 10 })).toThrow(
-      expect.objectContaining({ status: 400, code: "invalid_request" }),
-    );
-    expect(() => extractRequestPricingMetrics("videos", { seconds: 5, duration: 10 })).toThrow(
-      expect.objectContaining({ status: 400, code: "invalid_request" }),
-    );
-    expect(extractRequestPricingMetrics("videos", { duration: "7.5" }).seconds).toBe("7.5");
 
     const emptyRelay = createProviderRelayStream("completions", "openai", emptyOverrides, 200);
     emptyRelay.observe(sse("[DONE]"));

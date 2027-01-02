@@ -88,81 +88,55 @@ function unitQuarters(code: number): number {
   return QUARTERS_PER_TOKEN * (code < 0x800 ? 2 : 3);
 }
 
-function reservedTextTokens(text: string): number {
-  quartersByUnit ??= Uint8Array.from({ length: 0x10000 }, (_, code) => unitQuarters(code));
-  const table = quartersByUnit;
-  let quarters = 0;
-  let letters = 0;
-  const len = text.length;
-  for (let index = 0; index < len; index++) {
-    const code = text.charCodeAt(index);
-    const lower = code | 0x20;
-    if (lower >= 0x61 && lower <= 0x7a) {
-      letters++;
-      continue;
-    }
-    if (letters > 0) {
-      quarters += letters <= LETTER_RUN_LIMIT ? (letters < 3 ? 6 : letters * 2) : letters * 3;
-      letters = 0;
-    }
-    if (code >= 0xd800 && code <= 0xdbff && index + 1 < len) {
-      const low = text.charCodeAt(index + 1);
-      if (low >= 0xdc00 && low <= 0xdfff) {
-        quarters += QUARTERS_PER_TOKEN * 4;
-        index++;
-        continue;
-      }
-    }
-    quarters += table[code]!;
-  }
-  if (letters > 0) {
-    quarters += letters <= LETTER_RUN_LIMIT ? (letters < 3 ? 6 : letters * 2) : letters * 3;
-  }
-  return quarters / QUARTERS_PER_TOKEN;
+export type TextContinuation = { letters: number; highSurrogate: boolean };
+
+function letterQuarters(letters: number): number {
+  if (letters === 0) return 0;
+  return letters <= LETTER_RUN_LIMIT ? Math.max(6, letters * 2) : letters * 3;
 }
 
-export function observeReservedPlaintext(
-  stats: { asciiChars: number; nonAsciiChars: number; chunks: number; reservedTokens: number },
+export function reservedTextTokens(
   text: string,
-): void {
+  stats?: { asciiChars: number; nonAsciiChars: number },
+  continuation?: TextContinuation,
+): number {
   quartersByUnit ??= Uint8Array.from({ length: 0x10000 }, (_, code) => unitQuarters(code));
   const table = quartersByUnit;
-  let quarters = 0;
-  let letters = 0;
+  let letters = continuation?.letters ?? 0;
+  let quarters = -letterQuarters(letters);
   let ascii = 0;
-  let nonAscii = 0;
-  const len = text.length;
-  for (let index = 0; index < len; index++) {
+  let highSurrogate = continuation?.highSurrogate ?? false;
+  for (let index = 0; index < text.length; index++) {
     const code = text.charCodeAt(index);
     if (code <= 0x7f) ascii++;
-    else nonAscii++;
+    if (highSurrogate) {
+      highSurrogate = false;
+      if (code >= 0xdc00 && code <= 0xdfff) {
+        quarters += QUARTERS_PER_TOKEN * 4 - table[0xd800]!;
+        continue;
+      }
+    }
     const lower = code | 0x20;
     if (lower >= 0x61 && lower <= 0x7a) {
       letters++;
       continue;
     }
     if (letters > 0) {
-      quarters += letters <= LETTER_RUN_LIMIT ? (letters < 3 ? 6 : letters * 2) : letters * 3;
+      quarters += letterQuarters(letters);
       letters = 0;
     }
-    if (code >= 0xd800 && code <= 0xdbff && index + 1 < len) {
-      const low = text.charCodeAt(index + 1);
-      if (low >= 0xdc00 && low <= 0xdfff) {
-        nonAscii++;
-        quarters += QUARTERS_PER_TOKEN * 4;
-        index++;
-        continue;
-      }
-    }
+    highSurrogate = code >= 0xd800 && code <= 0xdbff;
     quarters += table[code]!;
   }
-  if (letters > 0) {
-    quarters += letters <= LETTER_RUN_LIMIT ? (letters < 3 ? 6 : letters * 2) : letters * 3;
+  if (stats) {
+    stats.asciiChars += ascii;
+    stats.nonAsciiChars += text.length - ascii;
   }
-  stats.chunks++;
-  stats.asciiChars += ascii;
-  stats.nonAsciiChars += nonAscii;
-  stats.reservedTokens += quarters / QUARTERS_PER_TOKEN;
+  if (continuation) {
+    continuation.letters = letters;
+    continuation.highSurrogate = highSurrogate;
+  }
+  return (quarters + letterQuarters(letters)) / QUARTERS_PER_TOKEN;
 }
 
 function reserveTextTokens(text: string): number {

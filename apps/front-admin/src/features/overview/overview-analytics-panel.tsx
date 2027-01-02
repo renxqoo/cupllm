@@ -4,6 +4,7 @@ import { Link } from '@tanstack/react-router'
 import { channelHealthApi, opsApi } from '@/api'
 import { RadialGauge } from '@gateway/console-ui/display/radial-gauge'
 import { buildMonotonePath } from '@gateway/console-ui/display/svg-path'
+import { formatCacheWrites } from '@gateway/console-ui/lib/cache-usage'
 import {
   atomsToDecimal,
   formatCurrencyAtoms,
@@ -205,6 +206,11 @@ export function OverviewAnalyticsPanel({
           <div className='space-y-4'>
             {topRows.map(({ row, marginPct, totalBarPct, costRatio }, idx) => (
               <div key={row.key} className='space-y-1.5'>
+                {BigInt(row.cache_write_12h_tokens) > 0n && (
+                  <div className='text-xs text-[var(--text-muted)]'>
+                    {formatCacheWrites(row)}
+                  </div>
+                )}
                 <div className='flex items-center justify-between gap-2 text-[12.5px]'>
                   <span className='font-mono-tabular inline-flex min-w-0 items-center gap-2 font-semibold text-[var(--text-primary)]'>
                     {groupBy !== 'org' && (

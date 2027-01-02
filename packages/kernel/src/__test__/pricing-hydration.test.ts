@@ -124,7 +124,7 @@ describe("kernel pricing hydration primitives", () => {
         model_id: MODEL_A.id,
         organization_id: "org-1",
         execution_mode: "BATCH",
-        attrs: { tier: "pro", seats: 5, active: true, nested: { bad: 1 } },
+        attrs: { tier: "pro", seats: 5, active: true },
       },
       MODELS_BY_ID,
     );
@@ -139,6 +139,69 @@ describe("kernel pricing hydration primitives", () => {
     expect(
       hydrateModifierMatch({ model_id: "01960000-0000-7000-8000-000000009999" }, MODELS_BY_ID),
     ).toBeNull();
+  });
+
+  test("property: malformed filters cannot broaden a price multiplier to unrelated requests", () => {
+    function billed(match: Record<string, unknown> | string) {
+      const { pricingPlan } = compileRatingPlanFromRows({
+        modelsById: MODELS_BY_ID,
+        activePriceRows: [
+          {
+            id: "base",
+            model_id: MODEL_A.id,
+            operation: "chat",
+            side: "CUSTOMER",
+            currency: "USD",
+            basis: "PROVIDER_USAGE",
+            rates: { input_tokens: { numerator: "10", denominator: "1" } },
+            ceilings: {},
+            pricing_spec: {},
+          },
+        ],
+        modifierRows: [
+          {
+            id: "tier",
+            layer: "PRODUCT",
+            kind: "MULTIPLIER",
+            stacking: "MULTIPLY",
+            priority: 1,
+            enabled: true,
+            match,
+            multiplier_numerator: "3",
+            multiplier_denominator: "1",
+          },
+        ],
+      });
+      const snapshot = resolvePricingSnapshot(pricingPlan, {
+        side: "CUSTOMER",
+        model: MODEL_A.publicId,
+        operation: "chat",
+        currency: "USD",
+        rated_at: "2026-06-01T00:00:00Z",
+        attrs: { tier: "pro", seats: 5, active: true },
+      });
+      return evaluateSnapshotAtoms(snapshot, { input_tokens: "1" });
+    }
+    const exact = { tier: "pro", seats: 5, active: true };
+    expect(billed({ attrs: exact })).toBe(30n);
+    expect(billed({ attrs: { ...exact, seats: 4 } })).toBe(10n);
+    for (const invalid of [null, [], { nested: true }]) {
+      for (const key of Object.keys(exact)) {
+        expect(billed(JSON.stringify({ attrs: { ...exact, [key]: invalid } }))).toBe(10n);
+      }
+    }
+    for (const key of [
+      "attrs",
+      "channel_id",
+      "side",
+      "organization_id",
+      "execution_mode",
+      "unknown",
+    ]) {
+      for (const value of [null, [], 42, ""]) expect(billed({ [key]: value })).toBe(10n);
+    }
+    for (const invalid of ["{broken", "[]", "42", "null"]) expect(billed(invalid)).toBe(10n);
+    expect(billed("{}")).toBe(30n);
   });
 
   test("orgOverridePriority ranks exact model+operation highest and global wildcard lowest", () => {

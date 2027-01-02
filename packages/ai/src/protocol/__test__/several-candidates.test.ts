@@ -375,3 +375,165 @@ for (const source of ["chat", "gemini"] as const)
         expect((target === "chat" ? chatText : geminiText)(bodies, 0)).toBe("firstlast");
       },
     );
+
+for (const source of ["chat", "gemini"] as const) {
+  const field = source === "chat" ? "choices" : "candidates";
+  const kind = source === "chat" ? "openai" : "gemini";
+  const entry = (index: number, text: string, last: boolean) =>
+    source === "chat"
+      ? { index, delta: { content: text }, finish_reason: last ? "stop" : null }
+      : part(index, text, last ? "STOP" : undefined).candidates[0];
+  const frames = (items: Json[]) =>
+    source === "chat"
+      ? [...items, chatUsage, "[DONE]"]
+      : [...items.slice(0, -1), { ...items.at(-1), usageMetadata }];
+
+  test.each(["chat", "gemini"] as const)(
+    `property: ignored neighbors cannot truncate unindexed ${source} text delivered to %s`,
+    (target) => {
+      for (const bad of [null, false, [], "bad"]) {
+        for (const noisyFrame of [0, 1]) {
+          const items = ["星", "🌟"].map((text, i) => {
+            const candidate = entry(0, text, i === 1);
+            delete candidate.index;
+            return { [field]: i === noisyFrame ? [bad, candidate] : [candidate] };
+          });
+          const { bodies, evidence } = translate(source, target, frames(items), 1);
+          const text = bodies.flatMap((body) =>
+            target === "chat"
+              ? body.choices.map((choice: Json) => choice.delta.content)
+              : body.candidates.flatMap((candidate: Json) =>
+                  candidate.content.parts.map((piece: Json) => piece.text),
+                ),
+          );
+          expect(text.join("")).toBe("星🌟");
+          expect(evidence.usage).toMatchObject({ input_tokens: "5", output_tokens: "9" });
+        }
+      }
+    },
+  );
+
+  test(`property: malformed ${source} entries cannot consume the only slot before a valid answer`, () => {
+    for (const bad of [null, false, [], "bad"]) {
+      for (const index of [0, 1, 7]) {
+        const good =
+          source === "chat"
+            ? { index, message: { role: "assistant", content: "valid" }, finish_reason: "stop" }
+            : entry(index, "valid", true);
+        const answer = decodeResponse({ [field]: [bad, good] }, source, kind);
+        expect(answer.parts).toEqual([{ type: "text", text: "valid" }]);
+        for (const target of ["chat", "gemini"] as const) {
+          const { bodies, evidence } = translate(
+            source,
+            target,
+            frames([{ [field]: [bad, entry(index, "valid", true)] }]),
+            1,
+          );
+          expect((target === "chat" ? chatText : geminiText)(bodies, 0)).toBe("valid");
+          expect(evidence.usage).toMatchObject({ input_tokens: "5", output_tokens: "9" });
+        }
+      }
+    }
+  });
+
+  test.each(["chat", "gemini"] as const)(
+    `a single ${source} candidate keeps all same-index deltas in a frame delivered to %s`,
+    (target) => {
+      for (const index of [0, 1, 7]) {
+        for (const prefix of ["", "星"]) {
+          const { bodies, evidence } = translate(
+            source,
+            target,
+            frames([{ [field]: [entry(index, prefix, false), entry(index, "🌟", true)] }]),
+            1,
+          );
+          expect((target === "chat" ? chatText : geminiText)(bodies, 0)).toBe(prefix + "🌟");
+          expect(evidence.usage).toMatchObject({ input_tokens: "5", output_tokens: "9" });
+        }
+      }
+    },
+  );
+
+  test.each(["chat", "gemini"] as const)(
+    `property: the single ${source} answer delivered to %s keeps its unindexed terminal delta`,
+    (target) => {
+      for (const index of [0, 1, 7]) {
+        for (const omitted of [0, 1]) {
+          const pair = [entry(index, "a", false), entry(index, "b", true)];
+          delete pair[omitted].index;
+          for (const packets of [[{ [field]: pair }], pair.map((item) => ({ [field]: [item] }))]) {
+            const { bodies, evidence } = translate(source, target, frames(packets), 1);
+            if (packets.length === 1)
+              expect((target === "chat" ? chatText : geminiText)(bodies, 0)).toBe("ab");
+            const text = bodies.flatMap((body) =>
+              target === "chat"
+                ? body.choices.map((choice: Json) => choice.delta.content)
+                : body.candidates.flatMap((candidate: Json) =>
+                    candidate.content.parts.map((piece: Json) => piece.text),
+                  ),
+            );
+            expect(text.join(""), JSON.stringify({ index, omitted, packets })).toBe("ab");
+            expect(evidence.usage).toMatchObject({ input_tokens: "5", output_tokens: "9" });
+          }
+        }
+      }
+    },
+  );
+
+  test.each(["chat", "gemini"] as const)(
+    `a single requested ${source} answer excludes extra unindexed choices for %s`,
+    (target) => {
+      const pair = [entry(0, "first", true), entry(1, "extra", true)];
+      for (const item of pair) delete item.index;
+      const { bodies } = translate(source, target, frames([{ [field]: pair }]), 1);
+      expect(JSON.stringify(bodies)).toContain("first");
+      expect(JSON.stringify(bodies)).not.toContain("extra");
+    },
+  );
+
+  test.each(["chat", "gemini"] as const)(
+    `property: omitted indices in ordered ${source} candidates cannot truncate a %s answer`,
+    (target) => {
+      for (const omitted of [0, 1]) {
+        for (const frameIndex of [0, 1]) {
+          const items = [
+            ["a", "x"],
+            ["b", "y"],
+          ].map((pair, i) => {
+            const candidates = pair.map((value, j) => entry(j, value, i === 1));
+            if (i === frameIndex) delete candidates[omitted].index;
+            return { [field]: candidates };
+          });
+          const { bodies } = translate(source, target, frames(items));
+          const read = target === "chat" ? chatText : geminiText;
+          expect([read(bodies, 0), read(bodies, 1)]).toEqual(["ab", "xy"]);
+        }
+      }
+    },
+  );
+
+  test(`property: repeated ${source} indices in a frame keep separate answers across successive frames`, () => {
+    for (const target of ["chat", "gemini"] as const) {
+      for (const index of [0, 1, 7]) {
+        const { bodies } = translate(
+          source,
+          target,
+          frames([
+            { [field]: [entry(index, "a", false), entry(index, "x", false)] },
+            { [field]: [entry(index, "b", true), entry(index, "y", true)] },
+          ]),
+        );
+        const read = target === "chat" ? chatText : geminiText;
+        const first = index === 1 ? 1 : 0;
+        expect([read(bodies, first), read(bodies, 1 - first)]).toEqual(["ab", "xy"]);
+      }
+    }
+  });
+}
+
+test("property: nonnumeric index objects cannot prevent delivery of a readable choice", () => {
+  for (const index of [{ toString: 0 }, { toString: null }, [{ toString: false }]]) {
+    const frame = { choices: [{ index, delta: { content: "ok" }, finish_reason: "stop" }] };
+    expect(geminiText(translate("chat", "gemini", [frame, "[DONE]"], 1).bodies, 0)).toBe("ok");
+  }
+});

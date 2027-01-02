@@ -1,12 +1,32 @@
+import { totalCacheWrites } from '@gateway/console-ui/lib/cache-usage'
 import {
   atomsToDecimal,
   type CurrencyCatalog,
 } from '@gateway/console-ui/lib/money'
-import { type SettlementCurrency } from '@gateway/kernel'
+import { totalUsageTokens, type SettlementCurrency } from '@gateway/kernel'
 import { type UsageChartPoint, type UsageDailyRollup } from '@/api/billing'
 
 export const formatUsageCount = (value: number | string | bigint) =>
   BigInt(value).toLocaleString('zh-CN')
+
+export function reportTokenTotal(
+  row: Pick<
+    UsageDailyRollup,
+    | 'input_tokens'
+    | 'output_tokens'
+    | 'cache_read_tokens'
+    | 'cache_write_5m_tokens'
+    | 'cache_write_1h_tokens'
+    | 'cache_write_12h_tokens'
+  >
+) {
+  return totalUsageTokens({
+    ...row,
+    cached_input_tokens: row.cache_read_tokens,
+    cache_write_tokens: totalCacheWrites(row).toString(),
+    reasoning_tokens: 0,
+  })
+}
 
 export function buildChartPoints(
   items: UsageDailyRollup[],
@@ -21,6 +41,8 @@ export function buildChartPoints(
       input: bigint
       output: bigint
       cacheRead: bigint
+      writes: bigint
+      writes12h: bigint
       reasoning: bigint
     }
   >()
@@ -31,6 +53,8 @@ export function buildChartPoints(
       input: 0n,
       output: 0n,
       cacheRead: 0n,
+      writes: 0n,
+      writes12h: 0n,
       reasoning: 0n,
     }
     cur.requests += Number(row.request_count)
@@ -38,6 +62,8 @@ export function buildChartPoints(
     cur.input += BigInt(row.input_tokens)
     cur.output += BigInt(row.output_tokens)
     cur.cacheRead += BigInt(row.cache_read_tokens)
+    cur.writes += totalCacheWrites(row)
+    cur.writes12h += BigInt(row.cache_write_12h_tokens)
     cur.reasoning += BigInt(row.reasoning_tokens)
     byDay.set(row.day, cur)
   }
@@ -51,6 +77,8 @@ export function buildChartPoints(
       input_tokens: agg.input.toString(),
       output_tokens: agg.output.toString(),
       cached_input_tokens: agg.cacheRead.toString(),
+      cache_write_tokens: agg.writes.toString(),
+      cache_write_12h_tokens: agg.writes12h.toString(),
       reasoning_tokens: agg.reasoning.toString(),
     }))
 }
@@ -62,6 +90,9 @@ export type ModelRollupRow = {
   inputTokens: bigint
   outputTokens: bigint
   cacheReadTokens: bigint
+  cacheWrite12hTokens: bigint
+  cacheWrite1hTokens: bigint
+  cacheWrite5mTokens: bigint
   reasoningTokens: bigint
   netCost: bigint
 }
@@ -76,6 +107,9 @@ export function aggregateByModel(items: UsageDailyRollup[]): ModelRollupRow[] {
       inputTokens: 0n,
       outputTokens: 0n,
       cacheReadTokens: 0n,
+      cacheWrite12hTokens: 0n,
+      cacheWrite1hTokens: 0n,
+      cacheWrite5mTokens: 0n,
       reasoningTokens: 0n,
       netCost: 0n,
     }
@@ -84,6 +118,9 @@ export function aggregateByModel(items: UsageDailyRollup[]): ModelRollupRow[] {
     cur.inputTokens += BigInt(row.input_tokens)
     cur.outputTokens += BigInt(row.output_tokens)
     cur.cacheReadTokens += BigInt(row.cache_read_tokens)
+    cur.cacheWrite12hTokens += BigInt(row.cache_write_12h_tokens)
+    cur.cacheWrite1hTokens += BigInt(row.cache_write_1h_tokens)
+    cur.cacheWrite5mTokens += BigInt(row.cache_write_5m_tokens)
     cur.reasoningTokens += BigInt(row.reasoning_tokens)
     cur.netCost += BigInt(row.customer_cost_atoms) - BigInt(row.refunded_atoms)
     map.set(row.model_id, cur)

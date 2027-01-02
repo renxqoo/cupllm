@@ -8,9 +8,11 @@ type ProviderInputEvidence = {
   hit?: string | undefined;
   miss?: string | undefined;
   includedWrites?: string | undefined;
+  pending12h?: string | undefined;
   nativeMedia?: NativeMedia | undefined;
   gemini?: true | undefined;
   geminiCandidates?: string | undefined;
+  geminiTotal?: string | undefined;
 };
 export const providerInputs = new WeakMap<Usage, ProviderInputEvidence>();
 
@@ -24,7 +26,10 @@ export function includedPromptWrites(usage: Usage): bigint {
   return BigInt(providerInputs.get(usage)?.includedWrites ?? "0");
 }
 export function hasIncludedPromptWrites(usage: Usage): boolean {
-  return providerInputs.get(usage)?.includedWrites !== undefined;
+  return (
+    usage.cache_write_tokens !== undefined &&
+    providerInputs.get(usage)?.includedWrites !== undefined
+  );
 }
 export function observedOutputUsageFloor(usage: Usage): bigint {
   const input = providerInputs.get(usage);

@@ -81,8 +81,7 @@ export function createMessagesStreamWriter(ctx: StreamWriterContext): StreamWrit
       ];
     }
     const isText = delta.type === "text";
-    if (isText) output.text(delta.text);
-    else output.reasoning(delta.text);
+    output.content(delta);
     const frame = event("content_block_delta", {
       index,
       delta: isText
@@ -166,7 +165,7 @@ export function createMessagesStreamWriter(ctx: StreamWriterContext): StreamWrit
       refused = true;
       return ordered.write({ ...delta, type: "text" });
     },
-    complete(reason, usage, citations) {
+    complete(reason, readUsage, citations) {
       const finish = refused ? "content_filter" : reason;
       return [
         ...ordered.finish(finish),
@@ -174,7 +173,7 @@ export function createMessagesStreamWriter(ctx: StreamWriterContext): StreamWrit
         ...searchResults(citations),
         event("message_delta", {
           delta: { stop_reason: messagesStopReason(finish), stop_sequence: null },
-          usage: publicUsage(usage ?? { input_tokens: "0", output_tokens: "0" }, "messages"),
+          usage: publicUsage(readUsage() ?? { input_tokens: "0", output_tokens: "0" }, "messages"),
         }),
         event("message_stop"),
       ];

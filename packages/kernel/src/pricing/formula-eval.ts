@@ -1,3 +1,4 @@
+import { usageDimension } from "./text-dimensions.ts";
 import type { AttrValue, Usage } from "@gateway/ai/values";
 import { DomainError } from "../errors.ts";
 import { currencyDecimals, type CurrencyDecimalsMap } from "../money.ts";
@@ -146,6 +147,16 @@ export function parseQtyString(raw: string | undefined): ExactRational {
   throw new DomainError("invalid_formula_metric", `Invalid numeric formula metric: ${raw}`);
 }
 
+export function assertUnderCeiling(
+  value: ExactRational,
+  ceilingRaw: string | undefined,
+  label: string,
+): void {
+  if (ceilingRaw !== undefined && compareRational(value, parseQtyString(ceilingRaw)) > 0) {
+    throw new DomainError("billing_ceiling", `${label} exceeds reservation ceiling`);
+  }
+}
+
 export function readAttrValue(
   attrs: Readonly<Record<string, AttrValue>> | undefined,
   key: string,
@@ -210,7 +221,7 @@ function readDimensionValue(env: FormulaEvalEnv, key: string): ExactRational {
   if (key === "characters") {
     return parseQtyString(env.usage.characters ?? env.inputCharacters);
   }
-  return parseQtyString(env.usage[key as keyof Usage]);
+  return parseQtyString(usageDimension(env.usage, key as keyof Usage));
 }
 
 function evalScalarExpr(

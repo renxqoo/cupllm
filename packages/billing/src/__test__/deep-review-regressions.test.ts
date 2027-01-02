@@ -74,107 +74,118 @@ describe("Deep review defect regressions", () => {
     setSystemTime();
   });
 
-  test("symptom: N concurrent requests with orgMaxConcurrency=200 bypass concurrency limit when Redis inflight increments by 1", async () => {
-    setSystemTime(new Date());
-    const prefix = "stg_rev_conc";
-    const instanceCount = 6;
-    const guards = Array.from({ length: instanceCount }, (_, idx) =>
-      createRedisQuotaGuard(redisUrl, {
-        keyPrefix: prefix,
-        defaultGwId: `gw-conc-${idx}`,
-      }),
-    );
-    try {
-      const orgId = nextOrgId();
-      let avail = 100_000_000n;
-      let ver = 1n;
-      await guards[0]!.syncBalance(makeOrgSnap(orgId, avail, ver));
-      for (let i = 0; i < instanceCount; i++) {
-        const w = await warmUpOrg(guards[i]!, orgId, 24, avail, ver, `g${i}`);
-        avail = w.avail;
-        ver = w.ver;
+  test.each(
+    [1, 3, 6].flatMap((instanceCount) => [2, 25, 200].map((limit) => ({ instanceCount, limit }))),
+  )(
+    "property: $instanceCount gateways enforce exactly $limit inflight holds during a burst and release all weight",
+    async ({ instanceCount, limit }) => {
+      setSystemTime(new Date());
+      const prefix = "stg_rev_conc";
+      const total = limit + 60;
+      const guards = Array.from({ length: instanceCount }, (_, idx) =>
+        createRedisQuotaGuard(redisUrl, {
+          keyPrefix: prefix,
+          defaultGwId: `gw-conc-${idx}`,
+        }),
+      );
+      try {
+        const orgId = nextOrgId();
+        let avail = 100_000_000n;
+        let ver = 1n;
+        await guards[0]!.syncBalance(makeOrgSnap(orgId, avail, ver));
+        for (let i = 0; i < instanceCount; i++) {
+          const w = await warmUpOrg(guards[i]!, orgId, 24, avail, ver, `g${i}`);
+          avail = w.avail;
+          ver = w.ver;
+        }
+
+        const burst: { guardIdx: number; requestId: string }[] = [];
+        for (let i = 0; i < total; i++) {
+          burst.push({ guardIdx: i % instanceCount, requestId: `conc-req-${i}` });
+        }
+        const results = await Promise.all(
+          burst.map(({ guardIdx, requestId }) =>
+            guards[guardIdx]!.reserve({
+              organizationId: orgId,
+              requestId,
+              maxEstAtoms: 100n,
+              orgMaxConcurrency: limit,
+            }),
+          ),
+        );
+
+        const okEntries = burst.filter((_, i) => results[i]!.status === "OK");
+        const concRejected = results.filter(
+          (r) => r.status === "REJECT" && r.reason === "ORG_CONCURRENCY_LIMIT",
+        );
+        expect(okEntries.length).toBe(limit);
+        expect(okEntries.length + concRejected.length).toBe(total);
+        expect(concRejected.length).toBe(60);
+
+        const peak = await guards[0]!.inspectOrgState(orgId);
+        expect(peak?.inflight).toBe(limit);
+        expect(peak!.holdsCount).toBe(peak!.inflight);
+
+        const firstOk = okEntries[0]!;
+        const topUpRes = await guards[firstOk.guardIdx]!.topUpHold(
+          orgId,
+          firstOk.requestId,
+          60_000n,
+        );
+        expect(topUpRes.status).toBe("OK");
+        const afterTopUp = await guards[0]!.inspectOrgState(orgId);
+        expect(afterTopUp?.inflight).toBe(peak?.inflight);
+
+        await Promise.all(
+          okEntries.map(({ guardIdx, requestId }) =>
+            guards[guardIdx]!.releaseHold(orgId, requestId),
+          ),
+        );
+
+        const end = await guards[0]!.inspectOrgState(orgId);
+        expect([end?.holdsCount, end?.inflight, end?.reservedAtoms]).toEqual([0, 0, 0n]);
+
+        const singleGuard = guards[0]!;
+        const singleOrgId = nextOrgId();
+        await singleGuard.syncBalance(makeOrgSnap(singleOrgId, 100_000_000n, 1n));
+        await warmUpOrg(singleGuard, singleOrgId, 24, 100_000_000n, 1n, "single");
+        const leaseInit = await singleGuard.reserve({
+          organizationId: singleOrgId,
+          requestId: "topup-ex-0",
+          maxEstAtoms: 100n,
+          orgMaxConcurrency: limit,
+        });
+        expect(leaseInit.status).toBe("OK");
+        const beforeLeaseTopUp = await singleGuard.inspectOrgState(singleOrgId);
+        expect(beforeLeaseTopUp?.holdsCount).toBe(1);
+        expect(beforeLeaseTopUp?.inflight).toBe(1);
+        expect(beforeLeaseTopUp?.reservedAtoms).toBe(100n);
+
+        const leaseTopUp = await singleGuard.reserve({
+          organizationId: singleOrgId,
+          requestId: "topup-ex-1",
+          maxEstAtoms: 60_000n,
+          orgMaxConcurrency: limit,
+        });
+        expect(leaseTopUp.status).toBe("OK");
+        const afterLeaseTopUp = await singleGuard.inspectOrgState(singleOrgId);
+        expect(afterLeaseTopUp?.holdsCount).toBe(2);
+        expect(afterLeaseTopUp?.inflight).toBe(2);
+        expect(afterLeaseTopUp!.reservedAtoms).toBe(60_100n);
+
+        await singleGuard.releaseHold(singleOrgId, "topup-ex-0");
+        await singleGuard.releaseHold(singleOrgId, "topup-ex-1");
+        const afterTopUpEnd = await singleGuard.inspectOrgState(singleOrgId);
+        expect([
+          afterTopUpEnd?.holdsCount,
+          afterTopUpEnd?.inflight,
+          afterTopUpEnd?.reservedAtoms,
+        ]).toEqual([0, 0, 0n]);
+      } finally {
+        await Promise.all(guards.map((g) => g.close()));
       }
-
-      const burst: { guardIdx: number; requestId: string }[] = [];
-      for (let i = 0; i < 260; i++) {
-        burst.push({ guardIdx: i % instanceCount, requestId: `conc-req-${i}` });
-      }
-      const results = await Promise.all(
-        burst.map(({ guardIdx, requestId }) =>
-          guards[guardIdx]!.reserve({
-            organizationId: orgId,
-            requestId,
-            maxEstAtoms: 100n,
-            orgMaxConcurrency: 200,
-          }),
-        ),
-      );
-
-      const okEntries = burst.filter((_, i) => results[i]!.status === "OK");
-      const concRejected = results.filter(
-        (r) => r.status === "REJECT" && r.reason === "ORG_CONCURRENCY_LIMIT",
-      );
-      expect(okEntries.length).toBe(200);
-      expect(okEntries.length + concRejected.length).toBe(260);
-      expect(concRejected.length).toBeGreaterThanOrEqual(60);
-
-      const peak = await guards[0]!.inspectOrgState(orgId);
-      expect(peak?.inflight).toBeLessThanOrEqual(200);
-      expect(peak!.holdsCount).toBe(peak!.inflight);
-
-      const firstOk = okEntries[0]!;
-      const topUpRes = await guards[firstOk.guardIdx]!.topUpHold(orgId, firstOk.requestId, 60_000n);
-      expect(topUpRes.status).toBe("OK");
-      const afterTopUp = await guards[0]!.inspectOrgState(orgId);
-      expect(afterTopUp?.inflight).toBe(peak?.inflight);
-
-      await Promise.all(
-        okEntries.map(({ guardIdx, requestId }) => guards[guardIdx]!.releaseHold(orgId, requestId)),
-      );
-
-      const end = await guards[0]!.inspectOrgState(orgId);
-      expect([end?.holdsCount, end?.inflight, end?.reservedAtoms]).toEqual([0, 0, 0n]);
-
-      const singleGuard = guards[0]!;
-      const singleOrgId = nextOrgId();
-      await singleGuard.syncBalance(makeOrgSnap(singleOrgId, 100_000_000n, 1n));
-      await warmUpOrg(singleGuard, singleOrgId, 24, 100_000_000n, 1n, "single");
-      const leaseInit = await singleGuard.reserve({
-        organizationId: singleOrgId,
-        requestId: "topup-ex-0",
-        maxEstAtoms: 100n,
-        orgMaxConcurrency: 200,
-      });
-      expect(leaseInit.status).toBe("OK");
-      const beforeLeaseTopUp = await singleGuard.inspectOrgState(singleOrgId);
-      expect(beforeLeaseTopUp?.holdsCount).toBe(1);
-      expect(beforeLeaseTopUp?.inflight).toBe(1);
-      expect(beforeLeaseTopUp?.reservedAtoms).toBe(100n);
-
-      const leaseTopUp = await singleGuard.reserve({
-        organizationId: singleOrgId,
-        requestId: "topup-ex-1",
-        maxEstAtoms: 60_000n,
-        orgMaxConcurrency: 200,
-      });
-      expect(leaseTopUp.status).toBe("OK");
-      const afterLeaseTopUp = await singleGuard.inspectOrgState(singleOrgId);
-      expect(afterLeaseTopUp?.holdsCount).toBe(2);
-      expect(afterLeaseTopUp?.inflight).toBe(2);
-      expect(afterLeaseTopUp!.reservedAtoms).toBe(60_100n);
-
-      await singleGuard.releaseHold(singleOrgId, "topup-ex-0");
-      await singleGuard.releaseHold(singleOrgId, "topup-ex-1");
-      const afterTopUpEnd = await singleGuard.inspectOrgState(singleOrgId);
-      expect([
-        afterTopUpEnd?.holdsCount,
-        afterTopUpEnd?.inflight,
-        afterTopUpEnd?.reservedAtoms,
-      ]).toEqual([0, 0, 0n]);
-    } finally {
-      await Promise.all(guards.map((g) => g.close()));
-    }
-  });
+    },
+  );
 
   test("symptom: dead-gateway sweep and invalidated lease settlement conserve inflight weight and do not pin unused atoms", async () => {
     setSystemTime(new Date());
@@ -258,89 +269,113 @@ describe("Deep review defect regressions", () => {
     }
   });
 
-  test("symptom: settlementBatcher TPM adjustment double-counts reasoningTokens already included in outputTokens", async () => {
-    let now = 360_000;
-    const qg = createMemoryQuotaGuard({ now: () => now, defaultGwId: "gw-tpm" });
-    await qg.syncBalance(makeOrgSnap(ORG_A, 1_000_000_000n, 1n, { hydratedAsOfMs: now }));
+  test.each([
+    [200n, 0n, 0n, 0n, 0n, 800n],
+    [0n, 200n, 0n, 0n, 0n, 0n],
+    [0n, 0n, 200n, 0n, 0n, 1n],
+    [0n, 0n, 0n, 200n, 0n, 999n],
+    [0n, 0n, 0n, 0n, 200n, 1000n],
+    [19n, 30n, 40n, 50n, 61n, 500n],
+  ] as const)(
+    "TPM counts input %s, read %s and writes %s/%s/%s once without adding %s reasoning tokens twice",
+    async (
+      inputTokens,
+      cacheReadTokens,
+      cacheWrite5mTokens,
+      cacheWrite1hTokens,
+      cacheWrite12hTokens,
+      reasoningTokens,
+    ) => {
+      const now = 360_000;
+      const qg = createMemoryQuotaGuard({ now: () => now, defaultGwId: "gw-tpm" });
+      await qg.syncBalance(makeOrgSnap(ORG_A, 1_000_000_000n, 1n, { hydratedAsOfMs: now }));
 
-    const reqId = "01960000-0000-7000-8000-000000009101";
-    const reserved = await qg.reserve({
-      organizationId: ORG_A,
-      requestId: reqId,
-      apiKeyId: KEY_1,
-      maxEstAtoms: 100n,
-      tpmLimit: 2_000n,
-      estTokens: 1_500n,
-    });
-    expect(reserved.status).toBe("OK");
+      const reqId = "01960000-0000-7000-8000-000000009101";
+      const reserved = await qg.reserve({
+        organizationId: ORG_A,
+        requestId: reqId,
+        apiKeyId: KEY_1,
+        maxEstAtoms: 100n,
+        tpmLimit: 2_000n,
+        estTokens: 1_500n,
+      });
+      expect(reserved.status).toBe("OK");
 
-    const fakeTx = Object.assign(
-      async (strings: TemplateStringsArray) => {
-        const q = strings.join("?");
-        if (q.includes("FROM public.wallets") && q.includes("FOR UPDATE")) {
-          return [
-            {
-              organization_id: ORG_A,
-              currency: "USD",
-              cash_atoms: "1000000000",
-              balance_version: "1",
-              frozen_debt: false,
-              now_iso: "2026-12-21T00:00:00.000000Z",
-              now_ms: String(now),
-              epoch_min: "6000",
-            },
-          ];
+      const fakeTx = Object.assign(
+        async (strings: TemplateStringsArray) => {
+          const q = strings.join("?");
+          if (q.includes("FROM public.wallets") && q.includes("FOR UPDATE")) {
+            return [
+              {
+                organization_id: ORG_A,
+                currency: "USD",
+                cash_atoms: "1000000000",
+                balance_version: "1",
+                frozen_debt: false,
+                now_ms: String(now),
+                epoch_min: "6000",
+              },
+            ];
+          }
+          if (q.includes("INSERT INTO public.usage_charges")) return { affectedRows: 1 };
+          return [];
+        },
+        { array: (v: unknown) => v, json: (v: unknown) => v },
+      );
+      const fakeDb = {
+        begin: async (_iso: string, fn: (tx: unknown) => Promise<unknown>) => fn(fakeTx),
+      } as unknown as SQL;
+
+      const batcher = createSettlementBatcher(fakeDb, qg, { lowLoadFlushMs: 1 });
+      try {
+        const res = await batcher.submit({
+          requestId: reqId,
+          organizationId: ORG_A,
+          apiKeyId: KEY_1,
+          modelId: MODEL_1,
+          operation: "chat",
+          status: "SETTLED",
+          inputTokens,
+          cacheReadTokens,
+          cacheWrite5mTokens,
+          cacheWrite1hTokens,
+          cacheWrite12hTokens,
+          outputTokens: 1_000n,
+          reasoningTokens,
+          customerCurrency: "USD",
+          customerCostAtoms: 50n,
+        });
+        expect(res.status).toBe("COMMITTED");
+
+        const tooLarge = await qg.reserve({
+          organizationId: ORG_A,
+          requestId: "01960000-0000-7000-8000-000000009102",
+          apiKeyId: KEY_1,
+          maxEstAtoms: 10n,
+          tpmLimit: 2_000n,
+          estTokens: 801n,
+        });
+        expect(tooLarge.status).toBe("REJECT");
+        if (tooLarge.status === "REJECT") expect(tooLarge.reason).toBe("RATE_LIMIT_TPM");
+
+        const exactRemaining = await qg.reserve({
+          organizationId: ORG_A,
+          requestId: "01960000-0000-7000-8000-000000009103",
+          apiKeyId: KEY_1,
+          maxEstAtoms: 10n,
+          tpmLimit: 2_000n,
+          estTokens: 800n,
+        });
+        expect(exactRemaining.status).toBe("OK");
+        if (exactRemaining.status === "OK") {
+          expect(exactRemaining.rateLimit?.tokens?.remaining).toBe(0);
         }
-        if (q.includes("INSERT INTO public.usage_charges")) return [{ id: CHARGE_1 }];
-        return [];
-      },
-      { array: (v: unknown) => v, json: (v: unknown) => v },
-    );
-    const fakeDb = {
-      begin: async (_iso: string, fn: (tx: unknown) => Promise<unknown>) => fn(fakeTx),
-    } as unknown as SQL;
-
-    const batcher = createSettlementBatcher(fakeDb, qg, { lowLoadFlushMs: 1 });
-    const res = await batcher.submit({
-      requestId: reqId,
-      organizationId: ORG_A,
-      apiKeyId: KEY_1,
-      modelId: MODEL_1,
-      operation: "chat",
-      status: "SETTLED",
-      inputTokens: 200n,
-      outputTokens: 1_000n,
-      reasoningTokens: 800n,
-      customerCurrency: "USD",
-      customerCostAtoms: 50n,
-    });
-    await batcher.drain();
-    expect(res.status).toBe("COMMITTED");
-
-    const tooLarge = await qg.reserve({
-      organizationId: ORG_A,
-      requestId: "01960000-0000-7000-8000-000000009102",
-      apiKeyId: KEY_1,
-      maxEstAtoms: 10n,
-      tpmLimit: 2_000n,
-      estTokens: 801n,
-    });
-    expect(tooLarge.status).toBe("REJECT");
-    if (tooLarge.status === "REJECT") expect(tooLarge.reason).toBe("RATE_LIMIT_TPM");
-
-    const exactRemaining = await qg.reserve({
-      organizationId: ORG_A,
-      requestId: "01960000-0000-7000-8000-000000009103",
-      apiKeyId: KEY_1,
-      maxEstAtoms: 10n,
-      tpmLimit: 2_000n,
-      estTokens: 800n,
-    });
-    expect(exactRemaining.status).toBe("OK");
-    if (exactRemaining.status === "OK") {
-      expect(exactRemaining.rateLimit?.tokens?.remaining).toBe(0);
-    }
-  });
+      } finally {
+        await batcher.drain();
+        await qg.close();
+      }
+    },
+  );
 
   test("symptom: calibrateAsyncTaskCharge locks async_tasks before wallets causing AB-BA deadlock and omits batch_request_ids on surcharge", async () => {
     const preReadQueries: string[] = [];
@@ -397,6 +432,9 @@ describe("Deep review defect regressions", () => {
               subsidy_atoms: "0",
               spend_window_key: null,
               supplier_currency: "USD",
+              cache_write_5m_tokens: "0",
+              cache_write_1h_tokens: "0",
+              cache_write_12h_tokens: "0",
               supplier_cost_atoms: "500",
               supplier_cost_usd_atoms: "500",
               fx_rate_snapshot: null,
@@ -520,6 +558,9 @@ describe("Deep review defect regressions", () => {
               cash_deducted_atoms: "1000",
               refunded_atoms: "0",
               supplier_currency: "USD",
+              cache_write_5m_tokens: "0",
+              cache_write_1h_tokens: "0",
+              cache_write_12h_tokens: "0",
               supplier_cost_atoms: "500",
               supplier_cost_usd_atoms: "500",
               fx_rate_snapshot: null,

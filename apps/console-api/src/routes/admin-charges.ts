@@ -62,6 +62,7 @@ export type RawAdminChargeRow = {
   cache_read_tokens: string;
   cache_write_5m_tokens: string;
   cache_write_1h_tokens: string;
+  cache_write_12h_tokens: string;
   reasoning_tokens: string;
   media_units: string;
   customer_currency: string;
@@ -102,6 +103,7 @@ const ADMIN_CHARGE_CSV_COLUMNS = [
   "cache_read_tokens",
   "cache_write_5m_tokens",
   "cache_write_1h_tokens",
+  "cache_write_12h_tokens",
   "reasoning_tokens",
   "media_units",
   "customer_currency",
@@ -159,6 +161,7 @@ export function registerAdminChargeRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDe
         uc.cache_read_tokens::text,
         uc.cache_write_5m_tokens::text,
         uc.cache_write_1h_tokens::text,
+        uc.cache_write_12h_tokens::text,
         uc.reasoning_tokens::text,
         uc.media_units::text,
         uc.customer_currency,
@@ -233,6 +236,7 @@ export function registerAdminChargeRoutes(app: Hono<ConsoleEnv>, deps: ConsoleDe
         uc.cache_read_tokens::text,
         uc.cache_write_5m_tokens::text,
         uc.cache_write_1h_tokens::text,
+        uc.cache_write_12h_tokens::text,
         uc.reasoning_tokens::text,
         uc.media_units::text,
         uc.customer_currency,

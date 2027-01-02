@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import { createConsoleApps, loadConsoleConfig } from "@gateway/console-api";
+import { listProviderPresets } from "@gateway/providers";
+import { BUILTIN_PROVIDER_PRESETS } from "../../apps/front-admin/src/lib/provider-presets.ts";
 
 const placeholder = "00000000-0000-4000-8000-000000000000";
 const adminPrefix = "/admin/v1";
@@ -17,6 +19,21 @@ async function importFrontend<T>(path: string) {
   const url = new URL(`../../apps/front-admin/src/${path}`, import.meta.url);
   return (await import(url.href)) as T;
 }
+
+test("the offline channel picker offers the same provider names and destinations as the server", () => {
+  const presets = listProviderPresets();
+  expect(BUILTIN_PROVIDER_PRESETS).toHaveLength(presets.length);
+  for (const { key, display_name, category, default_base_url } of presets) {
+    expect(
+      BUILTIN_PROVIDER_PRESETS.find((item) => item.key === key),
+      key,
+    ).toMatchObject({
+      display_name,
+      category,
+      default_base_url,
+    });
+  }
+});
 
 async function adminEndpoints() {
   const instance = createConsoleApps({

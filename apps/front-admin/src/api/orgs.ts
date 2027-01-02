@@ -43,6 +43,10 @@ export type AdminOrgUsage30dSummary = {
   error_count: string
   input_tokens: string
   output_tokens: string
+  cache_read_tokens: string
+  cache_write_5m_tokens: string
+  cache_write_1h_tokens: string
+  cache_write_12h_tokens: string
   customer_cost_atoms: string
   refunded_atoms: string
   net_cost_atoms: string
@@ -90,6 +94,10 @@ export type AdminOrgMemberUsageReport = {
     gateway_rejected_count?: string
     input_tokens: string
     output_tokens: string
+    cache_read_tokens: string
+    cache_write_5m_tokens: string
+    cache_write_1h_tokens: string
+    cache_write_12h_tokens: string
     customer_cost_atoms: string
     refunded_atoms: string
     net_cost_atoms: string
@@ -106,6 +114,10 @@ export type AdminOrgMemberUsageReport = {
     gateway_rejected_count?: string
     input_tokens: string
     output_tokens: string
+    cache_read_tokens: string
+    cache_write_5m_tokens: string
+    cache_write_1h_tokens: string
+    cache_write_12h_tokens: string
     net_cost_atoms: string
     allocated_atoms: string | null
     allocation_spent_atoms?: string | null

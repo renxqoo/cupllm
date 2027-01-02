@@ -185,11 +185,11 @@ export async function registerUploadedFile(
   const { id } = optionalObject(parseProviderJson(body));
   if (typeof id !== "string" || !id)
     throw new GatewayError(502, "invalid_upstream", "The provider returned no file ID");
-  const file = entries.map(([, value]) => value).find((value) => value instanceof File);
+  const file = entries.find(([field]) => field === "file")?.[1];
   await recordFile(input, {
     id,
     containerId: null,
-    ...(file ? { bytes: file.size, mime: file.type } : {}),
+    ...(file instanceof File ? { bytes: file.size, mime: file.type } : {}),
   });
   const headers = new Headers(response.headers);
   headers.delete("content-length");

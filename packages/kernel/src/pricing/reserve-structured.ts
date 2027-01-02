@@ -10,7 +10,7 @@ import {
   evaluateCompiledSnapshotInternal,
   type CompiledSnapshot,
 } from "./evaluator.ts";
-import { flatPartitionedOutputUpperBound } from "./media-partition.ts";
+import { flatPartitionedOutputUpperBound, MEDIA_OUTPUT_DIMENSIONS } from "./media-partition.ts";
 import {
   compareRational,
   isDecimalString,
@@ -110,6 +110,9 @@ function buildBaseUpperUsage(
   const pricesOutput = card.activeDimensions.includes("output_tokens");
   const usesOutput = pricesOutput || card.cliff?.driver.includes("output_tokens");
   const outputs = BigInt(measurement.candidates ?? measurement.images ?? 1);
+  for (const dim of MEDIA_OUTPUT_DIMENSIONS) {
+    if (usage[dim] !== undefined) usage[dim] = String(BigInt(usage[dim]) * outputs);
+  }
   if (outputBound === "ceiling") {
     if (usage.output_tokens !== undefined)
       usage.output_tokens = String(BigInt(usage.output_tokens) * outputs);
@@ -184,6 +187,7 @@ function reachableCliffIndices(compiled: CompiledSnapshot, maxDriver: bigint): (
 function canTightenTextInput(
   compiled: CompiledSnapshot,
   baseUsage: Usage,
+  activeTextDims: readonly Dimension[],
   estimatedInputTokens: number | undefined,
 ): boolean {
   if (
@@ -194,9 +198,6 @@ function canTightenTextInput(
   ) {
     return false;
   }
-  const activeTextDims = TEXT_INPUT_DIMENSIONS.filter((d) =>
-    compiled.card.activeDimensions.includes(d),
-  );
   if (activeTextDims.length === 0) return false;
   for (const dim of activeTextDims) {
     if (compiled.card.quantizers[dim]) return false;
@@ -222,8 +223,23 @@ export function quoteStructuredReservation(
 ): SnapshotReservationQuote {
   const { card } = compiled;
   const baseUsage = buildBaseUpperUsage(compiled, measurement, outputBound);
+  const allowed: readonly Dimension[] = reservableInputDimensions(
+    TEXT_INPUT_DIMENSIONS,
+    measurement.cacheWrites,
+  );
+  if (measurement.cacheWrites && measurement.cacheWrites !== "any") {
+    for (const dim of TEXT_INPUT_DIMENSIONS) {
+      if (baseUsage[dim] !== undefined && !allowed.includes(dim)) baseUsage[dim] = "0";
+    }
+  }
 
-  const tightened = canTightenTextInput(compiled, baseUsage, measurement.estimatedInputTokens);
+  const reachable = reservableInputDimensions(card.activeDimensions, measurement.cacheWrites);
+  const tightened = canTightenTextInput(
+    compiled,
+    baseUsage,
+    reachable,
+    measurement.estimatedInputTokens,
+  );
   const candidateUsages: Usage[] = [];
   if (tightened) {
     const est = String(measurement.estimatedInputTokens!);
@@ -233,7 +249,7 @@ export function quoteStructuredReservation(
     const hasBothTtl =
       activeTextDims.includes("cache_write_5m_tokens") &&
       activeTextDims.includes("cache_write_1h_tokens");
-    for (const dim of reservableInputDimensions(card.activeDimensions, measurement.cacheWrites)) {
+    for (const dim of reachable) {
       const candidate: Usage = { ...stripped, [dim]: est };
       if (dim === "cache_write_12h_tokens") candidate.cache_write_tokens = est;
       if (hasBothTtl && (dim === "cache_write_5m_tokens" || dim === "cache_write_1h_tokens")) {
@@ -259,7 +275,7 @@ export function quoteStructuredReservation(
       let hasTextDriver = false;
       for (const dim of card.cliff.driver) {
         if (TEXT_INPUT_DIMENSION_SET.has(dim)) {
-          hasTextDriver = true;
+          if (allowed.includes(dim)) hasTextDriver = true;
         } else if (baseUsage[dim] !== undefined) {
           globalMaxDriver += BigInt(baseUsage[dim]!);
         } else {
@@ -275,6 +291,7 @@ export function quoteStructuredReservation(
         baseUsage.cache_write_5m_tokens !== undefined &&
         baseUsage.cache_write_1h_tokens !== undefined;
       for (const dim of card.cliff.driver) {
+        if (TEXT_INPUT_DIMENSION_SET.has(dim) && !allowed.includes(dim)) continue;
         if (dim === "cache_write_tokens" && hasTtl) continue;
         if ((dim === "cache_write_5m_tokens" || dim === "cache_write_1h_tokens") && hasAgg)
           continue;
@@ -286,14 +303,14 @@ export function quoteStructuredReservation(
       globalMaxDriver = computeCliffDriverSum(
         baseUsage,
         card.cliff.driver,
-        card.cliff.hasAggregateCacheWrite,
+        hasAgg || card.cliff.hasAggregateCacheWrite,
       );
       if (hasAgg && !card.cliff.hasAggregateCacheWrite && card.cliff.hasTtlCacheWrite) {
         const aggregate = BigInt(baseUsage.cache_write_tokens!);
         let ttlUpper = 0n;
         for (const dim of card.cliff.driver) {
           if (dim === "cache_write_5m_tokens" || dim === "cache_write_1h_tokens") {
-            ttlUpper += BigInt(card.raw.ceilings[dim] ?? aggregate);
+            if (allowed.includes(dim)) ttlUpper += BigInt(card.raw.ceilings[dim] ?? aggregate);
           }
         }
         globalMaxDriver += ttlUpper < aggregate ? ttlUpper : aggregate;

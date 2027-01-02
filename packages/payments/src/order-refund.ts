@@ -83,7 +83,6 @@ export function isDefinitivePreExecutionRejection(error: unknown): boolean {
 }
 
 const REFUND_SELECT_COLUMNS = `id, payment_order_id, external_refund_id, request_key, kind, fiat_cents, credit_atoms::text, bonus_clawback_atoms::text, status`;
-const ORDER_PROBE_SQL = `SELECT o.id, o.organization_id, array_agg(DISTINCT r.referrer_org_id) FILTER (WHERE r.referrer_org_id IS NOT NULL) AS referrer_org_ids FROM public.payment_orders o LEFT JOIN public.referral_rewards r ON r.trigger_id = o.id::text AND r.trigger_type IN ('FIRST_TOPUP', 'TOPUP')`;
 
 type SerializedBonusClawbackEntry = {
   grantId: string;
@@ -198,27 +197,23 @@ async function probeOrderForRefund(
     "orderId" | "externalOrderId" | "fallbackExternalOrderIds" | "provider"
   >,
 ): Promise<OrderProbeRow> {
-  let probe: OrderProbeRow | undefined;
-  if (options.orderId && UUID_PATTERN.test(options.orderId)) {
-    [probe] = await db.unsafe<OrderProbeRow[]>(
-      `${ORDER_PROBE_SQL} WHERE o.id = $1::uuid GROUP BY o.id`,
-      [options.orderId],
-    );
-  }
-  if (!probe && options.provider) {
-    const candidates = [
-      ...(options.externalOrderId ? [options.externalOrderId] : []),
-      ...(options.fallbackExternalOrderIds ?? []),
-    ];
-    for (const candidate of candidates) {
-      [probe] = await db.unsafe<OrderProbeRow[]>(
-        `${ORDER_PROBE_SQL} WHERE o.provider = $1 AND o.external_id = $2 GROUP BY o.id`,
-        [options.provider, candidate],
-      );
-      if (probe) break;
-    }
-  }
+  const orderId =
+    options.orderId && UUID_PATTERN.test(options.orderId) ? options.orderId.toLowerCase() : null;
+  const externalIds = [
+    ...(options.externalOrderId ? [options.externalOrderId] : []),
+    ...(options.fallbackExternalOrderIds ?? []),
+  ];
+  const [probe, conflict] = await db<OrderProbeRow[]>`
+    SELECT o.id, o.organization_id,
+      array_agg(DISTINCT r.referrer_org_id) FILTER (WHERE r.referrer_org_id IS NOT NULL) AS referrer_org_ids
+    FROM public.payment_orders o LEFT JOIN public.referral_rewards r
+      ON r.trigger_id = o.id::text AND r.trigger_type IN ('FIRST_TOPUP', 'TOPUP')
+    WHERE o.id = ${orderId}::uuid
+      OR (o.provider = ${options.provider ?? null} AND o.external_id = ANY(${db.array(externalIds, "TEXT")}))
+    GROUP BY o.id`;
   if (!probe) failPayment("ORDER_NOT_FOUND", "Payment order not found", 404);
+  if (conflict || (orderId && orderId !== probe.id))
+    failPayment("ORDER_MISMATCH", "Refund references conflicting payment orders", 409);
   return probe;
 }
 
@@ -241,6 +236,16 @@ async function executeOrderRefund(
     if (!order) failPayment("ORDER_NOT_FOUND", "Payment order not found", 404);
     if (options.provider && order.provider !== options.provider) {
       failPayment("PROVIDER_MISMATCH", "Provider mismatch", 409);
+    }
+    const stored = order.external_id;
+    if (options.fromWebhook && stored) {
+      const references = [options.externalOrderId, ...(options.fallbackExternalOrderIds ?? [])];
+      const prefix = order.provider === "stripe" ? /^(?:pi|ch|in|cs)_/.exec(stored)?.[0] : "";
+      if (
+        prefix !== undefined &&
+        references.some((id) => id && id.startsWith(prefix) && id !== stored)
+      )
+        failPayment("ORDER_MISMATCH", "Refund does not match the original payment", 409);
     }
     if (options.fiatCurrency && order.fiat_currency !== options.fiatCurrency) {
       failPayment("CURRENCY_MISMATCH", "Currency mismatch", 409);

@@ -351,65 +351,71 @@ describe("Stage 1B perf-10x billing optimizations", () => {
     await rq.close();
   });
 
-  test("settleChargeBatch executes 5 RTTs on warm pricing_snapshots cache, computes nextExpiryMs in JS, and never caches rolled-back snapshot IDs", async () => {
-    const queries: string[] = [];
+  test("settleChargeBatch executes 4 statements on warm pricing_snapshots cache, computes nextExpiryMs in JS, and never caches rolled-back snapshot IDs", async () => {
+    const statements = new Map<unknown, string>();
+    const queries = () => Array.from(statements.values());
     let failInsert = true;
+    const execute = (q: string) => {
+      if (q.includes("FROM public.wallets")) {
+        return Promise.resolve([
+          {
+            organization_id: ORG_A,
+            currency: "USD",
+            cash_atoms: "5000",
+            balance_version: "10",
+            frozen_debt: false,
+            now_ms: "1797984300000",
+            epoch_min: "29966405",
+          },
+        ]);
+      }
+      if (q.includes("FROM public.subscriptions")) {
+        return Promise.resolve([
+          {
+            id: "00000000-0000-7000-8000-000000000501",
+            organization_id: ORG_A,
+            remaining_atoms: "100",
+            period_end_ms: "1797990000000",
+          },
+        ]);
+      }
+      if (q.includes("FROM public.wallet_grants")) {
+        return Promise.resolve([
+          {
+            id: "00000000-0000-7000-8000-000000000601",
+            organization_id: ORG_A,
+            remaining_atoms: "200",
+            expires_at_ms: "1797986000000",
+          },
+          {
+            id: "00000000-0000-7000-8000-000000000602",
+            organization_id: ORG_A,
+            remaining_atoms: "300",
+            expires_at_ms: "1797995000000",
+          },
+        ]);
+      }
+      if (q.includes("INSERT INTO public.pricing_snapshots")) {
+        const digest = new Bun.CryptoHasher("sha256")
+          .update('{"rc":"card-1","sc":"sup-1"}')
+          .digest("hex");
+        return Promise.resolve([{ digest_hex: digest, id: 77 }]);
+      }
+      if (q.includes("INSERT INTO public.usage_charges")) {
+        if (failInsert) return Promise.reject(new Error("transient_rollback"));
+        return Promise.resolve({ affectedRows: 1 });
+      }
+      return Promise.resolve([]);
+    };
     const fakeTx = Object.assign(
-      (first: TemplateStringsArray | Record<string, unknown>[]) => {
-        if (!("raw" in first)) return first;
-        const q = first.join("?");
-        queries.push(q);
-        if (q.includes("FROM public.wallets")) {
-          return Promise.resolve([
-            {
-              organization_id: ORG_A,
-              currency: "USD",
-              cash_atoms: "5000",
-              balance_version: "10",
-              frozen_debt: false,
-              now_iso: "2026-12-23T00:05:00.000000Z",
-              now_ms: "1797984300000",
-              epoch_min: "29966405",
-            },
-          ]);
-        }
-        if (q.includes("FROM public.subscriptions")) {
-          return Promise.resolve([
-            {
-              id: "00000000-0000-7000-8000-000000000501",
-              organization_id: ORG_A,
-              remaining_atoms: "100",
-              period_end_ms: "1797990000000",
-            },
-          ]);
-        }
-        if (q.includes("FROM public.wallet_grants")) {
-          return Promise.resolve([
-            {
-              id: "00000000-0000-7000-8000-000000000601",
-              organization_id: ORG_A,
-              remaining_atoms: "200",
-              expires_at_ms: "1797986000000",
-            },
-            {
-              id: "00000000-0000-7000-8000-000000000602",
-              organization_id: ORG_A,
-              remaining_atoms: "300",
-              expires_at_ms: "1797995000000",
-            },
-          ]);
-        }
-        if (q.includes("INSERT INTO public.pricing_snapshots")) {
-          const digest = new Bun.CryptoHasher("sha256")
-            .update('{"rc":"card-1","sc":"sup-1"}')
-            .digest("hex");
-          return Promise.resolve([{ digest_hex: digest, id: 77 }]);
-        }
-        if (q.includes("INSERT INTO public.usage_charges")) {
-          if (failInsert) return Promise.reject(new Error("transient_rollback"));
-          return Promise.resolve([{ id: "chg-ok" }]);
-        }
-        return Promise.resolve([]);
+      (first: TemplateStringsArray, ...params: unknown[]) => {
+        const sql = first.reduce(
+          (text, part, i) => text + (statements.get(params[i - 1]) ?? "?") + part,
+        );
+        for (const param of params) statements.delete(param);
+        const result = execute(sql);
+        statements.set(result, sql);
+        return result;
       },
       { array: (v: unknown) => v, json: (v: unknown) => v },
     );
@@ -430,10 +436,10 @@ describe("Stage 1B perf-10x billing optimizations", () => {
       },
     ]);
     expect(failed.items[0]?.status).toBe("ERROR");
-    expect(queries.some((q) => q.includes("INSERT INTO public.pricing_snapshots"))).toBe(true);
+    expect(queries().some((q) => q.includes("INSERT INTO public.pricing_snapshots"))).toBe(true);
 
     failInsert = false;
-    queries.length = 0;
+    statements.clear();
     const coldOk = await settleChargeBatch(fakeDb, [
       {
         requestId: "00000000-0000-7000-8000-000000000902",
@@ -450,9 +456,9 @@ describe("Stage 1B perf-10x billing optimizations", () => {
     expect(coldOk.items[0]?.subDeductedAtoms).toBe(100n);
     expect(coldOk.items[0]?.grantDeductedAtoms).toBe(200n);
     expect(coldOk.items[0]?.cashDeductedAtoms).toBe(0n);
-    expect(queries.filter((q) => q.includes("INSERT INTO public.pricing_snapshots"))).toHaveLength(
-      1,
-    );
+    expect(
+      queries().filter((q) => q.includes("INSERT INTO public.pricing_snapshots")),
+    ).toHaveLength(1);
     const snap = coldOk.orgSnapshots.get(ORG_A)!;
     expect(snap.subscriptionAtoms).toBe(0n);
     expect(snap.grantAtoms).toBe(300n);
@@ -461,7 +467,7 @@ describe("Stage 1B perf-10x billing optimizations", () => {
     expect(snap.balanceVersion).toBe(11n);
     expect(snap.nextExpiryMs).toBe(1_797_995_000_000);
 
-    queries.length = 0;
+    statements.clear();
     const warmOk = await settleChargeBatch(fakeDb, [
       {
         requestId: "00000000-0000-7000-8000-000000000903",
@@ -475,12 +481,12 @@ describe("Stage 1B perf-10x billing optimizations", () => {
       },
     ]);
     expect(warmOk.items[0]?.status).toBe("COMMITTED");
-    expect(queries).toHaveLength(5);
-    expect(queries.some((q) => q.includes("INSERT INTO public.pricing_snapshots"))).toBe(false);
-    expect(queries.some((q) => q.includes("WITH eff AS"))).toBe(false);
-    expect(queries.some((q) => q.includes("ON CONFLICT (organization_id, idempotency_key)"))).toBe(
-      true,
-    );
+    expect(queries()).toHaveLength(4);
+    expect(queries().some((q) => q.includes("INSERT INTO public.pricing_snapshots"))).toBe(false);
+    expect(queries().some((q) => q.includes("WITH eff AS"))).toBe(false);
+    expect(
+      queries().some((q) => q.includes("ON CONFLICT (organization_id, idempotency_key)")),
+    ).toBe(true);
   });
 
   test("refreshUsageDailyRollups advances XID window watermark cleanly without shipping raw rows", async () => {
@@ -598,7 +604,6 @@ describe("Stage 1B perf-10x billing optimizations", () => {
               cash_atoms: "100000",
               balance_version: "1",
               frozen_debt: false,
-              now_iso: "2026-12-23T00:05:00.000000Z",
               now_ms: "1797984300000",
               epoch_min: "29966405",
             },
@@ -608,7 +613,7 @@ describe("Stage 1B perf-10x billing optimizations", () => {
           batchCount += 1;
           const rows = Array.isArray(values[0]) ? values[0] : [];
           totalItems += rows.length;
-          return Promise.resolve(rows.map((_, i) => ({ id: `c-${i}` })));
+          return Promise.resolve({ affectedRows: rows.length });
         }
         return Promise.resolve([]);
       },

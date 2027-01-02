@@ -150,9 +150,9 @@ describe("fastUuidV7 and NIL_UUID", () => {
 });
 
 describe("migration manifest and checksum verification", () => {
-  test("contains 0001 through 0022 migrations matching SCHEMA_VERSION and verified SHA-256", async () => {
-    expect(SCHEMA_VERSION).toBe(2026123101);
-    expect(MIGRATION_MANIFEST.migrations).toHaveLength(22);
+  test("contains 0001 through 0025 migrations matching SCHEMA_VERSION and verified SHA-256", async () => {
+    expect(SCHEMA_VERSION).toBe(2027010201);
+    expect(MIGRATION_MANIFEST.migrations).toHaveLength(25);
     expect(MIGRATION_MANIFEST.migrations[0]?.version).toBe(2026122110);
     expect(MIGRATION_MANIFEST.migrations[1]?.version).toBe(2026122201);
     expect(MIGRATION_MANIFEST.migrations[2]?.version).toBe(2026122301);
@@ -171,7 +171,7 @@ describe("migration manifest and checksum verification", () => {
     expect(MIGRATION_MANIFEST.migrations[15]?.version).toBe(2026122701);
 
     const verified = await verifyMigrationChecksums();
-    expect(verified).toHaveLength(22);
+    expect(verified).toHaveLength(25);
     const paths: string[] = [];
     for (const entry of verified) {
       expect(entry.files).toHaveLength(1);
@@ -203,6 +203,9 @@ describe("migration manifest and checksum verification", () => {
       "./migrations/0020_v6_settlement_recovery.sql",
       "./migrations/0021_v6_compact_settlements.sql",
       "./migrations/0022_v6_refund_receipts.sql",
+      "./migrations/0023_v6_cache_writes.sql",
+      "./migrations/0024_v6_settlement_hot_path.sql",
+      "./migrations/0025_v6_settlement_atom_bounds.sql",
     ]);
 
     const sqlFiles = await Array.fromAsync(
@@ -219,7 +222,7 @@ describe("migration manifest and checksum verification", () => {
 });
 
 describe("60-table Drizzle schema parity and explicit exports", () => {
-  test("exports exact 60 user tables matching 0001 through 0022 SQL tables and columns", async () => {
+  test("exports exact 60 user tables matching 0001 through 0025 SQL tables and columns", async () => {
     const drizzleTables = Object.values(userTables);
     expect(drizzleTables).toHaveLength(60);
 

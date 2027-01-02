@@ -50,8 +50,9 @@ export const LUA_META = `local function parse_meta(m)
 end
 local function join_meta(...) return table.concat({...}, '|') end`;
 
-export const LUA_RELEASE_SINGLE = `local function rel_meta(p, ok, oid, m, actual_tok)
+export const LUA_RELEASE_SINGLE = `local function rel_meta(p, ok, oid, m, actual_tok, finalizing)
   local a, k, w, _, _, mu, kc, mid, omc, kmc, tb, test, tmask, cw, g = parse_meta(m); if not a then return '', '', '' end
+  if finalizing and cw == '0' then return k, w, mu, cw end
   local held = tonumber(a) or 0
   local n = held + (tonumber(g) or 0)
   local wgt = tonumber(cw or '1') or 1
@@ -69,7 +70,7 @@ export const LUA_RELEASE_SINGLE = `local function rel_meta(p, ok, oid, m, actual
     local est = tonumber(test or '0') or 0
     rl_adj_mask(p, oid, k, mid, tb, actual_tok - est, mask)
   end
-  return k, w, mu
+  return k, w, mu, cw
 end`;
 
 export const LUA_RELEASE_MANY = `local function rel_many(p, ok, oid, metas, actual_toks)
@@ -234,9 +235,11 @@ local ds = math.floor(now / 86400000)
 local cy, cmo, cdy = ymd(ds)
 local daily_wk, daily_exp = string.format('%04d-%02d-%02d', cy, cmo, cdy), (ds + 3) * 86400
 local monthly_wk, monthly_exp = string.format('%04d-%02d', cy, cmo), (ymd_days(cmo == 12 and (cy + 1) or cy, cmo == 12 and 1 or (cmo + 1), 1) + 2) * 86400
-local rev_c, out = {}, {}
-local function reserve_org(oid, ok, hmk, hek, count, arg_base, out_base)
-  sweep_expired(p, ok, hmk, hek, aok, oid, now, 64)
+local rev_c, out, no_keys = {}, {}, {}
+local function reserve_org(oid, ok, hmk, hek, count, arg_base, out_base, no_hmk, no_hek, sadd_list)
+  if not no_hek then
+    sweep_expired(p, ok, hmk, hek, aok, oid, now, 64)
+  end
   local f = redis.call('HMGET', ok, 'avail_atoms', 'reserved_atoms', 'balance_version', 'frozen_debt', 'next_expiry_ms', 'inflight', 'overdraft_atoms', 'recheck')
   if f[1] == false or f[8] == '1' then
     for i = 1, count do
@@ -267,9 +270,12 @@ local function reserve_org(oid, ok, hmk, hek, count, arg_base, out_base)
     end
     return
   end
-  local rids = {}
-  for i = 1, count do rids[i] = ARGV[arg_base + (i - 1) * STRIDE + 1] end
-  local existing_holds = hmget_chunks(hmk, rids)
+  local existing_holds
+  if not no_hmk then
+    local rids = {}
+    for i = 1, count do rids[i] = ARGV[arg_base + (i - 1) * STRIDE + 1] end
+    existing_holds = hmget_chunks(hmk, rids)
+  end
   local batch_rids = {}
   local conc_cur, conc_del = {}, {}
   local rl_prev, rl_cur, rl_del = {}, {}, {}
@@ -307,7 +313,7 @@ local function reserve_org(oid, ok, hmk, hek, count, arg_base, out_base)
       if rev_c[rk] == nil then rev_c[rk] = redis.call('EXISTS', rk) == 1 end
       if rev_c[rk] then out[out_base + i] = {'REJECT', 'KEY_REVOKED', now_s, ep_s, '0'}; done = true end
     end
-    if not done and (existing_holds[i] ~= false or batch_rids[rid]) then
+    if not done and ((existing_holds and existing_holds[i] ~= false) or batch_rids[rid]) then
       out[out_base + i] = {'REJECT', 'DUPLICATE_REQUEST', now_s, ep_s, ver_s}; done = true
     end
     local kck = (kid ~= '' and kmc > 0) and (p .. ':conc:key:' .. kid) or ''
@@ -327,9 +333,10 @@ local function reserve_org(oid, ok, hmk, hek, count, arg_base, out_base)
     end
     local req_l, req_r, req_t = 0, 0, 0
     local tok_l, tok_r, tok_t = 0, 0, 0
-    local rpm_keys, tpm_keys = {}, {}
+    local rpm_keys, tpm_keys = no_keys, no_keys
     local tmask = 0
-    if not done then
+    if not done and (orpm > 0 or rpm > 0 or omrpm > 0 or kmrpm > 0) then
+      rpm_keys = {}
       local rej_s, rej_l, rej_rt = '', 0, 0
       local checks = {
         {orpm, p .. ':rl:rpm:org:' .. oid, 'org'},
@@ -354,7 +361,8 @@ local function reserve_org(oid, ok, hmk, hek, count, arg_base, out_base)
         done = true
       end
     end
-    if not done then
+    if not done and (otpm > 0 or tpm > 0 or omtpm > 0 or kmtpm > 0) then
+      tpm_keys = {}
       local rej_s, rej_l, rej_rt, rej_sg = '', 0, 0, false
       local tchecks = {
         {otpm, p .. ':rl:tpm:org:' .. oid, 'org', 1},
@@ -444,10 +452,18 @@ local function reserve_org(oid, ok, hmk, hek, count, arg_base, out_base)
   if d_inf > 0 then
     call_chunks('HSET', hmk, hset_args, 1000)
     call_chunks('ZADD', hek, zadd_args, 1000)
-    if inf == 0 then redis.call('SADD', aok, oid) end
-    if d_res > 0 then redis.call('HINCRBY', ok, 'reserved_atoms', fmt(d_res)) end
-    if d_over > 0 then redis.call('HINCRBY', ok, 'overdraft_atoms', fmt(d_over)) end
-    redis.call('HINCRBY', ok, 'inflight', d_inf)
+    if inf == 0 then
+      if sadd_list then sadd_list[#sadd_list + 1] = oid else redis.call('SADD', aok, oid) end
+    end
+    if d_res > 0 and d_over > 0 then
+      redis.call('HSET', ok, 'reserved_atoms', fmt(res + d_res), 'overdraft_atoms', fmt(over + d_over), 'inflight', fmt(inf + d_inf))
+    elseif d_res > 0 then
+      redis.call('HSET', ok, 'reserved_atoms', fmt(res + d_res), 'inflight', fmt(inf + d_inf))
+    elseif d_over > 0 then
+      redis.call('HSET', ok, 'overdraft_atoms', fmt(over + d_over), 'inflight', fmt(inf + d_inf))
+    else
+      redis.call('HSET', ok, 'inflight', fmt(inf + d_inf))
+    end
     for ck, d in pairs(conc_del) do redis.call('INCRBY', ck, d) end
     for kqk, d in pairs(kq_del) do
       if d > 0 then redis.call('HINCRBY', kqk, 'reserved_atoms', fmt(d)) end
@@ -487,14 +503,53 @@ export const RESERVE_MULTI_SCRIPT = composeLua(
 local p, org_count = ARGV[1], tonumber(ARGV[2])`,
   LUA_RESERVE_ORG,
   `local pos, out_base = 3, 0
+local rk_list, rk_seen, hmk_list, hek_list, sadd_list = {}, {}, {}, {}, {}
+local all_no_hmk, all_no_hek = true, true
+do
+  local scan = 3
+  for g = 1, org_count do
+    local oid = ARGV[scan]
+    local count = tonumber(ARGV[scan + 1])
+    hmk_list[g] = p .. ':holds:meta:' .. oid
+    hek_list[g] = p .. ':holds:exp:' .. oid
+    scan = scan + 2
+    for i = 0, count - 1 do
+      local rk = ARGV[scan + i * STRIDE + 16]
+      if rk ~= '' and not rk_seen[rk] then
+        rk_seen[rk] = true
+        rk_list[#rk_list + 1] = rk
+      end
+    end
+    scan = scan + count * STRIDE
+  end
+  if #rk_list > 0 then
+    local any_rev = false
+    for i = 1, #rk_list, 500 do
+      local e = math.min(i + 499, #rk_list)
+      if redis.call('EXISTS', unpack(rk_list, i, e)) > 0 then any_rev = true; break end
+    end
+    if not any_rev then
+      for i = 1, #rk_list do rev_c[rk_list[i]] = false end
+    end
+  end
+  for i = 1, org_count, 500 do
+    local e = math.min(i + 499, org_count)
+    if redis.call('EXISTS', unpack(hmk_list, i, e)) > 0 then all_no_hmk = false; break end
+  end
+  for i = 1, org_count, 500 do
+    local e = math.min(i + 499, org_count)
+    if redis.call('EXISTS', unpack(hek_list, i, e)) > 0 then all_no_hek = false; break end
+  end
+end
 for g = 1, org_count do
   local oid = ARGV[pos]
   local count = tonumber(ARGV[pos + 1])
   pos = pos + 2
-  reserve_org(oid, p .. ':quota:org:' .. oid, p .. ':holds:meta:' .. oid, p .. ':holds:exp:' .. oid, count, pos - 1, out_base)
+  reserve_org(oid, p .. ':quota:org:' .. oid, hmk_list[g], hek_list[g], count, pos - 1, out_base, all_no_hmk, all_no_hek, sadd_list)
   pos = pos + count * STRIDE
   out_base = out_base + count
 end
+if #sadd_list > 0 then call_chunks('SADD', aok, sadd_list, 1000) end
 return out`,
 );
 
@@ -522,7 +577,7 @@ for i = 1, #zargs, 1000 do redis.call('ZADD', hek, 'GT', unpack(zargs, i, math.m
 return out`,
 );
 
-const LUA_SYNC_ORG = `local function sync_org(p, oid, ok, hmk, hek, aok, pos)
+const LUA_SYNC_ORG = `local function sync_org(p, oid, ok, hmk, hek, aok, pos, srem_list)
   local av, ov, oa, frz, nexp = ARGV[pos], tonumber(ARGV[pos + 1]), tonumber(ARGV[pos + 2]), ARGV[pos + 3], ARGV[pos + 4]
   local req_n = tonumber(ARGV[pos + 5])
   local rbase = pos + 5
@@ -550,7 +605,9 @@ const LUA_SYNC_ORG = `local function sync_org(p, oid, ok, hmk, hek, aok, pos)
     if #del_ids > 0 then
       call_chunks('HDEL', hmk, del_ids, 1000)
       rel_many(p, ok, oid, del_metas, del_atoks)
-      if redis.call('HLEN', hmk) == 0 then redis.call('SREM', aok, oid) end
+      if redis.call('HLEN', hmk) == 0 then
+        if srem_list then srem_list[#srem_list + 1] = oid else redis.call('SREM', aok, oid) end
+      end
     end
   end
   local org_upd, p_ov, p_oa, p_av, p_frz, p_nexp = upd_org(ok, av, ov, oa, frz, nexp, hmk, '1')
@@ -608,12 +665,13 @@ export const SYNC_SETTLE_MULTI_SCRIPT = composeLua(
   LUA_SYNC_ORG,
   `local aok = KEYS[1]
 local p, org_count = ARGV[1], tonumber(ARGV[2])
-local pos, out = 3, {}
+local pos, out, srem_list = 3, {}, {}
 for g = 1, org_count do
   local oid = ARGV[pos]
-  local res, next_pos = sync_org(p, oid, p .. ':quota:org:' .. oid, p .. ':holds:meta:' .. oid, p .. ':holds:exp:' .. oid, aok, pos + 1)
+  local res, next_pos = sync_org(p, oid, p .. ':quota:org:' .. oid, p .. ':holds:meta:' .. oid, p .. ':holds:exp:' .. oid, aok, pos + 1, srem_list)
   out[g] = res
   pos = next_pos
 end
+if #srem_list > 0 then call_chunks('SREM', aok, srem_list, 1000) end
 return out`,
 );

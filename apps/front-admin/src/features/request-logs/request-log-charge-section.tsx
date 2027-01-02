@@ -5,6 +5,7 @@ import {
   SplitBar,
   type SplitBarSegment,
 } from '@gateway/console-ui/display/split-bar'
+import { formatCacheWrites } from '@gateway/console-ui/lib/cache-usage'
 import {
   formatCurrencyAtoms,
   resolveSettlementCurrency,
@@ -112,7 +113,7 @@ export function RequestLogChargeSection({
                   输入 Token
                 </div>
                 <div className='font-mono-tabular mt-0.5 text-[13px] font-semibold text-[var(--text-primary)]'>
-                  {Number(charge.input_tokens).toLocaleString()}
+                  {BigInt(charge.input_tokens).toLocaleString()}
                 </div>
               </div>
               <div>
@@ -120,7 +121,7 @@ export function RequestLogChargeSection({
                   输出 Token
                 </div>
                 <div className='font-mono-tabular mt-0.5 text-[13px] font-semibold text-[var(--text-primary)]'>
-                  {Number(charge.output_tokens).toLocaleString()}
+                  {BigInt(charge.output_tokens).toLocaleString()}
                 </div>
               </div>
               <div>
@@ -128,7 +129,7 @@ export function RequestLogChargeSection({
                   缓存命中
                 </div>
                 <div className='font-mono-tabular mt-0.5 text-[13px] font-semibold text-[var(--text-primary)]'>
-                  {Number(charge.cache_read_tokens).toLocaleString()}
+                  {BigInt(charge.cache_read_tokens).toLocaleString()}
                 </div>
               </div>
               <div>
@@ -136,11 +137,12 @@ export function RequestLogChargeSection({
                   思考 Token
                 </div>
                 <div className='font-mono-tabular mt-0.5 text-[13px] font-semibold text-[var(--text-primary)]'>
-                  {Number(charge.reasoning_tokens).toLocaleString()}
+                  {BigInt(charge.reasoning_tokens).toLocaleString()}
                 </div>
               </div>
             </div>
 
+            <div className='text-xs'>{formatCacheWrites(charge)}</div>
             <div className='space-y-2'>
               <div className='flex flex-wrap items-center justify-between gap-2 text-[12.5px]'>
                 <span className='font-medium text-[var(--text-secondary)]'>

@@ -38,13 +38,19 @@ export async function readGatewayBody({
   drainSignal,
 }: BodyInput & {
   readonly request: Request;
-  readonly deps: { readonly config: GatewayConfig };
+  readonly deps: {
+    readonly config: Pick<GatewayConfig, "maxBodyBytes" | "requestBodyIdleTimeoutMs">;
+  };
 }) {
   const { maxBodyBytes, requestBodyIdleTimeoutMs } = deps.config;
   const declared = Number(request.headers.get("content-length"));
-  if (declared > maxBodyBytes) {
-    await request.body?.cancel().catch(() => undefined);
-    throw new GatewayError(413, "body_too_large", "Payload exceeds the configured size limit");
+  if (declared > maxBodyBytes || request.signal.aborted || drainSignal?.aborted) {
+    void request.body?.cancel().catch(() => undefined);
+    if (declared > maxBodyBytes)
+      throw new GatewayError(413, "body_too_large", "Payload exceeds the configured size limit");
+    if (request.signal.aborted)
+      throw new GatewayError(499, "client_aborted", "Client disconnected");
+    throw new GatewayError(503, "gateway_draining", "Gateway is shutting down");
   }
   const idle = new AbortController();
   const timer = setTimeout(

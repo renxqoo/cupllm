@@ -8,7 +8,11 @@ import {
   type ReserveRequest,
 } from "@gateway/billing";
 import { GatewayError } from "@gateway/contracts";
-import { type CompiledSnapshot, type ReservationOutputBound } from "@gateway/kernel";
+import {
+  minimumOutputTokens,
+  type CompiledSnapshot,
+  type ReservationOutputBound,
+} from "@gateway/kernel";
 import type { AuthenticatedApiKey } from "../auth.ts";
 import {
   clampOutputForSnapshots,
@@ -18,7 +22,7 @@ import {
 import { convertUsdAtoms } from "../overdraft.ts";
 import { buildRateLimitResponseHeaders, GatewayAccessError } from "../rate-limit-headers.ts";
 import type { DispatchCandidate } from "../routing.ts";
-import type { CatalogModel, GatewaySnapshot } from "../snapshot.ts";
+import type { GatewaySnapshot } from "../snapshot.ts";
 import type { DecodedInferenceRequest, GatewayDeps } from "./types.ts";
 
 export function mapRejectReason(
@@ -201,32 +205,6 @@ export function resolveGlobalMinBalanceAtoms(
   );
 }
 
-export function resolveEffectiveSnapshotForModel(input: {
-  readonly modelId: string;
-  readonly primaryCandidate: DispatchCandidate | undefined;
-  readonly primaryRouteSnap: CompiledSnapshot | null;
-  readonly distinctRouteCandidates: readonly DispatchCandidate[];
-  readonly customerSnapshotsByCandidate: ReadonlyMap<DispatchCandidate, CompiledSnapshot | null>;
-  readonly customerSnapshotsByModelId: ReadonlyMap<string, CompiledSnapshot | null>;
-}): CompiledSnapshot | null {
-  const {
-    modelId,
-    primaryCandidate,
-    primaryRouteSnap,
-    distinctRouteCandidates,
-    customerSnapshotsByCandidate,
-    customerSnapshotsByModelId,
-  } = input;
-  if (primaryCandidate && primaryCandidate.model.id === modelId) {
-    return primaryRouteSnap;
-  }
-  for (const cand of distinctRouteCandidates) {
-    if (cand.model.id !== modelId) continue;
-    return customerSnapshotsByCandidate.get(cand) ?? null;
-  }
-  return customerSnapshotsByModelId.get(modelId) ?? null;
-}
-
 export function isModelAffordableWithinBudget(input: {
   readonly modelId: string;
   readonly budgetAtoms: bigint;
@@ -282,16 +260,10 @@ export function computeRetryBudgetPlan(input: {
   readonly availableBudgetAtoms: bigint;
   readonly heldOutputBound: ReservationOutputBound;
   readonly allPricedSnapshots: readonly CompiledSnapshot[];
-  readonly distinctModels: readonly CatalogModel[];
-  readonly distinctRouteCandidates: readonly DispatchCandidate[];
-  readonly primaryCandidate: DispatchCandidate | undefined;
   readonly primaryRouteSnap: CompiledSnapshot | null;
-  readonly customerSnapshotsByCandidate: ReadonlyMap<DispatchCandidate, CompiledSnapshot | null>;
-  readonly customerSnapshotsByModelId: ReadonlyMap<string, CompiledSnapshot | null>;
 }): {
   readonly retryEstAtoms: bigint | null;
   readonly retryOutputBound: ReservationOutputBound;
-  readonly retryModels: readonly CatalogModel[];
 } {
   const {
     minOutputTokens,
@@ -299,113 +271,52 @@ export function computeRetryBudgetPlan(input: {
     availableBudgetAtoms,
     heldOutputBound,
     allPricedSnapshots,
-    distinctModels,
-    distinctRouteCandidates,
-    primaryCandidate,
     primaryRouteSnap,
-    customerSnapshotsByCandidate,
-    customerSnapshotsByModelId,
   } = input;
+  const rejected = { retryEstAtoms: null, retryOutputBound: heldOutputBound };
+  if (allPricedSnapshots.length === 0) return rejected;
 
+  const measurement = decoded.reservationMeasurement;
   const clampable =
-    heldOutputBound !== "ceiling" && heldOutputBound > 0 && allPricedSnapshots.length > 0
-      ? heldOutputBound
-      : null;
-  let retryEstAtoms: bigint | null = null;
-  let retryOutputBound: ReservationOutputBound = heldOutputBound;
-  let retryModels: readonly CatalogModel[] = distinctModels;
-
-  if (availableBudgetAtoms <= 0n) {
-    return { retryEstAtoms, retryOutputBound, retryModels };
-  }
-
-  if (clampable !== null) {
-    const clampedAll = clampOutputForSnapshots({
-      snapshots: allPricedSnapshots,
-      measurement: decoded.reservationMeasurement,
-      requestedOutputBound: clampable,
-      availableBudgetAtoms,
-      minClampedOutputTokens: minOutputTokens,
-      requiredOutputTokens: decoded.requiredOutputTokens,
-    });
-    if (clampedAll.affordable) {
-      retryEstAtoms = clampedAll.maxEstAtoms;
-      retryOutputBound = clampedAll.outputBound;
+    heldOutputBound !== "ceiling" &&
+    heldOutputBound > 0 &&
+    minOutputTokens > 0 &&
+    decoded.requiredOutputTokens <= heldOutputBound;
+  const quote = (snapshots: readonly CompiledSnapshot[]) => {
+    if (clampable) {
+      const result = clampOutputForSnapshots({
+        snapshots,
+        measurement,
+        requestedOutputBound: heldOutputBound,
+        availableBudgetAtoms,
+        minClampedOutputTokens: minOutputTokens,
+        requiredOutputTokens: decoded.requiredOutputTokens,
+      });
+      return result.affordable
+        ? { retryEstAtoms: result.maxEstAtoms, retryOutputBound: result.outputBound }
+        : rejected;
     }
-  }
+    const atoms = quoteMaxReservationAtoms(snapshots, measurement, heldOutputBound);
+    return atoms <= availableBudgetAtoms
+      ? { retryEstAtoms: atoms, retryOutputBound: heldOutputBound }
+      : rejected;
+  };
 
-  if (retryEstAtoms === null && distinctRouteCandidates.length > 1 && primaryRouteSnap) {
-    const primaryCost = quoteReservationAtoms(
-      primaryRouteSnap,
-      decoded.reservationMeasurement,
-      heldOutputBound,
-    );
+  const all = quote(allPricedSnapshots);
+  if (all.retryEstAtoms !== null || allPricedSnapshots.length === 1) return all;
+
+  if (primaryRouteSnap && allPricedSnapshots.includes(primaryRouteSnap)) {
+    const primaryCost = quoteReservationAtoms(primaryRouteSnap, measurement, heldOutputBound);
     if (primaryCost <= availableBudgetAtoms) {
-      retryEstAtoms = primaryCost;
+      return { retryEstAtoms: primaryCost, retryOutputBound: heldOutputBound };
     }
   }
 
-  if (retryEstAtoms === null && distinctModels.length > 1) {
-    const probeOut =
-      clampable === null
-        ? heldOutputBound
-        : Math.min(clampable, Math.max(minOutputTokens, decoded.requiredOutputTokens));
-    const affordableModels = distinctModels.filter((m) =>
-      isModelAffordableWithinBudget({
-        modelId: m.id,
-        budgetAtoms: availableBudgetAtoms,
-        outputBound: probeOut,
-        decoded,
-        primaryCandidate,
-        primaryRouteSnap,
-        distinctRouteCandidates,
-        customerSnapshotsByCandidate,
-        customerSnapshotsByModelId,
-      }),
-    );
-    if (affordableModels.length > 0) {
-      const affordableSnapshots = affordableModels
-        .map((m) =>
-          resolveEffectiveSnapshotForModel({
-            modelId: m.id,
-            primaryCandidate,
-            primaryRouteSnap,
-            distinctRouteCandidates,
-            customerSnapshotsByCandidate,
-            customerSnapshotsByModelId,
-          }),
-        )
-        .filter((s): s is CompiledSnapshot => s !== null);
-      if (affordableSnapshots.length === 0) {
-        retryModels = affordableModels;
-        retryEstAtoms = 0n;
-      } else if (clampable !== null) {
-        const clampedSubset = clampOutputForSnapshots({
-          snapshots: affordableSnapshots,
-          measurement: decoded.reservationMeasurement,
-          requestedOutputBound: clampable,
-          availableBudgetAtoms,
-          minClampedOutputTokens: minOutputTokens,
-          requiredOutputTokens: decoded.requiredOutputTokens,
-        });
-        if (clampedSubset.affordable) {
-          retryModels = affordableModels;
-          retryEstAtoms = clampedSubset.maxEstAtoms;
-          retryOutputBound = clampedSubset.outputBound;
-        }
-      } else {
-        const subsetCost = quoteMaxReservationAtoms(
-          affordableSnapshots,
-          decoded.reservationMeasurement,
-          heldOutputBound,
-        );
-        if (subsetCost <= availableBudgetAtoms) {
-          retryModels = affordableModels;
-          retryEstAtoms = subsetCost;
-        }
-      }
-    }
-  }
-
-  return { retryEstAtoms, retryOutputBound, retryModels };
+  const probeOut = clampable
+    ? minimumOutputTokens(heldOutputBound, minOutputTokens, decoded.requiredOutputTokens)
+    : heldOutputBound;
+  const affordable = allPricedSnapshots.filter(
+    (snapshot) => quoteReservationAtoms(snapshot, measurement, probeOut) <= availableBudgetAtoms,
+  );
+  return affordable.length ? quote(affordable) : rejected;
 }

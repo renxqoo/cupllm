@@ -117,6 +117,7 @@ type UsageTokenCounts = {
   output_tokens: number | string;
   cached_input_tokens: number | string;
   cache_write_tokens?: number | string;
+  cache_write_12h_tokens?: number | string;
   reasoning_tokens: number | string;
 };
 
@@ -126,6 +127,9 @@ export function sumUsageTokenCounts(left: UsageTokenCounts, right: UsageTokenCou
     output_tokens: (BigInt(left.output_tokens) + BigInt(right.output_tokens)).toString(),
     cache_write_tokens: (
       BigInt(left.cache_write_tokens ?? 0) + BigInt(right.cache_write_tokens ?? 0)
+    ).toString(),
+    cache_write_12h_tokens: (
+      BigInt(left.cache_write_12h_tokens ?? 0) + BigInt(right.cache_write_12h_tokens ?? 0)
     ).toString(),
     cached_input_tokens: (
       BigInt(left.cached_input_tokens) + BigInt(right.cached_input_tokens)

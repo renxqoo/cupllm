@@ -36,15 +36,28 @@ export function createRedisSettlementJournal(
     const skipFlag = skipPending ? "1" : "0";
     for (let offset = 0; offset < items.length; offset += RECORD_BATCH_MAX) {
       const slice = items.slice(offset, offset + RECORD_BATCH_MAX);
-      const args: (string | number)[] = [keyPrefix, activeOrgsKey, ttlMs, skipFlag];
-      for (const item of slice) {
-        args.push(
-          item.organizationId,
-          item.requestId,
-          skipPending ? "" : encodeSettlement({ item, recoverAfterMs }),
-          `${item.customerCostAtoms}`,
-          `${billedTokens(item)}`,
-        );
+      const byOrg = new Map<string, B.SettlementItem[]>();
+      for (let i = 0; i < slice.length; i++) {
+        const item = slice[i]!;
+        let list = byOrg.get(item.organizationId);
+        if (!list) {
+          list = [];
+          byOrg.set(item.organizationId, list);
+        }
+        list.push(item);
+      }
+      const args: (string | number)[] = [keyPrefix, activeOrgsKey, ttlMs, skipFlag, byOrg.size];
+      for (const [orgId, list] of byOrg) {
+        args.push(orgId, list.length);
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i]!;
+          args.push(
+            item.requestId,
+            skipPending ? "" : encodeSettlement({ item, recoverAfterMs }),
+            `${item.customerCostAtoms}`,
+            `${billedTokens(item)}`,
+          );
+        }
       }
       await runLua("RECORD_FINAL_BATCH", [key], args);
     }

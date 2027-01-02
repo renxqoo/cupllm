@@ -82,8 +82,10 @@ export async function refreshUsageDailyRollups(
     const hi = windowEnd < safeXmin ? windowEnd : safeXmin;
     const hiStr = hi.toString();
 
-    const [agg]: AggResultRow[] = isMaxUuid
-      ? await tx`
+    const afterCursor = isMaxUuid
+      ? tx``
+      : tx`AND (public.xid8_to_int8(commit_xid) > ${wm.last_commit_xid}::bigint OR id > ${wm.last_id}::uuid)`;
+    const [agg]: AggResultRow[] = await tx`
           WITH batch AS (
             SELECT
               (created_at AT TIME ZONE 'UTC')::date AS day,
@@ -96,6 +98,9 @@ export async function refreshUsageDailyRollups(
               input_tokens,
               output_tokens,
               cache_read_tokens,
+              cache_write_5m_tokens,
+              cache_write_1h_tokens,
+              cache_write_12h_tokens,
               reasoning_tokens,
               customer_cost_atoms,
               supplier_cost_usd_atoms,
@@ -103,6 +108,7 @@ export async function refreshUsageDailyRollups(
             FROM public.usage_charges
             WHERE public.xid8_to_int8(commit_xid) >= ${loStr}::bigint
               AND public.xid8_to_int8(commit_xid) < ${hiStr}::bigint
+              ${afterCursor}
           ),
           agg AS (
             SELECT
@@ -117,6 +123,9 @@ export async function refreshUsageDailyRollups(
               coalesce(sum(input_tokens), 0)::bigint AS input_tokens,
               coalesce(sum(output_tokens), 0)::bigint AS output_tokens,
               coalesce(sum(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+              coalesce(sum(cache_write_5m_tokens), 0)::bigint AS cache_write_5m_tokens,
+              coalesce(sum(cache_write_1h_tokens), 0)::bigint AS cache_write_1h_tokens,
+              coalesce(sum(cache_write_12h_tokens), 0)::bigint AS cache_write_12h_tokens,
               coalesce(sum(reasoning_tokens), 0)::bigint AS reasoning_tokens,
               coalesce(sum(customer_cost_atoms), 0)::bigint AS customer_cost_atoms,
               coalesce(sum(supplier_cost_usd_atoms), 0)::bigint AS supplier_cost_usd_atoms,
@@ -127,12 +136,12 @@ export async function refreshUsageDailyRollups(
           upserted AS (
             INSERT INTO public.usage_daily_rollups (
               day, organization_id, api_key_id, model_id, channel_id, customer_currency,
-              request_count, error_count, input_tokens, output_tokens, cache_read_tokens,
+              request_count, error_count, input_tokens, output_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens, cache_write_12h_tokens,
               reasoning_tokens, customer_cost_atoms, supplier_cost_usd_atoms, subsidy_atoms
             )
             SELECT
               day, organization_id, api_key_id, model_id, channel_id, customer_currency,
-              request_count, error_count, input_tokens, output_tokens, cache_read_tokens,
+              request_count, error_count, input_tokens, output_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens, cache_write_12h_tokens,
               reasoning_tokens, customer_cost_atoms, supplier_cost_usd_atoms, subsidy_atoms
             FROM agg
             ORDER BY day ASC, organization_id ASC, api_key_id ASC, model_id ASC, channel_id ASC
@@ -142,76 +151,9 @@ export async function refreshUsageDailyRollups(
                 input_tokens = public.usage_daily_rollups.input_tokens + EXCLUDED.input_tokens,
                 output_tokens = public.usage_daily_rollups.output_tokens + EXCLUDED.output_tokens,
                 cache_read_tokens = public.usage_daily_rollups.cache_read_tokens + EXCLUDED.cache_read_tokens,
-                reasoning_tokens = public.usage_daily_rollups.reasoning_tokens + EXCLUDED.reasoning_tokens,
-                customer_cost_atoms = public.usage_daily_rollups.customer_cost_atoms + EXCLUDED.customer_cost_atoms,
-                supplier_cost_usd_atoms = public.usage_daily_rollups.supplier_cost_usd_atoms + EXCLUDED.supplier_cost_usd_atoms,
-                subsidy_atoms = public.usage_daily_rollups.subsidy_atoms + EXCLUDED.subsidy_atoms
-            RETURNING 1
-          )
-          SELECT
-            coalesce((SELECT sum(request_count)::bigint FROM agg), 0)::text AS processed_rows,
-            (SELECT count(*)::bigint FROM upserted)::text AS upserted_buckets
-        `
-      : await tx`
-          WITH batch AS (
-            SELECT
-              (created_at AT TIME ZONE 'UTC')::date AS day,
-              organization_id,
-              coalesce(api_key_id, ${NIL_UUID}::uuid) AS api_key_id,
-              model_id,
-              coalesce(channel_id, ${NIL_UUID}::uuid) AS channel_id,
-              customer_currency,
-              status,
-              input_tokens,
-              output_tokens,
-              cache_read_tokens,
-              reasoning_tokens,
-              customer_cost_atoms,
-              supplier_cost_usd_atoms,
-              subsidy_atoms
-            FROM public.usage_charges
-            WHERE public.xid8_to_int8(commit_xid) >= ${loStr}::bigint
-              AND public.xid8_to_int8(commit_xid) < ${hiStr}::bigint
-              AND (public.xid8_to_int8(commit_xid) > ${wm.last_commit_xid}::bigint OR id > ${wm.last_id}::uuid)
-          ),
-          agg AS (
-            SELECT
-              day,
-              organization_id,
-              api_key_id,
-              model_id,
-              channel_id,
-              customer_currency,
-              count(*)::bigint AS request_count,
-              count(*) FILTER (WHERE status = 'ERROR')::bigint AS error_count,
-              coalesce(sum(input_tokens), 0)::bigint AS input_tokens,
-              coalesce(sum(output_tokens), 0)::bigint AS output_tokens,
-              coalesce(sum(cache_read_tokens), 0)::bigint AS cache_read_tokens,
-              coalesce(sum(reasoning_tokens), 0)::bigint AS reasoning_tokens,
-              coalesce(sum(customer_cost_atoms), 0)::bigint AS customer_cost_atoms,
-              coalesce(sum(supplier_cost_usd_atoms), 0)::bigint AS supplier_cost_usd_atoms,
-              coalesce(sum(subsidy_atoms), 0)::bigint AS subsidy_atoms
-            FROM batch
-            GROUP BY day, organization_id, api_key_id, model_id, channel_id, customer_currency
-          ),
-          upserted AS (
-            INSERT INTO public.usage_daily_rollups (
-              day, organization_id, api_key_id, model_id, channel_id, customer_currency,
-              request_count, error_count, input_tokens, output_tokens, cache_read_tokens,
-              reasoning_tokens, customer_cost_atoms, supplier_cost_usd_atoms, subsidy_atoms
-            )
-            SELECT
-              day, organization_id, api_key_id, model_id, channel_id, customer_currency,
-              request_count, error_count, input_tokens, output_tokens, cache_read_tokens,
-              reasoning_tokens, customer_cost_atoms, supplier_cost_usd_atoms, subsidy_atoms
-            FROM agg
-            ORDER BY day ASC, organization_id ASC, api_key_id ASC, model_id ASC, channel_id ASC
-            ON CONFLICT (day, organization_id, api_key_id, model_id, channel_id) DO UPDATE
-            SET request_count = public.usage_daily_rollups.request_count + EXCLUDED.request_count,
-                error_count = public.usage_daily_rollups.error_count + EXCLUDED.error_count,
-                input_tokens = public.usage_daily_rollups.input_tokens + EXCLUDED.input_tokens,
-                output_tokens = public.usage_daily_rollups.output_tokens + EXCLUDED.output_tokens,
-                cache_read_tokens = public.usage_daily_rollups.cache_read_tokens + EXCLUDED.cache_read_tokens,
+                cache_write_5m_tokens = public.usage_daily_rollups.cache_write_5m_tokens + EXCLUDED.cache_write_5m_tokens,
+                cache_write_1h_tokens = public.usage_daily_rollups.cache_write_1h_tokens + EXCLUDED.cache_write_1h_tokens,
+                cache_write_12h_tokens = public.usage_daily_rollups.cache_write_12h_tokens + EXCLUDED.cache_write_12h_tokens,
                 reasoning_tokens = public.usage_daily_rollups.reasoning_tokens + EXCLUDED.reasoning_tokens,
                 customer_cost_atoms = public.usage_daily_rollups.customer_cost_atoms + EXCLUDED.customer_cost_atoms,
                 supplier_cost_usd_atoms = public.usage_daily_rollups.supplier_cost_usd_atoms + EXCLUDED.supplier_cost_usd_atoms,
@@ -249,7 +191,7 @@ export async function drainUsageDailyRollups(db: SQL, batchLimit = 10_000) {
   }
 }
 
-export type ChargeCosts = {
+type ChargeCosts = ReturnType<typeof import("@gateway/kernel").cacheWriteBuckets> & {
   readonly supplierCurrency: string;
   readonly supplierCostAtoms: bigint;
   readonly supplierCostUsdAtoms: bigint;
@@ -262,10 +204,16 @@ export async function correctChargeCostsInTx(
   recorded: ChargeCosts,
   actual: ChargeCosts,
 ): Promise<void> {
+  const standard = actual.cacheWrite5mTokens - recorded.cacheWrite5mTokens;
+  const hourly = actual.cacheWrite1hTokens - recorded.cacheWrite1hTokens;
+  const extended = actual.cacheWrite12hTokens - recorded.cacheWrite12hTokens;
   const supplierUsdDelta = actual.supplierCostUsdAtoms - recorded.supplierCostUsdAtoms;
   const subsidyDelta = actual.subsidyAtoms - recorded.subsidyAtoms;
   if (
     actual.supplierCurrency === recorded.supplierCurrency &&
+    standard === 0n &&
+    hourly === 0n &&
+    extended === 0n &&
     supplierUsdDelta === 0n &&
     subsidyDelta === 0n &&
     actual.supplierCostAtoms === recorded.supplierCostAtoms
@@ -274,7 +222,10 @@ export async function correctChargeCostsInTx(
   await tx`SELECT pg_advisory_xact_lock_shared(${ROLLUP_LOCK_KEY})`;
   await tx`
     UPDATE public.usage_charges
-    SET supplier_currency = ${actual.supplierCurrency},
+    SET cache_write_5m_tokens = ${actual.cacheWrite5mTokens.toString()}::bigint,
+        cache_write_1h_tokens = ${actual.cacheWrite1hTokens.toString()}::bigint,
+        cache_write_12h_tokens = ${actual.cacheWrite12hTokens.toString()}::bigint,
+        supplier_currency = ${actual.supplierCurrency},
         supplier_cost_atoms = ${`${actual.supplierCostAtoms}`}::bigint,
         supplier_cost_usd_atoms = ${`${actual.supplierCostUsdAtoms}`}::bigint,
         subsidy_atoms = ${`${actual.subsidyAtoms}`}::bigint
@@ -285,7 +236,10 @@ export async function correctChargeCostsInTx(
   const wm = parseRollupWatermark(wmRow?.value);
   await tx`
     UPDATE public.usage_daily_rollups r
-    SET supplier_cost_usd_atoms = r.supplier_cost_usd_atoms + ${`${supplierUsdDelta}`}::bigint,
+    SET cache_write_5m_tokens = r.cache_write_5m_tokens + ${standard.toString()}::bigint,
+        cache_write_1h_tokens = r.cache_write_1h_tokens + ${hourly.toString()}::bigint,
+        cache_write_12h_tokens = r.cache_write_12h_tokens + ${extended.toString()}::bigint,
+        supplier_cost_usd_atoms = r.supplier_cost_usd_atoms + ${`${supplierUsdDelta}`}::bigint,
         subsidy_atoms = r.subsidy_atoms + ${`${subsidyDelta}`}::bigint
     FROM public.usage_charges uc
     WHERE uc.id = ${charge.id}::uuid

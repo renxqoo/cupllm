@@ -1,19 +1,23 @@
 import { createRedisQuotaGuard, drainUsageDailyRollups } from "@gateway/billing";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { runScenarioC6, type C6Result } from "./bench-prod-c6.ts";
 import {
   BENCH_ENCRYPTION_KEYS,
   BENCH_KEY_PEPPER,
   baseChildEnv,
-  cleanupTempDir,
   countUsageCharges,
+  createBenchStorage,
+  samplePostgresIo,
+  measuredPostgresIo,
   findFreePort,
+  fixedBenchOrganizationId,
   formatConservationSummary,
   getCurrentWalLsn,
+  sampleGatewayPhases,
+  measuredGatewayPhases,
   measureWalBytes,
   percentileMsFromUs,
   seedBenchCatalogAndTenants,
@@ -34,6 +38,8 @@ import type {
   BenchWorkerResult,
   WorkerSlotAssignment,
 } from "./bench-prod-worker.ts";
+
+type TenantLayout = "random" | "split" | "shared";
 
 type ScenarioId = "c1" | "c2" | "c3" | "c4" | "c5" | "c6";
 
@@ -71,10 +77,21 @@ type LoadScenarioReport = {
   readonly duration_ms: number;
   readonly upstream_delay_ms: number;
   readonly ok_requests: number;
+  readonly io: ReturnType<typeof measuredPostgresIo>;
+  readonly phases: ReturnType<typeof measuredGatewayPhases>;
   readonly settled_charges_delta: number;
   readonly errors: number;
   readonly duplicates: number;
   readonly error_samples: readonly string[];
+  readonly load_processes: readonly {
+    readonly worker_index: number;
+    readonly ok_requests: number;
+    readonly errors: number;
+    readonly elapsed_ms: number;
+    readonly p99_ms: number;
+    readonly first_half_p99_ms: number;
+    readonly second_half_p99_ms: number;
+  }[];
   readonly elapsed_ms: number;
   readonly rps: number;
   readonly p50_ms: number;
@@ -82,7 +99,7 @@ type LoadScenarioReport = {
   readonly p99_ms: number;
   readonly first_half_p99_ms: number;
   readonly second_half_p99_ms: number;
-  readonly tail_drift_ratio: number;
+  readonly tail_drift_ratio: number | null;
   readonly wal_bytes: string;
   readonly wal_bytes_per_req: number;
   readonly hotspot_traffic_share?: number;
@@ -91,6 +108,7 @@ type LoadScenarioReport = {
   readonly rollup_drift_atoms?: string;
   readonly conservation: ReturnType<typeof formatConservationSummary>;
   readonly pass: boolean;
+  readonly target_pass: boolean;
 };
 
 const LOAD_SPECS: Record<Exclude<ScenarioId, "c6">, LoadScenarioSpec> = {
@@ -205,11 +223,27 @@ function parseScenarioList(): ScenarioId[] {
   return parts;
 }
 
-function buildSlotAssignments(
-  spec: LoadScenarioSpec,
-  tenants: readonly BenchTenant[],
+function parseTenantLayout(): TenantLayout {
+  const flag = "--tenant-layout";
+  const arg = process.argv.find((arg) => arg === flag || arg.startsWith(flag + "="));
+  const value = arg?.slice(flag.length + 1) ?? "random";
+  if (value === "random" || value === "split" || value === "shared") return value;
+  throw new Error("Expected --tenant-layout=random|split|shared");
+}
+
+export function benchOrganizationId(layout: Exclude<TenantLayout, "random">, index: number) {
+  if (layout === "shared") {
+    if (index === 1) return fixedBenchOrganizationId(13);
+    if (index === 13) return fixedBenchOrganizationId(1);
+  }
+  return fixedBenchOrganizationId(index);
+}
+
+export function buildWorkerSlots(
+  spec: Pick<LoadScenarioSpec, "concurrency" | "hotspotSkew" | "workerProcesses">,
+  tenants: readonly Pick<BenchTenant, "index" | "rawKey">[],
   gwPorts: readonly number[],
-): WorkerSlotAssignment[] {
+): WorkerSlotAssignment[][] {
   const slots: WorkerSlotAssignment[] = [];
   const gwCount = gwPorts.length;
 
@@ -234,7 +268,13 @@ function buildSlotAssignments(
       });
     }
   }
-  return slots;
+  const workerCount = Math.min(spec.workerProcesses, slots.length);
+  return Array.from({ length: workerCount }, (_, w) =>
+    slots.slice(
+      Math.floor((w * slots.length) / workerCount),
+      Math.floor(((w + 1) * slots.length) / workerCount),
+    ),
+  );
 }
 
 async function readUint32File(path: string): Promise<Uint32Array> {
@@ -255,6 +295,63 @@ function mergeAndSortUs(arrays: readonly Uint32Array[]): Uint32Array {
   }
   out.sort();
   return out;
+}
+
+export function assessLatency(
+  results: readonly Pick<BenchWorkerResult, "ok" | "firstHalfCount" | "secondHalfCount">[],
+  firstArrays: readonly Uint32Array[],
+  secondArrays: readonly Uint32Array[],
+  th: Pick<LoadScenarioSpec["thresholds"], "maxP50Ms" | "maxP99Ms" | "maxTailDriftRatio">,
+) {
+  const firstSorted = mergeAndSortUs(firstArrays);
+  const secondSorted = mergeAndSortUs(secondArrays);
+  const allSorted = mergeAndSortUs([firstSorted, secondSorted]);
+
+  const p50Ms = percentileMsFromUs(allSorted, 0.5);
+  const p95Ms = percentileMsFromUs(allSorted, 0.95);
+  const p99Ms = percentileMsFromUs(allSorted, 0.99);
+  const firstHalfP99Ms = percentileMsFromUs(firstSorted, 0.99);
+  const secondHalfP99Ms = percentileMsFromUs(secondSorted, 0.99);
+  const validSamples =
+    allSorted.length > 0 &&
+    results.length === firstArrays.length &&
+    results.length === secondArrays.length &&
+    results.every(
+      (r, i) =>
+        r.firstHalfCount === firstArrays[i]!.length &&
+        r.secondHalfCount === secondArrays[i]!.length &&
+        r.firstHalfCount + r.secondHalfCount === r.ok,
+    );
+  const tailDriftRatio =
+    validSamples && firstHalfP99Ms > 0 && secondSorted.length > 0
+      ? Math.round(secondHalfP99Ms * 1000) / Math.round(firstHalfP99Ms * 1000)
+      : null;
+  const pass =
+    validSamples &&
+    (th.maxP50Ms === undefined || p50Ms <= th.maxP50Ms) &&
+    (th.maxP99Ms === undefined || p99Ms <= th.maxP99Ms) &&
+    (th.maxTailDriftRatio === undefined ||
+      (tailDriftRatio !== null && tailDriftRatio <= th.maxTailDriftRatio));
+  return {
+    p50_ms: p50Ms,
+    p95_ms: p95Ms,
+    p99_ms: p99Ms,
+    first_half_p99_ms: firstHalfP99Ms,
+    second_half_p99_ms: secondHalfP99Ms,
+    tail_drift_ratio: tailDriftRatio,
+    pass,
+  };
+}
+
+type ChargeCounts = { total: number; hot?: number };
+
+export function measuredCharges(before: ChargeCounts, after: ChargeCounts) {
+  const settledDelta = after.total - before.total;
+  const hotspotTrafficShare =
+    before.hot !== undefined && after.hot !== undefined && settledDelta > 0
+      ? (after.hot - before.hot) / settledDelta
+      : undefined;
+  return { settledDelta, hotspotTrafficShare };
 }
 
 type ManagedWorker = {
@@ -355,6 +452,7 @@ async function runLoadScenario(
   redis: IsolatedRedis,
   tempDir: string,
   spec: LoadScenarioSpec,
+  layout: TenantLayout,
 ): Promise<LoadScenarioReport> {
   const dbName = `stg_v6_bench_${spec.id}`;
   const redisPrefix = `stg_b_${spec.id}`;
@@ -379,6 +477,9 @@ async function runLoadScenario(
       quotaGuard,
       upstreamBaseUrl: mockBaseUrl,
       orgCount: spec.orgCount,
+      ...(layout !== "random" && {
+        organizationId: (index: number) => benchOrganizationId(layout, index),
+      }),
       dailySpendLimitAtoms: spec.dailySpendLimitAtoms,
       orgMaxConcurrency: Math.max(4096, spec.concurrency),
     });
@@ -432,14 +533,12 @@ async function runLoadScenario(
 
     await Promise.all(gwPorts.map((p) => waitForJson(`http://127.0.0.1:${p}/readyz`, 15_000)));
 
-    const allSlots = buildSlotAssignments(spec, tenants, gwPorts);
-    const workerCount = Math.min(spec.workerProcesses, allSlots.length);
+    const workerSlots = buildWorkerSlots(spec, tenants, gwPorts);
     const workers: ManagedWorker[] = [];
     const firstHalfPaths: string[] = [];
     const secondHalfPaths: string[] = [];
 
-    for (let w = 0; w < workerCount; w++) {
-      const assigned = allSlots.filter((_, idx) => idx % workerCount === w);
+    for (const [w, assigned] of workerSlots.entries()) {
       const firstPath = join(tempDir, `${spec.id}-w${w}-h1.bin`);
       const secondPath = join(tempDir, `${spec.id}-w${w}-h2.bin`);
       const cfgPath = join(tempDir, `${spec.id}-w${w}.json`);
@@ -466,7 +565,21 @@ async function runLoadScenario(
       15_000,
     );
 
-    const beforeCharges = await countUsageCharges(db);
+    async function countCharges(): Promise<ChargeCounts> {
+      if (!spec.hotspotSkew) return { total: await countUsageCharges(db) };
+      const [row] = await db<{ hot: string; total: string }[]>`
+        SELECT
+          count(*) FILTER (WHERE organization_id IN (${tenants[0]!.orgId}::uuid, ${tenants[1]!.orgId}::uuid))::bigint::text AS hot,
+          count(*)::bigint::text AS total
+        FROM public.usage_charges
+      `;
+      return { total: Number(row!.total), hot: Number(row!.hot) };
+    }
+
+    const beforeCharges = await countCharges();
+    const urls = gwPorts.map((p) => "http://127.0.0.1:" + p);
+    const startPhases = await sampleGatewayPhases(urls);
+    const startIo = await samplePostgresIo(db);
     const startLsn = await getCurrentWalLsn(db);
     const wallStart = performance.now();
 
@@ -479,9 +592,12 @@ async function runLoadScenario(
       tenants.map((t) => t.orgId),
       20_000,
     );
+    const phases = measuredGatewayPhases(startPhases, await sampleGatewayPhases(urls));
     const walBytes = await measureWalBytes(db, startLsn);
-    const afterCharges = await countUsageCharges(db);
-    const settledDelta = afterCharges - beforeCharges;
+    const { settledDelta, hotspotTrafficShare } = measuredCharges(
+      beforeCharges,
+      await countCharges(),
+    );
 
     const [dupRow] = await db<{ dups: string }[]>`
       SELECT coalesce((SELECT count(*)::bigint FROM (SELECT request_id FROM public.usage_charges GROUP BY request_id HAVING count(*) > 1) d), 0)::text AS dups
@@ -490,36 +606,19 @@ async function runLoadScenario(
 
     const firstArrays = await Promise.all(firstHalfPaths.map(readUint32File));
     const secondArrays = await Promise.all(secondHalfPaths.map(readUint32File));
-    const firstSorted = mergeAndSortUs(firstArrays);
-    const secondSorted = mergeAndSortUs(secondArrays);
-    const allSorted = mergeAndSortUs([firstSorted, secondSorted]);
-
+    const { pass: latencyPass, ...latency } = assessLatency(
+      results,
+      firstArrays,
+      secondArrays,
+      spec.thresholds,
+    );
     const okRequests = results.reduce((sum, r) => sum + r.ok, 0);
     const errors = results.reduce((sum, r) => sum + r.errors, 0);
     const errorSamples = results.flatMap((r) => r.errorSamples).slice(0, 10);
     const maxWorkerElapsedMs = Math.max(...results.map((r) => r.elapsedMs), wallElapsedMs);
     const rps = Number((okRequests / (maxWorkerElapsedMs / 1000)).toFixed(2));
-    const p50Ms = percentileMsFromUs(allSorted, 0.5);
-    const p95Ms = percentileMsFromUs(allSorted, 0.95);
-    const p99Ms = percentileMsFromUs(allSorted, 0.99);
-    const firstHalfP99Ms = percentileMsFromUs(firstSorted, 0.99);
-    const secondHalfP99Ms = percentileMsFromUs(secondSorted, 0.99);
-    const tailDriftRatio =
-      firstHalfP99Ms > 0 ? Number((secondHalfP99Ms / firstHalfP99Ms).toFixed(4)) : 1;
     const walBytesPerReq =
       settledDelta > 0 ? Number((Number(walBytes) / settledDelta).toFixed(2)) : 0;
-
-    let hotspotTrafficShare: number | undefined;
-    if (spec.hotspotSkew && tenants.length >= 2) {
-      const [hotRow] = await db<{ hot: string; total: string }[]>`
-        SELECT
-          count(*) FILTER (WHERE organization_id IN (${tenants[0]!.orgId}::uuid, ${tenants[1]!.orgId}::uuid))::bigint::text AS hot,
-          count(*)::bigint::text AS total
-        FROM public.usage_charges
-      `;
-      const tot = Number(hotRow?.total ?? "0");
-      if (tot > 0) hotspotTrafficShare = Number((Number(hotRow?.hot ?? "0") / tot).toFixed(4));
-    }
 
     let workerRollupRowsProcessed: number | undefined;
     let workerOrphanHoldsSwept: number | undefined;
@@ -567,13 +666,15 @@ async function runLoadScenario(
       settledDelta === okRequests &&
       hotspotPass &&
       (th.minRps === undefined || rps >= th.minRps) &&
-      (th.maxP50Ms === undefined || p50Ms <= th.maxP50Ms) &&
-      (th.maxP99Ms === undefined || p99Ms <= th.maxP99Ms) &&
+      latencyPass &&
       (th.maxWalBytesPerReq === undefined || walBytesPerReq <= th.maxWalBytesPerReq) &&
-      (th.maxTailDriftRatio === undefined || tailDriftRatio <= th.maxTailDriftRatio) &&
       conservationPass;
 
     return {
+      target_pass:
+        pass &&
+        (spec.id !== "c2" ||
+          (okRequests * 1000 >= 18000 * maxWorkerElapsedMs && latency.p99_ms <= 85)),
       scenario: spec.label,
       gateway_nodes: spec.gatewayNodes,
       worker_enabled: spec.startWorker,
@@ -584,18 +685,32 @@ async function runLoadScenario(
       duration_ms: spec.durationMs,
       upstream_delay_ms: spec.upstreamDelayMs,
       ok_requests: okRequests,
+      io: measuredPostgresIo(startIo, await samplePostgresIo(db)),
+      phases,
       settled_charges_delta: settledDelta,
       errors,
       duplicates,
       error_samples: errorSamples,
+      load_processes: results.map((result, i) => {
+        const { p99_ms, first_half_p99_ms, second_half_p99_ms } = assessLatency(
+          [result],
+          [firstArrays[i]!],
+          [secondArrays[i]!],
+          {},
+        );
+        return {
+          worker_index: result.workerIndex,
+          ok_requests: result.ok,
+          errors: result.errors,
+          elapsed_ms: Number(result.elapsedMs.toFixed(2)),
+          p99_ms,
+          first_half_p99_ms,
+          second_half_p99_ms,
+        };
+      }),
       elapsed_ms: Number(maxWorkerElapsedMs.toFixed(2)),
       rps,
-      p50_ms: p50Ms,
-      p95_ms: p95Ms,
-      p99_ms: p99Ms,
-      first_half_p99_ms: firstHalfP99Ms,
-      second_half_p99_ms: secondHalfP99Ms,
-      tail_drift_ratio: tailDriftRatio,
+      ...latency,
       wal_bytes: walBytes.toString(),
       wal_bytes_per_req: walBytesPerReq,
       ...(hotspotTrafficShare !== undefined ? { hotspot_traffic_share: hotspotTrafficShare } : {}),
@@ -619,16 +734,18 @@ async function runLoadScenario(
 
 async function main(): Promise<void> {
   const scenarios = parseScenarioList();
+  const layout = parseTenantLayout();
   resolveBuiltServiceLauncher("gateway");
   resolveBuiltServiceLauncher("worker");
 
-  const tempDir = await mkdtemp(join(tmpdir(), "stg-v6-bench-"));
+  const storage = await createBenchStorage();
+  const tempDir = storage.temp;
   let pg: IsolatedPgCluster | null = null;
   let redis: IsolatedRedis | null = null;
 
   try {
-    pg = await startIsolatedPg17(tempDir);
-    redis = await startIsolatedRedis(tempDir);
+    pg = await startIsolatedPg17(tempDir, false, storage.wal);
+    redis = await startIsolatedRedis(storage.redis);
 
     const results: Record<string, LoadScenarioReport | C6Result> = {};
     for (const id of scenarios) {
@@ -638,31 +755,36 @@ async function main(): Promise<void> {
         process.stderr.write(`[C6] drop_sql=${res.detach_drop_sql_ms}ms pass=${res.pass}\n`);
       } else {
         const spec = LOAD_SPECS[id];
-        const res = await runLoadScenario(pg, redis, tempDir, spec);
+        const res = await runLoadScenario(pg, redis, tempDir, spec, layout);
         results[spec.label] = res;
         process.stderr.write(
-          `[${spec.label}] rps=${res.rps} p50=${res.p50_ms}ms p99=${res.p99_ms}ms wal=${res.wal_bytes_per_req}B/req drift=${res.tail_drift_ratio} err=${res.errors} pass=${res.pass}\n`,
+          `[${spec.label}] rps=${res.rps} p50=${res.p50_ms}ms p99=${res.p99_ms}ms wal=${res.wal_bytes_per_req}B/req drift=${res.tail_drift_ratio ?? "n/a"} err=${res.errors} pass=${res.pass}\n`,
         );
       }
     }
 
     const allPassed = Object.values(results).every((r) => r.pass);
+    const targetsPassed = Object.values(results).every((r) =>
+      "target_pass" in r ? r.target_pass : r.pass,
+    );
     const output = {
+      targets_passed: targetsPassed,
       suite: "v6-bench-prod",
       bun_version: Bun.version,
+      tenant_layout: layout,
       pg_durability: pg.durability,
       redis_enabled_all_load_scenarios: true,
       scenarios: results,
       all_passed: allPassed,
     };
     console.log(JSON.stringify(output, null, 2));
-    if (!allPassed) {
+    if (!allPassed || (process.argv.includes("--strict") && !targetsPassed)) {
       process.exitCode = 1;
     }
   } finally {
     await redis?.stop().catch(() => undefined);
     await pg?.stop().catch(() => undefined);
-    await cleanupTempDir(tempDir);
+    await storage.cleanup();
   }
 }
 

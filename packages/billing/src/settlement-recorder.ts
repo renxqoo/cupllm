@@ -7,10 +7,19 @@ import { REFUSED_RETRY_MS } from "./settlement-sync.ts";
 import type { SettlementItem, SettlementJournal } from "./types.ts";
 import { createCoalescingWriteQueue } from "./write-queue.ts";
 
-export type Recording = "none" | "redis" | "durable";
+export type Recording = "none" | "redis" | "redis_pg" | "durable";
+
+export type FinalRecordHandle = {
+  committed: boolean;
+  expedited: boolean;
+  wake: ((urgent: boolean) => void) | undefined;
+};
+
+const POST_REDIS_GRACE_MS = 50;
 
 type FinalWrite = {
   item: SettlementItem;
+  handle?: FinalRecordHandle;
   resolve: (state: Recording) => void;
 };
 
@@ -23,8 +32,9 @@ export function createSettlementRecorder(options: {
   highLoadFlushMs: number;
   track: (work: Promise<void>) => void;
 }) {
-  const { db, journal, dbProbe, maxBatchSize, lowLoadFlushMs, highLoadFlushMs, track } = options;
+  const { db, journal, dbProbe, maxBatchSize, highLoadFlushMs, track } = options;
   const coalesceDelayMs = Math.min(2, highLoadFlushMs);
+  const postRedisWindowMs = options.lowLoadFlushMs > 0 ? POST_REDIS_GRACE_MS : 0;
   const persist = async (
     entries: Parameters<typeof savePendingBatch>[1],
     mode: "checkpoint" | "final",
@@ -38,6 +48,39 @@ export function createSettlementRecorder(options: {
     }
   };
 
+  function allowWalletCommit(batch: readonly FinalWrite[], windowMs: number) {
+    let left = 0;
+    for (let i = 0; i < batch.length; i++) {
+      const handle = batch[i]!.handle;
+      if (!handle) continue;
+      if (handle.expedited) return;
+      if (!handle.committed) left++;
+    }
+    if (!left) return;
+    return new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(deadline);
+        for (let i = 0; i < batch.length; i++) {
+          const handle = batch[i]!.handle;
+          if (handle && handle.wake === wake) handle.wake = undefined;
+        }
+        resolve();
+      };
+      const wake = (urgent: boolean) => {
+        if (done) return;
+        if (urgent || --left <= 0) finish();
+      };
+      const deadline = setTimeout(finish, windowMs);
+      for (let i = 0; i < batch.length; i++) {
+        const handle = batch[i]!.handle;
+        if (handle && !handle.committed) handle.wake = wake;
+      }
+    });
+  }
+
   const pending = createCoalescingWriteQueue<
     FinalWrite & {
       recoverAfterMs: number;
@@ -46,62 +89,78 @@ export function createSettlementRecorder(options: {
   >({
     maxBatchSize: maxBatchSize * 2,
     coalesceDelayMs: highLoadFlushMs,
-    singleFlight: true,
+    maxConcurrent: 2,
     track,
     write: async (batch) => {
-      const saved = await persist(batch, "final");
-      for (const { item, resolve } of batch) resolve(saved?.has(item) ? "durable" : "redis");
+      const outstanding = batch.filter(({ handle }) => !handle?.committed);
+      const saved = outstanding.length ? await persist(outstanding, "final") : undefined;
+      for (const { item, resolve } of batch) {
+        resolve(saved?.has(item) ? "durable" : outstanding.length ? "redis_pg" : "redis");
+      }
     },
   });
 
-  const recordBatch = async (
-    items: readonly SettlementItem[],
-    delayMs: number,
-  ): Promise<Recording[]> => {
-    if (!journal) return items.map(() => "none");
+  const record = async (batch: readonly FinalWrite[], delayMs: number, initial: boolean) => {
     const recoverAfterMs = Date.now() + delayMs;
     try {
-      await journal.record(items, recoverAfterMs);
+      await journal!.record(
+        batch.map(({ item }) => item),
+        recoverAfterMs,
+      );
     } catch {
-      return items.map(() => "none");
+      for (const entry of batch) entry.resolve("none");
+      return;
     }
-    return Promise.all(
-      items.map(
-        (item) =>
-          new Promise<Recording>((resolve) => {
-            pending.push({ item, recoverAfterMs, refused: delayMs === REFUSED_RETRY_MS, resolve });
-          }),
-      ),
-    );
+    if (initial && postRedisWindowMs) {
+      await allowWalletCommit(batch, postRedisWindowMs);
+    }
+    for (const entry of batch) {
+      if (initial && entry.handle?.committed) entry.resolve("redis");
+      else pending.push({ ...entry, recoverAfterMs, refused: delayMs === REFUSED_RETRY_MS });
+    }
   };
 
   const initial = createCoalescingWriteQueue<FinalWrite>({
     maxBatchSize,
+    initialDelayMs: options.lowLoadFlushMs,
     coalesceDelayMs,
-    initialDelayMs: lowLoadFlushMs,
-    highLoadThreshold: 2,
     track,
-    write: async (batch) => {
-      const states = await recordBatch(
-        batch.map(({ item }) => item),
-        RECOVERY_LEASE_MS,
-      );
-      for (const [i, entry] of batch.entries()) entry.resolve(states[i]!);
-    },
+    write: (batch) => record(batch, RECOVERY_LEASE_MS, true),
   });
 
-  const checkpoints = createCoalescingWriteQueue<{
+  type StreamWrite = {
     item: SettlementItem;
     final: boolean;
     resolve: (result: boolean | undefined) => void;
-  }>({
+  };
+
+  const holds = createCoalescingWriteQueue<{ finals: StreamWrite[]; recoverAfterMs: number }>({
+    maxBatchSize: 1,
+    maxConcurrent: 4,
+    coalesceDelayMs: 0,
+    track,
+    write: async (groups) => {
+      const { finals, recoverAfterMs } = groups[0]!;
+      try {
+        await journal!.finalizeHolds?.(
+          finals.map(({ item }) => item),
+          recoverAfterMs,
+        );
+      } finally {
+        for (const entry of finals) entry.resolve(true);
+      }
+    },
+  });
+
+  const checkpoints = createCoalescingWriteQueue<StreamWrite>({
     maxBatchSize,
+    maxConcurrent: 4,
     coalesceDelayMs,
     track,
     write: async (batch) => {
-      let stored: readonly boolean[] = [];
+      const recoverAfterMs = Date.now() + RECOVERY_LEASE_MS;
+      let stored: boolean[] | undefined;
       try {
-        const recoverAfterMs = Date.now() + RECOVERY_LEASE_MS;
         const writable = await journal!.writeStreams(batch, recoverAfterMs);
         const saved = await persist(
           batch.flatMap(({ item, final }, i) =>
@@ -109,24 +168,48 @@ export function createSettlementRecorder(options: {
           ),
           "checkpoint",
         );
-        if (!saved) return;
-        const confirmedFinals = batch
-          .filter((entry, idx) => entry.final && writable[idx] && saved.has(entry.item))
-          .map((entry) => entry.item);
-        if (confirmedFinals.length > 0) {
-          await journal!.finalizeHolds?.(confirmedFinals, recoverAfterMs).catch(() => undefined);
-        }
-        stored = batch.map((entry, idx) => Boolean(writable[idx]) && saved.has(entry.item));
+        if (saved) stored = batch.map(({ item }, i) => Boolean(writable[i]) && saved.has(item));
       } finally {
-        for (const [idx, entry] of batch.entries()) entry.resolve(stored[idx]);
+        for (const [i, entry] of batch.entries()) {
+          if (!entry.final || !stored?.[i]) entry.resolve(stored?.[i]);
+        }
       }
+      const finals = batch.filter((entry, i) => entry.final && stored?.[i]);
+      if (finals.length) holds.push({ finals, recoverAfterMs });
     },
   });
 
   return {
-    recordBatch,
-    recordFinal: (item: SettlementItem) =>
-      new Promise<Recording>((resolve) => initial.push({ item, resolve })),
+    recordBatch: async (items: readonly SettlementItem[], delayMs: number) => {
+      if (!journal) return items.map(() => "none" as const);
+      const batch = items.map((item) => ({ item, ...Promise.withResolvers<Recording>() }));
+      await record(batch, delayMs, false);
+      return Promise.all(batch.map((entry) => entry.promise));
+    },
+    markCommitted(handle: FinalRecordHandle | undefined) {
+      if (!handle || handle.committed) return;
+      handle.committed = true;
+      handle.wake?.(false);
+    },
+    expedite(handle: FinalRecordHandle | undefined) {
+      if (!handle || handle.committed || handle.expedited) return;
+      handle.expedited = true;
+      handle.wake?.(true);
+    },
+    recordFinal(item: SettlementItem, onDurable?: () => void) {
+      const handle: FinalRecordHandle = { committed: false, expedited: false, wake: undefined };
+      const promise = new Promise<Recording>((resolve) =>
+        initial.push({
+          item,
+          handle,
+          resolve(state) {
+            if (state === "durable") onDurable?.();
+            resolve(state);
+          },
+        }),
+      );
+      return { promise, handle };
+    },
     writeStream: (item: SettlementItem, final: boolean) =>
       new Promise<boolean | undefined>((resolve) => {
         if (!journal) return resolve(undefined);
@@ -136,6 +219,7 @@ export function createSettlementRecorder(options: {
       initial.flush();
       pending.flush();
       checkpoints.flush();
+      holds.flush();
     },
   };
 }

@@ -34,3 +34,16 @@ describe("formula custom metrics", () => {
     });
   });
 });
+
+test.each([1, 6, 7, 12, 13, 17, 18])(
+  "property: numeric and decimal measurements retain the same positive unit at scale %i",
+  (scale) => {
+    const literal = "0." + "0".repeat(scale - 1) + "1";
+    const extractor = { name: "time", path: "v", source: "response", ceiling: "1" } as const;
+    for (const value of [literal, Number(literal)]) {
+      expect(extractCustomMetrics({ v: value }, [extractor], "response")).toEqual({
+        time: literal,
+      });
+    }
+  },
+);

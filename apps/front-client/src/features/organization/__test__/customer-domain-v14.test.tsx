@@ -1,4 +1,5 @@
 import '@/styles/index.css'
+import { emptyCache } from '@/test-utils/cache-usage'
 import { clientServer, testSession } from '@/test-utils/client-server'
 import { renderApp } from '@/test-utils/render-app'
 import { resetCurrencyRegistry } from '@gateway/console-ui/lib/currency-registry'
@@ -158,6 +159,7 @@ function seedDualAccountWorkspace(
         error_count: '0',
         input_tokens: '0',
         output_tokens: '0',
+        ...emptyCache,
         customer_cost_atoms: '0',
         refunded_atoms: '0',
       },
@@ -209,6 +211,7 @@ function seedDualAccountWorkspace(
         error_count: '0',
         input_tokens: '0',
         output_tokens: '0',
+        ...emptyCache,
         customer_cost_atoms: '0',
         refunded_atoms: '0',
       },
@@ -247,6 +250,7 @@ function seedDualAccountWorkspace(
         error_count: '0',
         input_tokens: '1000',
         output_tokens: '500',
+        ...emptyCache,
         customer_cost_atoms: '25000000000',
         refunded_atoms: '0',
         net_cost_atoms: '25000000000',
@@ -264,6 +268,7 @@ function seedDualAccountWorkspace(
           error_count: '0',
           input_tokens: '1000',
           output_tokens: '500',
+          ...emptyCache,
           customer_cost_atoms: '25000000000',
           refunded_atoms: '0',
           net_cost_atoms: '25000000000',

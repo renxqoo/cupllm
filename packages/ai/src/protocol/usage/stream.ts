@@ -9,16 +9,21 @@ import type {
 import type { StreamNonTextOutput } from "../ir/stream.ts";
 import { createGeminiStreamUsage } from "./gemini-stream.ts";
 import { fetchedUrls, hostedItemDimension } from "./hosted-tools.ts";
-import { hasPositivePromptCache, retainInputEvidence, withoutPromptPartition } from "./input.ts";
+import {
+  providerInputs,
+  hasPositivePromptCache,
+  retainInputEvidence,
+  withoutPromptPartition,
+} from "./input.ts";
 import { createOpenAIStreamTotals } from "./openai-totals.ts";
 import { isUsageConflict, preferReliableUsage, recoverFrameUsage } from "./recover.ts";
-import { createHostedToolHistory } from "./tool-outputs.ts";
+import { createHostedToolHistory, recordHostedCall } from "./tool-outputs.ts";
 import {
   assertCompleteCacheWriteUsage,
-  clearCacheWriteUsage,
+  applyCacheWriteSnapshot,
   completeFinalTokenUsage,
   extractStreamUsage,
-  extractUsage,
+  extractFrameUsage,
   mergeStreamCacheWrites,
   openAIStreamUsageTotal,
   usageTotalConflict,
@@ -29,6 +34,25 @@ const FINAL_USAGE_FRAME = { finalUsageFrame: true } as const;
 const FINAL_OUTPUT_FRAME = { finalUsageFrame: true, finalOutputUsageFrame: true } as const;
 const INLINE_CHAT_USAGE_FRAME = { inlineChatUsageFrame: true } as const;
 
+type UsageEvent = {
+  type?: string;
+  terminal: boolean;
+  messageStopUsage: boolean;
+  ignoreOutputUsage: boolean;
+  outputChunks: number;
+  reportChatOutputSample: boolean;
+  aliasedCacheWrites?: Usage | undefined;
+  aliasedUsage?: Usage | undefined;
+};
+
+type UsageFrame = {
+  replaceInputUsage?: true;
+  finalUsageFrame?: true;
+  finalOutputUsageFrame?: true;
+  inlineChatUsageFrame?: true;
+  chatOutputSample?: string;
+};
+
 export class StreamUsage {
   usage: Usage | undefined;
   outputUsageFinality: "explicit" | "inline" | undefined;
@@ -38,7 +62,7 @@ export class StreamUsage {
   private readonly geminiUsage: ReturnType<typeof createGeminiStreamUsage> | undefined;
   private openAITotals: ReturnType<typeof createOpenAIStreamTotals> | undefined;
   private completedTools: ReturnType<typeof createHostedToolHistory> | undefined;
-  private readonly fetchedUrls = new Set<string>();
+  private readonly seenToolIdentities = new Set<string>();
   private readonly startedCalls = new Map<HostedToolDimension, number>();
   private usesAliasedCacheWrites = false;
   private chatCompleted = false;
@@ -77,12 +101,16 @@ export class StreamUsage {
     }
   }
 
+  private get observedFloor(): bigint | undefined {
+    const pending = this.geminiUsage?.provisionalFloor;
+    return pending !== undefined &&
+      (this.maxOutputFloor === undefined || pending > this.maxOutputFloor)
+      ? pending
+      : this.maxOutputFloor;
+  }
+
   get outputTokenFloor(): string | undefined {
-    if (this.conflict) return this.maxOutputFloor?.toString();
-    const current = this.currentNormalOutputFloor();
-    if (this.maxOutputFloor === undefined) return current;
-    if (current === undefined) return this.maxOutputFloor.toString();
-    return BigInt(current) >= this.maxOutputFloor ? current : this.maxOutputFloor.toString();
+    return this.observedFloor?.toString();
   }
 
   settlementUsage(usage = this.usage): Usage | undefined {
@@ -141,45 +169,38 @@ export class StreamUsage {
     return { finalUsageFrame, inlineChatUsageFrame };
   }
 
-  recover(
-    body: Record<string, unknown>,
-    event: {
-      terminal: boolean;
-      messageStopUsage: boolean;
-      ignoreOutputUsage: boolean;
-      outputChunks: number;
-    },
-  ):
-    | {
-        finalUsageFrame?: true;
-        inlineChatUsageFrame?: true;
-      }
-    | undefined {
+  private recover(body: Record<string, unknown>, event: UsageEvent): UsageFrame | undefined {
     const { finalUsageFrame, inlineChatUsageFrame } = this.classifyFrame(body, event);
     const frame = finalUsageFrame
       ? FINAL_USAGE_FRAME
       : inlineChatUsageFrame
         ? INLINE_CHAT_USAGE_FRAME
         : undefined;
-    const priorGeminiReasoning = this.kind === "gemini" ? this.usage?.reasoning_tokens : undefined;
-    const { usage: raw, hasFrameThoughts } = recoverFrameUsage(
+    const {
+      usage: raw,
+      hasFrameThoughts,
+      geminiTotal,
+    } = recoverFrameUsage(
       body,
       this.kind,
       this.options.cachePartition,
-      priorGeminiReasoning,
+      this.usage,
+      finalUsageFrame && this.geminiUsage
+        ? { total: this.geminiUsage.total, hasOutput: this.outputUsageFinality !== undefined }
+        : undefined,
     );
+    this.geminiUsage?.observeRecovery(finalUsageFrame ? geminiTotal : undefined, hasFrameThoughts);
     if (!raw) return frame;
     if (event.ignoreOutputUsage) {
       delete raw.output_tokens;
       delete raw.reasoning_tokens;
     }
-    if (this.geminiUsage && hasFrameThoughts) {
-      this.geminiUsage.observeRecoveredThoughts();
-    }
     if (raw.output_tokens !== undefined) {
-      const regressed =
-        this.maxOutputFloor !== undefined && BigInt(raw.output_tokens) < this.maxOutputFloor;
-      this.recordOutputFloor(raw.output_tokens);
+      const confirmed =
+        this.geminiUsage?.confirmedFloor(raw, raw.output_tokens) ?? raw.output_tokens;
+      const floor = this.observedFloor;
+      const regressed = floor !== undefined && BigInt(raw.output_tokens) < floor;
+      this.recordOutputFloor(confirmed);
       const invalidFinal =
         regressed ||
         (raw.output_tokens === "0" && event.outputChunks > 0) ||
@@ -211,7 +232,6 @@ export class StreamUsage {
   }
 
   assertUsageTotal(usage: Usage | undefined): void {
-    assertCompleteCacheWriteUsage(usage, this.kind, this.options.cachePartition);
     if (usageTotalConflicts(usage, this.reportedTotal)) {
       this.usageFailed = true;
       throw usageTotalConflict(this.kind);
@@ -219,6 +239,9 @@ export class StreamUsage {
   }
 
   completeUsage(usage: Usage | undefined): Usage | undefined {
+    assertCompleteCacheWriteUsage(usage, this.kind, this.options.cachePartition);
+    if (this.usage && providerInputs.get(this.usage)?.pending12h !== undefined)
+      throw usageTotalConflict("openai");
     const completed = completeFinalTokenUsage(
       usage,
       this.reportedTotal,
@@ -288,27 +311,26 @@ export class StreamUsage {
     clearStreamMediaUsage(this.usage, nonText);
   }
 
-  consume(
-    body: Record<string, unknown>,
-    event: {
-      type?: string;
-      terminal: boolean;
-      messageStopUsage: boolean;
-      ignoreOutputUsage: boolean;
-      outputChunks: number;
-      reportChatOutputSample: boolean;
-      aliasedCacheWrites?: Usage | undefined;
-      aliasedUsage?: Usage | undefined;
-    },
-  ):
-    | {
-        replaceInputUsage?: true;
-        finalUsageFrame?: true;
-        finalOutputUsageFrame?: true;
-        inlineChatUsageFrame?: true;
-        chatOutputSample?: string;
-      }
-    | undefined {
+  consume(body: Record<string, unknown>, event: UsageEvent): UsageFrame | undefined {
+    let frame: UsageFrame | undefined;
+    try {
+      if (this.source === "responses" && this.kind === "openai")
+        body = (this.completedTools ??= createHostedToolHistory())(
+          body,
+          event.type ?? "",
+          event.terminal,
+        );
+      if (!this.conflict) frame = this.consumeUsage(body, event);
+    } catch (error) {
+      if (!isUsageConflict(error)) throw error;
+      this.reportUsageConflict(error);
+    }
+    if (this.conflict) frame = this.recover(body, event);
+    this.countHostedCalls(body, event.type);
+    return frame;
+  }
+
+  private consumeUsage(body: Record<string, unknown>, event: UsageEvent): UsageFrame | undefined {
     const hasAliasedOutput = event.aliasedUsage?.output_tokens !== undefined;
     const hasAliasedInput = event.aliasedUsage?.input_tokens !== undefined;
     const hasAliasedCache = event.aliasedUsage?.cached_input_tokens !== undefined;
@@ -318,14 +340,6 @@ export class StreamUsage {
       !hasAliasedCache &&
       this.source === "chat" &&
       this.outputUsageFinality === "explicit";
-    const usageBody =
-      this.source === "responses" && this.kind === "openai"
-        ? (this.completedTools ??= createHostedToolHistory())(
-            body,
-            event.type ?? "",
-            event.terminal,
-          )
-        : body;
     const { finalUsageFrame, inlineChatUsageFrame } = this.classifyFrame(body, event);
     const hasFinalUsage = finalUsageFrame || inlineChatUsageFrame;
     const partitionedChat =
@@ -338,7 +352,7 @@ export class StreamUsage {
     }
     const pairedFrame = partitionedChat && hasFinalUsage;
     const terminal = pairedFrame
-      ? extractUsage(body, this.kind, undefined, this.options.cachePartition)
+      ? extractFrameUsage(body, this.kind, undefined, this.options.cachePartition)
       : undefined;
     let replaceInputUsage = false;
     if (pairedFrame) {
@@ -355,7 +369,7 @@ export class StreamUsage {
       }
     }
     const { payload, usage, envelope } = extractStreamUsage(
-      usageBody,
+      body,
       this.source,
       this.kind,
       this.usage,
@@ -375,8 +389,7 @@ export class StreamUsage {
       );
       if (cacheWrites) {
         reported ??= this.usage ? retainInputEvidence(this.usage, { ...this.usage }) : {};
-        clearCacheWriteUsage(reported);
-        Object.assign(reported, cacheWrites);
+        applyCacheWriteSnapshot(reported, cacheWrites);
       }
     }
     if (event.ignoreOutputUsage && reported) {
@@ -386,7 +399,14 @@ export class StreamUsage {
     const fresh = pairedFrame
       ? terminal
       : partitionedChat || hasFinalUsage || event.reportChatOutputSample
-        ? extractUsage(payload, this.kind, undefined, this.options.cachePartition, true, envelope)
+        ? extractFrameUsage(
+            payload,
+            this.kind,
+            undefined,
+            this.options.cachePartition,
+            true,
+            envelope,
+          )
         : undefined;
     if (partitionedChat && !hasFinalUsage && (fresh || event.aliasedUsage)) {
       this.openAITotals ??= createOpenAIStreamTotals();
@@ -459,7 +479,6 @@ export class StreamUsage {
       event.outputChunks,
       inlineChatUsageFrame,
     );
-    this.countHostedCalls(body, event.type);
     const frame = finalUsageFrame
       ? confirmsOutput
         ? FINAL_OUTPUT_FRAME
@@ -481,16 +500,30 @@ export class StreamUsage {
 
   private countHostedCalls(body: Record<string, unknown>, type: string | undefined): void {
     if (this.kind === "gemini") {
-      for (const url of fetchedUrls(body)) this.fetchedUrls.add(url);
-      if (this.fetchedUrls.size) this.startedCalls.set("web_fetch_calls", this.fetchedUrls.size);
-    } else if (this.kind === "anthropic" && type === "content_block_start") {
-      const dimension = hostedItemDimension(optionalObject(body.content_block).type);
-      if (dimension) this.startedCalls.set(dimension, (this.startedCalls.get(dimension) ?? 0) + 1);
+      for (const url of fetchedUrls(body)) this.seenToolIdentities.add(url);
+      if (this.seenToolIdentities.size)
+        this.startedCalls.set("web_fetch_calls", this.seenToolIdentities.size);
+    } else if (this.kind === "anthropic") {
+      if (type === "content_block_start") this.countHostedBlock(body.content_block);
+      if (type === "message_start") {
+        const { content } = optionalObject(body.message);
+        if (Array.isArray(content))
+          for (const block of content) {
+            const { id } = optionalObject(block);
+            if (typeof id === "string" && id.trim()) this.countHostedBlock(block);
+          }
+      }
     }
     if (!this.startedCalls.size) return;
     const counted: Usage = { ...this.usage };
     for (const [dimension, calls] of this.startedCalls) counted[dimension] = String(calls);
     this.usage = this.usage ? retainInputEvidence(this.usage, counted) : counted;
+  }
+
+  private countHostedBlock(value: unknown) {
+    const { type, id } = optionalObject(value);
+    const dimension = hostedItemDimension(type);
+    if (dimension) recordHostedCall(this.startedCalls, this.seenToolIdentities, dimension, id);
   }
 
   observeChatDelta(plain: boolean, hasText: boolean) {
@@ -580,8 +613,10 @@ export class StreamUsage {
       else if (inlineChatFrame) this.inlineChatOutputUsage = freshOutput;
     }
     this.usage = reported;
-    this.recordOutputFloor(this.currentNormalOutputFloor());
-    this.recordOutputFloor(reported.output_tokens);
+    if (this.geminiUsage) {
+      const output = this.currentNormalOutputFloor() ?? reported.output_tokens;
+      this.recordOutputFloor(this.geminiUsage.confirmedFloor(reported, output));
+    } else this.recordOutputFloor(reported.output_tokens);
     this.recordOutputFloor(reported.reasoning_tokens);
     return finalUsageFrame && freshOutput !== undefined;
   }

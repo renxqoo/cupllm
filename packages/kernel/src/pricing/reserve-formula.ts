@@ -3,7 +3,7 @@ import type { ReservationOutputBound } from "../reservation.ts";
 import type { CompiledSnapshot } from "./compile-snapshot.ts";
 import { scaleAtomsToMajorRational, scaleMajorRationalToAtoms } from "./formula-eval.ts";
 import { evaluateFormulaReservationMajor } from "./formula-interval.ts";
-import { ceilRational, multiplyRational, ZERO_RATIONAL } from "./rational.ts";
+import { ceilRational, compareRational, multiplyRational, ZERO_RATIONAL } from "./rational.ts";
 import type { SnapshotReservationMeasurement, SnapshotReservationQuote } from "./types.ts";
 
 export function quoteFormulaReservation(
@@ -37,15 +37,19 @@ export function quoteFormulaReservation(
       compiled.baseCurrencyDecimals,
     );
   }
-  const reserveMajor = evaluateFormulaReservationMajor({
-    formula,
+  const context = {
     ceilings: card.raw.ceilings,
     measurement,
     outputBound,
     runtimeContext: snapshot.formula_context,
     supplierReserveMajor,
-  });
-  const clampedMajor = reserveMajor.numerator < 0n ? ZERO_RATIONAL : reserveMajor;
+  };
+  const reserveMajor = evaluateFormulaReservationMajor({ ...context, formula });
+  const automatic = formula.reserveExpr
+    ? evaluateFormulaReservationMajor({ ...context, formula: { ...formula, reserveExpr: null } })
+    : reserveMajor;
+  const upper = compareRational(automatic, reserveMajor) > 0 ? automatic : reserveMajor;
+  const clampedMajor = upper.numerator < 0n ? ZERO_RATIONAL : upper;
   const totalBaseAtoms = scaleMajorRationalToAtoms(
     clampedMajor,
     snapshot.base_currency,

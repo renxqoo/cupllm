@@ -113,6 +113,7 @@ describe("v6 field-trial billing, wallet breakdown, observability, and allocatio
             cache_read_tokens: "0",
             cache_write_5m_tokens: "0",
             cache_write_1h_tokens: "0",
+            cache_write_12h_tokens: "0",
             reasoning_tokens: "0",
             media_units: "0",
             customer_currency: "CNY",
@@ -141,6 +142,7 @@ describe("v6 field-trial billing, wallet breakdown, observability, and allocatio
             cache_read_tokens: "0",
             cache_write_5m_tokens: "0",
             cache_write_1h_tokens: "0",
+            cache_write_12h_tokens: "0",
             reasoning_tokens: "0",
             media_units: "0",
             customer_currency: "CNY",
@@ -428,6 +430,10 @@ describe("v6 field-trial billing, wallet breakdown, observability, and allocatio
             error_count: "1",
             gateway_rejected_count: "6",
             input_tokens: "500",
+            cache_read_tokens: "0",
+            cache_write_5m_tokens: "7",
+            cache_write_1h_tokens: "5",
+            cache_write_12h_tokens: "9007199254740993",
             output_tokens: "100",
             customer_cost_atoms: "1200",
             refunded_atoms: "0",
@@ -470,8 +476,11 @@ describe("v6 field-trial billing, wallet breakdown, observability, and allocatio
             request_count: "10",
             error_count: "2",
             input_tokens: "1000",
-            output_tokens: "500",
             cache_read_tokens: "0",
+            cache_write_5m_tokens: "7",
+            cache_write_1h_tokens: "5",
+            cache_write_12h_tokens: "9007199254740993",
+            output_tokens: "500",
             reasoning_tokens: "0",
             customer_cost_atoms: "100000000",
             refunded_atoms: "0",
@@ -494,8 +503,11 @@ describe("v6 field-trial billing, wallet breakdown, observability, and allocatio
             request_count: "8",
             error_count: "1",
             input_tokens: "800",
-            output_tokens: "200",
             cache_read_tokens: "0",
+            cache_write_5m_tokens: "7",
+            cache_write_1h_tokens: "5",
+            cache_write_12h_tokens: "9007199254740993",
+            output_tokens: "200",
             reasoning_tokens: "0",
             customer_cost_atoms: "5000",
             refunded_atoms: "0",
@@ -575,6 +587,13 @@ describe("v6 field-trial billing, wallet breakdown, observability, and allocatio
       timeseries: { day: string; gateway_rejected_count: string }[];
       totals: { error_count: string; gateway_rejected_count: string; total_error_count: string };
     };
+    const writes = {
+      cache_write_5m_tokens: "7",
+      cache_write_1h_tokens: "5",
+      cache_write_12h_tokens: "9007199254740993",
+    };
+    expect(tsBody.totals).toMatchObject(writes);
+    expect(tsBody.timeseries[0]).toMatchObject(writes);
     expect(tsBody.timeseries).toHaveLength(2);
     expect(tsBody.timeseries[0]?.gateway_rejected_count).toBe("4");
     expect(tsBody.timeseries[1]?.day).toBe("2026-12-24");
@@ -590,6 +609,7 @@ describe("v6 field-trial billing, wallet breakdown, observability, and allocatio
     const clientSummary = (await clientSummaryRes.json()) as {
       totals: { error_count: string; gateway_rejected_count: string; total_error_count: string };
     };
+    expect(clientSummary.totals).toMatchObject(writes);
     expect(clientSummary.totals.error_count).toBe("1");
     expect(clientSummary.totals.gateway_rejected_count).toBe("11");
     expect(clientSummary.totals.total_error_count).toBe("12");
@@ -602,6 +622,7 @@ describe("v6 field-trial billing, wallet breakdown, observability, and allocatio
     });
     expect(memberReport.items[0]?.gateway_rejected_count).toBe("6");
     expect(memberReport.items[0]?.allocation_overspent_atoms).toBe("200");
+    expect(memberReport.totals).toMatchObject(writes);
     expect(memberReport.totals.gateway_rejected_count).toBe("6");
     await apps.close();
   });

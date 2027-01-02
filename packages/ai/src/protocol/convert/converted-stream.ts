@@ -70,14 +70,19 @@ export class ConvertedStream implements StreamSink {
   }
 
   complete(
-    usage: Usage | undefined,
+    readUsage: () => Usage | undefined,
     citations: readonly UrlCitation[],
     startUsage: Usage | undefined,
     endsStream: boolean,
   ): Uint8Array[] {
     return [
       ...this.start(startUsage),
-      ...this.writer.complete(settleFinish(this.finish, this.called), usage, citations, endsStream),
+      ...this.writer.complete(
+        settleFinish(this.finish, this.called),
+        readUsage,
+        citations,
+        endsStream,
+      ),
     ];
   }
 

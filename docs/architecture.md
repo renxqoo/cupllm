@@ -49,7 +49,8 @@ Streaming and unary responses use a **full dual-channel delivery and asynchronou
 
 - **User delivery channel**: Evaluates zero-I/O hold coverage (`isCoveredByHold`) against the live in-memory `HoldLedger` (tracking monotonic authorized cost/segment watermarks and a pessimistic `pendingShrinkCeilingAtoms` bound during in-flight input-hold shrinks). While cumulative cost (including segmented output generation bounds) fits within the effective admitted hold, SSE frames are delivered directly to the client without waiting on Redis or PostgreSQL. Whenever cumulative cost exceeds the effective hold, delivery synchronizes on `checkpoints.save()` (bypassing the background throttle) to expand the Redis hold and persist the checkpoint before releasing further output.
 - **Background checkpoint channel (short-stream skip & transient jitter tolerance)**: Triggered asynchronously (`checkpoints.notify()`) with at most one in-flight write per stream. The first covered notification records `firstNotifyAtMs` and waits the `min(100 ms, intervalMs)` throttle window: short streams completing in `<100 ms` cancel the timer on `close()` with **0 intermediate checkpoints** and proceed directly to final settlement, while long streams (`>=100 ms`) persist their first cumulative recovery anchor at `100 ms` and coalesce subsequent covered updates via latest-wins at ≤100 ms cadence with an idle `unref` timer renewing the hold lease. Uncovered hold expansions (`checkpoints.save()`) and service-relay first-byte checkpoints execute synchronously without the 100 ms delay and fail immediately on the first error. During covered background checkpoints, `HOLD_EXHAUSTED` trips delivery immediately, whereas transient storage failures (`billing_unavailable`) retry up to 3 consecutive failures at the `min(100 ms, intervalMs)` throttle cadence (reporting `stream_checkpoint_retry`) before tripping the stream and aborting subsequent delivery.
-- **Bounded asynchronous final settlement & automatic backpressure**: Admission already locks funds via an atomic Redis hold. On unary completion or after closing the stream checkpoint channel (`checkpoints.close()` clears timers and drains at most one in-flight checkpoint), when PostgreSQL is healthy and in-flight settlement backlog is below the bounded watermark (`settlementBatcher.acceptsAsyncDelivery() === true`, i.e., `!dbProbe.isDown() && pendingCount < max(1024, maxBatchSize * lanes)`), Gateway waits for the first of a committed wallet result and a recovery acknowledgment. Recovery acknowledgment requires a successful Redis journal write and an accepted PostgreSQL pending row for the same request, organization and charge. Each batch member needs its own receipt. A failed or skipped write leaves the answer waiting for durable renewal or wallet commit. The two paths use atomic Redis AOF finalization (`RECORD_FINAL_BATCH`: durable pending-settlement journal write plus immediate release of 4-dimension concurrency, 2-phase TPM refund, and shrinking/pinning the active hold to exact `actualCostAtoms` with `weight=0` — or `CHECKPOINT_BATCH` + `savePendingBatch` ownership confirmation + `finalizeHolds` for checkpointed streams). The pending-record write is independent of the wallet transaction. A slow pending-record write can delay asynchronous delivery. Redis admission balances, concurrency slots, and TPM counters are therefore immediately exact before HTTP 200 is returned, while PostgreSQL ledger visibility (`usage_charges`, `wallets.cash_atoms`, `/v1/generation`) converges asynchronously within ~1–15 ms via adaptive micro-batches, followed by monotonic `balance_version` Redis calibration, recovery journal cleanup, metrics/system event recording, hold-renewal stop, and full drain on graceful shutdown (`gateway.close()`). If Redis journaling fails, stream ownership (`savePendingBatch`) fails, PostgreSQL is marked down (`dbProbe.isDown()`), or `pendingCount >= maxAsyncPending`, Gateway automatically falls back to synchronous PostgreSQL commit / backpressure (returning HTTP `503` or an SSE error frame if unrecorded settlement fails, and preserving any journal- or recovery-owned hold).
+- **Final settlement under load** requires either a committed charge or a recovery receipt for the individual request. A receipt covers both the Redis journal and the matching PostgreSQL pending row. A stream with checkpoints must confirm ownership before it can finish. Up to four batches of stream records per gateway can be in progress at once. The next queued batch starts when a writer finishes.
+- **Backpressure** begins when the database probe marks PostgreSQL unavailable or the pending count reaches `max(1024, maxBatchSize * lanes)`. A stream can send its success marker on a durable receipt while retaining the request slot until the settlement promise completes. The body budget is released when the response owner finishes. A backpressured unary response waits for settlement first and can accept a durable receipt after `SETTLEMENT_TIMEOUT_MS`. On unconfirmed failure the gateway reports an HTTP or SSE error and preserves recovery-owned holds. Shutdown drains tracked work. See [delivery and recovery](./billing-and-database.md) for retry and synchronization semantics.
 
 ```mermaid
 sequenceDiagram
@@ -81,13 +82,16 @@ sequenceDiagram
     end
   end
   GW->>GW: Close checkpoints & drain <=1 in-flight checkpoint before final submit
-  alt PG healthy & pendingCount < maxAsyncPending & Redis/stream journal ok (acceptsAsyncDelivery = true)
-    GW->>Redis: Atomic RECORD_FINAL_BATCH (durable AOF journal + release 4-dim concurrency/TPM + pin hold to actualCostAtoms, weight=0)
+  alt Stream or async delivery available
+    GW->>Redis: Record final journal or update owned stream checkpoint
     GW->>PG: Upsert pending_settlements and check each returned request
     GW--)PG: Concurrent wallet and usage_charges transaction
-    GW-->>Client: Deliver body or terminal DONE on accepted pending row or wallet commit
+    GW-->>Client: Deliver on confirmed handoff or commit, report failure otherwise
+    opt Backpressured stream
+      GW->>GW: Keep admission slot until settlement completes
+    end
     GW--)Redis: Remove weight=0 hold & calibrate monotonic balance_version (drained on graceful shutdown)
-  else Redis journal failed, stream ownership failed, databaseDown, or pendingCount >= maxAsyncPending
+  else Backpressured unary response
     GW->>PG: Synchronous micro-batch settlement / ownership confirmation (503 / SSE error on unrecorded failure)
     GW->>Redis: Calibrate committed balances or keep recovery-owned holds
     GW-->>Client: Deliver only on durable confirmation, otherwise 503 or SSE billing error
@@ -122,7 +126,7 @@ flowchart TD
   db["@gateway/db (PG 17 migrations, Drizzle, partitions, archive)"]
   billing["@gateway/billing (QuotaGuard Lua, micro-batch settlement, I1–I6)"]
   payments["@gateway/payments (Stripe, Alipay, WeChat, EPay, invoices)"]
-  providers["@gateway/providers (31 presets, PII guard, probes, price sync)"]
+  providers["@gateway/providers (33 presets, PII guard, probes, price sync)"]
   ui["@gateway/console-ui (shared React UI primitives & form/table kit)"]
 
   kernel --> ai
@@ -160,7 +164,7 @@ flowchart TD
 - **`packages/db`**: Single PostgreSQL 17 schema (16 checksummed migrations embedded in the binary), Drizzle definitions, pool presets, monthly partition runway helpers, and verified cold-month archival/drop.
 - **`packages/billing`**: Redis Lua ZSET+HASH `QuotaGuard` (the in-memory version is a test double; services require Redis), adaptive micro-batch settlement with bounded async delivery backpressure, tiered wallet mutations, and `auditBillingConservation` (I1–I6).
 - **`packages/payments`**: Unified Payment SPI (`stripe`, `alipay`, `wechat`, `epay`), invoice generation, redeem codes, and cross-currency referral rewards.
-- **`packages/providers`**: 31 built-in pure-TS provider presets, pure-TS PII guard, moderation webhook client, channel/balance probes, async task polling, and OpenRouter/LiteLLM pricing catalog parsers.
+- **`packages/providers`**: 33 built-in pure-TS provider presets, pure-TS PII guard, moderation webhook client, channel/balance probes, async task polling, and OpenRouter/LiteLLM pricing catalog parsers.
 - **`packages/console-ui`**: Shared UI components, forms, tables, and HTTP/error helpers used by both `front-client` and `front-admin`.
 
 ---

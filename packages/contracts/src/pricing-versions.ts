@@ -14,6 +14,7 @@ import {
   quantityStringSchema,
   queryBooleanSchema,
 } from "./billing.ts";
+import { modelContextWindowSchema } from "./catalog.ts";
 import {
   cliffRuleSchema,
   dimensionCeilingsSchema,
@@ -202,7 +203,7 @@ export const previewFormulaProbeSchema = z
     usage: z
       .partialRecord(z.enum([...dimensions, "reasoning_tokens"]), quantityStringSchema)
       .default({}),
-    estimated_input_tokens: z.number().int().min(1).max(100_000_000).optional(),
+    estimated_input_tokens: modelContextWindowSchema.optional(),
     output_bound: z.number().int().min(0).max(10_000_000).optional(),
     input_characters: atomsSchema.optional(),
     images: z.number().int().min(0).max(1_000).optional(),

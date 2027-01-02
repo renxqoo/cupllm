@@ -105,6 +105,7 @@ export type UsageCharge = {
   cache_read_tokens: string
   cache_write_5m_tokens: string
   cache_write_1h_tokens: string
+  cache_write_12h_tokens: string
   reasoning_tokens: string
   media_units: string
   customer_currency: SettlementCurrency
@@ -130,6 +131,9 @@ export type UsageDailyRollup = {
   input_tokens: string
   output_tokens: string
   cache_read_tokens: string
+  cache_write_5m_tokens: string
+  cache_write_1h_tokens: string
+  cache_write_12h_tokens: string
   reasoning_tokens: string
   customer_cost_atoms: string
   refunded_atoms: string
@@ -142,6 +146,10 @@ export type UsageSummaryTotals = {
   total_error_count?: string
   input_tokens: string
   output_tokens: string
+  cache_read_tokens: string
+  cache_write_5m_tokens: string
+  cache_write_1h_tokens: string
+  cache_write_12h_tokens: string
   customer_cost_atoms: string
   refunded_atoms: string
   net_cost_atoms: string
@@ -163,6 +171,7 @@ export type UsageChartPoint = {
   output_tokens: number | string
   cached_input_tokens: number | string
   cache_write_tokens?: number | string
+  cache_write_12h_tokens?: number | string
   reasoning_tokens: number | string
 }
 

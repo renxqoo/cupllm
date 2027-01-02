@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { inspectMeteredRequestSignals } from "../../metering-attrs.ts";
+import { emptyOverrides, frame } from "../../../../../tests/support/provider-stream.ts";
+import { createProviderStream, inspectMeteredRequestSignals } from "../../index.ts";
 import { conversationItem } from "../responses/stored.ts";
 import { extractUsage } from "../usage/usage.ts";
 import { publicUsage } from "../usage/public.ts";
@@ -81,3 +82,54 @@ test("symptom: a stored MCP approval request loses the ID its answer refers to",
   expect(conversationItem(request)).toEqual(request);
   expect(conversationItem({ type: "mcp_call", id: "mcp_1" })).toEqual({ type: "mcp_call" });
 });
+
+test.each([
+  ["pages", -1],
+  ["search_units", -1],
+  ["web_search_calls", -1],
+  ["mcp_calls", 99],
+] as const)(
+  "property: invalid %s erased independent hosted tool charges from Responses streams",
+  (field, value) => {
+    const calls = [
+      { type: "mcp_call", id: "a" },
+      { type: "mcp_call", id: "b" },
+      { type: "file_search_call", id: "c" },
+    ];
+    for (const doneOnly of [true, false]) {
+      const stream = createProviderStream({
+        source: "responses",
+        target: "responses",
+        model: "public-model",
+        usageDialect: "openai",
+        overrides: emptyOverrides,
+        upstreamStatus: 200,
+        includeChatUsage: false,
+      });
+      if (doneOnly)
+        for (const [output_index, item] of calls.entries())
+          stream.consume(frame({ type: "response.output_item.done", output_index, item }), true);
+      const response = {
+        status: "completed",
+        output: doneOnly ? [] : calls,
+        usage: { input_tokens: 5, output_tokens: 7, [field]: value },
+      };
+      const { chunks } = stream.consume(frame({ type: "response.completed", response }), true);
+      stream.assertComplete();
+      const label = doneOnly ? "done events only" : "terminal snapshot only";
+      const usage = stream.billingEvidence().usage;
+      expect(stream.usageConflict?.code, label).toBe(
+        field === "mcp_calls" ? "usage_alias_conflict" : "invalid_upstream_usage",
+      );
+      expect(usage, label).toEqual({
+        input_tokens: "5",
+        output_tokens: "7",
+        file_search_calls: "1",
+        ...(field !== "mcp_calls" && { mcp_calls: "2" }),
+      });
+      expect(Buffer.concat([...chunks, ...stream.finalize()]).toString(), label).toContain(
+        "response.completed",
+      );
+    }
+  },
+);

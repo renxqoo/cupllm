@@ -322,6 +322,13 @@ async function readLineFromStdin(): Promise<string> {
   }
 }
 
+export async function preconnectSlots<T>(slots: readonly T[], connect: (slot: T) => Promise<void>) {
+  const batchSize = 16;
+  for (let i = 0; i < slots.length; i += batchSize) {
+    await Promise.all(slots.slice(i, i + batchSize).map(connect));
+  }
+}
+
 async function main(): Promise<void> {
   const cfgArg = process.argv.find((a) => a.startsWith("--config="));
   if (!cfgArg) throw new Error("--config=<path> is required");
@@ -356,11 +363,12 @@ async function main(): Promise<void> {
     return sr.frames[sr.coldCursor++ % sr.frames.length]!;
   };
 
-  await Promise.all(
-    slotRunners.map(async (sr) => {
-      sr.connRef.conn = await openKeepAliveConn(sr.port);
-    }),
-  );
+  await preconnectSlots(slotRunners, async (sr) => {
+    const probe = Buffer.from(`GET /livez HTTP/1.1\r\nHost: 127.0.0.1:${sr.port}\r\n\r\n`);
+    const result = await sendOne(sr.connRef, sr.port, probe);
+    if (result.status !== 200 || !sr.connRef.conn?.socket || sr.connRef.conn.closed)
+      throw new Error(result.error ?? "Gateway did not keep the warm-up connection open");
+  });
 
   if (cfg.warmupMs > 0) {
     const warmupEnd = performance.now() + cfg.warmupMs;

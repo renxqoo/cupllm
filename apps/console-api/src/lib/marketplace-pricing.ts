@@ -10,6 +10,7 @@ import {
   compareRational,
   compileFormulaSpec,
   compileTimeWindow,
+  hydrateModifierMatch,
   currencyDecimals as resolveCurrencyDecimals,
   DEFAULT_CURRENCY_DECIMALS,
   evaluateCompiledFormula,
@@ -94,6 +95,8 @@ export type MarketplaceDisplayRates = {
   cache_read?: string;
   cache_write_5m?: string;
   cache_write_1h?: string;
+  cache_write?: string;
+  cache_write_12h?: string;
   reasoning?: string;
   image?: string;
   video_second?: string;
@@ -339,6 +342,8 @@ export function buildMarketplaceDisplayRates(
   const cacheRead = fmt(rates.cached_input_tokens, true);
   const cacheWrite5m = fmt(rates.cache_write_5m_tokens, true);
   const cacheWrite1h = fmt(rates.cache_write_1h_tokens, true);
+  const cacheWrite = fmt(rates.cache_write_tokens, true);
+  const cacheWrite12h = fmt(rates.cache_write_12h_tokens, true);
   const reasoning = fmt(spec.reasoning_rate, true);
   const image = fmt(imgRate, false);
   const videoSecond = fmt(vidSecRate, false);
@@ -351,6 +356,8 @@ export function buildMarketplaceDisplayRates(
     cacheRead !== undefined ||
     cacheWrite5m !== undefined ||
     cacheWrite1h !== undefined ||
+    cacheWrite !== undefined ||
+    cacheWrite12h !== undefined ||
     reasoning !== undefined
   ) {
     out.rate_unit = "per_1m_tokens";
@@ -360,6 +367,8 @@ export function buildMarketplaceDisplayRates(
   if (cacheRead !== undefined) out.cache_read = cacheRead;
   if (cacheWrite5m !== undefined) out.cache_write_5m = cacheWrite5m;
   if (cacheWrite1h !== undefined) out.cache_write_1h = cacheWrite1h;
+  if (cacheWrite !== undefined) out.cache_write = cacheWrite;
+  if (cacheWrite12h !== undefined) out.cache_write_12h = cacheWrite12h;
   if (reasoning !== undefined) out.reasoning = reasoning;
   if (image !== undefined) out.image = image;
   if (videoSecond !== undefined) out.video_second = videoSecond;
@@ -443,14 +452,17 @@ function getCompiledMarketplaceTimeWindow(tw: TimeWindowContract): CompiledMarke
 export function parseMarketplaceModifiers(
   modifierRows: readonly MarketplaceModifierRow[],
   nowMs: number,
+  modelsById: ReadonlyMap<string, { publicId: string }>,
 ): ParsedMarketplaceModifier[] {
-  return modifierRows.map((row) => {
+  const modifiers: ParsedMarketplaceModifier[] = [];
+  for (const row of modifierRows) {
+    const match = hydrateModifierMatch(row.match, modelsById);
+    if (!match) continue;
     const timeWindows = parseJsonField<TimeWindowContract[]>(row.time_windows, []);
-    const match = parseJsonField<PricingModifierMatchContract>(row.match, {});
     const activeNow = timeWindows.some((tw) =>
       matchesCompiledTimeWindow(nowMs, getCompiledMarketplaceTimeWindow(tw)),
     );
-    return {
+    modifiers.push({
       id: row.id,
       name: row.name,
       layer: row.layer,
@@ -462,8 +474,9 @@ export function parseMarketplaceModifiers(
       multiplier_numerator: row.multiplier_numerator,
       multiplier_denominator: row.multiplier_denominator,
       active_now: activeNow,
-    };
-  });
+    });
+  }
+  return modifiers;
 }
 
 export function buildMarketplaceCardFxMap(

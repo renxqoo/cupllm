@@ -75,29 +75,37 @@ export function inferProbeOperation(card: RateCard): Operation {
   return inferProbeOperationFromDimensions(card.operation ?? "*", dims);
 }
 
-function buildMarginProbeUsage(
+function buildMarginProbes(
   customerCompiled: CompiledSnapshot,
   supplierCompiled: CompiledSnapshot,
-): { usage: Usage; inputCharacters?: string } {
+): { usages: Usage[]; inputCharacters?: string } {
   if (
     customerCompiled.snapshot.basis === "REQUEST_COMPLETION" ||
     supplierCompiled.snapshot.basis === "REQUEST_COMPLETION"
   ) {
-    return { usage: { requests: "1" } };
+    return { usages: [{ requests: "1" }] };
   }
   if (
     customerCompiled.snapshot.basis === "INPUT_CHARACTERS" ||
     supplierCompiled.snapshot.basis === "INPUT_CHARACTERS"
   ) {
-    return { usage: { characters: "10000" }, inputCharacters: "10000" };
+    return { usages: [{ characters: "10000" }], inputCharacters: "10000" };
   }
   const dims = new Set<Dimension>([
     ...customerCompiled.card.activeDimensions,
     ...supplierCompiled.card.activeDimensions,
+    ...(customerCompiled.card.cliff?.driver ?? []),
+    ...(supplierCompiled.card.cliff?.driver ?? []),
   ]);
   const usage: Usage = {};
   for (const dim of dims) {
     switch (dim) {
+      case "cache_write_tokens":
+      case "cache_write_5m_tokens":
+      case "cache_write_1h_tokens":
+      case "cache_write_12h_tokens":
+        usage.cache_write_tokens = "1000";
+        break;
       case "input_tokens":
         usage.input_tokens = "100000";
         break;
@@ -136,7 +144,17 @@ function buildMarginProbeUsage(
     usage.input_tokens = "100000";
     usage.output_tokens = "25000";
   }
-  return { usage };
+  if (!usage.cache_write_tokens) return { usages: [usage] };
+  const split = dims.has("cache_write_5m_tokens") || dims.has("cache_write_1h_tokens");
+  const usages: Usage[] = split
+    ? [
+        { ...usage, cache_write_5m_tokens: "1000", cache_write_1h_tokens: "0" },
+        { ...usage, cache_write_5m_tokens: "0", cache_write_1h_tokens: "1000" },
+      ]
+    : [usage];
+  if (split || dims.has("cache_write_12h_tokens"))
+    usages.push({ ...usage, cache_write_12h_tokens: "1000" });
+  return { usages };
 }
 
 export function overlayRateCardInCompiledPlan(plan: CompiledRatingPlan, card: RateCard): void {
@@ -218,27 +236,12 @@ export async function evaluateCandidateCustomerMargin(
     throw error;
   }
 
-  const probe = buildMarginProbeUsage(customerCompiled, supplierCompiled);
-  const custEval = evaluateCompiledSnapshotInternal(
-    customerCompiled,
-    normalizeUsageForSnapshot(customerCompiled, probe.usage),
-    {
-      inputCharacters: probe.inputCharacters,
-      collectBreakdown: false,
-      requireRatedDimensions: false,
+  const { usages, inputCharacters } = buildMarginProbes(customerCompiled, supplierCompiled);
+  const price = (card: CompiledSnapshot, usage: Usage) =>
+    evaluateCompiledSnapshotInternal(card, normalizeUsageForSnapshot(card, usage), {
+      inputCharacters,
       skipRequiredTokenCheck: true,
-    },
-  );
-  const supEval = evaluateCompiledSnapshotInternal(
-    supplierCompiled,
-    normalizeUsageForSnapshot(supplierCompiled, probe.usage),
-    {
-      inputCharacters: probe.inputCharacters,
-      collectBreakdown: false,
-      requireRatedDimensions: false,
-      skipRequiredTokenCheck: true,
-    },
-  );
+    }).total_atoms;
 
   const supplierCurrency = supplierCompiled.snapshot.currency;
   const customerCurrency = customerCompiled.snapshot.currency;
@@ -248,19 +251,25 @@ export async function evaluateCandidateCustomerMargin(
       : (findActiveFx(compiled.pricingPlan, supplierCurrency, customerCurrency, ratedAtMs)?.raw
           .rate ?? null);
 
-  const evaluation = evaluateMargin({
-    customerCurrency,
-    customerAtoms: custEval.total_atoms,
-    supplierCurrency,
-    supplierAtoms: supEval.total_atoms,
-    supplierToCustomerFx,
-    decimalsMap: compiled.currencyDecimals,
-    policy: { allow_negative_margin: false },
-  });
+  const evaluation = usages
+    .map((usage) =>
+      evaluateMargin({
+        customerCurrency,
+        customerAtoms: price(customerCompiled, usage),
+        supplierCurrency,
+        supplierAtoms: price(supplierCompiled, usage),
+        supplierToCustomerFx,
+        decimalsMap: compiled.currencyDecimals,
+        policy: { allow_negative_margin: false },
+      }),
+    )
+    .reduce((least, current) =>
+      (current.gross_margin_atoms ?? 0n) < (least.gross_margin_atoms ?? 0n) ? current : least,
+    );
   const supplierUsdAtoms = computeSupplierUsdAtoms({
     plan: compiled.pricingPlan,
     supplierCurrency,
-    supplierAtoms: supEval.total_atoms,
+    supplierAtoms: evaluation.supplier_atoms,
     ratedAtMs,
     currencyDecimals: compiled.currencyDecimals,
   });

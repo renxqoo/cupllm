@@ -58,14 +58,14 @@ export function createChatStreamWriter(ctx: StreamWriterContext): StreamWriter {
           return [chunk({ audio: { id: audioId, data } })];
         }
         case "text":
-          output.text(delta.text);
+          output.content(delta);
           return [chunk({ content: delta.text }, null, delta.logprobs)];
         case "refusal":
-          output.text(delta.text);
+          output.content(delta);
           return [chunk({ refusal: delta.text })];
         case "reasoning": {
           const history = thinking.observe(delta);
-          output.reasoning(delta.text);
+          output.content(delta);
           return [
             chunk(
               delta.signature || delta.redacted
@@ -78,15 +78,19 @@ export function createChatStreamWriter(ctx: StreamWriterContext): StreamWriter {
           return tools.write(delta).map((part) => chunk(part));
       }
     },
-    complete: (finish, usage, citations, endsStream) => [
-      ...(citations.length ? [chunk({ annotations: citations.map(chatCitation) })] : []),
-      ...(audioId ? [chunk({ audio: { id: audioId, expires_at: created } })] : []),
-      ...tools.finish(finish).map((part) => chunk(part)),
-      chunk({}, finish),
-      ...(endsStream && usage && includeChatUsage
-        ? [encodeSSE({ ...envelope, choices: [], usage: publicUsage(usage, "chat") })]
-        : []),
-      ...(endsStream ? [encodeSSE("[DONE]")] : []),
-    ],
+    complete(finish, readUsage, citations, endsStream) {
+      const pending = tools.finish(finish);
+      const usage = endsStream && includeChatUsage ? readUsage() : undefined;
+      return [
+        ...(citations.length ? [chunk({ annotations: citations.map(chatCitation) })] : []),
+        ...(audioId ? [chunk({ audio: { id: audioId, expires_at: created } })] : []),
+        ...pending.map((part) => chunk(part)),
+        chunk({}, finish),
+        ...(usage
+          ? [encodeSSE({ ...envelope, choices: [], usage: publicUsage(usage, "chat") })]
+          : []),
+        ...(endsStream ? [encodeSSE("[DONE]")] : []),
+      ];
+    },
   };
 }

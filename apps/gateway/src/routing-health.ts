@@ -328,12 +328,13 @@ export class RoutingHealthTracker {
   selectHealthyKeys(
     channel: CatalogChannel,
     nowMs = this.now(),
-    conversation?: string,
+    selection?: { readonly conversation?: string | undefined },
   ): CatalogChannelKey[] {
     const healthy = channel.keys.filter(
       (key) => key.enabled && key.weight > 0 && !this.isKeyInCooldown(key, nowMs),
     );
     if (healthy.length <= 1) return healthy;
+    const conversation = selection?.conversation;
     if (conversation !== undefined) return orderKeysForConversation(healthy, conversation);
     const sorted = [...healthy].sort((a, b) => b.weight - a.weight || a.id.localeCompare(b.id));
     let totalWeight = 0;

@@ -11,7 +11,8 @@ export const billedTokens = (item: B.SettlementItem): bigint =>
   (item.outputTokens ?? 0n) +
   (item.cacheReadTokens ?? 0n) +
   (item.cacheWrite5mTokens ?? 0n) +
-  (item.cacheWrite1hTokens ?? 0n);
+  (item.cacheWrite1hTokens ?? 0n) +
+  (item.cacheWrite12hTokens ?? 0n);
 
 export const keepHolds = (db: SQL, quotaGuard: B.QuotaGuard, items: readonly B.SettlementItem[]) =>
   Promise.all(
@@ -73,7 +74,7 @@ export async function syncSettled(
       });
     }
   }
-  if (syncs.length) tasks.push(Promise.resolve().then(() => quotaGuard.syncSettleBatch(syncs)));
+  if (syncs.length) tasks.push(quotaGuard.syncSettleBatch(syncs));
   const outcomes = await Promise.allSettled(tasks);
   for (const outcome of outcomes) {
     if (outcome.status === "rejected") {

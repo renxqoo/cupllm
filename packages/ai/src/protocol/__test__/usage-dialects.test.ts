@@ -367,3 +367,65 @@ test("12h writes are lost across usage frames or copied onto a replacement total
     ),
   ).toThrow(expect.objectContaining({ code: "usage_alias_conflict" }));
 });
+
+test.each(["anthropic", "openai"] as const)(
+  "property: repeating the same %s aggregate alone cannot erase its observed write durations",
+  (kind) => {
+    for (const total of [1, 7, 100]) {
+      for (const long of [0, 1, total]) {
+        const snapshot = (writes: number, detail?: number) => ({
+          usage:
+            kind === "anthropic"
+              ? {
+                  cache_creation_input_tokens: writes,
+                  ...(detail !== undefined && {
+                    cache_creation: {
+                      ephemeral_5m_input_tokens: writes - detail,
+                      ephemeral_1h_input_tokens: detail,
+                    },
+                  }),
+                }
+              : {
+                  prompt_tokens: 200,
+                  prompt_tokens_details: {
+                    cache_write_tokens: writes,
+                    ...(detail !== undefined && {
+                      cache_write_tokens_details: { ttl_12h_tokens: detail },
+                    }),
+                  },
+                },
+        });
+        const key = kind === "anthropic" ? "cache_write_1h_tokens" : "cache_write_12h_tokens";
+        const initial = extractUsage(snapshot(total, long), kind);
+        const repeated = extractUsage(snapshot(total), kind, initial);
+        expect(repeated?.[key]).toBe(String(long));
+        const updated = extractUsage(snapshot(total, total - long), kind, repeated);
+        expect(updated?.[key]).toBe(String(total - long));
+        const replaced = extractUsage(snapshot(total + 1), kind, updated);
+        expect(replaced?.[key]).toBeUndefined();
+        expect(replaced?.cache_write_tokens).toBe(String(total + 1));
+      }
+    }
+  },
+);
+
+test.each(["5m", "1h"])(
+  "property: repeating an observed Messages %s counter alone preserves the matching split",
+  (ttl) => {
+    const key = "ephemeral_" + ttl + "_input_tokens";
+    for (const hourly of [0, 1, 7]) {
+      const split = { ephemeral_5m_input_tokens: 7 - hourly, ephemeral_1h_input_tokens: hourly };
+      const initial = extractUsage({ usage: { cache_creation: split } }, "anthropic");
+      const replay = extractUsage(
+        { usage: { cache_creation: { [key]: ttl === "1h" ? hourly : 7 - hourly } } },
+        "anthropic",
+        initial,
+      );
+      expect(replay).toEqual({
+        cache_write_tokens: "7",
+        cache_write_5m_tokens: String(7 - hourly),
+        cache_write_1h_tokens: String(hourly),
+      });
+    }
+  },
+);

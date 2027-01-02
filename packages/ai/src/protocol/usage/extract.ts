@@ -14,6 +14,7 @@ import type { Operation, UsageDialect, Usage } from "../../values/vocabulary.ts"
 import { ModelError } from "../../values/errors.ts";
 import { modalityUsageConflicts } from "./modalities.ts";
 import { asRecord, usageTotalConflict } from "./cache.ts";
+import { promptCacheWrites } from "./public.ts";
 
 export function searchRequests(tools: unknown) {
   const search = asRecord(asRecord(tools)?.web_search);
@@ -47,8 +48,7 @@ export function usageTotalConflicts(
   if (!usage) return false;
   const inputs = providerInputs.get(usage);
   const writes = includedPromptWrites(usage);
-  if (inputs?.includedWrites !== undefined && usage.cache_write_tokens !== inputs.includedWrites)
-    return true;
+  if (inputs?.includedWrites !== undefined && promptCacheWrites(usage) !== writes) return true;
   const promptForMedia =
     inputs?.prompt !== undefined
       ? BigInt(inputs.prompt)
@@ -172,12 +172,13 @@ export function extractExtendedToolUsage(
   kind: UsageDialect,
   read: (key: string) => string | undefined,
   envelope?: Record<string, unknown>,
+  recover?: (measure: () => string | undefined) => string | undefined,
 ): Usage {
-  const outputs = countHostedToolOutputs(kind === "openai" ? value.output : value.content);
+  const outputs = countHostedToolOutputs(value, kind);
   const urls = kind === "gemini" ? new Set(fetchedUrls(value)).size : 0;
   if (urls) outputs.web_fetch_calls = String(urls);
   const usage: Usage = {};
-  for (const { dimension, label, messagesUsage } of hostedTools) {
+  function count({ dimension, label, messagesUsage }: (typeof hostedTools)[number]) {
     const aliased = read(dimension);
     const key = `server_tool_use.${messagesUsage}`;
     const reported =
@@ -190,11 +191,14 @@ export function extractExtendedToolUsage(
     const evidence = reported ?? (dimension === "code_interpreter_sessions" ? undefined : observed);
     if (aliased !== undefined && evidence !== undefined && aliased !== evidence)
       throw new ModelError(502, "usage_alias_conflict", `Provider ${label} usage aliases disagree`);
-    const calls = aliased ?? reported ?? observed;
-    if (calls !== undefined) usage[dimension] = calls;
+    return aliased ?? reported ?? observed;
+  }
+  for (const tool of hostedTools) {
+    const calls = recover ? recover(() => count(tool)) : count(tool);
+    if (calls !== undefined) usage[tool.dimension] = calls;
   }
   for (const dimension of ["search_units", "pages"] as const) {
-    const quantity = read(dimension);
+    const quantity = recover ? recover(() => read(dimension)) : read(dimension);
     if (quantity !== undefined) usage[dimension] = quantity;
   }
   return usage;

@@ -1,5 +1,11 @@
 import { isImageOperation, type Operation } from "./values/vocabulary.ts";
 import { ModelError } from "./values/errors.ts";
+import {
+  decimalQuantity,
+  normalizedNumber,
+  numberLiteral,
+  NumericLiteralError,
+} from "./values/numbers.ts";
 
 export type RequestPricingMetrics = {
   readonly n: string;
@@ -18,35 +24,41 @@ const MEGAPIXEL_FRAC_DIGITS = 12;
 const MEGAPIXEL_SCALE = 10n ** BigInt(MEGAPIXEL_FRAC_DIGITS);
 const MEGAPIXEL_DIVISOR = 1n << 20n;
 
-function toNonNegDecimalString(raw: unknown): string | undefined {
-  if (typeof raw === "number") {
-    if (!Number.isFinite(raw) || raw < 0) return undefined;
-    const fixed = Number.isInteger(raw) ? String(raw) : raw.toFixed(12).replace(/\.?0+$/, "");
-    return NON_NEG_DECIMAL_RE.test(fixed) ? fixed : undefined;
-  }
+export function positiveSeconds(
+  source: Record<string, unknown>,
+  field: "seconds" | "duration",
+): string | undefined {
+  const raw = source[field];
+  let literal: string;
   if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (NON_NEG_DECIMAL_RE.test(trimmed)) return trimmed;
+    literal = raw.trim();
+    if (!NON_NEG_DECIMAL_RE.test(literal)) return undefined;
+  } else if (typeof raw === "number" && Number.isFinite(raw)) {
+    literal = numberLiteral(source, field) ?? String(raw);
+  } else return undefined;
+  try {
+    const value = decimalQuantity(normalizedNumber(literal), 21);
+    return value === "0" ? undefined : value;
+  } catch (error) {
+    if (error instanceof NumericLiteralError) return undefined;
+    throw error;
   }
-  return undefined;
 }
 
-export function positiveSeconds(raw: unknown): string | undefined {
-  const seconds = toNonNegDecimalString(raw);
-  return seconds !== undefined && Number(seconds) > 0 ? seconds : undefined;
-}
-
-function parseRequestedDurationField(raw: unknown): string | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  const seconds = positiveSeconds(raw);
+function parseRequestedDurationField(
+  source: Record<string, unknown>,
+  field: "seconds" | "duration",
+): string | undefined {
+  if (source[field] === undefined || source[field] === null) return undefined;
+  const seconds = positiveSeconds(source, field);
   if (seconds === undefined)
     throw new ModelError(400, "invalid_request", "Duration must be a positive decimal in seconds");
   return seconds;
 }
 
 export function requestedSeconds(body: Record<string, unknown>): string | undefined {
-  const seconds = parseRequestedDurationField(body.seconds);
-  const duration = parseRequestedDurationField(body.duration);
+  const seconds = parseRequestedDurationField(body, "seconds");
+  const duration = parseRequestedDurationField(body, "duration");
   if (seconds !== undefined && duration !== undefined && seconds !== duration)
     throw new ModelError(400, "invalid_request", "Conflicting seconds and duration fields");
   return seconds ?? duration;
@@ -64,10 +76,15 @@ function toPosIntBigInt(raw: unknown, max: bigint): bigint | null {
   return null;
 }
 
-function parseOptionalPosIntBigInt(raw: unknown, max: bigint, field: string): bigint | undefined {
+function parseOptionalPosIntBigInt(
+  body: Record<string, unknown>,
+  field: string,
+  max: bigint,
+): bigint | undefined {
+  const raw = body[field];
   if (raw === undefined || raw === null) return undefined;
   const parsed = toPosIntBigInt(raw, max);
-  if (parsed === null) {
+  if (parsed === null || numberLiteral(body, field) !== undefined) {
     throw new ModelError(
       400,
       "invalid_request",
@@ -93,9 +110,9 @@ export function extractRequestPricingMetrics(
   operation: Operation,
   body: Record<string, unknown>,
 ): RequestPricingMetrics {
-  const rawN = parseOptionalPosIntBigInt(body.n, 1000n, "n") ?? 1n;
-  const parsedWidth = parseOptionalPosIntBigInt(body.width, 65_536n, "width");
-  const parsedHeight = parseOptionalPosIntBigInt(body.height, 65_536n, "height");
+  const rawN = parseOptionalPosIntBigInt(body, "n", 1000n) ?? 1n;
+  const parsedWidth = parseOptionalPosIntBigInt(body, "width", 65_536n);
+  const parsedHeight = parseOptionalPosIntBigInt(body, "height", 65_536n);
   let width = parsedWidth ?? 0n;
   let height = parsedHeight ?? 0n;
 
@@ -137,12 +154,8 @@ export function extractRequestPricingMetrics(
   }
   const megapixels = width > 0n && height > 0n ? computeExactMegapixels(width, height) : "0";
 
-  const parsedSteps = parseOptionalPosIntBigInt(body.steps, 10_000n, "steps");
-  const parsedNumSteps = parseOptionalPosIntBigInt(
-    body.num_inference_steps,
-    10_000n,
-    "num_inference_steps",
-  );
+  const parsedSteps = parseOptionalPosIntBigInt(body, "steps", 10_000n);
+  const parsedNumSteps = parseOptionalPosIntBigInt(body, "num_inference_steps", 10_000n);
   if (parsedSteps !== undefined && parsedNumSteps !== undefined && parsedSteps !== parsedNumSteps) {
     throw new ModelError(
       400,
@@ -153,11 +166,11 @@ export function extractRequestPricingMetrics(
   const steps = (parsedSteps ?? parsedNumSteps ?? 0n).toString();
   const documents =
     operation === "rerank" && Array.isArray(body.documents) ? String(body.documents.length) : "0";
-  const fps = (parseOptionalPosIntBigInt(body.fps, 240n, "fps") ?? 0n).toString();
+  const fps = (parseOptionalPosIntBigInt(body, "fps", 240n) ?? 0n).toString();
   const seconds =
     (operation === "videos"
       ? requestedSeconds(body)
-      : (positiveSeconds(body.seconds) ?? positiveSeconds(body.duration))) ?? "0";
+      : (positiveSeconds(body, "seconds") ?? positiveSeconds(body, "duration"))) ?? "0";
 
   return {
     n: rawN.toString(),

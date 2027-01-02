@@ -294,101 +294,113 @@ describe("D3. Cursor / Cline / OpenAI Chat compatibility matrix", () => {
     expect(BigInt(charge.output_tokens)).toBe(250n);
   });
 
-  test("3. Multi-tool call streaming keeps strict index 0 and index 1 alignment and assembles valid JSON per tool", async () => {
-    h.mock.scenarios.set("cursor-gpt-4o", {
-      promptTokensOverride: 500,
-      cacheReadTokens: 0,
-      outputTokens: 160,
-      reasoningTokensOverride: 0,
-      parallelTools: [
-        {
-          id: "call_read_0",
-          name: "read_file",
-          deltas: ['{"path":', '"apps/gateway/src/routing.ts",', '"start_line":1}'],
-        },
-        {
-          id: "call_grep_1",
-          name: "grep_search",
-          deltas: ['{"query":', '"data_collection",', '"dir":"apps/gateway"}'],
-        },
-      ],
-    });
-
-    const res = await h.postJson(
-      "/v1/chat/completions",
-      {
-        model: "cursor-gpt-4o",
-        stream: true,
-        stream_options: { include_usage: true },
-        tools: [
+  test.each([undefined, 1, 2, 7, 64])(
+    "3. property: interleaved tool arguments retain index, JSON and price at chunk width %s",
+    async (width) => {
+      const split = (parts: string[]) => {
+        if (!width) return parts;
+        const json = parts.join("");
+        return Array.from({ length: Math.ceil(json.length / width) }, (_, i) =>
+          json.slice(i * width, (i + 1) * width),
+        );
+      };
+      h.mock.scenarios.set("cursor-gpt-4o", {
+        promptTokensOverride: 500,
+        cacheReadTokens: 0,
+        outputTokens: 160,
+        reasoningTokensOverride: 0,
+        parallelTools: [
           {
-            type: "function",
-            function: {
-              name: "read_file",
-              parameters: { type: "object", properties: { path: { type: "string" } } },
-            },
+            id: "call_read_0",
+            name: "read_file",
+            deltas: split(['{"path":', '"apps/gateway/src/routing.ts",', '"start_line":1}']),
           },
           {
-            type: "function",
-            function: {
-              name: "grep_search",
-              parameters: { type: "object", properties: { query: { type: "string" } } },
-            },
+            id: "call_grep_1",
+            name: "grep_search",
+            deltas: split(['{"query":', '"data_collection",', '"dir":"apps/gateway"}']),
           },
         ],
-        messages: [{ role: "user", content: "Run both tools in parallel." }],
-      },
-      { auth: { kind: "bearer", key: org.rawKey } },
-    );
-    expect(res.status).toBe(200);
-    const requestId = res.headers.get("x-request-id")!;
-    const events = parseSseEvents(await res.text());
-    expect(events.at(-1)?.data).toBe("[DONE]");
+      });
 
-    const assembled = new Map<number, { id?: string; name: string; args: string }>();
-    let sawFinishToolCalls = false;
-    for (const evt of events) {
-      const choices = evt.json?.choices as
-        | {
-            finish_reason?: string | null;
-            delta?: {
-              tool_calls?: {
-                index: number;
-                id?: string;
-                function?: { name?: string; arguments?: string };
-              }[];
-            };
-          }[]
-        | undefined;
-      if (!choices?.[0]) continue;
-      if (choices[0].finish_reason === "tool_calls") sawFinishToolCalls = true;
-      for (const tc of choices[0].delta?.tool_calls ?? []) {
-        const entry = assembled.get(tc.index) ?? { name: "", args: "" };
-        if (tc.id) entry.id = tc.id;
-        if (tc.function?.name) entry.name += tc.function.name;
-        if (tc.function?.arguments) entry.args += tc.function.arguments;
-        assembled.set(tc.index, entry);
+      const res = await h.postJson(
+        "/v1/chat/completions",
+        {
+          model: "cursor-gpt-4o",
+          stream: true,
+          stream_options: { include_usage: true },
+          tools: [
+            {
+              type: "function",
+              function: {
+                name: "read_file",
+                parameters: { type: "object", properties: { path: { type: "string" } } },
+              },
+            },
+            {
+              type: "function",
+              function: {
+                name: "grep_search",
+                parameters: { type: "object", properties: { query: { type: "string" } } },
+              },
+            },
+          ],
+          messages: [{ role: "user", content: "Run both tools in parallel." }],
+        },
+        { auth: { kind: "bearer", key: org.rawKey } },
+      );
+      expect(res.status).toBe(200);
+      const requestId = res.headers.get("x-request-id")!;
+      const events = parseSseEvents(await res.text());
+      expect(events.at(-1)?.data).toBe("[DONE]");
+
+      const assembled = new Map<number, { id?: string; name: string; args: string }>();
+      let sawFinishToolCalls = false;
+      for (const evt of events) {
+        const choices = evt.json?.choices as
+          | {
+              finish_reason?: string | null;
+              delta?: {
+                tool_calls?: {
+                  index: number;
+                  id?: string;
+                  function?: { name?: string; arguments?: string };
+                }[];
+              };
+            }[]
+          | undefined;
+        if (!choices?.[0]) continue;
+        if (choices[0].finish_reason === "tool_calls") sawFinishToolCalls = true;
+        for (const tc of choices[0].delta?.tool_calls ?? []) {
+          const entry = assembled.get(tc.index) ?? { name: "", args: "" };
+          if (tc.id) entry.id = tc.id;
+          if (tc.function?.name) entry.name += tc.function.name;
+          if (tc.function?.arguments) entry.args += tc.function.arguments;
+          assembled.set(tc.index, entry);
+        }
       }
-    }
 
-    expect(sawFinishToolCalls).toBe(true);
-    expect([...assembled.keys()].sort()).toEqual([0, 1]);
-    expect(assembled.get(0)?.id).toBe("call_read_0");
-    expect(assembled.get(0)?.name).toBe("read_file");
-    expect(JSON.parse(assembled.get(0)!.args)).toEqual({
-      path: "apps/gateway/src/routing.ts",
-      start_line: 1,
-    });
-    expect(assembled.get(1)?.id).toBe("call_grep_1");
-    expect(assembled.get(1)?.name).toBe("grep_search");
-    expect(JSON.parse(assembled.get(1)!.args)).toEqual({
-      query: "data_collection",
-      dir: "apps/gateway",
-    });
+      expect(sawFinishToolCalls).toBe(true);
+      expect([...assembled.keys()].sort()).toEqual([0, 1]);
+      expect(assembled.get(0)?.id).toBe("call_read_0");
+      expect(assembled.get(0)?.name).toBe("read_file");
+      expect(JSON.parse(assembled.get(0)!.args)).toEqual({
+        path: "apps/gateway/src/routing.ts",
+        start_line: 1,
+      });
+      expect(assembled.get(1)?.id).toBe("call_grep_1");
+      expect(assembled.get(1)?.name).toBe("grep_search");
+      expect(JSON.parse(assembled.get(1)!.args)).toEqual({
+        query: "data_collection",
+        dir: "apps/gateway",
+      });
 
-    const charge = await h.waitForChargeByRequestId(requestId);
-    expect(charge.status).toBe("SETTLED");
-  });
+      const charge = await h.waitForChargeByRequestId(requestId);
+      expect(charge.status).toBe("SETTLED");
+      expect(BigInt(charge.customer_cost_atoms)).toBe(500n * 3_000n + 160n * 12_000n);
+      expect(BigInt(charge.supplier_cost_usd_atoms)).toBe(500n * 2_500n + 160n * 10_000n);
+    },
+  );
 
   test("4. Upstream 400 context_length_exceeded preserved verbatim as HTTP 400 with 0 charge and 0 leaked holds", async () => {
     const errOrg = await h.seedOrg({ currency: "USD", topupAtoms: 10_000_000_000n });

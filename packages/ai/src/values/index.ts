@@ -1,5 +1,11 @@
 export { ModelError, object, optionalObject, providerObject, text } from "./errors.ts";
-export { cacheWritePartitionMatches, count } from "./numbers.ts";
+export {
+  cacheWritePartitionMatches,
+  count,
+  decimalQuantity,
+  normalizedNumber,
+  numberLiteral,
+} from "./numbers.ts";
 export { assertSafeRelativePath, hasAsciiControlChar } from "./paths.ts";
 export {
   type AttrValue,

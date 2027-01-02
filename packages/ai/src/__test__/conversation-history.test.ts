@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { conversationHistory, requestedCacheWrites, reserveTurnTokens } from "../index.ts";
+import {
+  conversationHistory,
+  conversationSeed,
+  parseClientJson,
+  requestedCacheWrites,
+  reserveTurnTokens,
+} from "../index.ts";
 
 type Body = Record<string, unknown>;
 
@@ -25,6 +31,47 @@ describe("conversation history", () => {
     expect(context(base)).toBeDefined();
     expect(context({ ...base, ...change })).not.toBe(context(base)!);
   });
+
+  test.each([
+    ["9007199254740992", "9007199254740993"],
+    ["1", "1.000000000000000001"],
+    ["0", "1e-500"],
+  ])("property: tool arguments %s and %s cannot share session evidence", (a, b) => {
+    const history = (number: string, marked: boolean) => {
+      const mark = marked ? ',"cache_control":{"type":"ephemeral"}' : "";
+      const body = parseClientJson(`{"messages":[
+        {"role":"assistant","content":[{"type":"tool_use","id":"t","name":"f","input":{"x":${number}}${mark}}]},
+        {"role":"user","content":"ok"}]}`) as Body;
+      return [
+        conversationHistory("messages", body)!.turns[0]!.text,
+        conversationSeed("messages", body),
+      ];
+    };
+    const baseline = history(a, false);
+    for (const marked of [false, true]) {
+      const distinct = history(b, marked);
+      expect(distinct).toEqual(history(b, false));
+      expect(distinct[0]).not.toBe(baseline[0]);
+      expect(distinct[1]).toBeDefined();
+      expect(distinct[1]).not.toBe(baseline[1]);
+    }
+  });
+
+  test.each(["tool schema", "top-level extension"])(
+    "property: distinct exact numbers in a %s produce distinct measured contexts",
+    (field) => {
+      const measured = (number: string) => {
+        const entry =
+          field === "tool schema"
+            ? `"tools":[{"name":"f","input_schema":{"const":${number}}}]`
+            : `"vendor_id":${number}`;
+        return context(
+          parseClientJson(`{"messages":[{"role":"user","content":"hi"}],${entry}}`) as Body,
+        );
+      };
+      expect(measured("9007199254740993")).not.toBe(measured("9007199254740992"));
+    },
+  );
 
   test.each(["cache_control", "prompt_cache_breakpoint"])(
     "schema and tool arguments named %s keep their values without requesting cache writes",

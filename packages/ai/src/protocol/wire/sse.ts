@@ -10,10 +10,11 @@ const SHARED_UTF8_DECODER_KEEP_BOM = new TextDecoder("utf-8", { fatal: true, ign
 const REPLACING_UTF8_DECODER = new TextDecoder("utf-8");
 const REPLACING_UTF8_DECODER_KEEP_BOM = new TextDecoder("utf-8", { ignoreBOM: true });
 export const MAX_SSE_EVENT_BYTES = 32 * 1024 * 1024;
-const EVENT_END = encoder.encode("\n\n");
+const SSE_READ_BYTES = 64 * 1024;
 const DONE_SSE_BYTES = encoder.encode("data: [DONE]\n\n");
 const nativeBuffer = (globalThis as { Buffer?: { byteLength(value: string): number } }).Buffer;
-const utf8Bytes = nativeBuffer?.byteLength ?? ((value: string) => encoder.encode(value).byteLength);
+export const utf8Bytes =
+  nativeBuffer?.byteLength ?? ((value: string) => encoder.encode(value).byteLength);
 
 export interface SSEEvent {
   event: string;
@@ -264,6 +265,7 @@ export class SSEParser {
   private eventLines: string[] = [];
   private eventSize = 0;
   private trailingBytes = 0;
+  private pendingCr = false;
   constructor(
     private maxBytes = MAX_SSE_EVENT_BYTES,
     private readonly boundary?: EventBoundary,
@@ -278,6 +280,7 @@ export class SSEParser {
     this.eventLines.length = 0;
     this.eventSize = 0;
     this.trailingBytes = 0;
+    this.pendingCr = false;
   }
 
   feed(chunk: Uint8Array, flush = false): SSEEvent[] {
@@ -288,6 +291,18 @@ export class SSEParser {
 
   read(chunk: Uint8Array, flush = false): StreamFrames {
     if (this.error) return { events: [], error: this.error };
+    if (chunk.length <= Math.max(SSE_READ_BYTES, this.maxBytes)) return this.readPart(chunk, flush);
+    const events: SSEEvent[] = [];
+    for (let offset = 0; offset < chunk.length; offset += SSE_READ_BYTES) {
+      const end = offset + SSE_READ_BYTES;
+      const part = this.readPart(chunk.subarray(offset, end), flush && end >= chunk.length);
+      for (const event of part.events) events.push(event);
+      if (part.error) return { events, error: part.error };
+    }
+    return { events };
+  }
+
+  private readPart(chunk: Uint8Array, flush: boolean): StreamFrames {
     const hadBuffered = this.buffer.length > 0;
     const combined = this.utf8Tail ? new Uint8Array(this.utf8Tail.length + chunk.length) : chunk;
     if (this.utf8Tail) {
@@ -296,7 +311,7 @@ export class SSEParser {
     }
     const pending = flush ? 0 : incompleteUtf8Length(combined);
     const bytes = pending ? combined.subarray(0, combined.length - pending) : combined;
-    this.utf8Tail = pending ? combined.slice(-pending) : undefined;
+    this.utf8Tail = pending ? new Uint8Array(combined.subarray(-pending)) : undefined;
     const decoder = this.seenBytes ? SHARED_UTF8_DECODER_KEEP_BOM : SHARED_UTF8_DECODER;
     let invalidUtf8 = false;
     let decoded: string;
@@ -310,29 +325,36 @@ export class SSEParser {
     this.seenBytes ||= bytes.length > 0;
     const canSliceAscii =
       !invalidUtf8 && !hadBuffered && bytes === chunk && decoded.length === chunk.byteLength;
+    if (
+      hadBuffered &&
+      !flush &&
+      !this.pendingCr &&
+      !decoded.includes("\n") &&
+      !decoded.includes("\r")
+    ) {
+      this.buffer += decoded;
+      this.trailingBytes += invalidUtf8 ? utf8Bytes(decoded) : bytes.byteLength;
+      if (this.bufferedBytes > this.maxBytes) return this.fail([], "SSE event exceeds limit");
+      return { events: [] };
+    }
     if (decoded.length > 0) this.buffer = hadBuffered ? this.buffer + decoded : decoded;
     const buf = this.buffer;
     const len = buf.length;
     const events: SSEEvent[] = [];
     let start = 0;
-    const hasCr = buf.indexOf("\r") !== -1;
+    let cr = buf.indexOf("\r");
+    let nl = buf.indexOf("\n");
+    const hasCr = cr !== -1;
     const sliceAscii = canSliceAscii && !hasCr;
     let eventStart = -1;
     while (start < len) {
-      let i: number;
-      if (!hasCr) {
-        i = buf.indexOf("\n", start);
-        if (i === -1) break;
-      } else {
-        const nl = buf.indexOf("\n", start);
-        const cr = buf.indexOf("\r", start);
-        if (nl === -1 && cr === -1) break;
-        i = nl === -1 ? cr : cr === -1 ? nl : nl < cr ? nl : cr;
-        if (i === cr && i + 1 === len && !flush && pending === 0) break;
-      }
+      if (nl >= 0 && nl < start) nl = buf.indexOf("\n", start);
+      if (cr >= 0 && cr < start) cr = buf.indexOf("\r", start);
+      const i = nl < 0 ? (cr < 0 ? len : cr) : cr < 0 ? nl : Math.min(nl, cr);
+      if (!flush && (i === len || (i === cr && i + 1 === len && pending === 0))) break;
       const lineStart = start;
       const line = buf.slice(start, i);
-      start = hasCr && buf.charCodeAt(i) === 13 && buf.charCodeAt(i + 1) === 10 ? i + 2 : i + 1;
+      start = i === len ? len : i === cr && nl === cr + 1 ? i + 2 : i + 1;
       this.eventSize += sliceAscii ? start - lineStart : utf8Bytes(line) + start - i;
       if (this.eventSize > this.maxBytes) return this.fail(events, "SSE event exceeds limit");
       if (line !== "") {
@@ -352,7 +374,9 @@ export class SSEParser {
         const lines = this.eventLines;
         const lineCount = lines.length;
         this.eventSize = 0;
-        const wireBytes = eventStart >= 0 ? chunk.subarray(eventStart, start) : undefined;
+        let wireBytes = eventStart >= 0 ? chunk.subarray(eventStart, start) : undefined;
+        if (wireBytes && wireBytes.buffer.byteLength > Math.max(this.maxBytes, SSE_READ_BYTES))
+          wireBytes = new Uint8Array(wireBytes);
         if (lineCount === 1 && lines[0]!.startsWith("data: ")) {
           const single = lines[0]!;
           lines.length = 0;
@@ -397,12 +421,13 @@ export class SSEParser {
       }
     }
     this.buffer = start === 0 ? buf : start >= len ? "" : buf.slice(start);
+    this.pendingCr = this.buffer.endsWith("\r");
     this.trailingBytes = this.buffer.length === 0 ? 0 : utf8Bytes(this.buffer);
     if (this.bufferedBytes > this.maxBytes) return this.fail(events, "SSE event exceeds limit");
-    if (flush && this.incomplete) {
-      const flushed = this.read(EVENT_END);
-      events.push(...flushed.events);
-      if (flushed.error) return { events, error: flushed.error };
+    if (flush && this.eventLines.length) {
+      if (this.incomplete) events.push(readEvent(this.eventLines));
+      this.eventLines.length = 0;
+      this.eventSize = 0;
     }
     return { events };
   }

@@ -32,6 +32,9 @@ export type ReportingRollupRow = {
   input_tokens: string;
   output_tokens: string;
   cache_read_tokens: string;
+  cache_write_5m_tokens: string;
+  cache_write_1h_tokens: string;
+  cache_write_12h_tokens: string;
   reasoning_tokens: string;
   customer_cost_atoms: string;
   refunded_atoms: string;
@@ -45,6 +48,9 @@ type MetricsAcc = {
   input_tokens: bigint;
   output_tokens: bigint;
   cache_read_tokens: bigint;
+  cache_write_5m_tokens: bigint;
+  cache_write_1h_tokens: bigint;
+  cache_write_12h_tokens: bigint;
   reasoning_tokens: bigint;
   supplier_cost_usd_atoms: bigint;
   net_revenue_reporting_atoms: bigint;
@@ -77,6 +83,9 @@ function createMetricsAcc(): MetricsAcc {
     input_tokens: 0n,
     output_tokens: 0n,
     cache_read_tokens: 0n,
+    cache_write_5m_tokens: 0n,
+    cache_write_1h_tokens: 0n,
+    cache_write_12h_tokens: 0n,
     reasoning_tokens: 0n,
     supplier_cost_usd_atoms: 0n,
     net_revenue_reporting_atoms: 0n,
@@ -200,6 +209,9 @@ export function aggregateReportingTimeseries(input: {
     const inTok = BigInt(row.input_tokens);
     const outTok = BigInt(row.output_tokens);
     const cacheTok = BigInt(row.cache_read_tokens);
+    const write5m = BigInt(row.cache_write_5m_tokens);
+    const write1h = BigInt(row.cache_write_1h_tokens);
+    const write12h = BigInt(row.cache_write_12h_tokens);
     const reasonTok = BigInt(row.reasoning_tokens);
     const gross = BigInt(row.customer_cost_atoms);
     const refunded = BigInt(row.refunded_atoms);
@@ -228,6 +240,9 @@ export function aggregateReportingTimeseries(input: {
       acc.input_tokens += inTok;
       acc.output_tokens += outTok;
       acc.cache_read_tokens += cacheTok;
+      acc.cache_write_5m_tokens += write5m;
+      acc.cache_write_1h_tokens += write1h;
+      acc.cache_write_12h_tokens += write12h;
       acc.reasoning_tokens += reasonTok;
       acc.supplier_cost_usd_atoms += supplierUsd;
       acc.net_revenue_reporting_atoms += netRep;
@@ -300,6 +315,9 @@ export function aggregateReportingTimeseries(input: {
       input_tokens: d.input_tokens.toString(),
       output_tokens: d.output_tokens.toString(),
       cache_read_tokens: d.cache_read_tokens.toString(),
+      cache_write_5m_tokens: d.cache_write_5m_tokens.toString(),
+      cache_write_1h_tokens: d.cache_write_1h_tokens.toString(),
+      cache_write_12h_tokens: d.cache_write_12h_tokens.toString(),
       reasoning_tokens: d.reasoning_tokens.toString(),
       supplier_cost_usd_atoms: d.supplier_cost_usd_atoms.toString(),
       net_revenue_reporting_atoms: d.net_revenue_reporting_atoms.toString(),
@@ -334,6 +352,9 @@ export function aggregateReportingTimeseries(input: {
         input_tokens: g.input_tokens.toString(),
         output_tokens: g.output_tokens.toString(),
         cache_read_tokens: g.cache_read_tokens.toString(),
+        cache_write_5m_tokens: g.cache_write_5m_tokens.toString(),
+        cache_write_1h_tokens: g.cache_write_1h_tokens.toString(),
+        cache_write_12h_tokens: g.cache_write_12h_tokens.toString(),
         reasoning_tokens: g.reasoning_tokens.toString(),
         customer_cost_atoms: single !== null ? g.customer_cost_atoms.toString() : null,
         refunded_atoms: single !== null ? g.refunded_atoms.toString() : null,
@@ -361,6 +382,10 @@ export function aggregateReportingTimeseries(input: {
       total_error_count: (totals.error_count + totalGatewayRejected).toString(),
       input_tokens: totals.input_tokens.toString(),
       output_tokens: totals.output_tokens.toString(),
+      cache_read_tokens: totals.cache_read_tokens.toString(),
+      cache_write_5m_tokens: totals.cache_write_5m_tokens.toString(),
+      cache_write_1h_tokens: totals.cache_write_1h_tokens.toString(),
+      cache_write_12h_tokens: totals.cache_write_12h_tokens.toString(),
       supplier_cost_usd_atoms: totals.supplier_cost_usd_atoms.toString(),
       net_revenue_reporting_atoms: totals.net_revenue_reporting_atoms.toString(),
       supplier_cost_reporting_atoms: totals.supplier_cost_reporting_atoms.toString(),

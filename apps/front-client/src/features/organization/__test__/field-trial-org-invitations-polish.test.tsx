@@ -1,4 +1,5 @@
 import '@/styles/index.css'
+import { emptyCache } from '@/test-utils/cache-usage'
 import { clientServer, testSession } from '@/test-utils/client-server'
 import { renderApp } from '@/test-utils/render-app'
 import {
@@ -240,6 +241,7 @@ describe('field trial org policy, invitations UX, overspent allocations, persona
           gateway_rejected_count: '3',
           input_tokens: '1000',
           output_tokens: '500',
+          ...emptyCache,
           customer_cost_atoms: '12500000000',
           refunded_atoms: '0',
           net_cost_atoms: '12500000000',
@@ -258,6 +260,7 @@ describe('field trial org policy, invitations UX, overspent allocations, persona
             gateway_rejected_count: '3',
             input_tokens: '1000',
             output_tokens: '500',
+            ...emptyCache,
             customer_cost_atoms: '12500000000',
             refunded_atoms: '0',
             net_cost_atoms: '12500000000',
@@ -572,6 +575,7 @@ describe('field trial org policy, invitations UX, overspent allocations, persona
           total_error_count: '0',
           input_tokens: '0',
           output_tokens: '0',
+          ...emptyCache,
           customer_cost_atoms: '0',
           refunded_atoms: '0',
           net_cost_atoms: '0',

@@ -3,8 +3,12 @@ import { DomainError } from "../errors.ts";
 import { compareRational } from "./rational.ts";
 import type { CompiledRateCard } from "./compiler.ts";
 
-const inputDimensions = ["audio_input_tokens", "image_input_tokens", "video_input_tokens"] as const;
-const outputDimensions = ["audio_output_tokens", "image_output_tokens"] as const;
+export const MEDIA_INPUT_DIMENSIONS = [
+  "audio_input_tokens",
+  "image_input_tokens",
+  "video_input_tokens",
+] as const;
+export const MEDIA_OUTPUT_DIMENSIONS = ["audio_output_tokens", "image_output_tokens"] as const;
 
 export function flatPartitionedOutputUpperBound(usage: Usage, card: CompiledRateCard) {
   const ordinary = card.rates.output_tokens;
@@ -14,17 +18,15 @@ export function flatPartitionedOutputUpperBound(usage: Usage, card: CompiledRate
     usage.output_tokens === undefined ||
     card.cliff ||
     card.reasoningRate ||
-    ["output_tokens", ...outputDimensions].some(
+    ["output_tokens", ...MEDIA_OUTPUT_DIMENSIONS].some(
       (dim) => card.progressive[dim as Dimension] || card.quantizers[dim as Dimension],
     )
   )
     return undefined;
-  const media = outputDimensions
-    .flatMap((dim) => {
-      const rate = card.rates[dim];
-      return rate && usage[dim] !== undefined ? [{ dim, rate, limit: BigInt(usage[dim]) }] : [];
-    })
-    .sort((a, b) => compareRational(b.rate, a.rate));
+  const media = MEDIA_OUTPUT_DIMENSIONS.flatMap((dim) => {
+    const rate = card.rates[dim];
+    return rate && usage[dim] !== undefined ? [{ dim, rate, limit: BigInt(usage[dim]) }] : [];
+  }).sort((a, b) => compareRational(b.rate, a.rate));
   if (media.length === 0) return undefined;
   let remaining = BigInt(usage.output_tokens);
   const physicalUsage = { ...usage };
@@ -51,8 +53,8 @@ export function partitionMediaUsage(
       (sum, dimension) => sum + (hasRate(dimension) ? BigInt(usage[dimension] ?? "0") : 0n),
       0n,
     );
-  const input = split(inputDimensions);
-  const output = split(outputDimensions);
+  const input = split(MEDIA_INPUT_DIMENSIONS);
+  const output = split(MEDIA_OUTPUT_DIMENSIONS);
   if (input === 0n && output === 0n) return usage;
   const cache =
     BigInt(usage.cached_input_tokens ?? "0") +

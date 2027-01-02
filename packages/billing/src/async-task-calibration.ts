@@ -1,5 +1,5 @@
 import { fastUuidV7, type WalletTransactionGrantBreakdownItem, readJsonObject } from "@gateway/db";
-import type { SettlementCurrency } from "@gateway/kernel";
+import type { SettlementCurrency, cacheWriteBuckets } from "@gateway/kernel";
 import type { SQL } from "bun";
 import { drawFunds } from "./fund-draw.ts";
 import { readOrgBalancesInTx } from "./hydration.ts";
@@ -10,6 +10,7 @@ import { lockWalletsAsc, refundUsageChargeInTx, type LockedWallet } from "./wall
 
 export type CalibrateAsyncTaskChargeInput = {
   readonly taskId: string;
+  readonly writes?: ReturnType<typeof cacheWriteBuckets>;
   readonly actualCustomerCostAtoms: bigint | null;
   readonly customerError?: string;
   readonly supplierError?: string;
@@ -60,6 +61,9 @@ type OriginalChargeRow = {
   supplier_currency: string;
   supplier_cost_atoms: string;
   supplier_cost_usd_atoms: string;
+  cache_write_5m_tokens: string;
+  cache_write_1h_tokens: string;
+  cache_write_12h_tokens: string;
   fx_rate_snapshot: string | null;
   created_at_iso: string;
 };
@@ -386,6 +390,7 @@ export async function calibrateAsyncTaskCharge(
             id, organization_id, api_key_id, member_user_id, spend_window_key,
             model_id, channel_id, channel_key_id, operation, customer_currency,
             customer_cost_atoms::text, refunded_atoms::text, subsidy_atoms::text, supplier_currency,
+            cache_write_5m_tokens::text,cache_write_1h_tokens::text,cache_write_12h_tokens::text,
             supplier_cost_atoms::text, supplier_cost_usd_atoms::text, fx_rate_snapshot::text,
             to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_iso
           FROM public.usage_charges
@@ -399,6 +404,7 @@ export async function calibrateAsyncTaskCharge(
             id, organization_id, api_key_id, member_user_id, spend_window_key,
             model_id, channel_id, channel_key_id, operation, customer_currency,
             customer_cost_atoms::text, refunded_atoms::text, subsidy_atoms::text, supplier_currency,
+            cache_write_5m_tokens::text,cache_write_1h_tokens::text,cache_write_12h_tokens::text,
             supplier_cost_atoms::text, supplier_cost_usd_atoms::text, fx_rate_snapshot::text,
             to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_iso
           FROM public.usage_charges
@@ -410,6 +416,9 @@ export async function calibrateAsyncTaskCharge(
 
     const initialAtoms = B.toBigInt(orig.customer_cost_atoms, "customer_cost_atoms");
     const recorded = {
+      cacheWrite5mTokens: BigInt(orig.cache_write_5m_tokens),
+      cacheWrite1hTokens: BigInt(orig.cache_write_1h_tokens),
+      cacheWrite12hTokens: BigInt(orig.cache_write_12h_tokens),
       supplierCurrency: orig.supplier_currency,
       supplierCostAtoms: B.toBigInt(orig.supplier_cost_atoms, "supplier_cost_atoms"),
       supplierCostUsdAtoms: B.toBigInt(orig.supplier_cost_usd_atoms, "supplier_cost_usd_atoms"),
@@ -422,6 +431,8 @@ export async function calibrateAsyncTaskCharge(
       priceAtoms: input.actualCustomerCostAtoms ?? initialAtoms + recorded.subsidyAtoms,
     });
     await correctChargeCostsInTx(tx, orig, recorded, {
+      ...recorded,
+      ...input.writes,
       supplierCurrency: input.actualSupplierCurrency ?? orig.supplier_currency,
       supplierCostAtoms: input.actualSupplierCostAtoms ?? recorded.supplierCostAtoms,
       supplierCostUsdAtoms: input.actualSupplierCostUsdAtoms ?? recorded.supplierCostUsdAtoms,

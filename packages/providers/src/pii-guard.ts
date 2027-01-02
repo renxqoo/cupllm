@@ -382,6 +382,12 @@ export function createPiiGuard({ mode }: { readonly mode: PiiGuardMode }): PiiGu
               break;
             }
           }
+          const extendsScannedWhitespace =
+            scannedLimit === prevLen && prevLen - trailingWsStart >= 2 * SPACED_NUMBER_CHARS;
+          if (extendsScannedWhitespace && pending.length <= MAX_UNBROKEN_CHARS) {
+            scannedLimit = pending.length;
+            return inspect("");
+          }
           const settles = SEPARATOR_RE.test(text) || pending.length > MAX_UNBROKEN_CHARS;
           let length = 0;
           if (mode === "off") {

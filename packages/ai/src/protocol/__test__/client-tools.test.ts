@@ -434,3 +434,98 @@ describe("native Chat", () => {
     expect(translator.observedOutput.asciiChars).toBe("patchbody".length);
   });
 });
+
+test("property: Chat bridging keeps a custom tool separate from a function sharing its prefix even without an ID", () => {
+  const name = "patch_file";
+  const input = 'ab"雪';
+  const tools = [
+    { type: "function", function: { name: "patch" } },
+    { type: "custom", custom: { name } },
+  ];
+  const toolBindings = bindingsOf("chat", { messages: [user], tools });
+  for (const id of ["known", undefined]) {
+    for (let cut = 1; cut < name.length; cut++) {
+      const stream = new StreamTranslator("chat", "chat", "openai", "m", { toolBindings });
+      const send = (piece: string, args: string) => {
+        const delta = {
+          tool_calls: [
+            { id, index: 0, type: "function", function: { name: piece, arguments: args } },
+          ],
+        };
+        return stream.consume({
+          event: "",
+          wire: "",
+          id: "",
+          data: JSON.stringify({ choices: [{ index: 0, delta }] }),
+        }).chunks;
+      };
+      const chunks = [
+        ...send(name.slice(0, cut), ""),
+        ...send(name.slice(cut), JSON.stringify({ input })),
+      ];
+      chunks.push(
+        ...stream.consume({ event: "", wire: "", id: "", data: "[DONE]" }).chunks,
+        ...stream.finalize(),
+      );
+      const { calls } = readStream(chunks);
+      expect(calls, `cut=${cut} id=${id}`).toEqual([
+        { id: id ?? expect.stringMatching(/\S/), type: "custom", custom: { name, input } },
+      ]);
+    }
+  }
+});
+
+test("property: a bridged Chat function emits a single nonempty ID and releases arguments as soon as it arrives", () => {
+  const tools = [patch, { type: "function", function: lookup }];
+  const toolBindings = bindingsOf("chat", { messages: [user], tools });
+  const args = '{"n":123}';
+  for (let cut = 1; cut < args.length; cut++) {
+    for (const arrival of ["start", "middle", "never"]) {
+      const stream = new StreamTranslator("chat", "chat", "openai", "m", { toolBindings });
+      const send = (name: string, value: string, id?: string) => {
+        const delta = {
+          tool_calls: [{ id, index: 0, type: "function", function: { name, arguments: value } }],
+        };
+        const data = JSON.stringify({ choices: [{ index: 0, delta }] });
+        return stream.consume({ event: "", wire: "", id: "", data }).chunks;
+      };
+      const label = `cut=${cut} arrival=${arrival}`;
+      const chunks = send("lookup", args.slice(0, cut), arrival === "start" ? "id" : undefined);
+      if (arrival === "start")
+        expect(readStream(chunks).calls, label).toMatchObject([
+          { id: "id", function: { arguments: args.slice(0, cut) } },
+        ]);
+      if (arrival === "middle") {
+        chunks.push(...send("", "", "id"));
+        expect(readStream(chunks).calls, label).toMatchObject([
+          { id: "id", function: { arguments: args.slice(0, cut) } },
+        ]);
+      }
+      chunks.push(
+        ...send("", args.slice(cut)),
+        ...stream.consume({ event: "", wire: "", id: "", data: "[DONE]" }).chunks,
+        ...stream.finalize(),
+      );
+      expect(readStream(chunks).calls, label).toEqual([
+        {
+          id: arrival === "never" ? expect.stringMatching(/\S/) : "id",
+          type: "function",
+          function: { name: "lookup", arguments: args },
+        },
+      ]);
+    }
+  }
+});
+
+test("property: a bridged Chat function with an unambiguous name can start before its first argument", () => {
+  for (const name of ["lookup", "patches"]) {
+    const tools = [patch, { type: "function", function: { name } }];
+    const stream = new StreamTranslator("chat", "chat", "openai", "m", {
+      toolBindings: bindingsOf("chat", { messages: [user], tools }),
+    });
+    const delta = { tool_calls: [{ id: "id", index: 0, type: "function", function: { name } }] };
+    const data = JSON.stringify({ choices: [{ index: 0, delta }] });
+    const { chunks } = stream.consume({ event: "", wire: "", id: "", data });
+    expect(readStream(chunks).calls, name).toMatchObject([{ id: "id", function: { name } }]);
+  }
+});

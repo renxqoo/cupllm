@@ -293,7 +293,7 @@ test("symptom: a passthrough Messages answer was lost when DONE replaced its clo
     stream.consume(frame(body), false);
   stream.consume(sse("[DONE]"), false);
   stream.assertComplete();
-  const types = text(stream.finalize(undefined)).match(/"type":"(content|message)_[a-z_]+"/g);
+  const types = text(stream.finalize()).match(/"type":"(content|message)_[a-z_]+"/g);
   expect(types).toEqual([
     '"type":"content_block_stop"',
     '"type":"message_delta"',
@@ -616,3 +616,71 @@ test("symptom: same-protocol unknown vendor extension stream events are not reco
   ).toBe(true);
   expect(geminiStream.hasTargetOutput).toBe(true);
 });
+
+test.each(["gemini", "chat"] as const)(
+  "Gemini usage after the finish marker counts only before an explicit sentinel for %s",
+  (target) => {
+    for (const trailing of [false, true]) {
+      const stream = open("gemini", { target, usageDialect: "gemini" });
+      stream.consume(
+        frame({ candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] }),
+        true,
+      );
+      stream.consume(
+        frame({
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+        }),
+        false,
+      );
+      stream.consume(sse("[DONE]"), false);
+      if (trailing)
+        stream.consume(
+          frame({
+            usageMetadata: {
+              promptTokenCount: 100,
+              candidatesTokenCount: 50,
+              totalTokenCount: 150,
+            },
+          }),
+          false,
+        );
+      stream.assertComplete();
+      expect(stream.billingEvidence()).toMatchObject({
+        finalOutputUsage: true,
+        usage: { input_tokens: "10", output_tokens: "5" },
+        outputTokenFloor: "5",
+      });
+    }
+  },
+);
+
+test.each(["vendor", "native"] as const)(
+  "late %s errors cannot change metering aliases after the stop reason",
+  (kind) => {
+    const stream = open("chat", {
+      overrides: {
+        error_rules: [{ path: "vendor_code", equals: "rejected", retry_kind: "client_error" }],
+        usage_aliases: [{ target: "pages", source_path: "meter.pages" }],
+      },
+    });
+    stream.consume(
+      frame({ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] }),
+      true,
+    );
+    stream.consume(frame({ choices: [], meter: { pages: 2 } }), false);
+    const error =
+      kind === "vendor" ? { vendor_code: "rejected" } : { error: { message: "failed" } };
+    stream.consume(frame({ choices: [], ...error, meter: { pages: 9 } }), false);
+    stream.consume(
+      frame({ choices: [], usage: { prompt_tokens: 9, completion_tokens: 4 } }),
+      false,
+    );
+    stream.consume(sse("[DONE]"), false);
+    stream.assertComplete();
+    expect(stream.billingEvidence().usage).toMatchObject({
+      pages: "2",
+      input_tokens: "9",
+      output_tokens: "4",
+    });
+  },
+);

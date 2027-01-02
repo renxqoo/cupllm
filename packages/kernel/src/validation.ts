@@ -1,3 +1,8 @@
+import {
+  standardCacheWriteTokens,
+  unpricedCacheWrites,
+  splitCacheDurations,
+} from "./pricing/text-dimensions.ts";
 import { MAX_LUA_SAFE_ATOMS } from "./money.ts";
 import { DomainError } from "./errors.ts";
 import {
@@ -9,7 +14,6 @@ import {
 } from "@gateway/ai/values";
 
 const pricedDimensions = new Set<string>(dimensions);
-const ttlCacheWrites = ["cache_write_5m_tokens", "cache_write_1h_tokens"] as const;
 
 function isExactCount(value: string): boolean {
   return count(value) !== undefined;
@@ -63,13 +67,9 @@ export function completeCacheWriteUsage(
 export function partitionLongCacheWrites(usage: Usage): Usage {
   if (usage.cache_write_12h_tokens === undefined || usage.cache_write_12h_tokens === "0")
     return usage;
-  if (usage.cache_write_tokens === undefined)
-    throw new DomainError("invalid_upstream_usage", "Missing total cache writes for 12h usage");
   return {
     ...usage,
-    cache_write_tokens: (
-      BigInt(usage.cache_write_tokens) - BigInt(usage.cache_write_12h_tokens)
-    ).toString(),
+    cache_write_tokens: standardCacheWriteTokens(usage),
   };
 }
 
@@ -80,18 +80,14 @@ export function rateUnpricedCacheAsInput(
   if (usage.input_tokens === undefined || !isPriced("input_tokens")) return usage;
   let unpriced = isPriced("cached_input_tokens") ? 0n : BigInt(usage.cached_input_tokens ?? "0");
   if (!isPriced("cache_write_tokens")) {
-    const { cache_write_5m_tokens: write5m, cache_write_1h_tokens: write1h } = usage;
-    const total =
-      usage.cache_write_tokens !== undefined
-        ? BigInt(usage.cache_write_tokens)
-        : BigInt(write5m ?? "0") + BigInt(write1h ?? "0");
-    const ambiguous =
-      (isPriced("cache_write_5m_tokens") && write5m === undefined) ||
-      (isPriced("cache_write_1h_tokens") && write1h === undefined);
-    if (!ambiguous) {
-      unpriced += total;
-      for (const dim of ttlCacheWrites) if (isPriced(dim)) unpriced -= BigInt(usage[dim] ?? "0");
-    }
+    const quantity = (raw: string | undefined) => (raw === undefined ? null : BigInt(raw));
+    unpriced += unpricedCacheWrites(
+      quantity(usage.cache_write_tokens),
+      quantity(usage.cache_write_5m_tokens),
+      quantity(usage.cache_write_1h_tokens),
+      isPriced("cache_write_5m_tokens"),
+      isPriced("cache_write_1h_tokens"),
+    );
   }
   if (unpriced === 0n) return usage;
   return { ...usage, input_tokens: (BigInt(usage.input_tokens) + unpriced).toString() };
@@ -100,16 +96,72 @@ export function rateUnpricedCacheAsInput(
 const MAX_SUPPLIER_ATOMS = (1n << 63n) - 1n;
 const MAX_QUANTITY = BigInt(Number.MAX_SAFE_INTEGER);
 
+export function splitCacheWrites(usage: Usage): Usage {
+  const total = usage.cache_write_tokens;
+  if (total === undefined || usage.cache_write_12h_tokens !== undefined) return usage;
+  const five = usage.cache_write_5m_tokens;
+  const hour = usage.cache_write_1h_tokens;
+  if (five !== undefined && hour !== undefined) return usage;
+  const split = splitCacheDurations(
+    BigInt(total),
+    five === undefined ? null : BigInt(five),
+    hour === undefined ? null : BigInt(hour),
+  );
+  if (!split) return usage;
+  return {
+    ...usage,
+    cache_write_5m_tokens: split.short.toString(),
+    cache_write_1h_tokens: split.hourly.toString(),
+  };
+}
+
+const ZERO_CACHE_WRITE_BUCKETS = Object.freeze({
+  cacheWrite5mTokens: 0n,
+  cacheWrite1hTokens: 0n,
+  cacheWrite12hTokens: 0n,
+});
+
+export function cacheWriteBuckets(usage: Usage) {
+  if (
+    usage.cache_write_tokens === undefined &&
+    usage.cache_write_5m_tokens === undefined &&
+    usage.cache_write_1h_tokens === undefined &&
+    usage.cache_write_12h_tokens === undefined
+  ) {
+    return ZERO_CACHE_WRITE_BUCKETS;
+  }
+  const writes = splitCacheWrites(usage);
+  const total =
+    writes.cache_write_tokens !== undefined
+      ? BigInt(writes.cache_write_tokens)
+      : BigInt(writes.cache_write_5m_tokens ?? "0") + BigInt(writes.cache_write_1h_tokens ?? "0");
+  if (total > MAX_QUANTITY) return ZERO_CACHE_WRITE_BUCKETS;
+  const hourly = BigInt(writes.cache_write_1h_tokens ?? "0");
+  const long = BigInt(writes.cache_write_12h_tokens ?? "0");
+  return {
+    cacheWrite5mTokens: total - hourly - long,
+    cacheWrite1hTokens: hourly,
+    cacheWrite12hTokens: long,
+  };
+}
+
 export function assertRecordableCost(side: "CUSTOMER" | "SUPPLIER", atoms: bigint): void {
   if (atoms < 0n || atoms > (side === "CUSTOMER" ? MAX_LUA_SAFE_ATOMS : MAX_SUPPLIER_ATOMS))
     throw new DomainError("cost_out_of_range", `A cost of ${atoms} atoms cannot be recorded`);
 }
 
 export function assertRecordableUsage(usage: Usage): void {
-  for (const [dimension, quantity] of Object.entries(usage)) {
-    const [whole, fraction] = quantity.split(".");
-    if (!whole || !/^\d+$/.test(whole)) continue;
+  for (const dimension in usage) {
+    if (!Object.hasOwn(usage, dimension)) continue;
+    const quantity = (usage as Record<string, string | undefined>)[dimension];
+    if (!quantity) continue;
+    const dot = quantity.indexOf(".");
+    const wholeLen = dot === -1 ? quantity.length : dot;
+    if (wholeLen <= 12) continue;
+    const whole = dot === -1 ? quantity : quantity.slice(0, dot);
+    if (!/^\d+$/.test(whole)) continue;
     const count = BigInt(whole);
+    const fraction = dot === -1 ? "" : quantity.slice(dot + 1);
     if (count > MAX_QUANTITY || (count === MAX_QUANTITY && fraction && /[1-9]/.test(fraction)))
       throw new DomainError("cost_out_of_range", `${dimension} is beyond the recordable range`);
   }

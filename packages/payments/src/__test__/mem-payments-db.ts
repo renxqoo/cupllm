@@ -348,14 +348,20 @@ export function createInMemoryPaymentsDb(initial?: Partial<MemDbState>): {
     }
 
     if (q.includes("FROM public.payment_orders o LEFT JOIN public.referral_rewards")) {
-      const order = q.includes("WHERE o.id =")
-        ? state.orders.get(String(params[0]))
-        : [...state.orders.values()].find(
-            (o) => o.provider === String(params[0]) && o.external_id === String(params[1]),
-          );
-      return order
-        ? [{ id: order.id, organization_id: order.organization_id, referrer_org_ids: null }]
-        : [];
+      const [id, provider, externalIds] = params;
+      return [...state.orders.values()]
+        .filter(
+          (order) =>
+            order.id === id ||
+            (order.provider === provider &&
+              Array.isArray(externalIds) &&
+              externalIds.includes(order.external_id)),
+        )
+        .map((order) => ({
+          id: order.id,
+          organization_id: order.organization_id,
+          referrer_org_ids: null,
+        }));
     }
 
     if (q.includes("FROM public.payment_orders WHERE id =") && q.includes("FOR UPDATE")) {

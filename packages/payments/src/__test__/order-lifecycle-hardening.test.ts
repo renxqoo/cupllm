@@ -528,111 +528,133 @@ describe("Order refund, webhook, checkout, and invoice hardening regressions", (
     expect(deserializeRefundCompensation(raw)).toEqual(sample);
   });
 
-  test("symptom: repurchasing the same plan via non-Stripe order reuses the active subscription row and retains old Stripe external_subscription_id", async () => {
-    const repurchaseOrderId = "88888888-8888-4888-8888-888888888888";
-    const { db, state } = createInMemoryPaymentsDb({
-      wallets: makeWallet(0n),
-      plans: new Map([
-        [
-          PLAN_ID,
-          {
-            id: PLAN_ID,
-            code: "pro-monthly",
-            name: "Pro Monthly",
-            currency: "USD",
-            billing_cycle: "MONTHLY",
-            price_fiat_cents: 2000,
-            price_fiat_currency: "USD",
-            allowance_atoms: "5000000000",
-            reset_interval: "MONTHLY",
-            stripe_price_id: "price_pro_monthly",
-            enabled: true,
-          },
-        ],
-      ]),
-      subs: new Map([
-        [
-          SUB_ID,
-          {
-            id: SUB_ID,
-            organization_id: TEST_ORG_ID,
-            plan_id: PLAN_ID,
-            status: "ACTIVE",
-            allowance_atoms: 5_000_000_000n,
-            remaining_atoms: 2_000_000_000n,
-            reset_interval: "MONTHLY",
-            external_subscription_id: "sub_stripe_old_01",
-            price_fiat_cents: 2000,
-            price_fiat_currency: "USD",
-          },
-        ],
-      ]),
-      orders: new Map([
-        [
-          repurchaseOrderId,
-          makeOrder({
-            id: repurchaseOrderId,
-            kind: "SUBSCRIPTION",
-            plan_id: PLAN_ID,
-            provider: "alipay",
-            external_id: null,
-            fiat_currency: "USD",
-            fiat_amount_cents: 2000,
-            credit_currency: "USD",
-            credit_atoms: "0",
-            status: "PENDING",
-            paid_at: null,
+  for (const provider of ["alipay", "wechat", "epay"] as const) {
+    for (const remaining of [0n, 1n, 2_000_000_000n, 5_000_000_000n]) {
+      test(`symptom: ${provider} repurchase with ${remaining} atoms left reused a Stripe subscription and retained its external ID`, async () => {
+        const repurchaseOrderId = "88888888-8888-4888-8888-888888888888";
+        const { db, state } = createInMemoryPaymentsDb({
+          wallets: makeWallet(0n),
+          plans: new Map([
+            [
+              PLAN_ID,
+              {
+                id: PLAN_ID,
+                code: "pro-monthly",
+                name: "Pro Monthly",
+                currency: "USD",
+                billing_cycle: "MONTHLY",
+                price_fiat_cents: 2000,
+                price_fiat_currency: "CNY",
+                allowance_atoms: "5000000000",
+                reset_interval: "MONTHLY",
+                stripe_price_id: "price_pro_monthly",
+                enabled: true,
+              },
+            ],
+          ]),
+          subs: new Map([
+            [
+              SUB_ID,
+              {
+                id: SUB_ID,
+                organization_id: TEST_ORG_ID,
+                plan_id: PLAN_ID,
+                status: "ACTIVE",
+                allowance_atoms: 5_000_000_000n,
+                remaining_atoms: remaining,
+                reset_interval: "MONTHLY",
+                external_subscription_id: "sub_stripe_old_01",
+                price_fiat_cents: 2000,
+                price_fiat_currency: "CNY",
+              },
+            ],
+          ]),
+          orders: new Map([
+            [
+              repurchaseOrderId,
+              makeOrder({
+                id: repurchaseOrderId,
+                kind: "SUBSCRIPTION",
+                plan_id: PLAN_ID,
+                provider,
+                external_id: null,
+                fiat_currency: "CNY",
+                fiat_amount_cents: 2000,
+                credit_currency: "USD",
+                credit_atoms: "0",
+                status: "PENDING",
+                paid_at: null,
+              }),
+            ],
+          ]),
+        });
+
+        const adapter = makeStubAdapter({
+          provider,
+          verifyWebhook: async () => ({
+            type: "order.paid",
+            provider,
+            orderId: repurchaseOrderId,
+            externalId: `${provider}_trade_repurchase_01`,
+            fiatCurrency: "CNY",
+            fiatAmountCents: 2000,
           }),
-        ],
-      ]),
-    });
+        });
 
-    const alipayAdapter = makeStubAdapter({
-      provider: "alipay",
-      verifyWebhook: async () => ({
-        type: "order.paid",
-        provider: "alipay",
-        orderId: repurchaseOrderId,
-        externalId: "ali_trade_repurchase_01",
-        fiatCurrency: "USD",
-        fiatAmountCents: 2000,
-      }),
-    });
+        const notify = () =>
+          handlePaymentWebhook(db, null, adapter, new Uint8Array(), new Headers());
 
-    const result = await handlePaymentWebhook(
-      db,
-      null,
-      alipayAdapter,
-      new Uint8Array(),
-      new Headers(),
-    );
+        const result = await notify();
+        expect(result.applied).toBe(true);
+        expect(result.orderStatus).toBe("PAID");
+        expect(result.subscriptionId).toBeTruthy();
+        expect(result.subscriptionId).not.toBe(SUB_ID);
 
-    expect(result.applied).toBe(true);
-    expect(result.orderStatus).toBe("PAID");
-    expect(result.subscriptionId).toBeTruthy();
-    expect(result.subscriptionId).not.toBe(SUB_ID);
+        expect(state.invoices).toHaveLength(1);
+        expect(state.subs.size).toBe(2);
+        const priorSub = state.subs.get(SUB_ID);
+        expect(priorSub?.status).toBe("EXPIRED");
+        expect(priorSub?.remaining_atoms).toBe(0n);
 
-    const priorSub = state.subs.get(SUB_ID);
-    expect(priorSub?.status).toBe("EXPIRED");
-    expect(priorSub?.remaining_atoms).toBe(0n);
+        const newSub = state.subs.get(result.subscriptionId!);
+        expect(newSub).toBeDefined();
+        expect(newSub?.status).toBe("ACTIVE");
+        expect(newSub?.plan_id).toBe(PLAN_ID);
+        expect(newSub?.allowance_atoms).toBe(5_000_000_000n);
+        expect(newSub?.remaining_atoms).toBe(5_000_000_000n);
+        expect(newSub?.external_subscription_id).toBeNull();
 
-    const newSub = state.subs.get(result.subscriptionId!);
-    expect(newSub).toBeDefined();
-    expect(newSub?.status).toBe("ACTIVE");
-    expect(newSub?.plan_id).toBe(PLAN_ID);
-    expect(newSub?.allowance_atoms).toBe(5_000_000_000n);
-    expect(newSub?.remaining_atoms).toBe(5_000_000_000n);
-    expect(newSub?.external_subscription_id).toBeNull();
+        const expirations = state.walletTxs.filter((t) => t.kind === "SUBSCRIPTION_EXPIRE");
+        expect(expirations).toHaveLength(remaining === 0n ? 0 : 1);
+        if (remaining > 0n) {
+          expect(expirations[0]?.sub_delta_atoms).toBe(-remaining);
+          expect(expirations[0]?.subscription_id).toBe(SUB_ID);
+        }
+        expect(state.walletTxs).toHaveLength(expirations.length + 1);
 
-    const expireTx = state.walletTxs.find((t) => t.kind === "SUBSCRIPTION_EXPIRE");
-    expect(expireTx?.sub_delta_atoms).toBe(-2_000_000_000n);
-    expect(expireTx?.subscription_id).toBe(SUB_ID);
+        const grantTx = state.walletTxs.find(
+          (t) => t.idempotency_key === `payment_order:${repurchaseOrderId}`,
+        );
+        expect(grantTx?.kind).toBe("SUBSCRIPTION_GRANT");
+        expect(grantTx?.sub_delta_atoms).toBe(5_000_000_000n);
+        expect(grantTx?.subscription_id).toBe(result.subscriptionId);
 
-    const grantTx = state.walletTxs.find(
-      (t) => t.idempotency_key === `payment_order:${repurchaseOrderId}`,
-    );
-    expect(grantTx?.kind).toBe("SUBSCRIPTION_GRANT");
-    expect(grantTx?.sub_delta_atoms).toBe(5_000_000_000n);
-    expect(grantTx?.subscription_id).toBe(result.subscriptionId);
-  });
+        const committed = structuredClone({
+          subs: state.subs,
+          invoices: state.invoices,
+          walletTxs: state.walletTxs,
+        });
+        for (let retry = 0; retry < 2; retry++) {
+          expect(await notify()).toMatchObject({
+            applied: false,
+            orderStatus: "PAID",
+            invoiceId: result.invoiceId,
+          });
+          expect(state.subs).toEqual(committed.subs);
+          expect(state.invoices).toEqual(committed.invoices);
+          expect(state.walletTxs).toEqual(committed.walletTxs);
+        }
+      });
+    }
+  }
 });

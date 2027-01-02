@@ -33,6 +33,9 @@ const USAGE_CHARGE_CSV_COLUMNS = [
   "input_tokens",
   "output_tokens",
   "cache_read_tokens",
+  "cache_write_5m_tokens",
+  "cache_write_1h_tokens",
+  "cache_write_12h_tokens",
   "reasoning_tokens",
   "customer_currency",
   "customer_cost_atoms",
@@ -319,7 +322,7 @@ export async function exportUsageChargesCsv(
   const [fromIso, toIso] = validateDateWindow(params.from, params.to, 93, true);
   const limit = Math.min(50_000, Math.max(1, Math.trunc(params.maxRows ?? 10_000)));
   const rows: Record<string, CsvCellValue>[] =
-    await db`SELECT id, request_id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at, model_id, api_key_id, operation, status, input_tokens::text, output_tokens::text, cache_read_tokens::text, reasoning_tokens::text, customer_currency, customer_cost_atoms::text, sub_deducted_atoms::text, grant_deducted_atoms::text, cash_deducted_atoms::text, refunded_atoms::text, latency_ms, error_code FROM public.usage_charges WHERE organization_id = ${params.organizationId}::uuid AND created_at >= ${fromIso!}::timestamptz AND created_at <= ${toIso!}::timestamptz ORDER BY created_at DESC, id DESC LIMIT ${limit}`;
+    await db`SELECT id, request_id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at, model_id, api_key_id, operation, status, input_tokens::text, output_tokens::text, cache_read_tokens::text, cache_write_5m_tokens::text, cache_write_1h_tokens::text, cache_write_12h_tokens::text, reasoning_tokens::text, customer_currency, customer_cost_atoms::text, sub_deducted_atoms::text, grant_deducted_atoms::text, cash_deducted_atoms::text, refunded_atoms::text, latency_ms, error_code FROM public.usage_charges WHERE organization_id = ${params.organizationId}::uuid AND created_at >= ${fromIso!}::timestamptz AND created_at <= ${toIso!}::timestamptz ORDER BY created_at DESC, id DESC LIMIT ${limit}`;
   return formatCsvDocument(
     USAGE_CHARGE_CSV_COLUMNS,
     rows.map((row) => USAGE_CHARGE_CSV_COLUMNS.map((column) => row[column] ?? "")),

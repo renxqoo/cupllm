@@ -34,6 +34,14 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC, stg_gateway, stg_worke
 
 GRANT SELECT ON public.schema_migrations TO stg_gateway, stg_worker, stg_console;
 GRANT EXECUTE ON FUNCTION public.xid8_to_int8(xid8) TO stg_gateway, stg_worker, stg_console;
+GRANT EXECUTE ON FUNCTION public.checked_settlement_atoms(text, bigint) TO stg_gateway, stg_worker;
+GRANT EXECUTE ON FUNCTION public.settle_simple_cash_batch(
+  integer,
+  uuid[], uuid[], text[], uuid[], uuid[], uuid[], uuid[], uuid[], text[],
+  bigint[], bigint[], text[], bigint[], bigint[], integer[], text[], text[], integer[], integer[],
+  uuid[], text[], bigint[], uuid[], text[], integer[], text[],
+  uuid[], text[], text[], bigint[]
+) TO stg_gateway, stg_worker;
 
 GRANT SELECT ON
   public.api_key_spend_buckets,
@@ -76,7 +84,7 @@ GRANT UPDATE (remaining_atoms, updated_at) ON public.subscriptions TO stg_gatewa
 GRANT UPDATE (spent_atoms, allocation_version) ON public.enterprise_member_allocations TO stg_gateway;
 GRANT INSERT ON public.admin_audit_logs, public.inference_request_logs TO stg_gateway;
 GRANT SELECT (request_id, started_at) ON public.inference_request_logs TO stg_gateway;
-GRANT INSERT, UPDATE (refunded_atoms, subsidy_atoms, supplier_currency, supplier_cost_atoms, supplier_cost_usd_atoms)
+GRANT INSERT, UPDATE (cache_write_5m_tokens, cache_write_1h_tokens, cache_write_12h_tokens, refunded_atoms, subsidy_atoms, supplier_currency, supplier_cost_atoms, supplier_cost_usd_atoms)
   ON public.usage_charges TO stg_gateway;
 GRANT INSERT, UPDATE (
   balance_version, batch_count, batch_request_ids, cash_delta_atoms,
@@ -84,7 +92,7 @@ GRANT INSERT, UPDATE (
 ) ON public.wallet_transactions TO stg_gateway;
 GRANT INSERT, UPDATE (spent_atoms, spend_version, updated_at) ON public.api_key_spend_buckets TO stg_gateway;
 GRANT INSERT, UPDATE (snapshot) ON public.pricing_snapshots TO stg_gateway;
-GRANT SELECT, INSERT, UPDATE (refunded_atoms, subsidy_atoms, supplier_cost_usd_atoms)
+GRANT SELECT, INSERT, UPDATE (cache_write_5m_tokens, cache_write_1h_tokens, cache_write_12h_tokens, refunded_atoms, subsidy_atoms, supplier_cost_usd_atoms)
   ON public.usage_daily_rollups TO stg_gateway;
 GRANT INSERT, UPDATE (
   charge_id, completed_at, failure_category, refund_eligibility, refund_tx_id,
@@ -152,7 +160,7 @@ GRANT INSERT, UPDATE (status, allowance_atoms, remaining_atoms, period_start, pe
 GRANT UPDATE (cash_atoms, balance_version, updated_at) ON public.wallets TO stg_worker;
 GRANT INSERT, UPDATE (remaining_atoms, expired_at) ON public.wallet_grants TO stg_worker;
 GRANT UPDATE (spent_atoms, allocation_version) ON public.enterprise_member_allocations TO stg_worker;
-GRANT INSERT, UPDATE (refunded_atoms, subsidy_atoms, supplier_currency, supplier_cost_atoms, supplier_cost_usd_atoms)
+GRANT INSERT, UPDATE (cache_write_5m_tokens, cache_write_1h_tokens, cache_write_12h_tokens, refunded_atoms, subsidy_atoms, supplier_currency, supplier_cost_atoms, supplier_cost_usd_atoms)
   ON public.usage_charges TO stg_worker;
 GRANT INSERT, UPDATE (
   balance_version, batch_count, batch_request_ids, cash_delta_atoms,

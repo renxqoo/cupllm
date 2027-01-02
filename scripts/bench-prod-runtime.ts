@@ -11,7 +11,8 @@ import { encryptWithKeyring, parseEncryptionKeyring, verifier } from "@gateway/r
 import type { SQL } from "bun";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { appendFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { appendFile, mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -156,9 +157,30 @@ export type IsolatedPgCluster = {
   stop(): Promise<void>;
 };
 
+export async function createBenchStorage() {
+  const temp = await mkdtemp(join(tmpdir(), "stg-bench-"));
+  const roots = [temp];
+  const allocate = async (parent: string | undefined, name: string) => {
+    if (!parent) return;
+    const root = await mkdtemp(join(resolve(parent), name));
+    roots.push(root);
+    return root;
+  };
+  const cleanup = () => Promise.all(roots.map(cleanupTempDir));
+  try {
+    const wal = await allocate(process.env.BENCH_WAL_DIRECTORY, "stg-wal-");
+    const redis = await allocate(process.env.BENCH_REDIS_DIRECTORY, "stg-redis-");
+    return { temp, wal, redis: redis ?? temp, cleanup };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+}
+
 export async function startIsolatedPg17(
   tempDir: string,
   profileStatements = false,
+  walDir?: string,
 ): Promise<IsolatedPgCluster> {
   const dataDir = join(tempDir, "pgdata");
   const user = "v6_bench_pg";
@@ -174,6 +196,7 @@ export async function startIsolatedPg17(
     "trust",
     "--encoding=UTF8",
     "--no-locale",
+    ...(walDir ? ["--waldir", walDir] : []),
   ]);
   await appendFile(
     join(dataDir, "postgresql.conf"),
@@ -190,9 +213,9 @@ export async function startIsolatedPg17(
       "full_page_writes = on",
       "synchronous_commit = on",
       "wal_compression = lz4",
-      ...(profileStatements
-        ? ["shared_preload_libraries = 'pg_stat_statements'", "track_wal_io_timing = on"]
-        : []),
+      "track_wal_io_timing = on",
+      "track_io_timing = on",
+      ...(profileStatements ? ["shared_preload_libraries = 'pg_stat_statements'"] : []),
       "",
     ].join("\n"),
   );
@@ -429,6 +452,10 @@ export async function waitForDrainedHolds(
   throw new Error("Timed out waiting for Redis holds to drain");
 }
 
+export function fixedBenchOrganizationId(index: number): string {
+  return "01940000-0000-7000-8000-" + String(index).padStart(12, "0");
+}
+
 export type BenchTenant = {
   readonly index: number;
   readonly orgId: string;
@@ -446,6 +473,7 @@ export async function seedBenchCatalogAndTenants(input: {
   readonly dailySpendLimitAtoms: bigint | null;
   readonly orgMaxConcurrency: number;
   readonly topupAtoms?: bigint | undefined;
+  readonly contextWindow?: number;
 }): Promise<{
   readonly modelId: string;
   readonly channelId: string;
@@ -454,11 +482,12 @@ export async function seedBenchCatalogAndTenants(input: {
   const { db, quotaGuard, upstreamBaseUrl, orgCount, dailySpendLimitAtoms, orgMaxConcurrency } =
     input;
   const keyring = parseEncryptionKeyring(BENCH_ENCRYPTION_KEYS);
+  const contextWindow = input.contextWindow ?? 128_000;
   const [modelId, channelId, channelKeyId] = [fastUuidV7(), fastUuidV7(), fastUuidV7()];
 
   await db`
     INSERT INTO public.models (id, public_id, display_name, provider_family, capabilities, context_window, max_output_tokens)
-    VALUES (${modelId}::uuid, 'gpt-4o', 'GPT-4o', 'openai', ARRAY['chat', 'responses'], 128000, 16384)
+    VALUES (${modelId}::uuid, 'gpt-4o', 'GPT-4o', 'openai', ARRAY['chat', 'responses'], ${contextWindow}, 16384)
   `;
   await db`
     INSERT INTO public.channels (id, name, provider_preset, base_url, routing_policy, cost_multiplier_bps, priority, weight)
@@ -488,9 +517,9 @@ export async function seedBenchCatalogAndTenants(input: {
     cached_input_tokens: { numerator: "1500", denominator: "1" },
   };
   const ceilings = {
-    input_tokens: "128000",
+    input_tokens: String(contextWindow),
     output_tokens: "16384",
-    cached_input_tokens: "128000",
+    cached_input_tokens: String(contextWindow),
   };
   const supDigest = new Bun.CryptoHasher("sha256")
     .update(`bench:${modelId}:SUPPLIER:USD:${JSON.stringify(supplierRates)}`)
@@ -598,4 +627,78 @@ export async function verifyConservationStrict(
 
 export async function cleanupTempDir(dir: string): Promise<void> {
   await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+}
+
+export async function sampleGatewayPhases(urls: readonly string[]) {
+  const values = new Map<string, number>();
+  await Promise.all(
+    urls.map(async (url) => {
+      const response = await fetch(new URL("/metrics", url), { signal: AbortSignal.timeout(5000) });
+      const body = await response.text();
+      if (!response.ok) throw new Error("Gateway metrics unavailable");
+      for (const [, key, value] of body.matchAll(
+        /^stg_gateway_(\w+_ms_(?:count|sum|bucket\{le="[^"]+"\})) ([\d.]+)$/gm,
+      )) {
+        values.set(key!, (values.get(key!) ?? 0) + Number(value));
+      }
+    }),
+  );
+  return values;
+}
+
+export function measuredGatewayPhases(
+  before: ReadonlyMap<string, number>,
+  after: ReadonlyMap<string, number>,
+) {
+  const phases: Record<string, { samples: number; meanMs: number; p99UpperMs: number | null }> = {};
+  const delta = (key: string) => (after.get(key) ?? 0) - (before.get(key) ?? 0);
+  for (const key of after.keys()) {
+    if (!key.endsWith("_ms_count")) continue;
+    const samples = delta(key);
+    if (!samples) continue;
+    if (samples < 0) throw new Error("Gateway counter reset during measurement: " + key);
+    const name = key.slice(0, -9);
+    const prefix = name + '_ms_bucket{le="';
+    let upper = Infinity;
+    for (const bucket of after.keys()) {
+      if (bucket.startsWith(prefix) && delta(bucket) >= Math.ceil(samples * 0.99)) {
+        const limit = Number(bucket.slice(prefix.length, -2));
+        if (Number.isFinite(limit)) upper = Math.min(upper, limit);
+      }
+    }
+    phases[name] = {
+      samples,
+      meanMs: Number((delta(name + "_ms_sum") / samples).toFixed(3)),
+      p99UpperMs: Number.isFinite(upper) ? upper : null,
+    };
+  }
+  return phases;
+}
+
+export async function samplePostgresIo(db: SQL) {
+  const [wal] =
+    await db`SELECT io.*, current_setting('wal_sync_method') AS method, wal_sync::int AS syncs,wal_sync_time AS "syncMs",wal_write_time AS "writeMs" FROM pg_stat_wal
+      CROSS JOIN (
+        SELECT coalesce(sum(extends), 0)::bigint::text AS extensions, coalesce(sum(extend_time), 0) AS "extendMs"
+        FROM pg_stat_io WHERE object = 'relation'
+      ) io`;
+  return {
+    extensions: Number(wal.extensions),
+    extendMs: Number(wal.extendMs),
+    method: String(wal.method),
+    syncs: Number(wal.syncs),
+    syncMs: Number(wal.syncMs),
+    writeMs: Number(wal.writeMs),
+  };
+}
+type PostgresIo = Awaited<ReturnType<typeof samplePostgresIo>>;
+export function measuredPostgresIo(before: PostgresIo, after: PostgresIo) {
+  return {
+    walSyncMethod: before.method,
+    walSyncs: after.syncs - before.syncs,
+    extensions: after.extensions - before.extensions,
+    extendMs: Math.round(after.extendMs - before.extendMs),
+    walSyncMs: Math.round(after.syncMs - before.syncMs),
+    walWriteMs: Math.round(after.writeMs - before.writeMs),
+  };
 }

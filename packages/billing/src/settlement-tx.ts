@@ -11,11 +11,15 @@ import {
 } from "./pricing-snapshot-cache.ts";
 import {
   createChargeColumnArrays,
-  executeLedgerCteInTx,
+  insertChargesAndCommitLedgerInTx,
   insertUsageChargesInTx,
   pushChargeColumnRow,
   type ChargeColumnArrays,
+  type LedgerBatchArrays,
+  type MergedSpendRow,
+  type SpendDeltaArrays,
 } from "./settlement-charges-sql.ts";
+import { trySettleSimpleCashOneRtt } from "./settlement-fast-path.ts";
 import * as B from "./types.ts";
 import type { LockedWallet } from "./wallet-tx-primitives.ts";
 
@@ -35,7 +39,7 @@ export type ExistingChargeRow = B.StrRow<
 >;
 
 type LockedWalletClockRow = B.StrRow<
-  "organization_id" | "cash_atoms" | "balance_version" | "now_iso" | "now_ms" | "epoch_min"
+  "organization_id" | "cash_atoms" | "balance_version" | "now_ms" | "epoch_min"
 > & {
   currency: SettlementCurrency;
   frozen_debt: boolean;
@@ -80,7 +84,6 @@ type MemberSpendDelta = {
 type LoadedOrgContexts = {
   readonly sortedOrgIds: string[];
   readonly orgContexts: Map<string, OrgSettlementContext>;
-  readonly txNowIso: string;
   readonly txNowMs: number;
   readonly txEpochMin: string;
 };
@@ -178,21 +181,52 @@ async function lockAndLoadOrgContextsInTx(
 ): Promise<LoadedOrgContexts> {
   const sortedOrgIds = [...new Set(chunk.map((item) => item.organizationId))].sort(B.cmpAsc);
   const orgIdArr = uuidArray(tx, sortedOrgIds);
-  const walletRows: LockedWalletClockRow[] = await tx`
-    SELECT
-      organization_id,
-      currency,
-      cash_atoms::text,
-      balance_version::text,
-      frozen_debt,
-      to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS now_iso,
-      CEIL(EXTRACT(EPOCH FROM now()) * 1000)::bigint::text AS now_ms,
-      FLOOR(EXTRACT(EPOCH FROM now()) / 60)::bigint::text AS epoch_min
-    FROM public.wallets
-    WHERE organization_id = ANY(${orgIdArr})
-    ORDER BY organization_id ASC
-    FOR UPDATE
-  `;
+  const [walletRows, subscriptionRows, grantRows] = await Promise.all([
+    tx<LockedWalletClockRow[]>`
+      SELECT
+        organization_id,
+        currency,
+        cash_atoms::text,
+        balance_version::text,
+        frozen_debt,
+        CEIL(EXTRACT(EPOCH FROM now()) * 1000)::bigint::text AS now_ms,
+        FLOOR(EXTRACT(EPOCH FROM now()) / 60)::bigint::text AS epoch_min
+      FROM public.wallets
+      WHERE organization_id = ANY(${orgIdArr})
+      ORDER BY organization_id ASC
+      FOR UPDATE
+    `,
+    tx<SubscriptionBucketRow[]>`
+      SELECT
+        id,
+        organization_id,
+        remaining_atoms::text,
+        CEIL(EXTRACT(EPOCH FROM period_end) * 1000)::bigint::text AS period_end_ms
+      FROM public.subscriptions
+      WHERE organization_id = ANY(${orgIdArr})
+        AND status = 'ACTIVE'
+        AND remaining_atoms > 0
+        AND period_end > now()
+      ORDER BY organization_id ASC, id ASC
+      FOR UPDATE
+    `,
+    tx<GrantBucketRow[]>`
+      SELECT
+        id,
+        organization_id,
+        remaining_atoms::text,
+        CASE
+          WHEN expires_at IS NULL THEN '0'
+          ELSE CEIL(EXTRACT(EPOCH FROM expires_at) * 1000)::bigint::text
+        END AS expires_at_ms
+      FROM public.wallet_grants
+      WHERE organization_id = ANY(${orgIdArr})
+        AND remaining_atoms > 0
+        AND (expires_at IS NULL OR expires_at > now())
+      ORDER BY organization_id ASC, expires_at ASC NULLS LAST, id ASC
+      FOR UPDATE
+    `,
+  ]);
   const orgContexts = new Map<string, OrgSettlementContext>();
   for (const row of walletRows) {
     const cashAtoms = B.toBigInt(row.cash_atoms, "cash_atoms");
@@ -220,7 +254,6 @@ async function lockAndLoadOrgContextsInTx(
     }
   }
   const firstWallet = walletRows[0]!;
-  const txNowIso = firstWallet.now_iso;
   const txNowMs = B.toNum(firstWallet.now_ms, "now_ms");
   const txEpochMin = firstWallet.epoch_min;
 
@@ -230,20 +263,6 @@ async function lockAndLoadOrgContextsInTx(
     }
   }
 
-  const subscriptionRows: SubscriptionBucketRow[] = await tx`
-    SELECT
-      id,
-      organization_id,
-      remaining_atoms::text,
-      CEIL(EXTRACT(EPOCH FROM period_end) * 1000)::bigint::text AS period_end_ms
-    FROM public.subscriptions
-    WHERE organization_id = ANY(${orgIdArr})
-      AND status = 'ACTIVE'
-      AND remaining_atoms > 0
-      AND period_end > now()
-    ORDER BY organization_id ASC, id ASC
-    FOR UPDATE
-  `;
   for (const row of subscriptionRows) {
     const rem = B.toBigInt(row.remaining_atoms, "remaining_atoms");
     orgContexts.get(row.organization_id)!.subscription = {
@@ -254,22 +273,6 @@ async function lockAndLoadOrgContextsInTx(
     };
   }
 
-  const grantRows: GrantBucketRow[] = await tx`
-    SELECT
-      id,
-      organization_id,
-      remaining_atoms::text,
-      CASE
-        WHEN expires_at IS NULL THEN '0'
-        ELSE CEIL(EXTRACT(EPOCH FROM expires_at) * 1000)::bigint::text
-      END AS expires_at_ms
-    FROM public.wallet_grants
-    WHERE organization_id = ANY(${orgIdArr})
-      AND remaining_atoms > 0
-      AND (expires_at IS NULL OR expires_at > now())
-    ORDER BY organization_id ASC, expires_at ASC NULLS LAST, id ASC
-    FOR UPDATE
-  `;
   for (const row of grantRows) {
     const rem = B.toBigInt(row.remaining_atoms, "remaining_atoms");
     orgContexts.get(row.organization_id)!.grants.push({
@@ -280,14 +283,13 @@ async function lockAndLoadOrgContextsInTx(
     });
   }
 
-  return { sortedOrgIds, orgContexts, txNowIso, txNowMs, txEpochMin };
+  return { sortedOrgIds, orgContexts, txNowMs, txEpochMin };
 }
 
 function buildChargeColumnsAndDrawFunds(
   chunk: readonly B.SettlementItem[],
   orgContexts: ReadonlyMap<string, OrgSettlementContext>,
   snapPrep: PreparedPricingSnapshots,
-  txNowIso: string,
 ): {
   readonly itemResults: B.SettlementItemResult[];
   readonly chargeCols: ChargeColumnArrays;
@@ -357,7 +359,6 @@ function buildChargeColumnsAndDrawFunds(
     pushChargeColumnRow(chargeCols, {
       item,
       chargeId,
-      createdAt: item.createdAt ?? txNowIso,
       subDeducted,
       grantDeducted,
       cashDeducted,
@@ -398,7 +399,7 @@ async function recoverDuplicateBatchInTx(
     SELECT
       request_id,
       id,
-      (input_tokens + output_tokens + cache_read_tokens + cache_write_5m_tokens + cache_write_1h_tokens)::text AS settled_tokens,
+      (input_tokens + output_tokens + cache_read_tokens + cache_write_5m_tokens + cache_write_1h_tokens + cache_write_12h_tokens)::text AS settled_tokens,
       sub_deducted_atoms::text,
       grant_deducted_atoms::text,
       cash_deducted_atoms::text
@@ -431,17 +432,11 @@ async function recoverDuplicateBatchInTx(
   };
 }
 
-async function commitLedgerAndSpendDeltasInTx(
-  tx: SQL,
+function buildLedgerBatchArrays(
   sortedOrgIds: readonly string[],
   orgContexts: ReadonlyMap<string, OrgSettlementContext>,
-  keyDeltas: ReadonlyMap<string, KeySpendDelta>,
-  memberDeltas: ReadonlyMap<string, MemberSpendDelta>,
   txEpochMin: string,
-): Promise<{
-  readonly keySpendSnapshots: Map<string, B.HydratedKeySpend>;
-  readonly memberAllocationSnapshots: Map<string, B.HydratedMemberAllocation>;
-}> {
+): LedgerBatchArrays {
   const dirtySubscriptions = [...orgContexts.values()].flatMap((ctx) =>
     ctx.subscription && ctx.subscription.rem !== ctx.subscription.init ? [ctx.subscription] : [],
   );
@@ -462,7 +457,7 @@ async function commitLedgerAndSpendDeltasInTx(
   const txSubIdTexts: string[] = [];
   const txReferenceIds: string[] = [];
   const txBatchCounts: number[] = [];
-  const txBatchReqIdsJson: string[] = [];
+  const txBatchRequestIds: string[] = [];
   const txBalanceVersions: bigint[] = [];
 
   for (const orgId of sortedOrgIds) {
@@ -488,95 +483,77 @@ async function commitLedgerAndSpendDeltasInTx(
     txSubIdTexts.push(ctx.drawnSubscriptionId ?? "");
     txReferenceIds.push(ctx.requestIds[0] ?? txId);
     txBatchCounts.push(Math.max(1, ctx.requestIds.length));
-    txBatchReqIdsJson.push(JSON.stringify(ctx.requestIds.slice(0, 50)));
+    txBatchRequestIds.push(ctx.requestIds.slice(0, 50).join(","));
     txBalanceVersions.push(ctx.wallet.balanceVersion);
   }
 
+  return {
+    subIds: dirtySubscriptions.map((sub) => sub.id),
+    subRemaining: dirtySubscriptions.map((sub) => sub.rem),
+    grantIds: dirtyGrants.map((grant) => grant.id),
+    grantRemaining: dirtyGrants.map((grant) => grant.rem),
+    walletIds,
+    walletCash,
+    walletVersions,
+    txIds,
+    txOrgIds,
+    txIdempotencyKeys,
+    txCurrencies,
+    txSubDeltas,
+    txGrantDeltas,
+    txCashDeltas,
+    txGrantBreakdownsJson,
+    txSubIdTexts,
+    txReferenceIds,
+    txBatchCounts,
+    txBatchRequestIds,
+    txBalanceVersions,
+  };
+}
+
+async function resolveSpendSnapshotsInTx(
+  tx: SQL,
+  spendRows: readonly MergedSpendRow[],
+  sortedMemberDeltas: readonly MemberSpendDelta[],
+): Promise<{
+  readonly keySpendSnapshots: Map<string, B.HydratedKeySpend>;
+  readonly memberAllocationSnapshots: Map<string, B.HydratedMemberAllocation>;
+}> {
   const keySpendSnapshots = new Map<string, B.HydratedKeySpend>();
   const memberAllocationSnapshots = new Map<string, B.HydratedMemberAllocation>();
 
-  if (txIds.length > 0) {
-    const ledger = {
-      subIds: dirtySubscriptions.map((sub) => sub.id),
-      subRemaining: dirtySubscriptions.map((sub) => sub.rem),
-      grantIds: dirtyGrants.map((grant) => grant.id),
-      grantRemaining: dirtyGrants.map((grant) => grant.rem),
-      walletIds,
-      walletCash,
-      walletVersions,
-      txIds,
-      txOrgIds,
-      txIdempotencyKeys,
-      txCurrencies,
-      txSubDeltas,
-      txGrantDeltas,
-      txCashDeltas,
-      txGrantBreakdownsJson,
-      txSubIdTexts,
-      txReferenceIds,
-      txBatchCounts,
-      txBatchReqIdsJson,
-      txBalanceVersions,
-    };
-    if (keyDeltas.size === 0 && memberDeltas.size === 0) {
-      await executeLedgerCteInTx(tx, ledger);
-      return { keySpendSnapshots, memberAllocationSnapshots };
+  for (const row of spendRows) {
+    if (row.kind === "K") {
+      const snap: B.HydratedKeySpend = {
+        apiKeyId: row.id1,
+        windowKey: row.id2,
+        currency: row.currency,
+        spentAtoms: B.toBigInt(row.spent_atoms, "spent_atoms"),
+        spendVersion: B.toBigInt(row.version, "spend_version"),
+      };
+      B.assertLuaSafeAtoms(snap.spentAtoms, "spentAtoms");
+      keySpendSnapshots.set(keySpendId(snap.apiKeyId, snap.windowKey), snap);
+    } else if (row.kind === "M") {
+      const snap: B.HydratedMemberAllocation = {
+        organizationId: row.id1,
+        userId: row.id2,
+        currency: row.currency,
+        allocatedAtoms: B.toBigInt(row.allocated_atoms ?? "0", "allocated_atoms"),
+        spentAtoms: B.toBigInt(row.spent_atoms, "spent_atoms"),
+        allocationVersion: B.toBigInt(row.version, "allocation_version"),
+        expiresAtMs: B.toNum(row.expires_at_ms ?? "0", "expires_at_ms"),
+        revoked: false,
+      };
+      B.assertMemberAllocation(snap);
+      memberAllocationSnapshots.set(memberAllocationId(snap.organizationId, snap.userId), snap);
     }
-    const sortedKeyDeltas =
-      keyDeltas.size > 0
-        ? [...keyDeltas.values()].sort(
-            (a, b) => B.cmpAsc(a.apiKeyId, b.apiKeyId) || B.cmpAsc(a.windowKey, b.windowKey),
-          )
-        : [];
-    const sortedMemberDeltas =
-      memberDeltas.size > 0
-        ? [...memberDeltas.values()].sort(
-            (a, b) => B.cmpAsc(a.organizationId, b.organizationId) || B.cmpAsc(a.userId, b.userId),
-          )
-        : [];
-    const spendRows = await executeLedgerCteInTx(tx, ledger, {
-      keyIds: sortedKeyDeltas.map((d) => d.apiKeyId),
-      keyWindows: sortedKeyDeltas.map((d) => d.windowKey),
-      keyCurrencies: sortedKeyDeltas.map((d) => d.currency),
-      keyAmounts: sortedKeyDeltas.map((d) => d.delta),
-      memOrgIds: sortedMemberDeltas.map((d) => d.organizationId),
-      memUserIds: sortedMemberDeltas.map((d) => d.userId),
-      memAmounts: sortedMemberDeltas.map((d) => d.delta),
-    });
+  }
 
-    for (const row of spendRows) {
-      if (row.kind === "K") {
-        const snap: B.HydratedKeySpend = {
-          apiKeyId: row.id1,
-          windowKey: row.id2,
-          currency: row.currency,
-          spentAtoms: B.toBigInt(row.spent_atoms, "spent_atoms"),
-          spendVersion: B.toBigInt(row.version, "spend_version"),
-        };
-        B.assertLuaSafeAtoms(snap.spentAtoms, "spentAtoms");
-        keySpendSnapshots.set(keySpendId(snap.apiKeyId, snap.windowKey), snap);
-      } else {
-        const snap: B.HydratedMemberAllocation = {
-          organizationId: row.id1,
-          userId: row.id2,
-          currency: row.currency,
-          allocatedAtoms: B.toBigInt(row.allocated_atoms ?? "0", "allocated_atoms"),
-          spentAtoms: B.toBigInt(row.spent_atoms, "spent_atoms"),
-          allocationVersion: B.toBigInt(row.version, "allocation_version"),
-          expiresAtMs: B.toNum(row.expires_at_ms ?? "0", "expires_at_ms"),
-          revoked: false,
-        };
-        B.assertMemberAllocation(snap);
-        memberAllocationSnapshots.set(memberAllocationId(snap.organizationId, snap.userId), snap);
-      }
-    }
-
-    for (const delta of sortedMemberDeltas) {
-      const compositeKey = memberAllocationId(delta.organizationId, delta.userId);
-      if (!memberAllocationSnapshots.has(compositeKey)) {
-        const snap = await readMemberAllocationInTx(tx, delta.organizationId, delta.userId);
-        memberAllocationSnapshots.set(compositeKey, snap);
-      }
+  for (const delta of sortedMemberDeltas) {
+    const compositeKey = memberAllocationId(delta.organizationId, delta.userId);
+    if (!memberAllocationSnapshots.has(compositeKey)) {
+      const snap = await readMemberAllocationInTx(tx, delta.organizationId, delta.userId);
+      memberAllocationSnapshots.set(compositeKey, snap);
     }
   }
 
@@ -587,13 +564,18 @@ export async function settleChunkInTx(
   db: SQL,
   chunk: readonly B.SettlementItem[],
 ): Promise<B.SettlementResult> {
+  validateSettlementChunk(chunk);
   const snapPrep = preparePricingSnapshots(db, chunk);
+  const fastResult = await trySettleSimpleCashOneRtt(db, chunk, snapPrep);
+  if (fastResult) return fastResult;
+
   let newlyResolvedSnaps: [string, number][] = [];
 
   const result = await db.begin("isolation level read committed", async (tx) => {
-    validateSettlementChunk(chunk);
-    const { sortedOrgIds, orgContexts, txNowIso, txNowMs, txEpochMin } =
-      await lockAndLoadOrgContextsInTx(tx, chunk);
+    const { sortedOrgIds, orgContexts, txNowMs, txEpochMin } = await lockAndLoadOrgContextsInTx(
+      tx,
+      chunk,
+    );
 
     if (snapPrep.missing.size > 0) {
       newlyResolvedSnaps = await resolveMissingPricingSnapshotsInTx(
@@ -607,12 +589,44 @@ export async function settleChunkInTx(
       chunk,
       orgContexts,
       snapPrep,
-      txNowIso,
     );
 
-    const inserted = await insertUsageChargesInTx(tx, chargeCols);
-    if (inserted.length !== chunk.length) {
-      if (inserted.length === 0) {
+    const ledger = buildLedgerBatchArrays(sortedOrgIds, orgContexts, txEpochMin);
+    const sortedMemberDeltas =
+      memberDeltas.size > 0
+        ? [...memberDeltas.values()].sort(
+            (a, b) => B.cmpAsc(a.organizationId, b.organizationId) || B.cmpAsc(a.userId, b.userId),
+          )
+        : [];
+    let inserted: number;
+    let spendRows: MergedSpendRow[] = [];
+    if (ledger.txIds.length === 0) {
+      inserted = await insertUsageChargesInTx(tx, chargeCols);
+    } else {
+      let spend: SpendDeltaArrays | undefined;
+      if (keyDeltas.size > 0 || sortedMemberDeltas.length > 0) {
+        const keys = [...keyDeltas.values()];
+        spend = {
+          keyIds: keys.map((d) => d.apiKeyId),
+          keyWindows: keys.map((d) => d.windowKey),
+          keyCurrencies: keys.map((d) => d.currency),
+          keyAmounts: keys.map((d) => d.delta),
+          memOrgIds: sortedMemberDeltas.map((d) => d.organizationId),
+          memUserIds: sortedMemberDeltas.map((d) => d.userId),
+          memAmounts: sortedMemberDeltas.map((d) => d.delta),
+        };
+      }
+      ({ inserted, spendRows } = await insertChargesAndCommitLedgerInTx(
+        tx,
+        chunk.length,
+        chargeCols,
+        ledger,
+        spend,
+      ));
+    }
+
+    if (inserted !== chunk.length) {
+      if (inserted === 0) {
         const duplicateResult = await recoverDuplicateBatchInTx(
           tx,
           chunk,
@@ -627,14 +641,13 @@ export async function settleChunkInTx(
       throw new BatchConflictRetryError();
     }
 
-    const { keySpendSnapshots, memberAllocationSnapshots } = await commitLedgerAndSpendDeltasInTx(
-      tx,
-      sortedOrgIds,
-      orgContexts,
-      keyDeltas,
-      memberDeltas,
-      txEpochMin,
-    );
+    const { keySpendSnapshots, memberAllocationSnapshots } =
+      ledger.txIds.length > 0 && (keyDeltas.size > 0 || sortedMemberDeltas.length > 0)
+        ? await resolveSpendSnapshotsInTx(tx, spendRows, sortedMemberDeltas)
+        : {
+            keySpendSnapshots: new Map<string, B.HydratedKeySpend>(),
+            memberAllocationSnapshots: new Map<string, B.HydratedMemberAllocation>(),
+          };
 
     const orgSnapshots = new Map<string, B.HydratedOrgBalance>();
     for (const orgId of sortedOrgIds) {

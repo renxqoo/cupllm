@@ -79,37 +79,42 @@ describe("funds held before the upstream answers", () => {
     await fx.expectBooksBalanced();
   });
 
-  const digits = "7".repeat(99_993);
   test.each([
-    ["no cache mark", undefined, 300_000_000n],
-    ["a five minute mark", { type: "ephemeral" }, 375_000_000n],
-    ["a one hour mark", { type: "ephemeral", ttl: "1h" }, 600_000_000n],
+    ["no cache mark", undefined, 3000n],
+    ["a five minute mark", { type: "ephemeral" }, 3750n],
+    ["a one hour mark", { type: "ephemeral", ttl: "1h" }, 6000n],
   ])(
     "an explicitly cached prompt with %s is held at the price it can reach",
-    async (_name, mark: Json, input) => {
-      const { orgId, rawKey } = await fx.seedCustomer();
-      answerWhenOpened(() => claudeAnswer(100_000, 10));
-      const pending = fx.send(
-        rawKey,
-        {
-          model: "claude-m",
-          max_tokens: 1_000,
-          messages: [
-            {
-              role: "user",
-              content: [{ type: "text", text: digits, ...(mark ? { cache_control: mark } : {}) }],
-            },
-          ],
-        },
-        { path: "/v1/messages" },
-      );
-      await waitFor(async () => (fx.upstream.calls.length === 1 ? true : null));
-      expect(await reservedAtoms(orgId)).toBe(input + 15_000_000n);
-      openGate();
-      expect((await pending).status).toBe(200);
-      const [charge] = await fx.chargesOnceSettled(orgId);
-      expect(charge!.customer).toBe("300150000");
-      await fx.expectBooksBalanced();
+    async (_name, mark: Json, rate) => {
+      for (const count of [128, 4096, 100000]) {
+        const digits = "7".repeat(count - 7);
+        const { orgId, rawKey } = await fx.seedCustomer();
+        answerWhenOpened(() => claudeAnswer(count, 10));
+        const pending = fx.send(
+          rawKey,
+          {
+            model: "claude-m",
+            max_tokens: 1_000,
+            messages: [
+              {
+                role: "user",
+                content: [{ type: "text", text: digits, ...(mark ? { cache_control: mark } : {}) }],
+              },
+            ],
+          },
+          { path: "/v1/messages" },
+        );
+        await waitFor(async () => (fx.upstream.calls.length === 1 ? true : null));
+        expect(await reservedAtoms(orgId)).toBe(rate * BigInt(count) + 15_000_000n);
+        openGate();
+        const response = await pending;
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({ content: [{ text: "ok" }] });
+        const [charge] = await fx.chargesOnceSettled(orgId);
+        expect(charge!.customer).toBe(String(count * 3000 + 150000));
+        expect(await reservedAtoms(orgId)).toBe(0n);
+        await fx.expectBooksBalanced();
+      }
     },
   );
 });
@@ -117,74 +122,84 @@ describe("funds held before the upstream answers", () => {
 describe("funds held once the upstream reports the real input", () => {
   const emoji = { role: "user", content: "🧿".repeat(4_000) };
 
-  test.each([
-    [12_000, 63_021_000n, 51_000_000n],
-    [0, 63_021_000n, 63_021_000n],
-  ])("a first frame reporting %d input tokens moves the hold", async (input, before, after) => {
-    const { orgId, rawKey } = await fx.seedCustomer();
-    const { promise: start, resolve: sendStart } = Promise.withResolvers<void>();
-    const { promise: finish, resolve: sendRest } = Promise.withResolvers<void>();
-    openGate = () => {
-      sendStart();
-      sendRest();
-    };
-    const encoder = new TextEncoder();
-    const frame = (event: Json) =>
-      encoder.encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
-    fx.upstream.calls.length = 0;
-    fx.upstream.reply = () =>
-      new Response(
-        new ReadableStream({
-          async start(controller) {
-            await start;
-            for (const event of [
-              {
-                type: "message_start",
-                message: {
-                  id: "msg",
-                  type: "message",
-                  role: "assistant",
-                  model: "m",
-                  content: [],
-                  usage: { input_tokens: input, output_tokens: 0 },
+  test.each([0, 8_000, 12_000, 16_006, 16_007])(
+    "a first frame reporting %d input tokens moves the hold",
+    async (input) => {
+      const before = 63_021_000n;
+      const after = input === 0 ? before : BigInt(input) * 3000n + 15_000_000n;
+      const { orgId, rawKey } = await fx.seedCustomer();
+      const { promise: start, resolve: sendStart } = Promise.withResolvers<void>();
+      const { promise: finish, resolve: sendRest } = Promise.withResolvers<void>();
+      openGate = () => {
+        sendStart();
+        sendRest();
+      };
+      const encoder = new TextEncoder();
+      const frame = (event: Json) =>
+        encoder.encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      fx.upstream.calls.length = 0;
+      fx.upstream.reply = () =>
+        new Response(
+          new ReadableStream({
+            async start(controller) {
+              await start;
+              for (const event of [
+                {
+                  type: "message_start",
+                  message: {
+                    id: "msg",
+                    type: "message",
+                    role: "assistant",
+                    model: "m",
+                    content: [],
+                    usage: { input_tokens: input, output_tokens: 0 },
+                  },
                 },
-              },
-              { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-              { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
-            ])
-              controller.enqueue(frame(event));
-            await finish;
-            for (const event of [
-              { type: "content_block_stop", index: 0 },
-              {
-                type: "message_delta",
-                delta: { stop_reason: "end_turn", stop_sequence: null },
-                usage: { input_tokens: 12_000, output_tokens: 100 },
-              },
-              { type: "message_stop" },
-            ])
-              controller.enqueue(frame(event));
-            controller.close();
-          },
-        }),
-        { headers: { "content-type": "text/event-stream" } },
+                {
+                  type: "content_block_start",
+                  index: 0,
+                  content_block: { type: "text", text: "" },
+                },
+                {
+                  type: "content_block_delta",
+                  index: 0,
+                  delta: { type: "text_delta", text: "ok" },
+                },
+              ])
+                controller.enqueue(frame(event));
+              await finish;
+              for (const event of [
+                { type: "content_block_stop", index: 0 },
+                {
+                  type: "message_delta",
+                  delta: { stop_reason: "end_turn", stop_sequence: null },
+                  usage: { input_tokens: 12_000, output_tokens: 100 },
+                },
+                { type: "message_stop" },
+              ])
+                controller.enqueue(frame(event));
+              controller.close();
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      const pending = fx.send(
+        rawKey,
+        { model: "claude-m", messages: [emoji], max_tokens: 1_000, stream: true },
+        { path: "/v1/messages" },
       );
-    const pending = fx.send(
-      rawKey,
-      { model: "claude-m", messages: [emoji], max_tokens: 1_000, stream: true },
-      { path: "/v1/messages" },
-    );
-    await waitFor(async () => (fx.upstream.calls.length === 1 ? true : null));
-    expect(await reservedAtoms(orgId)).toBe(before);
-    sendStart();
-    const response = await pending;
-    const reader = response.body!.getReader();
-    await reader.read();
-    await waitFor(async () => ((await reservedAtoms(orgId)) === after ? true : null));
-    sendRest();
-    while (!(await reader.read()).done);
-    const [row] = await fx.chargesOnceSettled(orgId);
-    expect(row).toMatchObject({ input: "12000", output: "100", customer: "37500000" });
-    await fx.expectBooksBalanced();
-  });
+      await waitFor(async () => (fx.upstream.calls.length === 1 ? true : null));
+      expect(await reservedAtoms(orgId)).toBe(before);
+      sendStart();
+      const response = await pending;
+      const reader = response.body!.getReader();
+      await reader.read();
+      await waitFor(async () => ((await reservedAtoms(orgId)) === after ? true : null));
+      sendRest();
+      while (!(await reader.read()).done);
+      const [row] = await fx.chargesOnceSettled(orgId);
+      expect(row).toMatchObject({ input: "12000", output: "100", customer: "37500000" });
+      await fx.expectBooksBalanced();
+    },
+  );
 });

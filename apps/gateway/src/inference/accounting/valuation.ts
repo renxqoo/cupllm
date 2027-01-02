@@ -12,8 +12,9 @@ import {
   assertRecordableUsage,
   DomainError,
   formatRational,
+  extractCustomMetrics,
   resolveUsdAtomRate,
-  splitCacheWrites,
+  cacheWriteBuckets,
   type CompiledSnapshot,
   type CostBreakdown,
 } from "@gateway/kernel";
@@ -74,7 +75,10 @@ export type BuiltCharge = {
 
 export type RequestValuation = {
   getCustomerSnapshot(candidate: DispatchCandidate): CompiledSnapshot | null;
-  getSupplierSnapshot(candidate: DispatchCandidate): CompiledSnapshot | null;
+  openStreamMetrics(
+    candidate: DispatchCandidate,
+    primary?: DispatchCandidate,
+  ): ((body: JsonBody | undefined) => void) | undefined;
   resolveAcceptedUsage(input: SettleSuccessInput): Usage;
   estimateCustomerCostAtoms(candidate: DispatchCandidate, usage: Usage): bigint;
   requestPricingContext(candidate: DispatchCandidate): AsyncTaskRequestPricingContext;
@@ -239,35 +243,64 @@ export function createRequestValuation(deps: GatewayDeps, ctx: RequestContext): 
     ctx.notices.push({ code: "usage_conflict", detail: reason });
   };
 
+  let streamMetrics: Map<CompiledSnapshot, Record<string, string>> | undefined;
+
+  const openStreamMetrics: RequestValuation["openStreamMetrics"] = (candidate, primary) => {
+    if (streamMetrics) {
+      requestEvalExtrasCache.clear();
+      streamMetrics = undefined;
+    }
+    const sources = [getCustomerSnapshot(candidate)];
+    if (primary && primary !== candidate) sources.push(getCustomerSnapshot(primary));
+    try {
+      sources.push(getSupplierSnapshot(candidate));
+    } catch {}
+    for (const source of sources) {
+      for (const snap of [source, source?.baselineSupplier]) {
+        const extractors = snap?.card.formula?.customExtractors;
+        if (!snap || !extractors?.some((field) => field.source === "response")) continue;
+        streamMetrics ??= new Map();
+        streamMetrics.set(snap, extractCustomMetrics(undefined, extractors, "response"));
+      }
+    }
+    const metrics = streamMetrics;
+    if (!metrics) return undefined;
+    requestEvalExtrasCache.clear();
+    return (body) => {
+      if (!body) return;
+      for (const [snap, prior] of metrics) {
+        metrics.set(
+          snap,
+          extractCustomMetrics(body, snap.card.formula!.customExtractors, "response", prior),
+        );
+      }
+      requestEvalExtrasCache.clear();
+    };
+  };
+
+  const measuredMetrics = (compiled: CompiledSnapshot, responseBody?: JsonBody) => {
+    const metrics = readCustomMetrics(compiled, customRequestBody, responseBody);
+    const streamed = responseBody === undefined && streamMetrics?.get(compiled);
+    return streamed ? { ...metrics, ...streamed } : metrics;
+  };
+
   const buildEvalExtras = (
     compiled: CompiledSnapshot,
     responseBody?: JsonBody,
   ): SnapshotEvalExtras => {
-    if (responseBody === undefined) {
-      let cached = requestEvalExtrasCache.get(compiled);
-      if (!cached) {
-        cached = {
-          requestMetrics,
-          customMetrics: readCustomMetrics(compiled, customRequestBody),
-          baselineCustomMetrics: compiled.baselineSupplier
-            ? readCustomMetrics(compiled.baselineSupplier, customRequestBody)
-            : undefined,
-          attrs: pricingAttrs,
-          outputBound,
-        };
-        requestEvalExtrasCache.set(compiled, cached);
-      }
-      return cached;
-    }
-    return {
+    const cached = responseBody === undefined && requestEvalExtrasCache.get(compiled);
+    if (cached) return cached;
+    const extras = {
       requestMetrics,
-      customMetrics: readCustomMetrics(compiled, customRequestBody, responseBody),
+      customMetrics: measuredMetrics(compiled, responseBody),
       baselineCustomMetrics: compiled.baselineSupplier
-        ? readCustomMetrics(compiled.baselineSupplier, customRequestBody, responseBody)
+        ? measuredMetrics(compiled.baselineSupplier, responseBody)
         : undefined,
       attrs: pricingAttrs,
       outputBound,
     };
+    if (responseBody === undefined) requestEvalExtrasCache.set(compiled, extras);
+    return extras;
   };
 
   const resolveAcceptedUsage = (input: SettleSuccessInput): Usage =>
@@ -430,7 +463,7 @@ export function createRequestValuation(deps: GatewayDeps, ctx: RequestContext): 
 
   return {
     getCustomerSnapshot,
-    getSupplierSnapshot,
+    openStreamMetrics,
     resolveAcceptedUsage,
     estimateCustomerCostAtoms,
 
@@ -488,14 +521,10 @@ export function createRequestValuation(deps: GatewayDeps, ctx: RequestContext): 
       );
       const { customerSnap, customerCostAtoms, subsidyAtoms } = price;
       const supplier = priceSupplier(input, commit);
+      const keepUsage =
+        price.errors || supplier.errors || input.usage.cache_write_12h_tokens !== undefined;
       let pricingSnapshot: PricingSnapshotSummary | null;
-      if (
-        !price.breakdown &&
-        !price.errors &&
-        !supplier.errors &&
-        !conflict &&
-        !accepted.reported
-      ) {
+      if (!price.breakdown && !keepUsage && !conflict && !accepted.reported) {
         pricingSnapshot = getBasePricingSummary(
           input.candidate,
           customerSnap,
@@ -508,31 +537,24 @@ export function createRequestValuation(deps: GatewayDeps, ctx: RequestContext): 
           ...supplier.errors,
           ...(conflict ? { usage_conflict: conflict } : {}),
           ...(accepted.reported ? { reported_usage: accepted.reported } : {}),
+          ...(keepUsage ? { usage: input.usage } : {}),
           ...(price.errors || supplier.errors
             ? {
-                usage: input.usage,
                 request_metrics: requestMetrics,
                 input_characters: inputCharacters,
-                customer_metrics:
-                  customerSnap && readCustomMetrics(customerSnap, clientBody, input.responseBody),
+                customer_metrics: customerSnap && measuredMetrics(customerSnap, input.responseBody),
                 supplier_metrics:
                   supplier.supplierSnap &&
-                  readCustomMetrics(supplier.supplierSnap, clientBody, input.responseBody),
+                  measuredMetrics(supplier.supplierSnap, input.responseBody),
                 baseline_metrics:
                   customerSnap?.baselineSupplier &&
-                  readCustomMetrics(customerSnap.baselineSupplier, clientBody, input.responseBody),
+                  measuredMetrics(customerSnap.baselineSupplier, input.responseBody),
               }
             : {}),
         };
         pricingSnapshot = Object.keys(assembled).length > 0 ? assembled : null;
       }
       const fxRateSnapshot = getFxRateSnapshot(customerSnap);
-
-      const writes = splitCacheWrites(input.usage);
-      const cacheWrite5m = recordedQuantity(
-        writes.cache_write_5m_tokens ?? writes.cache_write_tokens,
-      );
-      const cacheWrite1h = recordedQuantity(writes.cache_write_1h_tokens);
 
       const item: SettlementItem = {
         ...charge,
@@ -549,8 +571,7 @@ export function createRequestValuation(deps: GatewayDeps, ctx: RequestContext): 
         inputTokens: recordedQuantity(input.usage.input_tokens),
         outputTokens: recordedQuantity(input.usage.output_tokens),
         cacheReadTokens: recordedQuantity(input.usage.cached_input_tokens),
-        cacheWrite5mTokens: cacheWrite5m,
-        cacheWrite1hTokens: cacheWrite1h,
+        ...cacheWriteBuckets(input.usage),
         reasoningTokens: recordedQuantity(input.usage.reasoning_tokens),
         mediaUnits: extractMediaUnits(input.usage),
         customerCurrency: apiKey.orgSettlementCurrency,

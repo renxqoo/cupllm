@@ -282,17 +282,15 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
   }
 
   const source = prepared.upstreamProtocol ?? decoded.operation;
-  const answered = hasGeneratedResponseOutput(
-    rawJson,
-    source,
-    prepared.mergedOverrides.chatReasoningPath,
-  );
   const inspected = inspectProviderUnaryResponse(prepared, {
     status: upstreamStatus,
     headers: upstreamHeaders,
     body: rawJson,
   });
-  if (inspected.error && !answered) {
+  const failedWithoutOutput =
+    (inspected.error || isProviderFailureResponse(rawJson, source)) &&
+    !hasGeneratedResponseOutput(rawJson, source, prepared.mergedOverrides.chatReasoningPath);
+  if (inspected.error && failedWithoutOutput) {
     if (inspected.error.retry_kind === "client_error") {
       const status = upstreamStatus >= 400 ? upstreamStatus : 400;
       const failure = {
@@ -323,7 +321,7 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
     };
   }
 
-  if (!answered && isProviderFailureResponse(rawJson, source)) {
+  if (failedWithoutOutput) {
     return {
       kind: "retry",
       status: 502,
@@ -450,7 +448,6 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
       : "application/json",
     droppedFields: prepared.droppedFields,
   });
-  const responseHeaders = new Headers(baseHeaders);
 
   const settled = await settleAnswer({
     ...input,
@@ -476,14 +473,12 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
   }
 
   const costHeaders = buildCostHeaders(ctx, settled.customerCostAtoms);
-  for (const [key, value] of Object.entries(costHeaders)) {
-    responseHeaders.set(key, value);
-  }
+  Object.assign(baseHeaders, costHeaders);
 
   if (blocked) {
     return {
       kind: "response",
-      response: errorResponse(ctx, blocked, { ...baseHeaders, ...costHeaders }),
+      response: errorResponse(ctx, blocked, baseHeaders),
     };
   }
 
@@ -492,7 +487,7 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
       kind: "response",
       response: new Response(isNullBodyStatus ? null : (binaryResponse.bytes as BodyInit), {
         status: successStatus,
-        headers: responseHeaders,
+        headers: baseHeaders,
       }),
     };
   }
@@ -508,7 +503,7 @@ export async function handleUnaryResponse(input: HandleUnaryInput): Promise<Atte
         : responseModified
           ? stringifyExact(clientJson)
           : (respBytes as BodyInit),
-      { status: successStatus, headers: responseHeaders },
+      { status: successStatus, headers: baseHeaders },
     ),
   };
 }

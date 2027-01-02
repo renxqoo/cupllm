@@ -1,5 +1,5 @@
 import { DomainError } from "../errors.ts";
-import { validateUsage } from "../validation.ts";
+import { splitCacheWrites, validateUsage } from "../validation.ts";
 import { dimensions, type AttrValue, type Usage } from "@gateway/ai/values";
 import { compileSnapshot, type CompiledSnapshot } from "./compile-snapshot.ts";
 import {
@@ -9,7 +9,9 @@ import {
 } from "./eval-structured.ts";
 import { tryEvaluateFastLinearBreakdown } from "./fast-linear.ts";
 import {
+  assertUnderCeiling,
   evaluateCompiledFormula,
+  parseQtyString,
   scaleAtomsToMajorRational,
   scaleMajorRationalToAtoms,
 } from "./formula-eval.ts";
@@ -69,30 +71,13 @@ function getUsageNormalizationFlags(compiled: CompiledSnapshot): UsageNormalizat
   return flags;
 }
 
-export function splitCacheWrites(usage: Usage): Usage {
-  const total = usage.cache_write_tokens;
-  if (total === undefined || usage.cache_write_12h_tokens !== undefined) return usage;
-  const five = usage.cache_write_5m_tokens;
-  const hour = usage.cache_write_1h_tokens;
-  if (five !== undefined && hour !== undefined) return usage;
-  const remainder = BigInt(total) - BigInt(five ?? hour ?? "0");
-  if (remainder < 0n) return usage;
-  return {
-    ...usage,
-    cache_write_5m_tokens: five ?? remainder.toString(),
-    cache_write_1h_tokens: hour ?? (five === undefined ? "0" : remainder.toString()),
-  };
-}
-
 export function normalizeUsageForSnapshot(compiled: CompiledSnapshot, usage: Usage): Usage {
   const { hasSplitCacheWrites, hasAggregateCacheWrite, hasReasoningRate } =
     getUsageNormalizationFlags(compiled);
 
   let normalized = usage;
-  if (hasSplitCacheWrites && !hasAggregateCacheWrite) {
-    normalized = splitCacheWrites(usage);
-  } else if (
-    !hasSplitCacheWrites &&
+  if (hasSplitCacheWrites) normalized = splitCacheWrites(usage);
+  if (
     hasAggregateCacheWrite &&
     normalized.cache_write_tokens === undefined &&
     (normalized.cache_write_5m_tokens !== undefined ||
@@ -127,6 +112,11 @@ function evaluateFormulaSnapshot(
   const { snapshot, card } = compiled;
   const formula = card.formula!;
   validateUsage(rawUsage);
+  for (const name of formula.expr.referencedCustom) {
+    const extractor = formula.customByName.get(name)!;
+    if (extractor.source === "response")
+      assertUnderCeiling(parseQtyString(options?.customMetrics?.[name]), extractor.ceiling, name);
+  }
   let supplierCostMajor: ExactRational | undefined;
   if (formula.usesSupplierCost) {
     if (!compiled.baselineSupplier) {
@@ -135,11 +125,16 @@ function evaluateFormulaSnapshot(
         "Baseline supplier pricing snapshot is required for supplier_cost formula",
       );
     }
-    const supBreakdown = evaluateCompiledSnapshotInternal(compiled.baselineSupplier, rawUsage, {
-      ...options,
-      customMetrics: options?.baselineCustomMetrics,
-      collectBreakdown: false,
-    });
+    const baselineUsage = normalizeUsageForSnapshot(compiled.baselineSupplier, rawUsage);
+    const supBreakdown = evaluateCompiledSnapshotInternal(
+      compiled.baselineSupplier,
+      baselineUsage,
+      {
+        ...options,
+        customMetrics: options?.baselineCustomMetrics,
+        collectBreakdown: false,
+      },
+    );
     const supPre: ExactRational = {
       numerator: BigInt(supBreakdown.pre_modifier_numerator),
       denominator: BigInt(supBreakdown.pre_modifier_denominator),

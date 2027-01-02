@@ -1,4 +1,5 @@
 import '@/styles/index.css'
+import { emptyCache } from '@/test-utils/cache-usage'
 import { clientServer, testSession } from '@/test-utils/client-server'
 import { renderApp } from '@/test-utils/render-app'
 import {
@@ -665,7 +666,7 @@ describe('front-client v6 core portal flows', () => {
             error_count: '1',
             input_tokens: '12000',
             output_tokens: '3000',
-            cache_read_tokens: '0',
+            ...emptyCache,
             reasoning_tokens: '0',
             customer_cost_atoms: '3500000000',
             refunded_atoms: '500000000',
@@ -676,6 +677,7 @@ describe('front-client v6 core portal flows', () => {
           error_count: '1',
           input_tokens: '12000',
           output_tokens: '3000',
+          ...emptyCache,
           customer_cost_atoms: '3500000000',
           refunded_atoms: '500000000',
           net_cost_atoms: '3000000000',
@@ -697,9 +699,7 @@ describe('front-client v6 core portal flows', () => {
                 status: 'SETTLED',
                 input_tokens: '200',
                 output_tokens: '50',
-                cache_read_tokens: '0',
-                cache_write_5m_tokens: '0',
-                cache_write_1h_tokens: '0',
+                ...emptyCache,
                 reasoning_tokens: '0',
                 media_units: '0',
                 customer_currency: 'USD',
@@ -729,9 +729,7 @@ describe('front-client v6 core portal flows', () => {
                 status: 'SETTLED',
                 input_tokens: '1000',
                 output_tokens: '250',
-                cache_read_tokens: '0',
-                cache_write_5m_tokens: '0',
-                cache_write_1h_tokens: '0',
+                ...emptyCache,
                 reasoning_tokens: '0',
                 media_units: '0',
                 customer_currency: 'USD',

@@ -213,6 +213,19 @@ export const novitaPreset = {
   },
 } satisfies ProviderPresetDefinition;
 
+const chatCompletionsConfig = {
+  base_dialect: "openai_chat",
+  usage_dialect: "openai",
+  stream_framing: "sse",
+  auth: { scheme: "bearer" },
+  include_stream_usage_option: true,
+  request_transforms: MAX_COMPLETION_TO_MAX_TOKENS_TRANSFORMS,
+  endpoints: {
+    chat: { path: "/v1/chat/completions" },
+    default: { path: "/v1/chat/completions" },
+  },
+} satisfies ProviderPresetDefinition["config"];
+
 export const INFERENCE_CLOUD_PRESETS: readonly ProviderPresetDefinition[] = [
   openrouterPreset,
   groqPreset,
@@ -223,4 +236,22 @@ export const INFERENCE_CLOUD_PRESETS: readonly ProviderPresetDefinition[] = [
   cerebrasPreset,
   sambanovaPreset,
   novitaPreset,
+  {
+    key: "nvidia",
+    display_name: "NVIDIA NIM",
+    category: "inference_cloud",
+    version: "1.0.0",
+    description: "NVIDIA hosted NIM chat completions.",
+    default_base_url: "https://integrate.api.nvidia.com",
+    config: chatCompletionsConfig,
+  },
+  {
+    key: "huggingface",
+    display_name: "Hugging Face Inference Providers",
+    category: "inference_cloud",
+    version: "1.0.0",
+    description: "Hugging Face Inference Providers chat router.",
+    default_base_url: "https://router.huggingface.co",
+    config: chatCompletionsConfig,
+  },
 ];

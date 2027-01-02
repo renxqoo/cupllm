@@ -1,3 +1,4 @@
+import { decimalQuantity } from "../../values/numbers.ts";
 import { ModelError } from "../../values/errors.ts";
 import type { Usage } from "../../values/vocabulary.ts";
 import { agree, quantity } from "./quantities.ts";
@@ -20,12 +21,10 @@ export function seconds(
 }
 
 function decimalDuration(literal: string): string {
-  const value = normalizedProviderNumber(literal);
-  if (value.negative || value.exponent < -18 || value.digits.length + value.exponent > 38)
+  const value = decimalQuantity(normalizedProviderNumber(literal), 38);
+  if (value === undefined)
     throw new ModelError(502, "invalid_upstream_usage", "Duration exceeds precision budget");
-  if (value.exponent >= 0) return value.digits + "0".repeat(value.exponent);
-  const digits = value.digits.padStart(1 - value.exponent, "0");
-  return `${digits.slice(0, value.exponent)}.${digits.slice(value.exponent)}`;
+  return value;
 }
 
 function readDuration(

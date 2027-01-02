@@ -1,4 +1,9 @@
-import type { ActiveExchange, PooledConn } from "./bun-http1-codec.ts";
+import {
+  SSE_CONTENT_TYPE_PATTERN,
+  STREAM_HIGH_WATER_BYTES,
+  type ActiveExchange,
+  type PooledConn,
+} from "./bun-http1-codec.ts";
 import { markUpstream } from "./transport-timing.ts";
 
 export function createHttp1ExchangeHandlers({
@@ -19,6 +24,7 @@ export function createHttp1ExchangeHandlers({
     ex.dialAbort?.abort();
     ex.dialAbort = undefined;
     ex.pendingWrite = null;
+    if (ex.upload) ex.upload = undefined;
     ex.pendingWriteBytes = 0;
     if (ex.dispatchTimer) {
       clearTimeout(ex.dispatchTimer);
@@ -47,7 +53,12 @@ export function createHttp1ExchangeHandlers({
     else destroyConn(conn);
   };
 
-  const failExchange = (conn: PooledConn, ex: ActiveExchange, err: unknown) => {
+  const failExchange = (
+    conn: PooledConn,
+    ex: ActiveExchange,
+    err: unknown,
+    mode: "remote" | "cancel" = "remote",
+  ) => {
     if (ex.finished) return;
     if (!ex.canHaveDispatched && ex.onAttemptFail?.(conn, err)) return;
     ex.cancelRace?.();
@@ -71,6 +82,15 @@ export function createHttp1ExchangeHandlers({
     if (ex.streamController) {
       const ctrl = ex.streamController;
       ex.streamController = null;
+      if (
+        mode === "remote" &&
+        ctrl.desiredSize !== null &&
+        ctrl.desiredSize < STREAM_HIGH_WATER_BYTES &&
+        SSE_CONTENT_TYPE_PATTERN.test(ex.contentType)
+      ) {
+        ex.pendingStreamFailure = { error: err };
+        return;
+      }
       try {
         ctrl.error(err);
       } catch {
@@ -109,70 +129,40 @@ export function createHttp1ExchangeHandlers({
   const flushWrite = (conn: PooledConn) => {
     const sock = conn.socket;
     if (!sock || !conn.writeBuf) return;
-    if (typeof conn.writeBuf === "string") {
-      const payload = conn.writeBuf;
-      let written: number;
-      try {
-        written = sock.write(payload);
-      } catch (err) {
-        conn.writeBuf = null;
-        conn.writeBytes = 0;
-        conn.writeOffset = 0;
-        const ex = conn.exchange;
-        if (ex && !ex.finished) failExchange(conn, ex, err);
-        else destroyConn(conn);
-        return;
+    const ex = conn.exchange;
+    try {
+      if (typeof conn.writeBuf === "string") {
+        const written = sock.write(conn.writeBuf);
+        if (written < 0) throw new Error("Upstream socket write failed");
+        if (written >= conn.writeBytes) {
+          conn.writeBuf = null;
+        } else {
+          conn.writeBuf = Buffer.from(conn.writeBuf, "utf8");
+          conn.writeOffset = written;
+          if (written === 0) return;
+        }
       }
-      if (written < 0) {
-        conn.writeBuf = null;
-        conn.writeBytes = 0;
+      while (conn.writeBuf) {
+        while (conn.writeOffset < conn.writeBuf.byteLength) {
+          const slice =
+            conn.writeOffset === 0 ? conn.writeBuf : conn.writeBuf.subarray(conn.writeOffset);
+          const written = sock.write(slice);
+          if (written < 0) throw new Error("Upstream socket write failed");
+          if (written === 0) return;
+          conn.writeOffset += written;
+        }
+        const next = ex?.upload?.next();
+        conn.writeBuf = next && !next.done ? next.value : null;
         conn.writeOffset = 0;
-        const ex = conn.exchange;
-        const err = new Error("Upstream socket write failed");
-        if (ex && !ex.finished) failExchange(conn, ex, err);
-        else destroyConn(conn);
-        return;
       }
-      if (written >= conn.writeBytes) {
-        markUpstream(conn.exchange?.timing, "request_written");
-        conn.writeBuf = null;
-        conn.writeBytes = 0;
-        conn.writeOffset = 0;
-        return;
-      }
-      conn.writeBuf = Buffer.from(payload, "utf8");
-      conn.writeOffset = written;
-      if (written === 0) return;
+    } catch (err) {
+      if (ex && !ex.finished) failExchange(conn, ex, err);
+      else destroyConn(conn);
+      return;
     }
-    while (conn.writeOffset < conn.writeBuf.byteLength) {
-      const slice =
-        conn.writeOffset === 0 ? conn.writeBuf : conn.writeBuf.subarray(conn.writeOffset);
-      let written: number;
-      try {
-        written = sock.write(slice);
-      } catch (err) {
-        conn.writeBuf = null;
-        conn.writeOffset = 0;
-        const ex = conn.exchange;
-        if (ex && !ex.finished) failExchange(conn, ex, err);
-        else destroyConn(conn);
-        return;
-      }
-      if (written < 0) {
-        conn.writeBuf = null;
-        conn.writeOffset = 0;
-        const ex = conn.exchange;
-        const err = new Error("Upstream socket write failed");
-        if (ex && !ex.finished) failExchange(conn, ex, err);
-        else destroyConn(conn);
-        return;
-      }
-      if (written === 0) return;
-      conn.writeOffset += written;
-    }
-    markUpstream(conn.exchange?.timing, "request_written");
-    conn.writeBuf = null;
-    conn.writeOffset = 0;
+    if (ex?.upload) ex.upload = undefined;
+    conn.writeBytes = 0;
+    markUpstream(ex?.timing, "request_written");
   };
 
   return {

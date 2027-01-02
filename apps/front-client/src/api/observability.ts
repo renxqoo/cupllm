@@ -89,6 +89,9 @@ export type RequestLogChargeSummary = {
   input_tokens: string
   output_tokens: string
   cache_read_tokens: string
+  cache_write_5m_tokens: string
+  cache_write_1h_tokens: string
+  cache_write_12h_tokens: string
   reasoning_tokens: string
   media_units: string
   customer_currency: SettlementCurrency

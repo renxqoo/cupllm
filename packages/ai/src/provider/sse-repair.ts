@@ -1,6 +1,7 @@
 import {
   MAX_SSE_EVENT_BYTES,
   SSEParser,
+  utf8Bytes,
   type SSEEvent,
   type StreamFrames,
 } from "../protocol/wire/sse.ts";
@@ -8,6 +9,7 @@ import { isPlainObject } from "../values/errors.ts";
 
 const jsonString = /"(?:[^"\\]|\\[^])*"/g;
 const controlCharacter = /\p{Cc}/gu;
+const objectPrefix = /^\s*\{\s*(?:["}]|$)/;
 
 function parsesAsObject(source: string): boolean {
   try {
@@ -24,7 +26,7 @@ function escapeControls(source: string): string {
 }
 
 function readableObject(source: string): string | undefined {
-  if (!source.startsWith("{") || !source.trimEnd().endsWith("}")) return undefined;
+  if (!source.trimStart().startsWith("{") || !source.trimEnd().endsWith("}")) return undefined;
   if (parsesAsObject(source)) return source;
   const escaped = escapeControls(source);
   return escaped !== source && parsesAsObject(escaped) ? escaped : undefined;
@@ -69,7 +71,7 @@ function strayPayload(event: SSEEvent): string {
 function isWhole({ data, stray }: SSEEvent): boolean {
   if (stray) return false;
   const len = data.length;
-  if (len === 0 || data.charCodeAt(0) !== 123) return true;
+  if (len === 0 || data.charCodeAt(0) !== 123) return !objectPrefix.test(data);
   if (len < 2 || data.charCodeAt(len - 1) !== 125) return false;
   let depth = 0;
   let bracketDepth = 0;
@@ -106,20 +108,30 @@ function isWhole({ data, stray }: SSEEvent): boolean {
   return !inString && depth === 0 && bracketDepth === 0;
 }
 
-function repaired({ event, id }: SSEEvent, source: string): SSEEvent {
+function repaired(original: SSEEvent, source: string, limit: number): SSEEvent {
+  const { event, id } = original;
   const data = source.replace(/\n/g, " ");
+  const wire = `${event === "message" ? "" : `event: ${event}\n`}${id ? `id: ${id}\n` : ""}data: ${data}\n\n`;
+  if (utf8Bytes(wire) > limit) return original;
   return {
     event,
     id,
     data,
-    wire: `${event === "message" ? "" : `event: ${event}\n`}${id ? `id: ${id}\n` : ""}data: ${data}\n\n`,
+    wire,
     repaired: true,
   };
 }
 
 export class RepairingSseDecoder {
   private readonly parser: SSEParser;
-  private fragment: { event: SSEEvent; payload: string } | undefined;
+  private fragment:
+    | {
+        event: SSEEvent;
+        payload: string;
+        bytes: number;
+        alternate?: { event: SSEEvent; offset: number };
+      }
+    | undefined;
 
   constructor(private readonly maxBytes = MAX_SSE_EVENT_BYTES) {
     this.parser = new SSEParser(maxBytes, endOfCompleteEvent);
@@ -166,34 +178,61 @@ export class RepairingSseDecoder {
     }
     const payload = event.stray ? strayPayload(event) : event.data;
     if (this.fragment && this.join(event, payload, events)) return;
-    if (!payload.startsWith("{")) {
+    if (!objectPrefix.test(payload)) {
       events.push(event);
       return;
     }
     const readable = readableObject(payload);
-    if (readable === undefined) this.fragment = { event, payload };
-    else events.push(readable === event.data ? event : repaired(event, readable));
+    if (readable === undefined) this.fragment = { event, payload, bytes: utf8Bytes(payload) };
+    else events.push(readable === event.data ? event : repaired(event, readable, this.maxBytes));
   }
 
   private join(event: SSEEvent, payload: string, events: SSEEvent[]): boolean {
-    const { event: opening, payload: start } = this.fragment!;
-    const joined = `${start}${event.stray ? "\n\n" : ""}${payload}`;
-    const readable = readableObject(joined);
-    if (readable !== undefined) {
-      this.fragment = undefined;
-      events.push(repaired(opening, readable));
-      return true;
-    }
-    if (payload === "[DONE]" || payload.startsWith("{") || joined.length > this.maxBytes) {
+    let fragment = this.fragment!;
+    const startsObject = objectPrefix.test(payload);
+    if (
+      payload === "[DONE]" ||
+      (startsObject &&
+        (readableObject(payload) !== undefined ||
+          (fragment.alternate &&
+            readableObject(fragment.payload.slice(fragment.alternate.offset)) !== undefined)))
+    ) {
       this.release(events);
       return false;
     }
-    this.fragment = { event: opening, payload: joined };
+    const gap = event.stray ? "\n\n" : "";
+    const added = gap.length + utf8Bytes(payload);
+    if (fragment.bytes + added > this.maxBytes && fragment.alternate) {
+      events.push(fragment.event);
+      const { event: next, offset } = fragment.alternate;
+      const rest = fragment.payload.slice(offset);
+      fragment = this.fragment = { event: next, payload: rest, bytes: utf8Bytes(rest) };
+    }
+    if (fragment.bytes + added > this.maxBytes) {
+      this.release(events);
+      return false;
+    }
+    const joined = `${fragment.payload}${gap}${payload}`;
+    const readable = readableObject(joined);
+    if (readable !== undefined) {
+      this.fragment = undefined;
+      events.push(repaired(fragment.event, readable, this.maxBytes));
+      return true;
+    }
+    if (!fragment.alternate && startsObject)
+      fragment.alternate = { event, offset: fragment.payload.length + gap.length };
+    fragment.payload = joined;
+    fragment.bytes += added;
     return true;
   }
 
   private release(events: SSEEvent[]): void {
-    if (this.fragment) events.push(this.fragment.event);
+    if (!this.fragment) return;
+    const { event, payload, alternate } = this.fragment;
     this.fragment = undefined;
+    events.push(event);
+    if (!alternate) return;
+    const readable = readableObject(payload.slice(alternate.offset));
+    if (readable !== undefined) events.push(repaired(alternate.event, readable, this.maxBytes));
   }
 }

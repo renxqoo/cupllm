@@ -7,7 +7,13 @@ import type {
 } from "../../values/vocabulary.ts";
 import { publicUsage } from "../usage/public.ts";
 import { encodeSSE, type SSEEvent } from "../wire/sse.ts";
-import { createNativeChatUsageTail, encodeSameProtocolEvent } from "./stream.ts";
+import { responseSequence } from "../responses/sequence.ts";
+import {
+  createNativeChatUsageTail,
+  encodeSameProtocolEvent,
+  splitChatTerminalText,
+  type SameProtocolEventOptions,
+} from "./stream.ts";
 
 export interface NativeRelayOptions {
   readonly protocol: Protocol;
@@ -26,10 +32,7 @@ export class NativeRelay {
   private identity: string | undefined;
   private readonly openBlocks = new Set<unknown>();
   private readonly usageTail: ReturnType<typeof createNativeChatUsageTail> | undefined;
-  private readonly encodeOpts: {
-    chatCreated?: number | undefined;
-    assignSequenceNumber?: ((current: unknown) => number | undefined) | undefined;
-  };
+  private readonly encodeOpts: SameProtocolEventOptions;
 
   constructor(private readonly options: NativeRelayOptions) {
     const { protocol, dialect, model, includeChatUsage, cachePartition } = options;
@@ -50,7 +53,8 @@ export class NativeRelay {
     usage: Usage | undefined,
     finalOutputUsage: boolean,
     carriesUsage: boolean,
-  ): { chunks: Uint8Array[]; withheld: boolean } {
+    splitTerminalText: boolean,
+  ): { chunks: Uint8Array[]; withheld: boolean; splitTerminalText?: true } {
     const { protocol, dialect, model, includeChatUsage } = this.options;
     this.observeEnd(type, body);
     if (protocol === "chat") {
@@ -60,6 +64,10 @@ export class NativeRelay {
     }
     if (this.usageTail?.observe(event, body, finalOutputUsage))
       return { chunks: [], withheld: true };
+    if (splitTerminalText && protocol === "chat") {
+      const chunks = splitChatTerminalText(event, body, model);
+      if (chunks) return { chunks, withheld: false, splitTerminalText: true };
+    }
     const encoded = encodeSameProtocolEvent(
       protocol,
       model,
@@ -153,11 +161,9 @@ export class NativeRelay {
     return (this.created ??= Math.floor(Date.now() / 1000));
   }
 
-  private assignSequence(current: unknown): number | undefined {
-    if (typeof current === "number" && Number.isSafeInteger(current) && current >= this.sequence) {
-      this.sequence = current + 1;
-      return undefined;
-    }
-    return this.sequence++;
+  private assignSequence(body: Record<string, unknown>): number {
+    const sequence = responseSequence(body, this.sequence);
+    this.sequence = sequence + 1;
+    return sequence;
   }
 }

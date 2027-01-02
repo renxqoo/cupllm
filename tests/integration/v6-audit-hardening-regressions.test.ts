@@ -14,22 +14,22 @@ import {
 } from "./v6-console-test-harness.ts";
 import { findFreePort, startIsolatedPgRedis } from "./v6-test-infra.ts";
 
-let h!: ConsoleGatewayHarness;
+describe("Audit Hardening Regressions (P1-1, P2-3, P3-1)", () => {
+  let h!: ConsoleGatewayHarness;
 
-beforeAll(async () => {
-  h = await startConsoleGatewayHarness({
-    prefix: join(tmpdir(), "v6-audit-hardening-"),
-    pgUser: "audit_hardening_user",
-    dbName: "stg_audit_hardening",
-    redisPrefix: "v6ah:",
+  beforeAll(async () => {
+    h = await startConsoleGatewayHarness({
+      prefix: join(tmpdir(), "v6-audit-hardening-"),
+      pgUser: "audit_hardening_user",
+      dbName: "stg_audit_hardening",
+      redisPrefix: "v6ah:",
+    });
   });
-});
 
-afterAll(async () => {
-  await h?.stop();
-});
+  afterAll(async () => {
+    await h?.stop();
+  });
 
-describe("Audit Hardening Regressions (P1-1, P2-3, P2-4, P3-1)", () => {
   test("symptom P1-1: cross-currency pricing simulation scales component breakdown to customer currency matching total_atoms", async () => {
     const modelRes = await expectJson<{ model: { id: string } }>(
       await h.adminReq("POST", "/admin/v1/models", {
@@ -158,7 +158,9 @@ describe("Audit Hardening Regressions (P1-1, P2-3, P2-4, P3-1)", () => {
     expect(badSlugBody.error.message).not.toContain("/^[a-z0-9]");
     expect(Array.isArray(badSlugBody.error.details?.issues)).toBe(true);
   });
+});
 
+describe("Production bootstrap (P2-4)", () => {
   test("symptom P2-4: production mode (INSECURE_LOCAL_DEV=0) without ADMIN_BOOTSTRAP_TOKEN fails closed before initial bootstrap", async () => {
     const infra = await startIsolatedPgRedis({
       prefix: join(tmpdir(), "v6-audit-prod-boot-"),
@@ -184,7 +186,6 @@ describe("Audit Hardening Regressions (P1-1, P2-3, P2-4, P3-1)", () => {
           INSECURE_LOCAL_DEV: "0",
           CLIENT_ORIGIN: prodClientOrigin,
           ADMIN_ORIGIN: prodAdminOrigin,
-          GATEWAY_BASE_URL: h.gatewayOrigin,
         }),
       });
       await prodConsole.start();

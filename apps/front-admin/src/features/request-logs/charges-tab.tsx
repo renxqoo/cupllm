@@ -3,6 +3,7 @@ import { useMutation, useQuery } from '@tanstack/react-query'
 import { channelsApi, observabilityApi } from '@/api'
 import { Amount } from '@gateway/console-ui/display/amount'
 import { CopyableText } from '@gateway/console-ui/display/copyable-text'
+import { formatCacheWrites } from '@gateway/console-ui/lib/cache-usage'
 import { formatDateTime } from '@gateway/console-ui/lib/datetime'
 import { cn } from '@gateway/console-ui/lib/utils'
 import { uuidSchema } from '@gateway/console-ui/lib/validation'
@@ -333,8 +334,11 @@ export function ChargesTab({
                           </div>
                         </TableCell>
                         <TableCell className='font-mono-tabular text-right text-[12.5px] text-[var(--text-secondary)]'>
-                          {Number(charge.input_tokens).toLocaleString()} /{' '}
-                          {Number(charge.output_tokens).toLocaleString()}
+                          {BigInt(charge.input_tokens).toLocaleString()} /{' '}
+                          {BigInt(charge.output_tokens).toLocaleString()}
+                          <span className='block text-xs text-[var(--text-muted)]'>
+                            {formatCacheWrites(charge)}
+                          </span>
                         </TableCell>
                         <TableCell className='text-right'>
                           <div className='space-y-0.5'>

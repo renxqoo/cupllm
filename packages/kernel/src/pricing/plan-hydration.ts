@@ -2,6 +2,7 @@ import type { Operation } from "@gateway/ai/values";
 import { DEFAULT_CURRENCY_DECIMALS, type CurrencyDecimalsMap } from "../money.ts";
 import { compileRatingPlan, type CompiledRatingPlan } from "./compiler.ts";
 import {
+  backfillCardCeilings,
   hydrateModifierMatch,
   hydrateRateCard,
   orgOverridePriority,
@@ -83,6 +84,7 @@ export type CompileRatingPlanFromRowsInput = {
 
 export type CompiledRatingPlanFromRows = {
   readonly pricingPlan: CompiledRatingPlan;
+  readonly modelsByPublicId: ReadonlyMap<string, PricingModelSpec>;
   readonly currencyDecimals: CurrencyDecimalsMap;
   readonly referencedCardsById: ReadonlyMap<string, RateCard>;
   readonly modifierNamesById: ReadonlyMap<string, string>;
@@ -100,13 +102,24 @@ export function compileRatingPlanFromRows(
 
   const rateCards: RateCard[] = [];
   const referencedCardsById = new Map<string, RateCard>();
+  const modelsByPublicId = new Map<string, PricingModelSpec>();
+  for (const model of input.modelsById.values()) modelsByPublicId.set(model.publicId, model);
+  const wildcardCeilings = new Map<string, RateCard["ceilings"]>();
   const metaAccum = new Map<string, { ids: string[]; digests: string[] }>();
 
+  function loadCard(row: HydratablePriceVersionRow) {
+    const ceilings = parseJsonField<RateCard["ceilings"]>(row.ceilings, {});
+    const card = hydrateRateCard({ ...row, ceilings }, input.modelsById);
+    if (!card) return null;
+    referencedCardsById.set(card.id, card);
+    if (row.model_id === null) wildcardCeilings.set(card.id, ceilings);
+    return card;
+  }
+
   for (const row of input.activePriceRows) {
-    const card = hydrateRateCard(row, input.modelsById);
+    const card = loadCard(row);
     if (!card) continue;
     rateCards.push(card);
-    referencedCardsById.set(card.id, card);
     if (row.model_id) {
       let acc = metaAccum.get(row.model_id);
       if (!acc) {
@@ -121,8 +134,7 @@ export function compileRatingPlanFromRows(
   }
   for (const row of input.referencedPriceRows ?? []) {
     if (referencedCardsById.has(row.id)) continue;
-    const card = hydrateRateCard(row, input.modelsById);
-    if (card) referencedCardsById.set(card.id, card);
+    loadCard(row);
   }
 
   const rateCardMetaByModelId = new Map<string, ModelRateCardMeta>();
@@ -137,8 +149,7 @@ export function compileRatingPlanFromRows(
   const modifiers: PriceModifier[] = [];
   const modifierNamesById = new Map<string, string>();
   for (const row of input.modifierRows ?? []) {
-    const rawMatch = parseJsonField<Record<string, unknown>>(row.match, {});
-    const match = hydrateModifierMatch(rawMatch, input.modelsById);
+    const match = hydrateModifierMatch(row.match, input.modelsById);
     if (!match) continue;
     if (typeof row.name === "string") modifierNamesById.set(row.id, row.name);
     const timeWindows = parseJsonField<readonly TimeWindow[]>(row.time_windows, []);
@@ -232,7 +243,15 @@ export function compileRatingPlanFromRows(
     ...(input.requireCeilings !== undefined ? { requireCeilings: input.requireCeilings } : {}),
   });
   return {
-    pricingPlan,
+    pricingPlan: {
+      ...pricingPlan,
+      bindWildcardCard(card, publicId) {
+        const ceilings = wildcardCeilings.get(card.id) ?? card.ceilings;
+        const model = modelsByPublicId.get(publicId);
+        return model ? backfillCardCeilings({ ...card, ceilings }, model) : card;
+      },
+    },
+    modelsByPublicId,
     currencyDecimals,
     referencedCardsById,
     modifierNamesById,

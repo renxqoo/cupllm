@@ -198,7 +198,11 @@ async function loadMarketplacePayload(
   }
 
   const { cardsByModelId, wildcardCards } = indexMarketplaceRateCards(priceRows);
-  const parsedModifiers = parseMarketplaceModifiers(modifierRows, Date.now());
+  const parsedModifiers = parseMarketplaceModifiers(
+    modifierRows,
+    Date.now(),
+    new Map(modelRows.map((model) => [model.id, { publicId: model.public_id }])),
+  );
 
   const items = modelRows
     .map((row) => {

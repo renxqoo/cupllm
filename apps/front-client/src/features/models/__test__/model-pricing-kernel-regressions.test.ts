@@ -64,6 +64,66 @@ describe('kernel-delegated model pricing estimator regressions', () => {
     expect(formulaRes.formattedTotal).toBe('$0.025')
   })
 
+  it('property: all cache splits conserve the once-rounded cost after conversion', () => {
+    for (const [standard, longRate, denominator] of [
+      [1, 1, 2],
+      [2, 5, 7],
+      [5, 2, 3],
+    ] as const) {
+      const rate = (value: number) => ({
+        numerator: String(value),
+        denominator: String(denominator),
+      })
+      const card: PublicRateCardView = {
+        id: 'fractional',
+        operation: 'chat',
+        currency: 'USD',
+        basis: 'PROVIDER_USAGE',
+        rates: {
+          cache_write_tokens: rate(standard),
+          cache_write_12h_tokens: rate(longRate),
+        },
+        pricing_spec: {},
+        ceilings: {},
+        version: 1,
+        effective_from: '2026-01-01T00:00:00.000Z',
+      }
+      for (let total = 0; total <= 12; total++) {
+        for (let long = 0; long <= total; long++) {
+          for (const fx of [null, { numerator: 2n, denominator: 3n }]) {
+            const result = estimateRateCardCost({
+              card,
+              usage: {
+                cache_write_tokens: String(total),
+                cache_write_12h_tokens: String(long),
+              },
+              fxAtomRatio: fx,
+              outputCurrency: fx ? 'CNY' : 'USD',
+            })
+            const label = `${long}/${total}, rates=${standard},${longRate} over ${denominator}, fx=${!!fx}`
+            const amount =
+              BigInt(standard * total + (longRate - standard) * long) *
+              (fx?.numerator ?? 1n)
+            const scale = BigInt(denominator) * (fx?.denominator ?? 1n)
+            expect(result.formulaUnavailableReason, label).toBeUndefined()
+            expect((result.totalAtoms - 1n) * scale, label).toBeLessThan(amount)
+            expect(result.totalAtoms * scale, label).toBeGreaterThanOrEqual(
+              amount
+            )
+            expect(
+              result.breakdown.every((line) => line.atoms >= 0n),
+              label
+            ).toBe(true)
+            expect(
+              result.breakdown.reduce((sum, line) => sum + line.atoms, 0n),
+              label
+            ).toBe(result.totalAtoms)
+          }
+        }
+      }
+    }
+  })
+
   it('symptom: partitioned media tokens and 12h cache writes double-charge against inclusive totals', () => {
     const partitionedMediaCard: PublicRateCardView = {
       id: 'card-partitioned-media',
@@ -120,6 +180,17 @@ describe('kernel-delegated model pricing estimator regressions', () => {
       effective_from: '2026-01-01T00:00:00.000Z',
     }
 
+    for (const total of ['0', '2']) {
+      const invalid = estimateRateCardCost({
+        card: cache12hCard,
+        usage: {
+          input_tokens: '1',
+          cache_write_tokens: total,
+          cache_write_12h_tokens: '3',
+        },
+      })
+      expect(invalid.formulaUnavailableReason).toContain('缓存分项')
+    }
     const cacheRes = estimateRateCardCost({
       card: cache12hCard,
       usage: {

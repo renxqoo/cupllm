@@ -222,6 +222,7 @@ export function registerAdminRequestLogRoutes(app: Hono<ConsoleEnv>, deps: Conso
         uc.cache_read_tokens::text,
         uc.cache_write_5m_tokens::text,
         uc.cache_write_1h_tokens::text,
+        uc.cache_write_12h_tokens::text,
         uc.reasoning_tokens::text,
         uc.media_units::text,
         uc.customer_currency,

@@ -10,7 +10,7 @@ import {
 import { fastUuidV7 } from "@gateway/db";
 import {
   validatePriceModifier,
-  type ModifierMatch,
+  hydrateModifierMatch,
   type PriceModifier,
   type TimeWindow,
 } from "@gateway/kernel";
@@ -70,21 +70,9 @@ function toKernelTimeWindows(windows: readonly TimeWindowContract[]): TimeWindow
   }));
 }
 
-function toKernelModifierMatch(raw: PricingModifierMatchContract): ModifierMatch {
-  const match: ModifierMatch = {};
-  if (raw.side !== undefined) match.side = raw.side;
-  if (raw.currency !== undefined) match.currency = raw.currency;
-  if (raw.model !== undefined) match.model = raw.model;
-  if (raw.operation !== undefined) match.operation = raw.operation;
-  if (raw.execution_mode !== undefined) match.execution_mode = raw.execution_mode;
-  if (raw.service_tier !== undefined) match.service_tier = raw.service_tier;
-  if (raw.region !== undefined) match.region = raw.region;
-  if (raw.billing_account_id !== undefined) match.billing_account_id = raw.billing_account_id;
-  else if (raw.organization_id !== undefined) match.billing_account_id = raw.organization_id;
-  if (raw.customer_group_id !== undefined) match.customer_group_id = raw.customer_group_id;
-  if (raw.channel_id !== undefined) match.channel_id = raw.channel_id;
-  if (raw.upstream_account_id !== undefined) match.upstream_account_id = raw.upstream_account_id;
-  if (raw.attrs !== undefined) match.attrs = raw.attrs;
+function toKernelModifierMatch(raw: PricingModifierMatchContract) {
+  const match = hydrateModifierMatch(raw);
+  if (!match) throw new GatewayError(400, "validation_error", "Invalid pricing modifier match");
   return match;
 }
 

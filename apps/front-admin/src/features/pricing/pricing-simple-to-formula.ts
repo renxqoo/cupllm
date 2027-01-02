@@ -1,6 +1,7 @@
 import { type Dimension } from '@gateway/ai/values'
+import { type CurrencyRegistry } from '@gateway/console-ui/lib/money'
 import { type PricingOperation } from '@/api/pricing'
-import { operationModality } from '@/lib/pricing'
+import { atomRationalToDisplayRate, operationModality } from '@/lib/pricing'
 import {
   type ExtraRateRow,
   type FormulaFormState,
@@ -32,29 +33,92 @@ function buildAttrCondition(parts: readonly string[]): string {
 function buildCliffDriverExpr(
   cliffDriver: readonly Dimension[] | undefined
 ): string {
-  const dims =
-    cliffDriver && cliffDriver.length > 0 ? cliffDriver : ['input_tokens']
+  if (!cliffDriver?.length) return 'input_tokens'
+  const dims = cliffDriver.includes('cache_write_tokens')
+    ? cliffDriver.filter(
+        (dim) =>
+          dim !== 'cache_write_5m_tokens' && dim !== 'cache_write_1h_tokens'
+      )
+    : cliffDriver
   return dims.length === 1 ? dims[0]! : `(${dims.join(' + ')})`
 }
 
+type SimpleFormulaInput = {
+  currency: string
+  initialCurrency?: string
+  registry?: CurrencyRegistry
+  operation: PricingOperation
+  textFields: SimpleTextFieldsLike
+  extraRates?: readonly ExtraRateRow[]
+  cliffEnabled: boolean
+  cliffDriver?: readonly Dimension[]
+  cliffRows: readonly CliffRow[]
+  imageBillingMode: 'per_image' | 'image_tokens'
+  imageBaseRate: string
+  imageInputTokenRate: string
+  imageOutputTokenRate: string
+  imageMatrix: readonly ImageMatrixRow[]
+  mediaDim: Dimension
+  mediaBaseRate: string
+  quantizerMinUnits: string
+  quantizerStep: string
+  mediaMatrix: readonly MediaMatrixRow[]
+}
+
+function buildTextTiers(input: SimpleFormulaInput) {
+  const tf = input.textFields
+  const extras = new Map<Dimension, string>()
+  for (const row of input.extraRates ?? []) {
+    if (row.rate.trim()) extras.set(row.dimension, row.rate.trim())
+  }
+  const rows =
+    input.cliffEnabled && input.cliffRows.length ? input.cliffRows : [undefined]
+  const preserve =
+    !input.initialCurrency || input.initialCurrency === input.currency
+  return rows
+    .map((row, idx) => {
+      const inputRate = row?.input.trim() || tf.textInput.trim()
+      const writeRate = (dimension: Dimension) =>
+        atomRationalToDisplayRate(
+          preserve ? row?.preservedRates?.[dimension] : undefined,
+          input.currency,
+          true,
+          input.registry
+        ) ||
+        extras.get(dimension) ||
+        ''
+      return {
+        minDriver: idx === 0 ? '0' : row?.minDriver.trim() || '0',
+        input: inputRate,
+        output: row?.output.trim() || tf.textOutput.trim(),
+        reasoning: row?.reasoning.trim() || tf.textReasoning.trim(),
+        cacheRead:
+          row?.cacheRead.trim() || tf.textCacheRead.trim() || inputRate,
+        standard: writeRate('cache_write_tokens') || inputRate,
+        write12h: writeRate('cache_write_12h_tokens'),
+        write5m:
+          writeRate('cache_write_5m_tokens') || tf.textCacheWrite5m.trim(),
+        write1h:
+          writeRate('cache_write_1h_tokens') || tf.textCacheWrite1h.trim(),
+      }
+    })
+    .filter((tier) => Number.isFinite(Number(tier.minDriver)))
+    .sort((a, b) => Number(a.minDriver) - Number(b.minDriver))
+}
+
+type TextTier = ReturnType<typeof buildTextTiers>[number]
+
 function buildCliffIfExpr(
-  rows: readonly CliffRow[],
+  tiers: readonly TextTier[],
   driverExpr: string,
-  pickRate: (row: CliffRow) => string
+  pickRate: (tier: TextTier) => string
 ): string | null {
-  const entries = rows
-    .map((row, idx) => ({
-      threshold: idx === 0 ? 0 : Number(row.minDriver.trim() || '0'),
-      thresholdStr: idx === 0 ? '0' : row.minDriver.trim() || '0',
-      rate: pickRate(row).trim(),
-    }))
-    .filter((item) => item.rate.length > 0 && Number.isFinite(item.threshold))
-    .sort((a, b) => a.threshold - b.threshold)
-  if (entries.length === 0) return null
-  let expr = entries[0]!.rate
-  for (let i = 1; i < entries.length; i++) {
-    const cur = entries[i]!
-    expr = `if(${driverExpr} >= ${cur.thresholdStr}, ${cur.rate}, ${expr})`
+  const rates = tiers.map(pickRate)
+  if (!rates.some(Boolean)) return null
+  let expr = rates[0] || '0'
+  for (let i = 1; i < rates.length; i++) {
+    if (rates[i] === rates[i - 1]) continue
+    expr = `if(${driverExpr} >= ${tiers[i]!.minDriver}, ${rates[i] || '0'}, ${expr})`
   }
   return expr
 }
@@ -81,41 +145,32 @@ function appendOutputAndReasoningTerms(
 
 function appendCacheTerms(
   terms: string[],
-  inRateExpr: string | null,
-  cacheRateExpr: string | null,
-  write5mRate: string,
-  write1hRate: string
+  tiers: readonly TextTier[],
+  rateExpr: (pickRate: (tier: TextTier) => string) => string | null
 ) {
-  const add = (dimension: Dimension, rate: string | null) => {
-    if (rate) terms.push(`${dimension} / 1e6 * ${rate}`)
+  const add = (quantity: string, pickRate: (tier: TextTier) => string) => {
+    const rate = rateExpr(pickRate)
+    if (rate) terms.push(`${quantity} / 1e6 * ${rate}`)
   }
-  add('cached_input_tokens', cacheRateExpr || inRateExpr)
-  if (!write5mRate && !write1hRate) {
-    add('cache_write_tokens', inRateExpr)
-    return
+  add('cached_input_tokens', (tier) => tier.cacheRead)
+  if (tiers.some((tier) => tier.write12h)) {
+    add(
+      '(cache_write_tokens - cache_write_12h_tokens)',
+      (tier) => tier.standard
+    )
+    add('cache_write_12h_tokens', (tier) => tier.write12h || tier.standard)
+  } else if (tiers.some((tier) => tier.write5m || tier.write1h)) {
+    add('cache_write_5m_tokens', (tier) => tier.write5m || tier.standard)
+    add('cache_write_1h_tokens', (tier) => tier.write1h || tier.standard)
+    add('cache_write_12h_tokens', (tier) => tier.standard)
+  } else {
+    add('cache_write_tokens', (tier) => tier.standard)
   }
-  add('cache_write_5m_tokens', write5mRate || inRateExpr)
-  add('cache_write_1h_tokens', write1hRate || inRateExpr)
 }
 
-export function convertSimpleValuesToFormula(input: {
-  operation: PricingOperation
-  textFields: SimpleTextFieldsLike
-  extraRates?: readonly ExtraRateRow[]
-  cliffEnabled: boolean
-  cliffDriver?: readonly Dimension[]
-  cliffRows: readonly CliffRow[]
-  imageBillingMode: 'per_image' | 'image_tokens'
-  imageBaseRate: string
-  imageInputTokenRate: string
-  imageOutputTokenRate: string
-  imageMatrix: readonly ImageMatrixRow[]
-  mediaDim: Dimension
-  mediaBaseRate: string
-  quantizerMinUnits: string
-  quantizerStep: string
-  mediaMatrix: readonly MediaMatrixRow[]
-}): FormulaFormState {
+export function convertSimpleValuesToFormula(
+  input: SimpleFormulaInput
+): FormulaFormState {
   const modality = operationModality(input.operation)
   const terms: string[] = []
   let displayPrompt = ''
@@ -123,81 +178,31 @@ export function convertSimpleValuesToFormula(input: {
 
   if (modality === 'text') {
     const tf = input.textFields
-    const globalReasoning = tf.textReasoning.trim()
-    const cachesPrompts =
-      input.operation !== 'embeddings' && input.operation !== 'rerank'
-    const appendCache = (inRate: string | null, cacheRate: string | null) =>
-      appendCacheTerms(
-        terms,
-        cachesPrompts ? inRate : null,
-        cacheRate,
-        tf.textCacheWrite5m.trim(),
-        tf.textCacheWrite1h.trim()
-      )
-    if (input.cliffEnabled && input.cliffRows.length >= 2) {
-      const driverExpr = buildCliffDriverExpr(input.cliffDriver)
-      const inputRate = (row: CliffRow) =>
-        row.input.trim() || tf.textInput.trim()
-      const outputRate = (row: CliffRow) =>
-        row.output.trim() || tf.textOutput.trim()
-      const inRateExpr = buildCliffIfExpr(
-        input.cliffRows,
-        driverExpr,
-        inputRate
-      )
-      const outRateExpr = buildCliffIfExpr(
-        input.cliffRows,
-        driverExpr,
-        outputRate
-      )
-      const cacheRateExpr = buildCliffIfExpr(
-        input.cliffRows,
-        driverExpr,
-        (r) =>
-          r.cacheRead.trim() ||
-          tf.textCacheRead.trim() ||
-          (cachesPrompts ? inputRate(r) : '')
-      )
-      const hasCliffReasoning = input.cliffRows.some(
-        (r) => r.reasoning.trim().length > 0
-      )
-      const reasoningRateExpr = hasCliffReasoning
-        ? buildCliffIfExpr(
-            input.cliffRows,
-            driverExpr,
-            (r) => r.reasoning.trim() || globalReasoning || outputRate(r)
-          )
-        : globalReasoning || null
-      if (inRateExpr) {
-        terms.push(`input_tokens / 1e6 * ${inRateExpr}`)
-        displayPrompt = input.cliffRows[0]?.input.trim() ?? ''
-      }
-      if (outRateExpr) {
-        displayCompletion = input.cliffRows[0]?.output.trim() ?? ''
-      }
-      appendOutputAndReasoningTerms(terms, outRateExpr, reasoningRateExpr)
-      appendCache(inRateExpr, cacheRateExpr)
-    } else {
-      const inRate = tf.textInput.trim()
-      const outRate = tf.textOutput.trim()
-      if (inRate) {
-        terms.push(`input_tokens / 1e6 * ${inRate}`)
-        displayPrompt = inRate
-      }
-      if (outRate) {
-        displayCompletion = outRate
-      }
-      appendOutputAndReasoningTerms(
-        terms,
-        outRate || null,
-        globalReasoning || null
-      )
-      appendCache(inRate || null, tf.textCacheRead.trim() || null)
-    }
+    const tiers = buildTextTiers(input)
+    const driver = buildCliffDriverExpr(input.cliffDriver)
+    const rateExpr = (pickRate: (tier: TextTier) => string) =>
+      buildCliffIfExpr(tiers, driver, pickRate)
+    const inRate = rateExpr((tier) => tier.input)
+    const outRate = rateExpr((tier) => tier.output)
+    const reasoningRate = tiers.some((tier) => tier.reasoning)
+      ? rateExpr((tier) => tier.reasoning || tier.output)
+      : null
+    if (inRate) terms.push(`input_tokens / 1e6 * ${inRate}`)
+    displayPrompt = tiers[0]!.input
+    displayCompletion = tiers[0]!.output
+    appendOutputAndReasoningTerms(terms, outRate, reasoningRate)
+    appendCacheTerms(terms, tiers, rateExpr)
     if (input.operation === 'rerank' && tf.searchUnitRate.trim()) {
       terms.push(`search_units * ${tf.searchUnitRate.trim()}`)
     }
     for (const row of input.extraRates ?? []) {
+      if (
+        row.dimension === 'cache_write_tokens' ||
+        row.dimension === 'cache_write_5m_tokens' ||
+        row.dimension === 'cache_write_1h_tokens' ||
+        row.dimension === 'cache_write_12h_tokens'
+      )
+        continue
       const rate = row.rate.trim()
       if (!rate) continue
       const isPerMillion =

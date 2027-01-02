@@ -80,7 +80,7 @@ Used by [`docker-compose.yml`](../docker-compose.yml) and [`infra/Caddyfile`](..
 | `STREAM_IDLE_TIMEOUT_MS`        | `60000`                    | `500–1800000`                               | Idle timeout between upstream SSE chunks (ms)                                                                                                             |
 | `HOLD_TTL_MS`                   | `30000`                    | `5000–300000`                               | Redis quota hold lease TTL (ms)                                                                                                                           |
 | `HOLD_RENEW_INTERVAL_MS`        | `10000`                    | `1000–60000`                                | Hold renewal target in ms, capped at one third of the TTL                                                                                                 |
-| `SETTLEMENT_TIMEOUT_MS`         | `10000`                    | `500–60000`                                 | Time before an answer backed by a Redis journal entry can be delivered (ms)                                                                               |
+| `SETTLEMENT_TIMEOUT_MS`         | `10000`                    | `500–60000`                                 | Backpressured unary wait before accepting a recovery receipt from both Redis and PostgreSQL (ms)                                                          |
 | `ADAPTIVE_LOW_FLUSH_MS`         | `1`                        | `0–50`                                      | Micro-batch flush delay under low load (ms)                                                                                                               |
 | `ADAPTIVE_HIGH_FLUSH_MS`        | `3`                        | `ADAPTIVE_LOW_FLUSH_MS–100`                 | Micro-batch flush delay under high load (ms)                                                                                                              |
 | `BATCH_MAX_SIZE`                | `256`                      | `1–1024`                                    | Maximum charges committed per settlement micro-batch                                                                                                      |
@@ -104,9 +104,13 @@ Used by [`docker-compose.yml`](../docker-compose.yml) and [`infra/Caddyfile`](..
 
 A connection has 5 seconds by default, within the 60-second attempt budget. Waiting 31 seconds for first output is valid. Receiving HTTP headers or SSE keepalive comments does not restart that budget. After the first frame the 60-second idle timer applies while waiting for more upstream bytes. An upstream heartbeat counts as activity. No timer limits the total duration of an active SSE stream. Client cancellation and shutdown interrupt reads. Each eligible retry starts a fresh attempt.
 
-Each upload chunk restarts the request body idle timer. The Gateway counts actual bytes even without Content-Length. The shared raw byte budget includes a temporary second copy during chunk assembly and retains the payload allowance through stream settlement. Process memory also includes decoding, conversion and response buffers. Each worker gets its own budget.
+Each nonempty upload chunk restarts the request body idle timer. The Gateway counts actual bytes even without Content-Length. The shared raw byte budget includes a temporary second copy during chunk assembly and retains the payload allowance through stream settlement. Process memory also includes decoding, conversion and response buffers. Each worker gets its own budget.
 
 A 30 MiB binary image takes 40 MiB in base64 before the data URL and JSON envelope. The 64 MiB limit counts encoded bytes including multipart framing. Align reverse proxy and provider limits. JSON and protocol conversion need additional memory. Prefer file references or multipart for operations that support them.
+
+The request byte limit is independent of the catalog context window. A 201 MiB request exceeds even the maximum configured 128 MiB. The Gateway rejects an oversized declared length before reading the body. For chunked requests it stops at the first chunk over the limit and returns `413 body_too_large` without waiting for the sender to finish. A reverse proxy or HTTP server can reject the request earlier.
+
+Model discovery, onboarding, model edits and pricing simulations accept `context_window` from 1 through 2,147,483,647 tokens. Discovery checks the next available field if one is invalid and defaults to 128,000 if none are valid. The separate maximum output setting still permits up to 10,000,000 tokens.
 
 ## Console API (`apps/console-api`)
 

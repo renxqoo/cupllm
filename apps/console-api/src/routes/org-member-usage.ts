@@ -1,3 +1,4 @@
+import { sumCacheUsage } from "../lib/cache-usage.ts";
 import { hydrateOrgBalance } from "@gateway/billing";
 import { GatewayError } from "@gateway/contracts";
 import type { OrgMemberRole } from "@gateway/db";
@@ -34,6 +35,10 @@ export type OrgMemberUsageItem = {
   readonly gateway_rejected_count: string;
   readonly input_tokens: string;
   readonly output_tokens: string;
+  readonly cache_read_tokens: string;
+  readonly cache_write_5m_tokens: string;
+  readonly cache_write_1h_tokens: string;
+  readonly cache_write_12h_tokens: string;
   readonly customer_cost_atoms: string;
   readonly refunded_atoms: string;
   readonly net_cost_atoms: string;
@@ -56,6 +61,10 @@ export type OrgMemberUsageReport = {
     readonly gateway_rejected_count: string;
     readonly input_tokens: string;
     readonly output_tokens: string;
+    readonly cache_read_tokens: string;
+    readonly cache_write_5m_tokens: string;
+    readonly cache_write_1h_tokens: string;
+    readonly cache_write_12h_tokens: string;
     readonly customer_cost_atoms: string;
     readonly refunded_atoms: string;
     readonly net_cost_atoms: string;
@@ -157,6 +166,10 @@ export async function queryOrgMemberUsage(
         gateway_rejected_count: string;
         input_tokens: string;
         output_tokens: string;
+        cache_read_tokens: string;
+        cache_write_5m_tokens: string;
+        cache_write_1h_tokens: string;
+        cache_write_12h_tokens: string;
         customer_cost_atoms: string;
         refunded_atoms: string;
         allocation_id: string | null;
@@ -172,6 +185,10 @@ export async function queryOrgMemberUsage(
           count(*) FILTER (WHERE status = 'ERROR')::bigint AS error_count,
           coalesce(sum(input_tokens), 0)::bigint AS input_tokens,
           coalesce(sum(output_tokens), 0)::bigint AS output_tokens,
+          coalesce(sum(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+          coalesce(sum(cache_write_5m_tokens), 0)::bigint AS cache_write_5m_tokens,
+          coalesce(sum(cache_write_1h_tokens), 0)::bigint AS cache_write_1h_tokens,
+          coalesce(sum(cache_write_12h_tokens), 0)::bigint AS cache_write_12h_tokens,
           coalesce(sum(customer_cost_atoms), 0)::bigint AS customer_cost_atoms,
           coalesce(sum(refunded_atoms), 0)::bigint AS refunded_atoms
         FROM public.usage_charges
@@ -220,6 +237,10 @@ export async function queryOrgMemberUsage(
         coalesce(ra.gateway_rejected_count, 0)::text AS gateway_rejected_count,
         coalesce(ua.input_tokens, 0)::text AS input_tokens,
         coalesce(ua.output_tokens, 0)::text AS output_tokens,
+        coalesce(ua.cache_read_tokens, 0)::text AS cache_read_tokens,
+        coalesce(ua.cache_write_5m_tokens, 0)::text AS cache_write_5m_tokens,
+        coalesce(ua.cache_write_1h_tokens, 0)::text AS cache_write_1h_tokens,
+        coalesce(ua.cache_write_12h_tokens, 0)::text AS cache_write_12h_tokens,
         coalesce(ua.customer_cost_atoms, 0)::text AS customer_cost_atoms,
         coalesce(ua.refunded_atoms, 0)::text AS refunded_atoms,
         a.id AS allocation_id,
@@ -288,6 +309,10 @@ export async function queryOrgMemberUsage(
       gateway_rejected_count: row.gateway_rejected_count,
       input_tokens: row.input_tokens,
       output_tokens: row.output_tokens,
+      cache_read_tokens: row.cache_read_tokens,
+      cache_write_5m_tokens: row.cache_write_5m_tokens,
+      cache_write_1h_tokens: row.cache_write_1h_tokens,
+      cache_write_12h_tokens: row.cache_write_12h_tokens,
       customer_cost_atoms: row.customer_cost_atoms,
       refunded_atoms: row.refunded_atoms,
       net_cost_atoms: (cost - ref).toString(),
@@ -314,6 +339,7 @@ export async function queryOrgMemberUsage(
       gateway_rejected_count: totalGatewayRejected.toString(),
       input_tokens: totalInput.toString(),
       output_tokens: totalOutput.toString(),
+      ...sumCacheUsage(rows),
       customer_cost_atoms: totalCost.toString(),
       refunded_atoms: totalRefunded.toString(),
       net_cost_atoms: (totalCost - totalRefunded).toString(),

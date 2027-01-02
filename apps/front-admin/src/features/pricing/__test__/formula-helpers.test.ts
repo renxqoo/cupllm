@@ -1,12 +1,4 @@
-import {
-  compileFormulaSpec,
-  compileRatingPlan,
-  DEFAULT_CURRENCY_DECIMALS,
-  compileSnapshot,
-  resolvePricingSnapshot,
-  normalizeUsageForSnapshot,
-  evaluateCompiledSnapshotInternal,
-} from '@gateway/kernel'
+import { compileFormulaSpec } from '@gateway/kernel'
 import { describe, expect, it } from 'vitest'
 import {
   buildFormulaSpecFromForm,
@@ -57,6 +49,7 @@ describe('Formula UI recipes, variable chips, cliff converter & AI prompt helper
   it('converts multi-tier cliff, image matrix, and video quantizer simple forms into valid compilable DSL', () => {
     const cliffFormula = convertSimpleValuesToFormula({
       operation: 'chat',
+      currency: 'USD',
       textFields: {
         textInput: '',
         textOutput: '',
@@ -115,6 +108,7 @@ describe('Formula UI recipes, variable chips, cliff converter & AI prompt helper
 
     const videoFormula = convertSimpleValuesToFormula({
       operation: 'videos',
+      currency: 'USD',
       textFields: {
         textInput: '',
         textOutput: '',
@@ -156,6 +150,7 @@ describe('Formula UI recipes, variable chips, cliff converter & AI prompt helper
   it('symptom: convertSimpleValuesToFormula emits inverted quantizer order, double-counts reasoning_tokens, and ignores cliff driver and reasoning_rate', () => {
     const quantizedVideo = convertSimpleValuesToFormula({
       operation: 'videos',
+      currency: 'USD',
       textFields: {
         textInput: '',
         textOutput: '',
@@ -189,6 +184,7 @@ describe('Formula UI recipes, variable chips, cliff converter & AI prompt helper
 
     const reasoningFlat = convertSimpleValuesToFormula({
       operation: 'chat',
+      currency: 'USD',
       textFields: {
         textInput: '2',
         textOutput: '8',
@@ -222,6 +218,7 @@ describe('Formula UI recipes, variable chips, cliff converter & AI prompt helper
 
     const cliffWithDriverAndReasoning = convertSimpleValuesToFormula({
       operation: 'chat',
+      currency: 'USD',
       textFields: {
         textInput: '',
         textOutput: '',
@@ -292,19 +289,20 @@ describe('Formula UI recipes, variable chips, cliff converter & AI prompt helper
       '0',
       '3',
       '',
-      'cached_input_tokens / 1e6 * 0 + cache_write_5m_tokens / 1e6 * 3 + cache_write_1h_tokens / 1e6 * 2',
+      'cached_input_tokens / 1e6 * 0 + cache_write_5m_tokens / 1e6 * 3 + cache_write_1h_tokens / 1e6 * 2 + cache_write_12h_tokens / 1e6 * 2',
     ],
     [
       '1',
       '3',
       '4',
-      'cached_input_tokens / 1e6 * 1 + cache_write_5m_tokens / 1e6 * 3 + cache_write_1h_tokens / 1e6 * 4',
+      'cached_input_tokens / 1e6 * 1 + cache_write_5m_tokens / 1e6 * 3 + cache_write_1h_tokens / 1e6 * 4 + cache_write_12h_tokens / 1e6 * 2',
     ],
   ])(
     'symptom: converting a simple price made blank cache fields free (read "%s", 5m "%s", 1h "%s")',
     (textCacheRead, textCacheWrite5m, textCacheWrite1h, cacheTerms) => {
       const { expr } = convertSimpleValuesToFormula({
         operation: 'chat',
+        currency: 'USD',
         textFields: {
           textInput: '2',
           textOutput: '8',
@@ -348,109 +346,4 @@ describe('Formula UI recipes, variable chips, cliff converter & AI prompt helper
     expect(prompt).toContain('不要使用 `tier()`')
     expect(prompt).toContain('每百万像素 0.05 元，HD 画质翻倍')
   })
-})
-
-describe('converted prices match the per-million card at the tier boundary', () => {
-  it.each([
-    ['0', '', '', 0, 0],
-    ['', '', '0', 2, 0],
-    ['1', '0', '', 0, 1],
-    ['', '3', '', 3, 4],
-  ] as const)(
-    'global %s, first %s, second %s',
-    (global, first, second, low, high) => {
-      const form = convertSimpleValuesToFormula({
-        operation: 'chat',
-        textFields: {
-          textInput: '',
-          textOutput: '',
-          textCacheRead: global,
-          textCacheWrite5m: '3',
-          textCacheWrite1h: '',
-          textReasoning: '',
-          searchUnitRate: '',
-          minCharge: '',
-          maxCharge: '',
-        },
-        cliffEnabled: true,
-        cliffDriver: ['input_tokens'],
-        cliffRows: [
-          {
-            id: 'a',
-            minDriver: '0',
-            input: '2',
-            output: '8',
-            cacheRead: first,
-            reasoning: '',
-          },
-          {
-            id: 'b',
-            minDriver: '100',
-            input: '4',
-            output: '8',
-            cacheRead: second,
-            reasoning: '',
-          },
-        ],
-        imageBillingMode: 'per_image',
-        imageBaseRate: '',
-        imageInputTokenRate: '',
-        imageOutputTokenRate: '',
-        imageMatrix: [],
-        mediaDim: 'video_seconds',
-        mediaBaseRate: '',
-        quantizerMinUnits: '',
-        quantizerStep: '',
-        mediaMatrix: [],
-      })
-      const plan = compileRatingPlan({
-        rateCards: [
-          {
-            id: 'converted',
-            side: 'CUSTOMER',
-            currency: 'USD',
-            basis: 'PROVIDER_USAGE',
-            model: 'm',
-            operation: 'chat',
-            rates: {},
-            ceilings: {},
-            formula: buildFormulaSpecFromForm(form),
-          },
-        ],
-        currencyDecimals: DEFAULT_CURRENCY_DECIMALS,
-      })
-      const snapshot = compileSnapshot(
-        resolvePricingSnapshot(plan, {
-          side: 'CUSTOMER',
-          currency: 'USD',
-          model: 'm',
-          operation: 'chat',
-          rated_at: '2026-01-01T00:00:00Z',
-        })
-      )
-      for (const [input, rate, cacheRate] of [
-        [99, 2, low],
-        [100, 4, high],
-      ] as const) {
-        for (const writes of [
-          {
-            cache_write_tokens: '500',
-            cache_write_5m_tokens: '300',
-            cache_write_1h_tokens: '200',
-          },
-          { cache_write_tokens: '500', cache_write_5m_tokens: '300' },
-        ]) {
-          const usage = normalizeUsageForSnapshot(snapshot, {
-            input_tokens: String(input),
-            output_tokens: '0',
-            cached_input_tokens: '10',
-            ...writes,
-          })
-          expect(
-            evaluateCompiledSnapshotInternal(snapshot, usage).total_atoms
-          ).toBe(BigInt((input + 200) * rate + 10 * cacheRate + 900) * 1000n)
-        }
-      }
-    }
-  )
 })

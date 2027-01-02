@@ -1,10 +1,10 @@
 # Providers & Smart Routing
 
-CupLLM ships with **30 built-in pure-TypeScript provider presets**, multi-key channel pools with isolated 429 cooldowns, 4 routing strategies, 4-layer organization routing preferences, OpenRouter-compatible per-request routing extensions, pre-first-byte lossless failover, PII guard, moderation webhooks, and community price catalog synchronization.
+CupLLM ships with **33 built-in pure-TypeScript provider presets**, multi-key channel pools with isolated 429 cooldowns, 4 routing strategies, 4-layer organization routing preferences, OpenRouter-compatible per-request routing extensions, pre-first-byte lossless failover, PII guard, moderation webhooks, and community price catalog synchronization.
 
 ---
 
-## 30 Built-In Provider Presets
+## 33 Built-In Provider Presets
 
 Defined declaratively in `packages/providers/src/presets/` with zero hardcoded vendor `switch` statements in `@gateway/ai`:
 
@@ -48,17 +48,21 @@ Defined declaratively in `packages/providers/src/presets/` with zero hardcoded v
 
 ### Inference Clouds
 
-| Preset Key   | Display Name    | Auth Scheme | Default Base URL            |
-| ------------ | --------------- | ----------- | --------------------------- |
-| `openrouter` | OpenRouter      | `bearer`    | `https://openrouter.ai`     |
-| `groq`       | Groq Cloud      | `bearer`    | `https://api.groq.com`      |
-| `together`   | Together AI     | `bearer`    | `https://api.together.xyz`  |
-| `fireworks`  | Fireworks AI    | `bearer`    | `https://api.fireworks.ai`  |
-| `cohere`     | Cohere          | `bearer`    | `https://api.cohere.com`    |
-| `perplexity` | Perplexity      | `bearer`    | `https://api.perplexity.ai` |
-| `cerebras`   | Cerebras        | `bearer`    | `https://api.cerebras.ai`   |
-| `sambanova`  | SambaNova Cloud | `bearer`    | `https://api.sambanova.ai`  |
-| `novita`     | Novita AI       | `bearer`    | `https://api.novita.ai`     |
+| Preset Key    | Display Name                     | Auth Scheme | Default Base URL                   |
+| ------------- | -------------------------------- | ----------- | ---------------------------------- |
+| `openrouter`  | OpenRouter                       | `bearer`    | `https://openrouter.ai`            |
+| `groq`        | Groq Cloud                       | `bearer`    | `https://api.groq.com`             |
+| `together`    | Together AI                      | `bearer`    | `https://api.together.xyz`         |
+| `fireworks`   | Fireworks AI                     | `bearer`    | `https://api.fireworks.ai`         |
+| `cohere`      | Cohere                           | `bearer`    | `https://api.cohere.com`           |
+| `perplexity`  | Perplexity                       | `bearer`    | `https://api.perplexity.ai`        |
+| `cerebras`    | Cerebras                         | `bearer`    | `https://api.cerebras.ai`          |
+| `sambanova`   | SambaNova Cloud                  | `bearer`    | `https://api.sambanova.ai`         |
+| `novita`      | Novita AI                        | `bearer`    | `https://api.novita.ai`            |
+| `nvidia`      | NVIDIA NIM                       | `bearer`    | `https://integrate.api.nvidia.com` |
+| `huggingface` | Hugging Face Inference Providers | `bearer`    | `https://router.huggingface.co`    |
+
+The [NVIDIA NIM hosted endpoint](https://docs.api.nvidia.com/nim/reference/minimaxai-minimax-m3-1-flash-infer) and [Hugging Face router](https://huggingface.co/docs/inference-providers/tasks/chat-completion) presets target Chat Completions. Set the route's upstream model to the exact provider model ID, including any Hugging Face routing suffix. Use an NVIDIA API key or a Hugging Face token with Inference Providers permission. For streaming, both presets request usage over SSE. Confirm the selected model supports these options.
 
 ### Generic & Self-Hosted
 
@@ -73,6 +77,12 @@ Defined declaratively in `packages/providers/src/presets/` with zero hardcoded v
 > **Private / Local Upstreams**: To connect to self-hosted Ollama or vLLM on a private network without disabling global SSRF protection, add the upstream's subnet to `PRIVATE_UPSTREAM_CIDRS` instead of setting `ALLOW_PRIVATE_UPSTREAM=true`.
 
 > **Gemini embeddings**: The `gemini` preset covers text generation. For `/v1/embeddings`, add an `openai_compatible` channel and set the embeddings path to Google's OpenAI-compatible endpoint (`/v1beta/openai/embeddings`).
+
+### Contributing a preset
+
+1. Check the provider's API documentation for the base URL, endpoint paths, authentication, streaming format and usage fields. Add the declaration to the matching category in `packages/providers/src/presets/`. Keep vendor names in the preset layer.
+2. Update the admin fallback list in `apps/front-admin/src/lib/provider-presets.ts` and the provider tables here. The console exposes the registry at `GET /admin/v1/providers/presets`.
+3. Add the key to the expected catalog and test the outgoing request through `prepareUpstreamRequest` for streaming, non-streaming and a custom base URL. Run `bun test packages/providers/src/__test__/presets.test.ts tests/unit/admin-api-coverage.test.ts`. These checks use local fixtures and require no provider credentials.
 
 ### Tool Formats and Reasoning History
 

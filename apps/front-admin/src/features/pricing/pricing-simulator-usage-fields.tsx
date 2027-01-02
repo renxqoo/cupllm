@@ -114,42 +114,33 @@ export function PricingSimulatorUsageFields({
                 className='font-mono-tabular bg-[var(--bg-surface)] text-right'
               />
             </div>
-            <div className='grid gap-1'>
-              <Label
-                htmlFor='sim-cw5m-tok'
-                className='flex items-baseline justify-between gap-1 text-[11.5px] font-medium text-[var(--text-secondary)]'
-              >
-                <span>5m 缓存写入</span>
-                <span className='font-mono-tabular text-[10.5px] font-normal text-[var(--text-muted)]'>
-                  cache_write_5m
-                </span>
-              </Label>
-              <Input
-                id='sim-cw5m-tok'
-                value={fields.cacheWrite5mTokens}
-                onChange={(e) => onChange('cacheWrite5mTokens', e.target.value)}
-                placeholder='0'
-                className='font-mono-tabular bg-[var(--bg-surface)] text-right'
-              />
-            </div>
-            <div className='grid gap-1'>
-              <Label
-                htmlFor='sim-cw1h-tok'
-                className='flex items-baseline justify-between gap-1 text-[11.5px] font-medium text-[var(--text-secondary)]'
-              >
-                <span>1h 缓存写入</span>
-                <span className='font-mono-tabular text-[10.5px] font-normal text-[var(--text-muted)]'>
-                  cache_write_1h
-                </span>
-              </Label>
-              <Input
-                id='sim-cw1h-tok'
-                value={fields.cacheWrite1hTokens}
-                onChange={(e) => onChange('cacheWrite1hTokens', e.target.value)}
-                placeholder='0'
-                className='font-mono-tabular bg-[var(--bg-surface)] text-right'
-              />
-            </div>
+            {(
+              [
+                ['cacheWriteTokens', '缓存写入总量（含 12h）', 'cache_write'],
+                ['cacheWrite12hTokens', '其中 12h 缓存写入', 'cache_write_12h'],
+                ['cacheWrite5mTokens', '5m 缓存写入', 'cache_write_5m'],
+                ['cacheWrite1hTokens', '1h 缓存写入', 'cache_write_1h'],
+              ] as const
+            ).map(([key, label, dim]) => (
+              <div key={key} className='grid gap-1'>
+                <Label
+                  htmlFor={`sim-${key}`}
+                  className='flex items-baseline justify-between gap-1 text-[11.5px] font-medium text-[var(--text-secondary)]'
+                >
+                  <span>{label}</span>
+                  <span className='font-mono-tabular text-[10.5px] font-normal text-[var(--text-muted)]'>
+                    {dim}
+                  </span>
+                </Label>
+                <Input
+                  id={`sim-${key}`}
+                  value={fields[key]}
+                  onChange={(e) => onChange(key, e.target.value)}
+                  placeholder='0'
+                  className='font-mono-tabular bg-[var(--bg-surface)] text-right'
+                />
+              </div>
+            ))}
             <div className='grid gap-1'>
               <Label
                 htmlFor='sim-pages'

@@ -271,3 +271,75 @@ test.each([
     ]);
   },
 );
+
+for (const operation of ["chat", "messages"] as const)
+  test.each(
+    Array.from({ length: 1 << ("lookup".length - 1) }, (_, cuts) => {
+      const names = ["l"];
+      for (const [i, ch] of [..."ookup"].entries()) {
+        if (cuts & (1 << i)) names.push(ch);
+        else names[names.length - 1] += ch;
+      }
+      return { names };
+    }),
+  )(
+    `property: ${operation} charges trailing usage once after ID-less tool name fragments $names`,
+    async ({ names }) => {
+      const makeChoice = (delta: Json, finish_reason: string | null = null) => ({
+        choices: [{ index: 0, delta, finish_reason }],
+      });
+      const tools = [...names.map((name) => ({ name })), { arguments: '{"q":"x"}' }];
+      const frames = [
+        ...tools.map((fn) =>
+          makeChoice({ tool_calls: [{ index: 0, type: "function", function: fn }] }),
+        ),
+        makeChoice({}, "tool_calls"),
+        { choices: [], usage: { prompt_tokens: 5, completion_tokens: 9, total_tokens: 14 } },
+      ];
+      const { settled, send } = serveGateway(
+        () =>
+          new Response(
+            frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("") +
+              "data: [DONE]\n\n",
+            { headers: { "content-type": "text/event-stream" } },
+          ),
+        { preset: "openai" },
+      );
+      const response = await send(
+        operation,
+        operation === "chat" ? "/v1/chat/completions" : "/v1/messages",
+        {
+          messages: [{ role: "user", content: "hi" }],
+          stream: true,
+          max_tokens: 64,
+        },
+      );
+      const text = await response.text();
+      expect(response.status, text).toBe(200);
+      expect(text).toContain(operation === "chat" ? "[DONE]" : "message_stop");
+      const deltas = text
+        .split("\n")
+        .filter((line) => line.startsWith("data: {"))
+        .map((line) => JSON.parse(line.slice(6)));
+      const restored = deltas.map((body) =>
+        operation === "chat"
+          ? body.choices?.[0]?.delta?.tool_calls?.[0]?.function?.name
+          : body.content_block?.name,
+      );
+      expect(restored.join("")).toBe("lookup");
+      const args = deltas.map((body) =>
+        operation === "chat"
+          ? body.choices?.[0]?.delta?.tool_calls?.[0]?.function?.arguments
+          : body.delta?.partial_json,
+      );
+      expect(args.join("")).toBe('{"q":"x"}');
+      expect(settled).toMatchObject([
+        {
+          inputTokens: 5n,
+          outputTokens: 9n,
+          customerCostAtoms: 46_000n,
+          supplierCostAtoms: 23_000n,
+        },
+      ]);
+    },
+  );

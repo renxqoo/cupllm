@@ -1,6 +1,7 @@
 import { exactInteger, hasExactLiterals } from "../wire/json.ts";
+import { providerInputs } from "./input.ts";
 import { seconds } from "./duration.ts";
-import { agree, partitionQuantity, quantity } from "./quantities.ts";
+import { agree, formatBoundedUsageSum, partitionQuantity, quantity } from "./quantities.ts";
 import { cacheWritePartitionMatches, count } from "../../values/numbers.ts";
 import {
   dimensions,
@@ -115,6 +116,23 @@ export function cacheWriteUsage(
   };
 }
 
+export function applyCacheWriteSnapshot(usage: Usage, writes: Usage): void {
+  const replacement = Object.entries(writes).some(([key, count]) => {
+    const previous = usage[key as CacheWriteFields];
+    return previous !== undefined && previous !== count;
+  });
+  const total = writes.cache_write_tokens ?? usage.cache_write_tokens;
+  const short = writes.cache_write_5m_tokens ?? usage.cache_write_5m_tokens;
+  const hourly = writes.cache_write_1h_tokens ?? usage.cache_write_1h_tokens;
+  const long = writes.cache_write_12h_tokens ?? usage.cache_write_12h_tokens;
+  if (replacement || !cacheWritePartitionMatches(total, short, hourly, long)) {
+    clearCacheWriteUsage(usage);
+  } else if (total === undefined && short !== undefined && hourly !== undefined) {
+    usage.cache_write_tokens = formatBoundedUsageSum(BigInt(short) + BigInt(hourly));
+  }
+  Object.assign(usage, writes);
+}
+
 export function clearCacheWriteUsage(usage: Usage): void {
   delete usage.cache_write_tokens;
   delete usage.cache_write_5m_tokens;
@@ -178,6 +196,13 @@ export function readIncludedCacheWrites(
   previous?: Usage,
   envelope?: Record<string, unknown>,
 ): Usage | undefined {
+  if (
+    !writes &&
+    !envelope &&
+    !raw[openAIUsageInputDetails.chat] &&
+    !raw[openAIUsageInputDetails.responses]
+  )
+    return undefined;
   const read = (path?: string) =>
     agree(partitionQuantity(raw, path), envelope && partitionQuantity(envelope, path));
   let total: string | undefined;
@@ -189,6 +214,16 @@ export function readIncludedCacheWrites(
   for (const path of openAILongCacheWritePaths) write12h = agree(write12h, read(path));
   if (total === undefined && short === undefined && long === undefined && write12h === undefined)
     return undefined;
+  const pending = previous && providerInputs.get(previous)?.pending12h;
+  write12h = agree(write12h, pending);
+  if (
+    write12h !== undefined &&
+    total === undefined &&
+    previous?.cache_write_tokens === undefined &&
+    short === undefined &&
+    long === undefined
+  )
+    return { cache_write_12h_tokens: write12h };
   const keep = total === undefined || previous?.cache_write_tokens === undefined;
   const shortTotal = short ?? (keep ? previous?.cache_write_5m_tokens : undefined);
   const longTotal = long ?? (keep ? previous?.cache_write_1h_tokens : undefined);
@@ -224,6 +259,7 @@ export function mergeStreamCacheWrites(
         : undefined);
   if (!native && !aliases) return undefined;
   const total = agree(native?.cache_write_tokens, aliases?.cache_write_tokens);
+  if (total === undefined && native?.cache_write_12h_tokens !== undefined) return undefined;
   const prior = total === undefined ? previous : undefined;
   const short = agree(
     agree(native?.cache_write_5m_tokens, aliases?.cache_write_5m_tokens),

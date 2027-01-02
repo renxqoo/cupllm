@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
+  ANSWER,
   type BillingAccuracyFixture,
   chatAnswer,
   startBillingAccuracyFixture,
@@ -8,10 +9,16 @@ import {
 
 let fx: BillingAccuracyFixture;
 
+const mislabeled = ["text/plain", "application/octet-stream", "text/html; charset=utf-8"];
+const cacheSplits = [0, 1, 400, 999, 1000];
+const htmlTypes = ["text/html", "application/json", ...mislabeled];
+
 beforeAll(async () => {
   fx = await startBillingAccuracyFixture([
     { name: "chat-m", preset: "deepseek" },
-    { name: "two-channels-m", preset: "deepseek", channels: 2 },
+    ...htmlTypes.flatMap((_, i) =>
+      [1, 2].map((channels) => ({ name: `html-${i}-${channels}`, preset: "deepseek", channels })),
+    ),
     { name: "yuan-m", preset: "deepseek", supplierCurrency: "CNY" },
   ]);
 }, 60_000);
@@ -27,15 +34,8 @@ const usage = {
   total_tokens: 1_500,
   prompt_tokens_details: { cached_tokens: 400 },
 };
-const htmlPage = () =>
-  new Response("<html><body>Bad gateway</body></html>", {
-    headers: { "content-type": "text/html" },
-  });
-
 const ask = (rawKey: string, model: string, baseUrl?: string) =>
   fx.send(rawKey, { model, messages, max_tokens: 1_000 }, baseUrl ? { baseUrl } : {});
-
-const mislabeled = ["text/plain", "application/octet-stream", "text/html; charset=utf-8"];
 
 describe("an answer is recognised by its content", () => {
   test.each(mislabeled)("a JSON answer labelled %s retains exact usage", async (type) => {
@@ -64,27 +64,38 @@ describe("an answer is recognised by its content", () => {
     expect(row).toMatchObject({ customer: "9420000" });
   });
 
-  test("symptom: an HTML error page was delivered and billed as an answer", async () => {
-    const { orgId, rawKey } = await fx.seedCustomer();
-    fx.upstream.reply = htmlPage;
-    const response = await ask(rawKey, "chat-m");
-    const text = await response.text();
-    expect(response.status).toBe(503);
-    expect(text).toContain("invalid_upstream_json");
-    expect(await fx.charges(orgId)).toHaveLength(0);
-    expect((await fx.quotaGuard.inspectOrgState(orgId))!.reservedAtoms).toBe(0n);
-    expect(await fx.cash(orgId)).toBe(USD);
-  });
-
-  test("an HTML error page fails over to the next channel", async () => {
-    const { orgId, rawKey } = await fx.seedCustomer();
-    fx.upstream.calls.length = 0;
-    fx.upstream.reply = () => (fx.upstream.calls.length === 1 ? htmlPage() : chatAnswer(usage));
-    const response = await ask(rawKey, "two-channels-m");
-    expect(response.status, await response.text()).toBe(200);
-    const rows = await fx.chargesOnceSettled(orgId);
-    expect(rows.map((row) => row.customer)).toEqual(["9420000"]);
-  });
+  test.each(htmlTypes)(
+    "property: a 200 HTML error labelled %s never reaches the user or creates a debit",
+    async (type) => {
+      for (const channels of [1, 2]) {
+        const { orgId, rawKey } = await fx.seedCustomer();
+        fx.upstream.calls.length = 0;
+        fx.upstream.reply = () =>
+          fx.upstream.calls.length === 1
+            ? new Response("<html><body>Bad gateway</body></html>", {
+                headers: { "content-type": type },
+              })
+            : chatAnswer(usage, { type });
+        const response = await ask(rawKey, `html-${htmlTypes.indexOf(type)}-${channels}`);
+        const text = await response.text();
+        expect(fx.upstream.calls).toHaveLength(channels);
+        expect(text).not.toContain("Bad gateway");
+        if (channels === 1) {
+          expect(response.status, text).toBe(503);
+          expect(text).toContain("invalid_upstream_json");
+          expect(await fx.charges(orgId)).toHaveLength(0);
+          expect(await fx.cash(orgId)).toBe(USD);
+        } else {
+          expect(response.status, text).toBe(200);
+          expect(text.split(ANSWER)).toHaveLength(2);
+          const rows = await fx.chargesOnceSettled(orgId);
+          expect(rows.map((row) => row.customer)).toEqual(["9420000"]);
+          expect(await fx.cash(orgId)).toBe(USD - 9_420_000n);
+        }
+        expect((await fx.quotaGuard.inspectOrgState(orgId))!.reservedAtoms).toBe(0n);
+      }
+    },
+  );
 });
 
 describe("a supplier cost in another currency", () => {
@@ -93,7 +104,7 @@ describe("a supplier cost in another currency", () => {
     const baseUrl = await fx.startGateway("gw-no-rate");
     const counter = 'stg_gateway_unpriced_charges_total{side="supplier"}';
     const before = await fx.metric(counter);
-    for (const cached of [0, 1, 400, 999, 1000]) {
+    for (const cached of cacheSplits) {
       const { orgId, rawKey } = await fx.seedCustomer();
       fx.upstream.reply = () =>
         chatAnswer({ ...usage, prompt_tokens_details: { cached_tokens: cached } });
@@ -107,7 +118,7 @@ describe("a supplier cost in another currency", () => {
         snapshot: { sc_error: "fx_rate_unavailable" },
       });
     }
-    expect(await fx.metric(counter)).toBe(before + 5);
+    expect(await fx.metric(counter)).toBe(before + cacheSplits.length);
     await fx.expectBooksBalanced();
   });
 
@@ -124,16 +135,27 @@ describe("a supplier cost in another currency", () => {
       VALUES ('CNY', 'USD', ${numerator}, ${denominator}, '2026-01-01T00:00:00Z'::timestamptz, ${"c".repeat(64)})
     `;
       const baseUrl = await fx.startGateway("gw-rate-" + denominator);
-      const { orgId, rawKey } = await fx.seedCustomer();
-      fx.upstream.reply = () => chatAnswer(usage);
-      expect((await ask(rawKey, "yuan-m", baseUrl)).status).toBe(200);
-      const [row] = await fx.chargesOnceSettled(orgId);
-      expect(row).toMatchObject({
-        customer: "9420000",
-        supplier: "6280000",
-        supplierUsd: expected,
-      });
-      expect(row!.snapshot.sc_error).toBeUndefined();
+      for (const cached of cacheSplits) {
+        const { orgId, rawKey } = await fx.seedCustomer();
+        fx.upstream.reply = () =>
+          chatAnswer({ ...usage, prompt_tokens_details: { cached_tokens: cached } });
+        const response = await ask(rawKey, "yuan-m", baseUrl);
+        const body = await response.text();
+        expect(response.status, body).toBe(200);
+        expect(body.split(ANSWER)).toHaveLength(2);
+        const rows = await fx.chargesOnceSettled(orgId);
+        expect(rows).toHaveLength(1);
+        const row = rows[0]!;
+        expect(row.customer).toBe(String(10500000 - 2700 * cached));
+        expect(row.supplier).toBe(String(7000000 - 1800 * cached));
+        const scaled = BigInt(row.supplier) * BigInt(numerator);
+        const rounded = BigInt(row.supplierUsd);
+        expect((rounded - 1n) * BigInt(denominator)).toBeLessThan(scaled);
+        expect(rounded * BigInt(denominator)).toBeGreaterThanOrEqual(scaled);
+        if (cached === 400) expect(row.supplierUsd).toBe(expected);
+        expect(row.snapshot.sc_error).toBeUndefined();
+      }
+      await fx.expectBooksBalanced();
     },
   );
 });

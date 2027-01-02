@@ -6,6 +6,7 @@ import { CopyableText } from '@gateway/console-ui/display/copyable-text'
 import { DetailList } from '@gateway/console-ui/display/detail-list'
 import { DetailSheet } from '@gateway/console-ui/display/detail-sheet'
 import { TagList } from '@gateway/console-ui/display/tag-list'
+import { formatCacheWrites } from '@gateway/console-ui/lib/cache-usage'
 import { formatDateTime } from '@gateway/console-ui/lib/datetime'
 import { cn } from '@gateway/console-ui/lib/utils'
 import { QueryContent } from '@gateway/console-ui/page/query-content'
@@ -232,7 +233,7 @@ export function RequestLogDetailSheet({
                     },
                     {
                       label: 'Token 统计',
-                      value: `输入 ${fmtCount(charge.input_tokens)} · 输出 ${fmtCount(charge.output_tokens)} · 缓存读 ${fmtCount(charge.cache_read_tokens)} · 推理 ${fmtCount(charge.reasoning_tokens)}`,
+                      value: `输入 ${fmtCount(charge.input_tokens)} · 输出 ${fmtCount(charge.output_tokens)} · 缓存读 ${fmtCount(charge.cache_read_tokens)} · ${formatCacheWrites(charge)} · 推理 ${fmtCount(charge.reasoning_tokens)}`,
                     },
                     ...(BigInt(charge.media_units) > 0n
                       ? [

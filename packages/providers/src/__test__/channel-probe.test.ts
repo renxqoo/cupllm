@@ -10,6 +10,16 @@ function mockFetch(
   return Object.assign(fn, { preconnect: fetch.preconnect });
 }
 
+function discoverModelsFromList(data: readonly unknown[]) {
+  return discoverChannelModels({
+    providerPreset: "openai",
+    baseUrl: "http://127.0.0.1:8080",
+    secret: "sk-test",
+    allowPrivateUpstream: true,
+    fetchImpl: mockFetch(async () => Response.json({ data })),
+  });
+}
+
 describe("channel probe, model discovery, and balance probe", () => {
   test("testChannelConnection blocks private/metadata SSRF addresses by default and succeeds on authorized upstream", async () => {
     for (const blockedUrl of [
@@ -146,6 +156,44 @@ describe("channel probe, model discovery, and balance probe", () => {
     } finally {
       server.stop(true);
     }
+  });
+
+  test.each(["context_window", "context_length", "inputTokenLimit", "max_context_length"])(
+    "discovery preserves %s above 100M instead of silently returning the 128K default",
+    async (field) => {
+      const sizes = [1, 100_000_000, 100_000_001, 200_000_001, 2 ** 31 - 1];
+      const data = sizes.flatMap((size) => [
+        { id: "n-" + size, [field]: size },
+        { id: "s-" + size, [field]: " " + size + " " },
+      ]);
+      const models = await discoverModelsFromList(data);
+      expect(models.map((m) => m.context_window)).toEqual(sizes.flatMap((size) => [size, size]));
+    },
+  );
+
+  test("discovery skips invalid context limits and keeps the independent output cap and defaults", async () => {
+    const data = [
+      {
+        id: "fallback",
+        context_window: 2 ** 31,
+        context_length: "200000001",
+        inputTokenLimit: 300_000_001,
+        max_output_tokens: 10_000_000,
+      },
+      {
+        id: "defaults",
+        context_window: 1.5,
+        context_length: 0,
+        inputTokenLimit: "-1",
+        max_context_length: "2147483648",
+        max_output_tokens: 10_000_001,
+      },
+    ];
+    const models = await discoverModelsFromList(data);
+    expect(models.map((m) => [m.context_window, m.max_output_tokens])).toEqual([
+      [200_000_001, 10_000_000],
+      [128_000, 8192],
+    ]);
   });
 
   test("fetchProviderBalance parses DeepSeek, OpenRouter, Moonshot, SiliconFlow, OneAPI, and cleanly reports unsupported providers", async () => {

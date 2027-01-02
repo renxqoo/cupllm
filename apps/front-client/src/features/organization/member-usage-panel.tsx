@@ -4,6 +4,7 @@ import { type ColumnDef } from '@tanstack/react-table'
 import { enterpriseApi } from '@/api'
 import { Amount } from '@gateway/console-ui/display/amount'
 import { StatCard } from '@gateway/console-ui/display/stat-card'
+import { formatCacheWrites } from '@gateway/console-ui/lib/cache-usage'
 import { atomsToDecimal } from '@gateway/console-ui/lib/money'
 import { QueryContent } from '@gateway/console-ui/page/query-content'
 import { DataGrid } from '@gateway/console-ui/table'
@@ -66,6 +67,10 @@ export function MemberUsagePanel({ orgId }: { orgId: string }) {
       '失败数',
       '输入Tokens',
       '输出Tokens',
+      '缓存读',
+      '写入标准/5m',
+      '写入1h',
+      '写入12h',
       `净消费(${currency})`,
       `配额上限(${currency})`,
       `配额剩余(${currency})`,
@@ -83,6 +88,10 @@ export function MemberUsagePanel({ orgId }: { orgId: string }) {
           item.error_count,
           item.input_tokens,
           item.output_tokens,
+          item.cache_read_tokens,
+          item.cache_write_5m_tokens,
+          item.cache_write_1h_tokens,
+          item.cache_write_12h_tokens,
           atomsToDecimal(item.net_cost_atoms, currency, byCode),
           item.allocated_atoms
             ? atomsToDecimal(item.allocated_atoms, currency, byCode)
@@ -193,8 +202,11 @@ export function MemberUsagePanel({ orgId }: { orgId: string }) {
               header: '输入 / 输出 Tokens',
               cell: ({ row }) => (
                 <span className='font-mono text-xs'>
-                  {Number(row.original.input_tokens).toLocaleString()} /{' '}
-                  {Number(row.original.output_tokens).toLocaleString()}
+                  {BigInt(row.original.input_tokens).toLocaleString()} /{' '}
+                  {BigInt(row.original.output_tokens).toLocaleString()}
+                  <span className='block text-xs text-[var(--text-muted)]'>
+                    {formatCacheWrites(row.original)}
+                  </span>
                 </span>
               ),
             },
@@ -300,7 +312,7 @@ export function MemberUsagePanel({ orgId }: { orgId: string }) {
                       currency={report.currency}
                     />
                   }
-                  hint={`总计 ${Number(report.totals.input_tokens).toLocaleString()} / ${Number(report.totals.output_tokens).toLocaleString()} tokens`}
+                  hint={`总计 ${BigInt(report.totals.input_tokens).toLocaleString()} / ${BigInt(report.totals.output_tokens).toLocaleString()} tokens · ${formatCacheWrites(report.totals)}`}
                 />
                 {report.budget_summary && (
                   <StatCard

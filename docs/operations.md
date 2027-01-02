@@ -6,7 +6,23 @@ This runbook covers production monitoring, alerting, background worker jobs, dat
 
 ## Upgrade checks for settlement recovery
 
-Drain older Gateways and stop the Worker before migrating. Apply migrations through `0022_v6_refund_receipts.sql` and reapply [the runtime grants](../infra/postgres/roles.sql) as the schema owner, following [deployment](deployment.md). The Worker must be able to persist pricing snapshots and calibrate supplier currency. The Gateway must be able to read log identities to deduplicate recovery after a restart. Use persistent Redis storage with `appendonly yes`, `appendfsync always` and `maxmemory-policy noeviction`. Check the actual write and replication guarantees. The durability drill kills the Gateway, Worker and Redis, verifies the stream record after AOF reload, deletes that record, then starts a fresh Worker. Migration 0020 backfills refund keys from the recorded payment wallet entries. For legacy manual refunds where the original provider ID was never saved, reconcile operator records with the provider before replaying a notification. Migration 0021 rewrites pending payloads and replaces the deadline index. Allow time and WAL space for the outstanding rows. If migration reports `Pending settlement identity mismatch`, preserve the original records and reconcile both identifiers against the charge and wallet evidence before retrying. Keep the Redis journal and database backups through the upgrade. Start the upgraded Worker and verify recovery before resuming Gateway traffic. Older binaries cannot read the new payload format.
+Before upgrading to 0023, check for tariffs that use the 12h subset as a tier driver. The new validator rejects them even if there is no separate 12h price. A single rejected active or referenced tariff can prevent loading the pricing plan.
+
+```sql
+SELECT id, model_id, version, pricing_spec #> '{cliff,driver}' AS driver
+FROM public.price_versions
+WHERE (pricing_spec #> '{cliff,driver}') ? 'cache_write_12h_tokens';
+
+SELECT id, status
+FROM public.async_tasks
+WHERE request_pricing_context @? '$.pricing.**.effective_card.cliff.driver[*] ? (@ == "cache_write_12h_tokens")'
+  AND (status IN ('QUEUED', 'PROCESSING') OR
+       (status = 'SUCCEEDED' AND NOT coalesce(result_json ? 'billing_calibration', false)));
+```
+
+Review matching active and referenced versions with the pricing owner. Publish a replacement using total writes as the driver and confirm its thresholds before retiring or unlinking affected versions. Finish outstanding calibrations with the previous version. The migration does not rewrite prices or historical pricing snapshots.
+
+Drain older Gateways and stop the Worker before migrating. Apply migrations through `0025_v6_settlement_atom_bounds.sql` and reapply [the runtime grants](../infra/postgres/roles.sql) as the schema owner, following [deployment](deployment.md). Gateway and Worker need execution rights for both the cash batch function and its atom ceiling check. Both the Worker and Gateway need column-level access to correct cache write quantities during asynchronous settlement. The Worker must be able to persist pricing snapshots and calibrate supplier currency. The Gateway must be able to read log identities to deduplicate recovery after a restart. Use persistent Redis storage with `appendonly yes`, `appendfsync always` and `maxmemory-policy noeviction`. Check the actual write and replication guarantees. The durability drill kills the Gateway, Worker and Redis, verifies the stream record after AOF reload, deletes that record, then starts a fresh Worker. Migration 0020 backfills refund keys from the recorded payment wallet entries. For legacy manual refunds where the original provider ID was never saved, reconcile operator records with the provider before replaying a notification. Migration 0021 rewrites pending payloads and replaces the deadline index. Allow time and WAL space for the outstanding rows. If migration reports `Pending settlement identity mismatch`, preserve the original records and reconcile both identifiers against the charge and wallet evidence before retrying. Keep the Redis journal and database backups through the upgrade. Start the upgraded Worker and verify recovery before resuming Gateway traffic. Older binaries cannot read the new payload format.
 
 Before resuming refund processing, stop older Console API writers and verify that `stg_console` can select and insert `payment_refund_receipts`. Reconcile historical cumulative Alipay notifications against provider records before entering older refunds manually.
 

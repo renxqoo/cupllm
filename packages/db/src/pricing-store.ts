@@ -73,7 +73,6 @@ export type LoadCompiledPricingPlanOptions = {
 export type LoadedCompiledPricingPlan = CompiledRatingPlanFromRows & {
   readonly tables: LoadedPricingTables;
   readonly modelsById: ReadonlyMap<string, PricingModelSpec>;
-  readonly modelsByPublicId: ReadonlyMap<string, PricingModelSpec>;
 };
 
 export type PriceVersionDigestInput = {
@@ -311,7 +310,6 @@ export async function loadCompiledPricingPlan(
   ]);
 
   const modelsById = new Map<string, PricingModelSpec>();
-  const modelsByPublicId = new Map<string, PricingModelSpec>();
   for (const row of modelRows) {
     const spec: PricingModelSpec = {
       id: row.id,
@@ -320,7 +318,6 @@ export async function loadCompiledPricingPlan(
       maxOutputTokens: row.max_output_tokens,
     };
     modelsById.set(spec.id, spec);
-    modelsByPublicId.set(spec.publicId, spec);
   }
 
   const compiled = compileRatingPlanFromRows({
@@ -338,7 +335,6 @@ export async function loadCompiledPricingPlan(
     ...compiled,
     tables,
     modelsById,
-    modelsByPublicId,
   };
 }
 

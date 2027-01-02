@@ -105,6 +105,7 @@ export const SIMULATOR_OPERATIONS: readonly (OperationOption & {
 
 const ADMIN_DIMENSION_LABEL_OVERRIDES: Readonly<Record<string, string>> = {
   cached_input_tokens: '缓存命中',
+  cache_write_tokens: '缓存写入基础价',
   cache_write_5m_tokens: '5m 缓存写入',
   cache_write_1h_tokens: '1h 缓存写入',
   cache_write_12h_tokens: '12h 缓存写入',

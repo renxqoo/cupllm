@@ -77,13 +77,13 @@ async function readRelayStreamBytes(input: HandleStreamInput): Promise<{
       if (ctx.clientSignal.aborted) {
         abandoned = true;
         input.abortUpstream?.(ctx.clientSignal.reason);
-        await reader.cancel().catch(() => undefined);
+        void reader.cancel().catch(() => undefined);
         break;
       }
     }
   } catch (err) {
     readGuard.dispose();
-    await reader.cancel().catch(() => undefined);
+    void reader.cancel().catch(() => undefined);
     if (parts.length === 0 || ctx.drainSignal.aborted) throw err;
     if (ctx.clientSignal.aborted) abandoned = true;
     else failure = err;
@@ -162,6 +162,7 @@ export async function handleRelayStream(input: HandleStreamInput): Promise<Attem
     prepared.mergedOverrides,
     upstreamStatus,
     decoded.candidates,
+    input.accounting.openStreamMetrics(candidate, input.primaryCandidate),
   );
   const headers = baseStreamHeaders(ctx, candidate, prepared.droppedFields);
 

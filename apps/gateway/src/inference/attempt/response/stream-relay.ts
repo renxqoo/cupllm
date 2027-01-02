@@ -51,16 +51,19 @@ export type HandleStreamInput = {
 
 export const EMPTY_BYTES = new Uint8Array(0);
 
-function reportsInput(providerStream: ProviderStream): boolean {
+function streamEvidence(providerStream: ProviderStream) {
   try {
-    return providerStream.billingEvidence().usage?.input_tokens !== undefined;
+    return providerStream.billingEvidence();
   } catch {
-    return false;
+    return undefined;
   }
 }
 
 export function hasBillableEvidence(providerStream: ProviderStream): boolean {
-  return providerStream.hasTargetOutput || reportsInput(providerStream);
+  return (
+    providerStream.hasTargetOutput ||
+    streamEvidence(providerStream)?.usage?.input_tokens !== undefined
+  );
 }
 
 function clientLeft(error: unknown): boolean {
@@ -91,11 +94,12 @@ export function readStreamAnswer(
       providerStream.observedOutput,
       providerStream.hasNonTextOutput,
     );
+  const evidence = streamEvidence(providerStream);
   const usage = resolveStreamUsage({
-    providerStream,
+    evidence,
     estimatedInputTokens: decoded.estimatedInputTokens,
-    completedCleanly,
-    estimatedOutputTokens: estimateOutput(),
+    completed: completedCleanly || providerStream.protocolComplete,
+    estimatedOutputTokens: estimateOutput() || (providerStream.hasTargetOutput ? 1 : 0),
   });
   return {
     usage,
@@ -104,36 +108,24 @@ export function readStreamAnswer(
     estimateOutput,
     deliveredOutput,
     reservedOutputTokens: Math.ceil(providerStream.targetOutput.reservedTokens),
-    measuredInput: reportsInput(providerStream),
+    measuredInput: evidence?.usage?.input_tokens !== undefined,
   };
 }
 
 function resolveStreamUsage(input: {
-  providerStream: ProviderStream;
+  evidence: ReturnType<typeof streamEvidence>;
   estimatedInputTokens: number;
-  completedCleanly: boolean;
+  completed: boolean;
   estimatedOutputTokens: number;
 }): Usage {
-  const { providerStream, completedCleanly } = input;
+  const { evidence } = input;
+  const evidenceUsage = evidence?.usage;
   const estimatedInput = String(Math.max(1, input.estimatedInputTokens));
-  let evidenceUsage: Usage | undefined;
-  let outputFloor = 0n;
-  try {
-    const evidence = providerStream.billingEvidence();
-    evidenceUsage = evidence.usage;
-    if (evidence.outputTokenFloor) outputFloor = BigInt(evidence.outputTokenFloor);
-    if (
-      (completedCleanly || providerStream.protocolComplete) &&
-      evidence.finalOutputUsage &&
-      evidenceUsage?.output_tokens !== undefined
-    ) {
-      return { ...evidenceUsage, input_tokens: evidenceUsage.input_tokens ?? estimatedInput };
-    }
-  } catch {
-    evidenceUsage = undefined;
-  }
+  if (input.completed && evidence?.finalOutputUsage && evidenceUsage?.output_tokens !== undefined)
+    return { ...evidenceUsage, input_tokens: evidenceUsage.input_tokens ?? estimatedInput };
+  const outputFloor = BigInt(evidence?.outputTokenFloor ?? 0);
   const observed = BigInt(evidenceUsage?.output_tokens ?? 0);
-  const delivered = BigInt(input.estimatedOutputTokens || (providerStream.hasTargetOutput ? 1 : 0));
+  const delivered = BigInt(input.estimatedOutputTokens);
   const output = [observed, delivered, outputFloor].reduce((most, count) =>
     count > most ? count : most,
   );

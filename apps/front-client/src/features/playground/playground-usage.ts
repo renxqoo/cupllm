@@ -26,6 +26,12 @@ export function formatPlaygroundUsageBadge(usage: PlaygroundUsage): string {
   if (usage.cacheReadTokens !== undefined && usage.cacheReadTokens > 0) {
     parts.push(`缓存 ${usage.cacheReadTokens.toLocaleString('zh-CN')}`)
   }
+  if (usage.cacheWriteTokens) {
+    const long = usage.cacheWrite12hTokens
+    parts.push(
+      `缓存写入 ${usage.cacheWriteTokens.toLocaleString('zh-CN')}${long ? `（其中 12h ${long.toLocaleString('zh-CN')}）` : ''}`
+    )
+  }
   if (usage.reasoningTokens !== undefined && usage.reasoningTokens > 0) {
     parts.push(`推理 ${usage.reasoningTokens.toLocaleString('zh-CN')}`)
   }
@@ -43,7 +49,8 @@ export function estimatePlaygroundUsageCost(
   if (
     usage.inputTokens === undefined &&
     usage.outputTokens === undefined &&
-    usage.cacheReadTokens === undefined
+    usage.cacheReadTokens === undefined &&
+    usage.cacheWriteTokens === undefined
   ) {
     return undefined
   }
@@ -82,6 +89,9 @@ export function estimatePlaygroundUsageCost(
         : {}),
       ...(usage.cacheWrite1hTokens !== undefined
         ? { cache_write_1h_tokens: String(usage.cacheWrite1hTokens) }
+        : {}),
+      ...(usage.cacheWrite12hTokens !== undefined
+        ? { cache_write_12h_tokens: String(usage.cacheWrite12hTokens) }
         : {}),
       ...(usage.reasoningTokens !== undefined
         ? { reasoning_tokens: String(usage.reasoningTokens) }

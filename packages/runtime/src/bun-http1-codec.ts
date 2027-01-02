@@ -20,6 +20,9 @@ export const MAX_INFORMATIONAL = 5;
 
 export const FAST_BUFFER_MAX = 65536;
 
+export const STREAM_HIGH_WATER_BYTES = 256 * 1024;
+export const SSE_CONTENT_TYPE_PATTERN = /^text\/event-stream(?:\s*;|$)/i;
+
 const TCHAR_TABLE = new Uint8Array(128);
 
 for (const ch of "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") {
@@ -104,6 +107,7 @@ type ExchangeRequestFields = {
   signal: AbortSignal | undefined;
   dispatchDeadline: number | undefined;
   pendingWrite: string | Buffer | null;
+  upload?: Generator<Buffer, void> | undefined;
   pendingWriteBytes: number;
 };
 
@@ -139,6 +143,7 @@ type ExchangeResponseBodyFields = {
   bufferedChunks: Uint8Array[] | null;
   bufferedTotal: number;
   streamController: ReadableStreamDefaultController<Uint8Array> | null;
+  pendingStreamFailure?: { error: unknown };
   zlibInput: PassThrough | null;
   chunkBuf: Buffer;
   chunkState: ChunkState;
@@ -305,13 +310,26 @@ export function canTryAnotherAddress(error: unknown): boolean {
   );
 }
 
+const UPLOAD_BLOCK_BYTES = 64 * 1024;
+const encoder = new TextEncoder();
+
+function* encodeUpload(body: string): Generator<Buffer, void> {
+  const block = Buffer.allocUnsafe(UPLOAD_BLOCK_BYTES);
+  for (let offset = 0; offset < body.length;) {
+    const input = body.slice(offset, offset + UPLOAD_BLOCK_BYTES + 1);
+    const { read, written } = encoder.encodeInto(input, block);
+    offset += read;
+    yield written === block.byteLength ? block : block.subarray(0, written);
+  }
+}
+
 export function buildRequestBuffer(
   method: string,
   path: string,
   headers: Record<string, string>,
   body: string | Uint8Array | undefined,
   headersValidated = false,
-): { payload: string | Buffer; byteLength: number } {
+): { payload: string | Buffer; byteLength: number; upload?: Generator<Buffer, void> } {
   if (method !== "POST" && method !== "GET" && !isValidHttpHeaderName(method)) {
     throw new TypeError("Invalid HTTP method");
   }
@@ -358,6 +376,14 @@ export function buildRequestBuffer(
     return { payload: buf, byteLength: buf.byteLength };
   }
   if (typeof body === "string") {
+    if (bodyByteLength > UPLOAD_BLOCK_BYTES) {
+      const payload = Buffer.from(head, "latin1");
+      return {
+        payload,
+        byteLength: payload.byteLength + bodyByteLength,
+        upload: encodeUpload(body),
+      };
+    }
     if (headersValidated && Buffer.byteLength(head, "utf8") === head.length) {
       return { payload: `${head}${body}`, byteLength: head.length + bodyByteLength };
     }

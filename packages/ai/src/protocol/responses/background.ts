@@ -1,6 +1,7 @@
 import { isPlainObject, optionalObject, text } from "../../values/errors.ts";
 import { copyExact, parseProviderJson, trackExactChild } from "../wire/json.ts";
 import { encodeSSE, SSEParser } from "../wire/sse.ts";
+import { responseSequence } from "./sequence.ts";
 import type { StoredResponseIdentity } from "./stored.ts";
 
 type JsonObject = Record<string, unknown>;
@@ -69,7 +70,12 @@ export function readResponseFailure(body: unknown): ResponseFailure | undefined 
 export class ResponseEventRecorder {
   private readonly parser = new SSEParser(maxEventBytes);
   private next = 0;
+  private ended = false;
   failure: ResponseFailure | undefined;
+
+  get failureSequence(): number | undefined {
+    return this.ended ? undefined : this.next;
+  }
 
   read(bytes: Uint8Array, final = false): RecordedEvent[] {
     const { events, error } = this.parser.read(bytes, final);
@@ -77,18 +83,17 @@ export class ResponseEventRecorder {
       if (!event.data || event.data === "[DONE]") return [];
       const body = optionalObject(parseProviderJson(event.data));
       const type = text(body.type) || event.event;
-      const reported = Number(body.sequence_number);
-      const keeps =
-        body.sequence_number !== undefined &&
-        Number.isSafeInteger(reported) &&
-        reported >= this.next;
-      const sequence = keeps ? reported : this.next;
+      const sequence = responseSequence(body, this.next);
       this.next = sequence + 1;
+      this.ended ||= finalEvents.has(type);
       if (type === "response.failed" || type === "error")
         this.failure = readResponseFailure(body) ?? this.failure;
-      const wire = keeps
-        ? event.wire
-        : decoder.decode(encodeSSE(copyExact(body, { ...body, sequence_number: sequence }), type));
+      const wire =
+        sequence === body.sequence_number
+          ? event.wire
+          : decoder.decode(
+              encodeSSE(copyExact(body, { ...body, sequence_number: sequence }), type),
+            );
       return [{ sequence, wire }];
     });
     if (error) throw error;

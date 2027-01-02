@@ -467,3 +467,69 @@ test("route retry_policy.first_content_timeout_ms and stream_idle_timeout_ms ove
   expect(body3).not.toContain("too-late");
   expect(performance.now() - tIdle).toBeLessThan(1_000);
 });
+
+test.each([
+  [true, 64],
+  [false, 64],
+  [true, 128],
+  [false, 128],
+] as const)(
+  "property: a 201 MiB upload rejects before upstream dispatch without waiting on cancellation (declared=%s, limit=%i MiB)",
+  async (declared, limit) => {
+    let calls = 0;
+    const fx = makeGatewayUnitFixture({
+      ...(limit === 128 && { maxBodyBytes: 128 * 1024 * 1024 }),
+      upstreamBaseUrl: serve(() => {
+        calls++;
+        return Response.json({});
+      }),
+    });
+    cleanup.push(fx.close);
+    const cancelled = Promise.withResolvers<void>();
+    const cleanupDone = Promise.withResolvers<void>();
+    const chunk = new Uint8Array(1024 * 1024);
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(c) {
+          if (sent === 201) return c.close();
+          sent++;
+          c.enqueue(chunk);
+        },
+        cancel() {
+          cancelled.resolve();
+          return cleanupDone.promise;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const pending = proxyInferenceRequest({
+      deps: fx.deps,
+      operation: "chat",
+      request: new Request("http://gw.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${TEST_RAW_KEY}`,
+          "content-type": "application/json",
+          ...(declared && { "content-length": String(201 * chunk.length) }),
+        },
+        body,
+      }),
+    });
+    try {
+      await cancelled.promise;
+      expect(sent).toBe(declared ? 0 : limit + 1);
+      const result = await Promise.race([
+        pending,
+        new Promise<null>((resolve) => setImmediate(resolve, null)),
+      ]);
+      expect(result?.status).toBe(413);
+      expect(await result!.json()).toMatchObject({ error: { code: "body_too_large" } });
+      expect(body.locked).toBe(false);
+      expect(calls).toBe(0);
+    } finally {
+      cleanupDone.resolve();
+      await pending;
+    }
+  },
+);

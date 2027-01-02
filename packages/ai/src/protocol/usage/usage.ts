@@ -1,6 +1,7 @@
 import { providerInputs } from "./input.ts";
 import { hasExactLiterals } from "../wire/json.ts";
 import { measureDuration } from "./duration.ts";
+import { promptCacheWrites } from "./public.ts";
 import { assertSingleTurnUsage, geminiOutputTokens } from "./evidence.ts";
 import { agree, formatBoundedUsageSum, partitionQuantity, quantity } from "./quantities.ts";
 import type {
@@ -14,7 +15,7 @@ import { readModalityUsage } from "./modalities.ts";
 import {
   asRecord,
   assertCompleteCacheWriteUsage,
-  clearCacheWriteUsage,
+  applyCacheWriteSnapshot,
   openAIDetail,
   readAnthropicCacheWrites,
   readIncludedCacheWrites,
@@ -31,6 +32,7 @@ import {
 
 export {
   assertCompleteCacheWriteUsage,
+  applyCacheWriteSnapshot,
   cacheWriteUsage,
   clearCacheWriteUsage,
   mergeStreamCacheWrites,
@@ -64,7 +66,7 @@ export function extractStreamUsage(
       (kind === "openai" || kind === "anthropic") && body.usage !== payload.usage
         ? asRecord(body.usage)
         : undefined;
-    const usage = extractUsage(
+    const usage = extractFrameUsage(
       payload,
       kind,
       previous,
@@ -76,7 +78,7 @@ export function extractStreamUsage(
   }
   return {
     payload: body,
-    usage: extractUsage(body, kind, previous, cachePartition, usePreviousTokensForTotal),
+    usage: extractFrameUsage(body, kind, previous, cachePartition, usePreviousTokensForTotal),
   };
 }
 
@@ -94,7 +96,20 @@ export function extractFinalUsage(
   return usage;
 }
 
-export function extractUsage(
+export function extractUsage(...args: Parameters<typeof extractFrameUsage>): Usage | undefined {
+  const usage = extractFrameUsage(...args);
+  if (usage && providerInputs.get(usage)?.pending12h !== undefined)
+    throw usageTotalConflict("openai");
+  if (!usage && (args[1] === "gemini" || args[1] === "anthropic")) {
+    const value = asRecord(args[0]);
+    if (!value) return;
+    const tools = extractExtendedToolUsage(value, {}, args[1], () => undefined);
+    if (Object.keys(tools).length) return tools;
+  }
+  return usage;
+}
+
+export function extractFrameUsage(
   body: unknown,
   kind: UsageDialect,
   previous?: Usage,
@@ -165,7 +180,8 @@ export function extractUsage(
         : undefined;
   const includedWrites =
     kind === "openai"
-      ? (cacheWrites?.cache_write_tokens ?? priorPartition?.includedWrites)
+      ? ((cacheWrites && promptCacheWrites(cacheWrites)?.toString()) ??
+        priorPartition?.includedWrites)
       : undefined;
   const observedReasoning =
     kind === "gemini"
@@ -263,6 +279,7 @@ export function extractUsage(
   const derivedZeroOutput =
     kind === "gemini" &&
     output === undefined &&
+    previousGeminiInput?.geminiCandidates === undefined &&
     totalTokens !== undefined &&
     input !== undefined &&
     BigInt(totalTokens) === BigInt(input) + BigInt(reasoning ?? "0");
@@ -303,10 +320,13 @@ export function extractUsage(
   )
     throw new ModelError(502, "invalid_upstream_usage", "Reasoning usage exceeds total output");
   if (cached !== undefined) usage.cached_input_tokens = cached;
-  if (cacheWrites) {
-    clearCacheWriteUsage(usage);
-    Object.assign(usage, cacheWrites);
-  }
+  const pending12h =
+    cacheWrites === undefined
+      ? priorPartition?.pending12h
+      : cacheWrites.cache_write_tokens === undefined
+        ? cacheWrites.cache_write_12h_tokens
+        : undefined;
+  if (cacheWrites && pending12h === undefined) applyCacheWriteSnapshot(usage, cacheWrites);
   if (reasoning !== undefined) usage.reasoning_tokens = reasoning;
   Object.assign(usage, extended, media.usage);
   if (kind === "gemini") {
@@ -316,6 +336,7 @@ export function extractUsage(
       nativeMedia: media.native,
       gemini: true,
       geminiCandidates: candidateOutput,
+      geminiTotal: totalTokens,
     });
   } else if (kind === "openai") {
     providerInputs.set(usage, {
@@ -323,6 +344,7 @@ export function extractUsage(
       miss: observedMiss,
       hit: partitionHit,
       includedWrites,
+      pending12h,
       nativeMedia: media.native,
     });
   }

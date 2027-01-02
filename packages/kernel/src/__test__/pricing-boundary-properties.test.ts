@@ -9,8 +9,10 @@ import {
   DomainError,
   evaluateCompiledSnapshotInternal,
   exceedsVisibleInputCeiling,
+  extractCustomMetrics,
   hydrateModifierMatch,
   MAX_ATOMS,
+  previewAndValidateFormula,
   quoteCompiledSnapshotReservation,
   resolvePricingSnapshot,
   UNIT_RATIONAL,
@@ -35,6 +37,46 @@ function compileCard(card: RateCard) {
     }),
   );
 }
+
+describe("response extractor defaults", () => {
+  const ceiling = "1.000000000000000001";
+  const formula = (default_value: string) =>
+    ({
+      version: 1,
+      mode: "expression",
+      expr: "custom.units * 0.01",
+      custom_extractors: [
+        { name: "units", source: "response", path: "units", ceiling, default_value },
+      ],
+    }) as const;
+  const context = { side: "CUSTOMER", currency: "USD", operation: "chat" } as const;
+  const spec = formula("1.000000000000000002");
+  test("preview rejects a default above its ceiling even when both round to the same charge", () => {
+    expect(previewAndValidateFormula({ ...context, spec: formula(ceiling) }).valid).toBe(true);
+    expect(previewAndValidateFormula({ ...context, spec }).valid).toBe(false);
+  });
+
+  test("a published card still loads and rejects the excessive default only when used", () => {
+    const published = compileCard({
+      ...context,
+      id: "historical-default",
+      basis: "PROVIDER_USAGE",
+      rates: {},
+      ceilings: {},
+      formula: spec,
+    });
+    const charge = (payload: unknown) =>
+      evaluateCompiledSnapshotInternal(
+        published,
+        {},
+        {
+          customMetrics: extractCustomMetrics(payload, spec.custom_extractors, "response"),
+        },
+      ).total_atoms;
+    expect(charge({ units: "1" })).toBe(10_000_000n);
+    expect(() => charge({})).toThrow(expect.objectContaining({ code: "billing_ceiling" }));
+  });
+});
 
 describe("Kernel pricing boundary properties and regressions", () => {
   test("symptom: fast-linear evaluation clamps overflow above MAX_ATOMS instead of throwing RangeError", () => {
@@ -75,6 +117,42 @@ describe("Kernel pricing boundary properties and regressions", () => {
         }),
       ).toThrow(RangeError);
     }
+  });
+
+  test("property: reservation and settlement reject overflow before clamping for rational tariffs", async () => {
+    await forEachSeed(32, (random) => {
+      const tokens = random.int(10_000, 1_000_000);
+      const denominator = BigInt(random.int(2, 9999));
+      const lastValid = ((10n ** 38n - 1n) * denominator) / BigInt(tokens);
+      for (const numerator of [lastValid, lastValid + 1n]) {
+        const snap = compileCard({
+          id: "rational-overflow",
+          side: "CUSTOMER",
+          currency: "USD",
+          basis: "PROVIDER_USAGE",
+          rates: {
+            input_tokens: { numerator: String(numerator), denominator: String(denominator) },
+            output_tokens: { numerator: "1", denominator: "1" },
+          },
+          ceilings: { input_tokens: String(tokens), output_tokens: "1" },
+          max_charge_atoms: "17",
+        });
+        const usage = { input_tokens: String(tokens), output_tokens: "0" };
+        for (const amount of [
+          () =>
+            BigInt(
+              quoteCompiledSnapshotReservation(snap, { estimatedInputTokens: tokens }, 0)
+                .amount_atoms,
+            ),
+          () => evaluateCompiledSnapshotInternal(snap, usage).total_atoms,
+          () =>
+            evaluateCompiledSnapshotInternal(snap, usage, { collectBreakdown: true }).total_atoms,
+        ]) {
+          if (numerator === lastValid) expect(amount()).toBe(17n);
+          else expect(amount).toThrow(RangeError);
+        }
+      }
+    });
   });
 
   test("symptom: exceedsVisibleInputCeiling silently passes non-safe-integer visibleTokens", () => {
@@ -312,3 +390,67 @@ describe("Kernel pricing boundary properties and regressions", () => {
     });
   });
 });
+
+test("property: explicit reservations cannot miss a price spike between guardrail probes", () => {
+  for (const pivot of [299, 300, 301]) {
+    const card: RateCard = {
+      id: "reserve-spike",
+      side: "CUSTOMER",
+      currency: "USD",
+      basis: "PROVIDER_USAGE",
+      rates: {},
+      ceilings: { input_tokens: "128000", output_tokens: "16384" },
+      formula: {
+        version: 1,
+        mode: "expression",
+        expr: `if(req.output_bound == ${pivot}, 0.50, 0.01)`,
+        reserve_expr: "0.02",
+      },
+    };
+    const compiled = compileCard(card);
+    for (const bound of [pivot - 1, pivot, pivot + 1]) {
+      const quote = quoteCompiledSnapshotReservation(
+        compiled,
+        { estimatedInputTokens: 100 },
+        bound,
+      );
+      const charge = evaluateCompiledSnapshotInternal(
+        compiled,
+        { input_tokens: "100", output_tokens: "10" },
+        { outputBound: bound },
+      );
+      expect(charge.total_atoms).toBe(bound === pivot ? 500_000_000n : 10_000_000n);
+      expect(BigInt(quote.amount_atoms)).toBe(bound === pivot ? 500_000_000n : 20_000_000n);
+    }
+  }
+});
+
+for (const side of ["CUSTOMER", "SUPPLIER"] as const)
+  test.each([
+    ["0", 0n, "0.000000000000000001"],
+    ["0.000000000000000001", 1n, "0.000000000000000002"],
+    ["1.000000000000000001", 10_000_001n, "1.000000000000000002"],
+    ["600", 6_000_000_000n, "600.000000000000000001"],
+  ] as const)(
+    `a ${side} response metric above %s cannot be charged even if rounding hides the excess`,
+    (ceiling, expected, above) => {
+      const snap = compileCard({
+        id: "response-limit",
+        side,
+        currency: "USD",
+        basis: "PROVIDER_USAGE",
+        rates: {},
+        ceilings: {},
+        formula: {
+          version: 1,
+          mode: "expression",
+          expr: "custom.units * 0.01",
+          custom_extractors: [{ name: "units", source: "response", path: "units", ceiling }],
+        },
+      });
+      const charge = (units: string) =>
+        evaluateCompiledSnapshotInternal(snap, {}, { customMetrics: { units } }).total_atoms;
+      expect(charge(ceiling)).toBe(expected);
+      expect(() => charge(above)).toThrow(expect.objectContaining({ code: "billing_ceiling" }));
+    },
+  );

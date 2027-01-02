@@ -1,20 +1,9 @@
-import {
-  hostedToolDimensions,
-  type AttrValue,
-  type Dimension,
-  type Operation,
-} from "@gateway/ai/values";
+import type { AttrValue, Dimension, Operation } from "@gateway/ai/values";
+import { fillCeilings, formulaTokenDimensions } from "./ceilings.ts";
 import type { CurrencyCode } from "../money.ts";
 import type { CompiledRatingPlan } from "./compiler.ts";
 import { cardSpecificity, isModifierActiveAt } from "./modifier-match.ts";
-import type {
-  ExecutionMode,
-  ModifierMatch,
-  PricingSide,
-  PricingSpec,
-  RateCard,
-  Rational,
-} from "./types.ts";
+import type { ModifierMatch, PricingSide, PricingSpec, RateCard, Rational } from "./types.ts";
 
 export type PricingModelSpec = {
   readonly id: string;
@@ -36,16 +25,6 @@ export type HydratablePriceVersionRow = {
   readonly source_digest?: string | null | undefined;
 };
 
-const HOSTED_TOOL_DIMS: ReadonlySet<Dimension> = new Set<Dimension>(hostedToolDimensions);
-const CONTEXT_CEILING_DIMS: ReadonlySet<Dimension> = new Set<Dimension>([
-  "input_tokens",
-  "cached_input_tokens",
-  "cache_write_tokens",
-  "cache_write_5m_tokens",
-  "cache_write_1h_tokens",
-  "cache_write_12h_tokens",
-]);
-
 export function parseJsonField<T>(raw: T | string | null | undefined, fallback: T): T {
   if (raw === null || raw === undefined) return fallback;
   if (typeof raw === "string") {
@@ -56,52 +35,6 @@ export function parseJsonField<T>(raw: T | string | null | undefined, fallback: 
     }
   }
   return raw;
-}
-
-function defaultCeilingForDimension(
-  dim: Dimension,
-  model?: { readonly contextWindow: number; readonly maxOutputTokens: number },
-): string {
-  if (HOSTED_TOOL_DIMS.has(dim)) return "100";
-  switch (dim) {
-    case "output_tokens":
-      return String(Math.max(1, model?.maxOutputTokens ?? 16_384));
-    case "images":
-      return "10";
-    case "video_seconds":
-      return "600";
-    case "audio_seconds":
-      return "3600";
-    case "audio_ms":
-    case "video_ms":
-    case "music_ms":
-      return "3600000";
-    case "characters":
-      return "1000000";
-    case "requests":
-      return "1";
-    case "pages":
-      return "1000";
-    case "search_units":
-      return "100";
-    default:
-      return String(Math.max(1, model?.contextWindow ?? 128_000));
-  }
-}
-
-function parsePositiveCeiling(raw: string | undefined): bigint | null {
-  if (!raw || !/^[1-9][0-9]*$/.test(raw)) return null;
-  return BigInt(raw);
-}
-
-function modelTokenFloorForDimension(
-  dim: Dimension,
-  model?: { readonly contextWindow: number; readonly maxOutputTokens: number },
-): bigint | null {
-  if (!model) return null;
-  if (dim === "output_tokens") return BigInt(Math.max(1, model.maxOutputTokens));
-  if (CONTEXT_CEILING_DIMS.has(dim)) return BigInt(Math.max(1, model.contextWindow));
-  return null;
 }
 
 export function backfillCardCeilings(
@@ -127,39 +60,12 @@ export function backfillCardCeilings(
     }
   }
   if (card.reasoning_rate) needed.add("output_tokens");
-  if (card.formula) {
-    needed.add("input_tokens");
-    needed.add("output_tokens");
-    needed.add("cached_input_tokens");
-  }
+  if (card.formula) for (const dim of formulaTokenDimensions(card.ceilings)) needed.add(dim);
   if (card.basis === "REQUEST_COMPLETION") needed.add("requests");
   if (card.basis === "INPUT_CHARACTERS") needed.add("characters");
 
-  let ceilings = card.ceilings;
-  let changed = false;
-  for (const dim of needed) {
-    const existingRaw = ceilings[dim];
-    if (existingRaw === undefined) {
-      if (!changed) {
-        ceilings = { ...ceilings };
-        changed = true;
-      }
-      ceilings[dim] = defaultCeilingForDimension(dim, model);
-      continue;
-    }
-    const floor = modelTokenFloorForDimension(dim, model);
-    if (floor !== null) {
-      const existing = parsePositiveCeiling(existingRaw);
-      if (existing !== null && existing < floor) {
-        if (!changed) {
-          ceilings = { ...ceilings };
-          changed = true;
-        }
-        ceilings[dim] = floor.toString();
-      }
-    }
-  }
-  return changed ? { ...card, ceilings } : card;
+  const ceilings = fillCeilings(card.ceilings, needed, model);
+  return ceilings === card.ceilings ? card : { ...card, ceilings };
 }
 
 export function hydrateRateCard(
@@ -194,59 +100,65 @@ export function hydrateRateCard(
 }
 
 export function hydrateModifierMatch(
-  raw: Record<string, unknown>,
-  modelsById: ReadonlyMap<string, PricingModelSpec>,
+  stored: Record<string, unknown> | string,
+  modelsById?: ReadonlyMap<string, Pick<PricingModelSpec, "publicId">>,
 ): ModifierMatch | null {
+  const raw = parseJsonField<Record<string, unknown> | null>(stored, null);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const match: ModifierMatch = {};
-  if (raw.side === "CUSTOMER" || raw.side === "SUPPLIER") match.side = raw.side;
-  if (typeof raw.currency === "string" && raw.currency.length > 0) match.currency = raw.currency;
-  if (typeof raw.model === "string" && raw.model.length > 0) {
-    match.model = raw.model;
-  } else if (typeof raw.model_id === "string" && raw.model_id.length > 0) {
-    const resolved = modelsById.get(raw.model_id);
-    if (!resolved) return null;
-    match.model = resolved.publicId;
-  }
-  if (typeof raw.operation === "string" && raw.operation.length > 0) {
-    match.operation = raw.operation as Operation | "*";
-  }
-  if (raw.execution_mode === "SYNC" || raw.execution_mode === "BATCH") {
-    match.execution_mode = raw.execution_mode as ExecutionMode;
-  }
-  if (typeof raw.service_tier === "string" && raw.service_tier.length > 0) {
-    match.service_tier = raw.service_tier;
-  }
-  if (typeof raw.region === "string" && raw.region.length > 0) match.region = raw.region;
-  if (typeof raw.billing_account_id === "string" && raw.billing_account_id.length > 0) {
-    match.billing_account_id = raw.billing_account_id;
-  } else if (typeof raw.organization_id === "string" && raw.organization_id.length > 0) {
-    match.billing_account_id = raw.organization_id;
-  }
-  if (typeof raw.customer_group_id === "string" && raw.customer_group_id.length > 0) {
-    match.customer_group_id = raw.customer_group_id;
-  }
-  if (typeof raw.channel_id === "string" && raw.channel_id.length > 0) {
-    match.channel_id = raw.channel_id;
-  }
-  if (typeof raw.upstream_account_id === "string" && raw.upstream_account_id.length > 0) {
-    match.upstream_account_id = raw.upstream_account_id;
-  }
-  if (raw.attrs && typeof raw.attrs === "object" && !Array.isArray(raw.attrs)) {
-    const entries = Object.entries(raw.attrs as Record<string, unknown>);
-    if (entries.length > 0) {
+  for (const [key, value] of Object.entries(raw)) {
+    if (key === "attrs") {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return null;
       const attrs: Record<string, AttrValue> = Object.create(null);
-      for (const [k, v] of entries) {
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
         if (!k || k === "__proto__" || k === "constructor" || k === "prototype") return null;
         if (
-          typeof v === "string" ||
-          (typeof v === "number" && Number.isFinite(v)) ||
-          typeof v === "boolean"
-        ) {
-          attrs[k] = v;
-        }
+          typeof v !== "string" &&
+          typeof v !== "boolean" &&
+          !(typeof v === "number" && Number.isFinite(v))
+        )
+          return null;
+        attrs[k] = v;
       }
-      if (Object.keys(attrs).length === 0) return null;
-      match.attrs = { ...attrs };
+      if (Object.keys(attrs).length) match.attrs = { ...attrs };
+      continue;
+    }
+    if (typeof value !== "string" || !value) return null;
+    switch (key) {
+      case "side":
+        if (value !== "CUSTOMER" && value !== "SUPPLIER") return null;
+        match.side = value;
+        break;
+      case "execution_mode":
+        if (value !== "SYNC" && value !== "BATCH") return null;
+        match.execution_mode = value;
+        break;
+      case "model_id":
+      case "model": {
+        if (match.model !== undefined) return null;
+        const model = key === "model" ? value : modelsById?.get(value)?.publicId;
+        if (!model) return null;
+        match.model = model;
+        break;
+      }
+      case "billing_account_id":
+      case "organization_id":
+        if (match.billing_account_id !== undefined) return null;
+        match.billing_account_id = value;
+        break;
+      case "operation":
+        match.operation = value as Operation | "*";
+        break;
+      case "currency":
+      case "service_tier":
+      case "region":
+      case "customer_group_id":
+      case "channel_id":
+      case "upstream_account_id":
+        match[key] = value;
+        break;
+      default:
+        return null;
     }
   }
   return match;

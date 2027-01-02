@@ -1,6 +1,7 @@
 import { operations, type Operation } from "@gateway/ai/values";
 import {
   GatewayError,
+  modelContextWindowSchema,
   UpstreamPreDispatchError,
   type ModelRouteView,
   type ModelView,
@@ -43,7 +44,7 @@ const onboardingItemSchema = z
     provider_family: z.string().trim().min(1).max(64).optional(),
     capabilities: z.array(z.string().trim().min(1).max(64)).max(32).optional(),
     allowed_operations: z.array(z.enum(operations)).max(32).optional(),
-    context_window: z.number().int().min(1).max(100_000_000).optional(),
+    context_window: modelContextWindowSchema.optional(),
     max_output_tokens: z.number().int().min(1).max(10_000_000).optional(),
     priority: z.number().int().min(0).max(100_000).optional(),
     weight: z.number().int().min(0).max(100_000).optional(),

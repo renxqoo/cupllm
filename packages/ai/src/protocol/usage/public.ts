@@ -2,7 +2,13 @@ import { ModelError } from "../../values/errors.ts";
 import { type Protocol, type Usage } from "../../values/vocabulary.ts";
 import { hostedTools } from "./hosted-tools.ts";
 
-function promptCacheWrites(usage: Usage): bigint {
+export function promptCacheWrites(usage: Usage): bigint | undefined {
+  if (
+    usage.cache_write_tokens === undefined &&
+    usage.cache_write_5m_tokens === undefined &&
+    usage.cache_write_1h_tokens === undefined
+  )
+    return undefined;
   return usage.cache_write_tokens === undefined
     ? BigInt(usage.cache_write_5m_tokens ?? "0") + BigInt(usage.cache_write_1h_tokens ?? "0")
     : BigInt(usage.cache_write_tokens);
@@ -12,7 +18,7 @@ export function publicPromptTokens(usage: Usage): bigint {
   return (
     BigInt(usage.input_tokens ?? "0") +
     BigInt(usage.cached_input_tokens ?? "0") +
-    promptCacheWrites(usage)
+    (promptCacheWrites(usage) ?? 0n)
   );
 }
 
@@ -44,7 +50,7 @@ export function publicUsage(usage: Usage | undefined, target: Protocol): Record<
       input_tokens: number(input),
       output_tokens: number(output),
       cache_read_input_tokens: number(cached),
-      cache_creation_input_tokens: number(write),
+      cache_creation_input_tokens: number(write ?? 0n),
       ...(serverTools.length ? { server_tool_use: Object.fromEntries(serverTools) } : {}),
       ...(has5m || has1h
         ? {
@@ -90,7 +96,7 @@ export function publicUsage(usage: Usage | undefined, target: Protocol): Record<
   }
   const inputDetails = {
     cached_tokens: number(cached),
-    ...(usage.cache_write_tokens === undefined ? {} : { cache_write_tokens: number(write) }),
+    ...(write === undefined ? {} : { cache_write_tokens: number(write) }),
     ...(usage.cache_write_12h_tokens === undefined
       ? {}
       : {

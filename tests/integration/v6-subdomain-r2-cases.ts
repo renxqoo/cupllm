@@ -148,6 +148,8 @@ export function registerSubdomainAuthR2Tests(getCtx: () => SubdomainR2Context): 
         operation: "chat",
         status: "SETTLED",
         inputTokens: 100n,
+        cacheWrite5mTokens: 7n,
+        cacheWrite12hTokens: 3n,
         outputTokens: 50n,
         customerCurrency: "USD",
         customerCostAtoms: 200_000n,
@@ -161,6 +163,13 @@ export function registerSubdomainAuthR2Tests(getCtx: () => SubdomainR2Context): 
     });
     expect(usageRes.status).toBe(200);
     const usageItems = ((await usageRes.json()) as { items: Record<string, unknown>[] }).items;
+    const writes = {
+      cache_write_5m_tokens: "7",
+      cache_write_1h_tokens: "0",
+      cache_write_12h_tokens: "3",
+      customer_cost_atoms: "200000",
+    };
+    expect(usageItems).toContainEqual(expect.objectContaining(writes));
     expect(usageItems.length).toBeGreaterThanOrEqual(1);
     for (const item of usageItems) {
       expect("supplier_cost_usd_atoms" in item).toBe(false);
@@ -172,7 +181,26 @@ export function registerSubdomainAuthR2Tests(getCtx: () => SubdomainR2Context): 
       headers: { cookie: activeCookie },
     });
     expect(summaryRes.status).toBe(200);
-    const summaryItems = ((await summaryRes.json()) as { items: Record<string, unknown>[] }).items;
+    const { items: summaryItems, totals } = (await summaryRes.json()) as {
+      items: Record<string, unknown>[];
+      totals: Record<string, unknown>;
+    };
+    expect(summaryItems).toContainEqual(expect.objectContaining(writes));
+    expect(totals).toMatchObject(writes);
+    const range = new URLSearchParams({
+      from: new Date(Date.now() - 86400000).toISOString(),
+      to: new Date(Date.now() + 86400000).toISOString(),
+    });
+    const csv = await fetch(
+      `${clientOrigin}/api/v1/orgs/${personalOrgId}/usage/export.csv?${range}`,
+      { headers: { cookie: activeCookie } },
+    );
+    expect(csv.status).toBe(200);
+    const [headers, line] = (await csv.text())
+      .trim()
+      .split(/\r?\n/)
+      .map((row) => row.split(","));
+    expect(Object.fromEntries(headers!.map((key, i) => [key, line![i]]))).toMatchObject(writes);
     expect(summaryItems.length).toBeGreaterThanOrEqual(1);
     for (const item of summaryItems) {
       expect("supplier_cost_usd_atoms" in item).toBe(false);

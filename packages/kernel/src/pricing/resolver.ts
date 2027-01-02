@@ -212,6 +212,8 @@ function resolveFromBaseCard(
       throw new DomainError("non_uniform_pricing", "A price matrix depends on request attributes");
     }
   }
+  if (activeCard.model === "*" && plan.bindWildcardCard)
+    activeCard = plan.bindWildcardCard(activeCard, context.model);
   const matrixApplied = applyMatrix(activeCard, context.attrs);
   const effectiveCard = matrixApplied.card;
 

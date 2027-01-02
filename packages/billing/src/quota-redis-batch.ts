@@ -111,44 +111,39 @@ function isNewerMember(a: B.HydratedMemberAllocation, b: B.HydratedMemberAllocat
   );
 }
 
-export type SyncSettleEntry = { readonly idx: number; readonly req: B.SyncSettleRequest };
-
-type PreparedOrgSyncSettle = {
-  readonly keyIndex: Map<string, number>;
-  readonly memIndex: Map<string, number>;
+export type SyncSettleEntry = {
+  readonly idx: number;
+  readonly req: B.SyncSettleRequest;
+  keyIndex?: number;
+  memberIndex?: number;
 };
 
-function appendOrgSyncSettleArgs(
-  args: string[],
-  entries: readonly SyncSettleEntry[],
-): PreparedOrgSyncSettle {
+function appendOrgSyncSettleArgs(args: string[], entries: readonly SyncSettleEntry[]): void {
   let bestOrg = entries[0]!.req.orgBalance;
-  const bestKeys = new Map<string, { ks: B.HydratedKeySpend; expSec: number }>();
-  const bestMembers = new Map<string, B.HydratedMemberAllocation>();
+  const keys = new Map<
+    string,
+    { index: number; spend: B.HydratedKeySpend; window: B.SyncSettleRequest["keySpendWindow"] }
+  >();
+  const members = new Map<string, { index: number; allocation: B.HydratedMemberAllocation }>();
 
-  for (const { req } of entries) {
-    if (isNewerOrg(req.orgBalance, bestOrg)) bestOrg = req.orgBalance;
-    if (req.keySpend) {
-      const kk = `${req.keySpend.apiKeyId}\0${req.keySpend.windowKey}`;
-      const expSec = B.resolveWindowExpireSec(req.keySpend.windowKey, req.keySpendWindow);
-      const cur = bestKeys.get(kk);
-      if (!cur || req.keySpend.spendVersion > cur.ks.spendVersion) {
-        bestKeys.set(kk, { ks: req.keySpend, expSec });
-      }
+  for (const entry of entries) {
+    const { orgBalance, keySpend, keySpendWindow, memberAllocation } = entry.req;
+    if (isNewerOrg(orgBalance, bestOrg)) bestOrg = orgBalance;
+    if (keySpend) {
+      const key = `${keySpend.apiKeyId}\0${keySpend.windowKey}`;
+      const current = keys.get(key);
+      entry.keyIndex = current?.index ?? keys.size;
+      if (!current || keySpend.spendVersion > current.spend.spendVersion)
+        keys.set(key, { index: entry.keyIndex, spend: keySpend, window: keySpendWindow });
     }
-    if (req.memberAllocation) {
-      const uid = req.memberAllocation.userId;
-      const cur = bestMembers.get(uid);
-      if (!cur || isNewerMember(req.memberAllocation, cur)) {
-        bestMembers.set(uid, req.memberAllocation);
-      }
+    if (memberAllocation) {
+      const user = memberAllocation.userId;
+      const current = members.get(user);
+      entry.memberIndex = current?.index ?? members.size;
+      if (!current || isNewerMember(memberAllocation, current.allocation))
+        members.set(user, { index: entry.memberIndex, allocation: memberAllocation });
     }
   }
-
-  const keyList = [...bestKeys.entries()];
-  const keyIndex = new Map(keyList.map(([k], i) => [k, i]));
-  const memList = [...bestMembers.entries()];
-  const memIndex = new Map(memList.map(([u], i) => [u, i]));
 
   args.push(...orgBalanceArgs(bestOrg), `${entries.length}`);
   for (let i = 0; i < entries.length; i++) {
@@ -158,24 +153,21 @@ function appendOrgSyncSettleArgs(
     const atok = entries[i]!.req.actualTokens;
     args.push(atok === undefined ? "-1" : `${atok}`);
   }
-  args.push(`${keyList.length}`);
-  for (const [, { ks, expSec }] of keyList) {
+  args.push(`${keys.size}`);
+  for (const { spend: ks, window } of keys.values()) {
+    const expSec = B.resolveWindowExpireSec(ks.windowKey, window);
     args.push(ks.apiKeyId, ks.windowKey, `${ks.spentAtoms}`, `${ks.spendVersion}`, `${expSec}`);
   }
-  args.push(`${memList.length}`);
-  for (const [, ma] of memList) {
+  args.push(`${members.size}`);
+  for (const { allocation: ma } of members.values()) {
     args.push(ma.userId, ...memberAllocationArgs(ma));
   }
-
-  return { keyIndex, memIndex };
 }
 
 function parseOrgSyncSettleReply(
   entries: readonly SyncSettleEntry[],
-  keyIndex: ReadonlyMap<string, number>,
-  memIndex: ReadonlyMap<string, number>,
   reply: readonly unknown[],
-  out: Map<number, B.SyncSettleResult>,
+  out: B.SyncSettleResult[],
 ): void {
   const curOrgVer = B.toBigInt(reply[0] ?? "-1", "pov");
   const orgState: B.OrgSyncState = {
@@ -203,7 +195,7 @@ function parseOrgSyncSettleReply(
 
     let keyUpdated = false;
     if (req.keySpend) {
-      const ki = keyIndex.get(`${req.keySpend.apiKeyId}\0${req.keySpend.windowKey}`)!;
+      const ki = entries[i]!.keyIndex!;
       const prevKv = prevKeyVers[ki] ?? -1n;
       if (prevKv < 0n || req.keySpend.spendVersion > prevKv) {
         keyUpdated = true;
@@ -217,7 +209,7 @@ function parseOrgSyncSettleReply(
       keyUpdated,
     };
     if (req.memberAllocation) {
-      const mi = memIndex.get(req.memberAllocation.userId)!;
+      const mi = entries[i]!.memberIndex!;
       const prevMv = prevMemVers[mi] ?? -1n;
       const prevMr = prevMemRevs[mi] ?? false;
       const memberUpdated =
@@ -232,7 +224,7 @@ function parseOrgSyncSettleReply(
       }
       res.memberUpdated = memberUpdated;
     }
-    out.set(idx, res);
+    out[idx] = res;
   }
 }
 
@@ -242,8 +234,8 @@ export async function runMultiOrgSyncSettleBatch(
   orgKeys: OrgKeysFn,
   activeOrgsKey: string,
   byOrg: ReadonlyMap<string, readonly SyncSettleEntry[]>,
-): Promise<Map<number, B.SyncSettleResult>> {
-  const out = new Map<number, B.SyncSettleResult>();
+): Promise<B.SyncSettleResult[]> {
+  const out: B.SyncSettleResult[] = [];
   if (byOrg.size === 1) {
     const [orgId, entries] = byOrg.entries().next().value!;
     if (entries.length === 1) {
@@ -253,41 +245,36 @@ export async function runMultiOrgSyncSettleBatch(
         orgKeys(orgId),
         buildSingleSyncArgs(prefix, only.req),
       );
-      out.set(only.idx, parseSingleSyncReply(raw, Boolean(only.req.memberAllocation)));
+      out[only.idx] = parseSingleSyncReply(raw, Boolean(only.req.memberAllocation));
       return out;
     }
     const args: string[] = [prefix, orgId];
-    const { keyIndex, memIndex } = appendOrgSyncSettleArgs(args, entries);
+    appendOrgSyncSettleArgs(args, entries);
     const reply = await runLua("SYNC_SETTLE_BATCH", orgKeys(orgId), args);
     if (!Array.isArray(reply) || reply.length < 6) {
       throw new B.QuotaUnavailableError("Bad SYNC_SETTLE_BATCH reply");
     }
-    parseOrgSyncSettleReply(entries, keyIndex, memIndex, reply, out);
+    parseOrgSyncSettleReply(entries, reply, out);
     return out;
   }
 
   const args: string[] = [prefix, `${byOrg.size}`];
-  const orgMeta: {
-    readonly entries: readonly SyncSettleEntry[];
-    readonly keyIndex: Map<string, number>;
-    readonly memIndex: Map<string, number>;
-  }[] = [];
+  const groups: (readonly SyncSettleEntry[])[] = [];
   for (const [orgId, entries] of byOrg) {
     args.push(orgId);
-    const { keyIndex, memIndex } = appendOrgSyncSettleArgs(args, entries);
-    orgMeta.push({ entries, keyIndex, memIndex });
+    appendOrgSyncSettleArgs(args, entries);
+    groups.push(entries);
   }
   const reply = await runLua("SYNC_SETTLE_MULTI", [activeOrgsKey], args);
-  if (!Array.isArray(reply) || reply.length !== orgMeta.length) {
+  if (!Array.isArray(reply) || reply.length !== groups.length) {
     throw new B.QuotaUnavailableError("Bad SYNC_SETTLE_MULTI reply");
   }
-  for (let i = 0; i < orgMeta.length; i++) {
+  for (let i = 0; i < groups.length; i++) {
     const sub = reply[i];
     if (!Array.isArray(sub) || sub.length < 6) {
       throw new B.QuotaUnavailableError("Bad SYNC_SETTLE_MULTI org reply");
     }
-    const meta = orgMeta[i]!;
-    parseOrgSyncSettleReply(meta.entries, meta.keyIndex, meta.memIndex, sub, out);
+    parseOrgSyncSettleReply(groups[i]!, sub, out);
   }
   return out;
 }

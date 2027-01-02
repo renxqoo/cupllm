@@ -1,4 +1,5 @@
 import '@/styles/index.css'
+import { emptyCache } from '@/test-utils/cache-usage'
 import { clientServer, testSession } from '@/test-utils/client-server'
 import { renderApp } from '@/test-utils/render-app'
 import { resetCurrencyRegistry } from '@gateway/console-ui/lib/currency-registry'
@@ -6,6 +7,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { userEvent } from 'vitest/browser'
 import { useAuthStore } from '@/stores/auth-store'
 import { useWorkspaceStore } from '@/stores/workspace-store'
+import {
+  buildChartPoints,
+  aggregateByModel,
+  reportTokenTotal,
+} from '../usage-aggregations'
 
 vi.mock('@/api/client', async () => {
   const { http } = await import('@/test-utils/client-server')
@@ -123,6 +129,7 @@ function seedBaseWorkspace() {
         error_count: '0',
         input_tokens: '100',
         output_tokens: '50',
+        ...emptyCache,
         customer_cost_atoms: '10000000',
         refunded_atoms: '0',
         net_cost_atoms: '10000000',
@@ -168,9 +175,7 @@ describe('UsagePage and OrgAuditPanel infinite query error and CSV regressions',
               status: 'SETTLED',
               input_tokens: '100',
               output_tokens: '50',
-              cache_read_tokens: '0',
-              cache_write_5m_tokens: '0',
-              cache_write_1h_tokens: '0',
+              ...emptyCache,
               reasoning_tokens: '0',
               media_units: '0',
               customer_currency: 'USD',
@@ -221,9 +226,7 @@ describe('UsagePage and OrgAuditPanel infinite query error and CSV regressions',
                 status: 'SETTLED',
                 input_tokens: '200',
                 output_tokens: '80',
-                cache_read_tokens: '0',
-                cache_write_5m_tokens: '0',
-                cache_write_1h_tokens: '0',
+                ...emptyCache,
                 reasoning_tokens: '0',
                 media_units: '0',
                 customer_currency: 'USD',
@@ -256,9 +259,7 @@ describe('UsagePage and OrgAuditPanel infinite query error and CSV regressions',
               status: 'SETTLED',
               input_tokens: '100',
               output_tokens: '50',
-              cache_read_tokens: '0',
-              cache_write_5m_tokens: '0',
-              cache_write_1h_tokens: '0',
+              ...emptyCache,
               reasoning_tokens: '0',
               media_units: '0',
               customer_currency: 'USD',
@@ -346,3 +347,44 @@ describe('UsagePage and OrgAuditPanel infinite query error and CSV regressions',
     ).toBeNull()
   })
 })
+
+it.each([0n, 1n, 9007199254740993n])(
+  'property: 12h %s stays exact in daily, model and summary totals without adding reasoning twice',
+  (long) => {
+    const row = {
+      day: '2026-12-19',
+      organization_id: orgId,
+      api_key_id: null,
+      model_id: modelId,
+      customer_currency: 'USD',
+      request_count: '1',
+      error_count: '0',
+      input_tokens: '2',
+      output_tokens: '8',
+      cache_read_tokens: '3',
+      cache_write_5m_tokens: '5',
+      cache_write_1h_tokens: '7',
+      cache_write_12h_tokens: long.toString(),
+      reasoning_tokens: '4',
+      customer_cost_atoms: '101',
+      refunded_atoms: '9',
+    } as const
+    const rows = [row, { ...row, api_key_id: 'key-2' }]
+    expect(reportTokenTotal(row)).toBe(25n + long)
+    expect(buildChartPoints(rows, 'USD')).toMatchObject([
+      {
+        cache_write_tokens: String(24n + 2n * long),
+        cache_write_12h_tokens: String(2n * long),
+        customer_atoms: '184',
+      },
+    ])
+    expect(aggregateByModel(rows)).toMatchObject([
+      {
+        cacheWrite5mTokens: 10n,
+        cacheWrite1hTokens: 14n,
+        cacheWrite12hTokens: 2n * long,
+        netCost: 184n,
+      },
+    ])
+  }
+)

@@ -311,6 +311,8 @@ export function validateRateCard(card: RateCard, options?: { requireCeilings?: b
     }
   }
 
+  if (card.cliff?.driver.includes("cache_write_12h_tokens"))
+    throw new TypeError("Cache write cliffs must use the total write count");
   if (allPricedDims.has("cache_write_12h_tokens")) {
     if (
       card.progressive?.cache_write_tokens ||
@@ -323,8 +325,6 @@ export function validateRateCard(card: RateCard, options?: { requireCeilings?: b
     ) {
       throw new TypeError("12h cache writes require linear cache write rates");
     }
-    if (card.cliff?.driver.includes("cache_write_12h_tokens"))
-      throw new TypeError("Cache write cliffs must use the total write count");
     if (
       card.ceilings.cache_write_12h_tokens !== undefined &&
       BigInt(card.ceilings.cache_write_12h_tokens) > BigInt(card.ceilings.cache_write_tokens ?? "0")

@@ -121,6 +121,9 @@ const rollup = (
   input_tokens: "100",
   output_tokens: "50",
   cache_read_tokens: "0",
+  cache_write_5m_tokens: "0",
+  cache_write_1h_tokens: "0",
+  cache_write_12h_tokens: "0",
   reasoning_tokens: "0",
   customer_cost_atoms: cost,
   refunded_atoms: "0",
@@ -623,7 +626,7 @@ describe("Module 5B-3: async-tasks, playground, commerce, billing, observability
       if (q.includes("FROM public.usage_charges") && q.includes("AND member_user_id =")) {
         memberSql = q;
         return row(
-          `{"day":"2026-12-23","organization_id":"${ORG_ID}","api_key_id":"${KEY_ID}","model_id":"${MODEL_ID}","customer_currency":"USD","request_count":"4","error_count":"1","input_tokens":"400","output_tokens":"100","cache_read_tokens":"0","reasoning_tokens":"0","customer_cost_atoms":"8000","refunded_atoms":"1000"}`,
+          `{"day":"2026-12-23","organization_id":"${ORG_ID}","api_key_id":"${KEY_ID}","model_id":"${MODEL_ID}","customer_currency":"USD","request_count":"4","error_count":"1","input_tokens":"400","output_tokens":"100","cache_read_tokens":"0","cache_write_5m_tokens":"0","cache_write_1h_tokens":"0","cache_write_12h_tokens":"0","reasoning_tokens":"0","customer_cost_atoms":"8000","refunded_atoms":"1000"}`,
         );
       }
       if (q.includes("AS gateway_rejected_count")) {

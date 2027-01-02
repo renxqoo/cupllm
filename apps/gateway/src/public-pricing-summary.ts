@@ -21,6 +21,7 @@ export type PublicPricingSummary = {
   readonly completion: string | null;
   readonly cached_input: string | null;
   readonly cache_write: string | null;
+  readonly cache_write_12h: string | null;
   readonly request: string | null;
   readonly image: string | null;
   readonly active_modifier_count: number;
@@ -127,6 +128,7 @@ export function buildPublicPricingSummary(input: {
       completion: scaleFormulaDisplayRate(compiled, baseRates.completion),
       cached_input: null,
       cache_write: null,
+      cache_write_12h: null,
       request: null,
       image: null,
       active_modifier_count: compiled.snapshot.applied_modifiers.length,
@@ -147,6 +149,7 @@ export function buildPublicPricingSummary(input: {
     completion: formatDim("output_tokens"),
     cached_input: formatDim("cached_input_tokens"),
     cache_write: formatDim("cache_write_tokens") ?? formatDim("cache_write_5m_tokens"),
+    cache_write_12h: formatDim("cache_write_12h_tokens"),
     request: formatDim("requests"),
     image: formatDim("images"),
     active_modifier_count: compiled.snapshot.applied_modifiers.length,

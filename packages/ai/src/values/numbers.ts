@@ -1,3 +1,13 @@
+export const numericLiterals = new WeakMap<
+  object,
+  Map<string, { literal: string; value: number }>
+>();
+
+export function numberLiteral(parent: object, key: string): string | undefined {
+  const entry = numericLiterals.get(parent)?.get(key);
+  return entry && Object.is(entry.value, Reflect.get(parent, key)) ? entry.literal : undefined;
+}
+
 export class NumericLiteralError extends Error {
   constructor(
     readonly code: "numeric_limit" | "invalid_numeric_literal",
@@ -25,6 +35,17 @@ export function normalizedNumber(source: string): {
   exponent += digits.length - trimmed.length;
   digits = trimmed;
   return { digits, exponent, negative: match[1] === "-" };
+}
+
+export function decimalQuantity(
+  value: ReturnType<typeof normalizedNumber>,
+  maxIntegerDigits: number,
+): string | undefined {
+  const { negative, digits, exponent } = value;
+  if (negative || exponent < -18 || digits.length + exponent > maxIntegerDigits) return undefined;
+  if (exponent >= 0) return digits + "0".repeat(exponent);
+  const padded = digits.padStart(1 - exponent, "0");
+  return padded.slice(0, exponent) + "." + padded.slice(exponent);
 }
 
 function isNonNegativeIntString(value: string): boolean {

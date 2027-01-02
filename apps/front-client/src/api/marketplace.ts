@@ -35,6 +35,8 @@ export type MarketplaceDisplayRates = {
   cache_read?: string
   cache_write_5m?: string
   cache_write_1h?: string
+  cache_write?: string
+  cache_write_12h?: string
   reasoning?: string
   image?: string
   video_second?: string

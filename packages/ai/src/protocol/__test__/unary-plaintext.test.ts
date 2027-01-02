@@ -86,3 +86,78 @@ const cases: readonly (readonly [string, Protocol, Record<string, unknown>, numb
 test.each(cases)("symptom: %s was billed as no output", (_name, protocol, body, expected) => {
   expect(countCharacters(protocol, body)).toBe(expected);
 });
+
+function unaryParts(protocol: Protocol, values: string[]) {
+  const content = values.map((text) => ({ type: "text", text }));
+  if (protocol === "chat") return { choices: [{ message: { content } }] };
+  if (protocol === "messages") return { content };
+  if (protocol === "gemini")
+    return { candidates: [{ content: { parts: values.map((text) => ({ text })) } }] };
+  return {
+    output: [{ type: "message", content: values.map((text) => ({ type: "output_text", text })) }],
+  };
+}
+
+test.each(["chat", "responses", "messages", "gemini"] as const)(
+  "property: adjacent unary %s text fragments preserve the same letter and surrogate costs",
+  (protocol) => {
+    const sample = "abcdefghi🌍7中a";
+    for (let cut = 1; cut < sample.length; cut++) {
+      const stats = emptyPlaintextStats();
+      observeUnaryPlaintext(
+        stats,
+        protocol,
+        unaryParts(protocol, [sample.slice(0, cut), "", sample.slice(cut)]),
+      );
+      expect(stats, `cut ${cut}`).toMatchObject({
+        asciiChars: 11,
+        nonAsciiChars: 3,
+        reservedTokens: 15.25,
+      });
+    }
+  },
+);
+
+test("unary candidates, thoughts and tool boundaries cannot join unrelated text", () => {
+  const stats = emptyPlaintextStats();
+  observeUnaryPlaintext(stats, "gemini", {
+    candidates: [
+      {
+        content: {
+          parts: [
+            { text: "a" },
+            { text: "b", thought: true },
+            { text: "c" },
+            { functionCall: { name: "d", args: {} } },
+            { text: "e" },
+          ],
+        },
+      },
+      { content: { parts: [{ text: "f" }] } },
+    ],
+  });
+  expect(stats).toMatchObject({ asciiChars: 8, reservedTokens: 11 });
+});
+
+test("unary Responses reasoning, summary, refusal and tool arguments keep separate bounds", () => {
+  const stats = emptyPlaintextStats();
+  observeUnaryPlaintext(stats, "responses", {
+    output: [
+      {
+        type: "reasoning",
+        summary: [{ type: "summary_text", text: "a" }],
+        content: [{ type: "reasoning_text", text: "b" }],
+      },
+      {
+        type: "message",
+        content: [
+          { type: "output_text", text: "c" },
+          { type: "refusal", refusal: "d" },
+          { type: "output_text", text: "e" },
+        ],
+      },
+      { type: "custom_tool_call", name: "f", input: "g" },
+    ],
+  });
+  expect(stats).toMatchObject({ asciiChars: 7, reservedTokens: 10.5 });
+});

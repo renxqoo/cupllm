@@ -33,38 +33,75 @@ function markScope(mark: unknown): CacheWriteScope {
 
 type Body = Record<string, unknown>;
 
-function* entries(value: unknown): Generator<Body> {
-  for (const item of Array.isArray(value) ? value : [value]) {
-    const record = asRecord(item);
-    if (record) yield record;
+function visitRecords(value: unknown, visit: (record: Body) => boolean): boolean {
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const record = asRecord(value[i]);
+      if (record && visit(record)) return true;
+    }
+    return false;
   }
+  const record = asRecord(value);
+  return record ? visit(record) : false;
 }
 
-export function* cacheMarkOwners(body: Body): Generator<Body> {
-  yield body;
-  for (const tool of entries(body.tools)) {
-    yield tool;
-    yield* entries(tool.function);
+export function visitCacheMarkOwners(body: Body, visit: (owner: Body) => boolean): void {
+  if (visit(body)) return;
+  if (
+    body.tools !== undefined &&
+    visitRecords(body.tools, (tool) => {
+      if (visit(tool)) return true;
+      return tool.function !== undefined && visitRecords(tool.function, visit);
+    })
+  ) {
+    return;
   }
-  for (const items of [body.system, body.messages, body.input, body.contents]) {
-    for (const item of entries(items)) {
-      yield item;
-      for (const part of entries(item.content ?? item.parts)) {
-        yield part;
-        if (part.type === "tool_result") yield* entries(part.content);
-      }
-    }
-  }
+  const visitTurn = (item: Body): boolean => {
+    if (visit(item)) return true;
+    const content = item.content ?? item.parts;
+    if (content === undefined || typeof content === "string") return false;
+    return visitRecords(content, (part) => {
+      if (visit(part)) return true;
+      return (
+        part.type === "tool_result" &&
+        part.content !== undefined &&
+        typeof part.content !== "string" &&
+        visitRecords(part.content, visit)
+      );
+    });
+  };
+  if (
+    body.system !== undefined &&
+    typeof body.system !== "string" &&
+    visitRecords(body.system, visitTurn)
+  )
+    return;
+  if (body.messages !== undefined && visitRecords(body.messages, visitTurn)) return;
+  if (
+    body.input !== undefined &&
+    typeof body.input !== "string" &&
+    visitRecords(body.input, visitTurn)
+  )
+    return;
+  if (body.contents !== undefined) visitRecords(body.contents, visitTurn);
 }
 
 export function requestedCacheWrites(body: Body): CacheWriteScope {
   let scope: CacheWriteScope = "none";
-  for (const owner of cacheMarkOwners(body)) {
-    for (const field of CACHE_MARK_FIELDS) {
-      const found = markScope(owner[field]);
-      if (found === "any") return "any";
-      if (found === "5m") scope = "5m";
+  visitCacheMarkOwners(body, (owner) => {
+    const a = markScope(owner.cache_control);
+    if (a === "any") {
+      scope = "any";
+      return true;
     }
-  }
+    if (a === "5m") scope = "5m";
+    const b = markScope(owner.prompt_cache_breakpoint);
+    if (b === "any") {
+      scope = "any";
+      return true;
+    }
+    if (b === "5m") scope = "5m";
+    return false;
+  });
   return scope;
 }

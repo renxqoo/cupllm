@@ -34,6 +34,7 @@ type ResponseRow = {
   background: boolean;
   streamed: boolean;
   settled: boolean;
+  within_event_retention: boolean;
 };
 
 const HEARTBEAT_MS = 1_000;
@@ -63,6 +64,7 @@ async function findResponse(
   const [row] = await db<ResponseRow[]>`
     SELECT
       r.id, r.payload, r.status, r.background, r.streamed,
+      r.created_at >= now() - interval '1 day' AS within_event_retention,
       (
         r.heartbeat_at IS NULL
         OR r.heartbeat_at < now() - make_interval(secs => ${LOST_AFTER_SECONDS})
@@ -128,7 +130,7 @@ export async function streamBackgroundResponse(
       "Only a background response created with stream set to true can be streamed",
     );
   const scope = eventScope(apiKey.organizationId, row.id);
-  if (row.settled) {
+  if (row.settled && !(row.within_event_retention && activeStatuses.has(row.status))) {
     const [events] = await db<{ present: boolean }[]>`
       SELECT EXISTS (
         SELECT 1 FROM public.stored_response_events WHERE response_id = ${row.id}::uuid
@@ -143,14 +145,13 @@ export async function streamBackgroundResponse(
   }
   let cursor = startingAfter;
   let cancelled = false;
-  let ended = false;
   let lastWriteAt = performance.now();
 
-  async function readBatch(): Promise<RecordedEvent[]> {
+  async function readBatch(after: number): Promise<RecordedEvent[]> {
     const batches = await db<{ payload: string }[]>`
       SELECT payload
       FROM public.stored_response_events
-      WHERE response_id = ${row.id}::uuid AND last_sequence > ${cursor}
+      WHERE response_id = ${row.id}::uuid AND last_sequence > ${after}
       ORDER BY first_sequence
       LIMIT 20
     `;
@@ -158,7 +159,7 @@ export async function streamBackgroundResponse(
       const events = JSON.parse(
         decryptWithKeyring(payload, config.encryptionKeyring, scope),
       ) as RecordedEvent[];
-      return events.filter((event) => event.sequence > cursor);
+      return events.filter((event) => event.sequence > after);
     });
   }
 
@@ -166,22 +167,24 @@ export async function streamBackgroundResponse(
     async pull(controller) {
       while (!cancelled) {
         const current = await findResponse(deps, apiKey, publicId).catch(() => undefined);
-        const events = await readBatch();
+        const interrupted = current?.settled && activeStatuses.has(current.status);
+        const checkCursor = interrupted && cursor >= 0 && cursor === startingAfter;
+        const events = await readBatch(checkCursor ? cursor - 1 : cursor);
+        if (checkCursor && !events.length) return controller.close();
+        const previous = cursor;
         for (const event of events) {
-          controller.enqueue(encoder.encode(event.wire));
+          if (event.sequence > cursor) controller.enqueue(encoder.encode(event.wire));
           cursor = event.sequence;
-          ended ||= endsResponseStream(event.wire);
+          if (endsResponseStream(event.wire)) return controller.close();
         }
-        if (ended) return controller.close();
-        if (events.length) {
+        if (cursor > previous) {
           lastWriteAt = performance.now();
           return;
         }
         if (!current) return controller.close();
         if (current.settled) {
-          const response = describe(deps, apiKey, current);
-          if (response.status === "failed")
-            controller.enqueue(failedResponseEvent(response, cursor + 1));
+          if (interrupted)
+            controller.enqueue(failedResponseEvent(describe(deps, apiKey, current), cursor + 1));
           return controller.close();
         }
         if (performance.now() - lastWriteAt >= KEEPALIVE_MS) {
@@ -229,17 +232,21 @@ class BackgroundRun {
     this.flushTimer ??= setTimeout(() => void this.flush(), EVENT_FLUSH_MS);
   }
 
+  private encryptEvents(events: readonly RecordedEvent[]): string {
+    return encryptWithKeyring(
+      JSON.stringify(events),
+      this.deps.config.encryptionKeyring,
+      eventScope(this.organizationId, this.id),
+    );
+  }
+
   flush(): Promise<void> {
     clearTimeout(this.flushTimer);
     this.flushTimer = undefined;
     const events = this.pending;
     if (!events.length) return this.writing;
     this.pending = [];
-    const payload = encryptWithKeyring(
-      JSON.stringify(events),
-      this.deps.config.encryptionKeyring,
-      eventScope(this.organizationId, this.id),
-    );
+    const payload = this.encryptEvents(events);
     this.writing = this.writing
       .then(() =>
         this.retryDuringOutage(async () => {
@@ -257,23 +264,40 @@ class BackgroundRun {
     return this.writing;
   }
 
-  async finish(queued: JsonObject, failure: ResponseFailure): Promise<void> {
+  async finish(
+    queued: JsonObject,
+    failure: ResponseFailure,
+    sequence: number | undefined,
+  ): Promise<void> {
     await this.flush();
     const response = responseWithStatus(queued, "failed", failure);
     const payload = encryptTurn(this.deps, this.organizationId, this.id, { input: [], response });
+    const { db } = this.deps;
     await this.retryDuringOutage(async () => {
-      await this.deps.db`
-      UPDATE public.stored_responses
-      SET
-        heartbeat_at = NULL,
-        payload = CASE WHEN status IN ('queued', 'in_progress') THEN ${payload} ELSE payload END,
-        status = CASE WHEN status IN ('queued', 'in_progress') THEN 'failed' ELSE status END,
-        expires_at = CASE
-          WHEN retained THEN expires_at
-          ELSE now() + make_interval(mins => ${UNSTORED_RETENTION_MINUTES})
-        END
-      WHERE id = ${this.id}::uuid
-    `;
+      const update = db`
+        UPDATE public.stored_responses
+        SET
+          heartbeat_at = NULL,
+          payload = CASE WHEN status IN ('queued', 'in_progress') THEN ${payload} ELSE payload END,
+          status = CASE WHEN status IN ('queued', 'in_progress') THEN 'failed' ELSE status END,
+          expires_at = CASE
+            WHEN retained THEN expires_at
+            ELSE now() + make_interval(mins => ${UNSTORED_RETENTION_MINUTES})
+          END
+        WHERE id = ${this.id}::uuid
+      `;
+      if (sequence === undefined) {
+        await update;
+        return;
+      }
+      const wire = new TextDecoder().decode(failedResponseEvent(response, sequence));
+      const event = this.encryptEvents([{ sequence, wire }]);
+      await db`
+        WITH finished AS (${update} RETURNING id, status)
+        INSERT INTO public.stored_response_events (response_id, first_sequence, last_sequence, payload)
+        SELECT id, ${sequence}, ${sequence}, ${event} FROM finished WHERE status = 'failed'
+        ON CONFLICT (response_id, first_sequence) DO NOTHING
+      `;
     });
   }
 }
@@ -292,7 +316,11 @@ function reportFailure(
   });
 }
 
-async function consume(response: Response, run: BackgroundRun): Promise<ResponseFailure> {
+async function consume(
+  response: Response,
+  run: BackgroundRun,
+  recorder: ResponseEventRecorder,
+): Promise<ResponseFailure> {
   if (!response.ok) {
     const body = await response.text();
     return (body && readResponseFailure(parseProviderJson(body))) || lost;
@@ -301,7 +329,6 @@ async function consume(response: Response, run: BackgroundRun): Promise<Response
     await response.arrayBuffer();
     return lost;
   }
-  const recorder = new ResponseEventRecorder();
   if (response.body) for await (const chunk of response.body) run.record(recorder.read(chunk));
   run.record(recorder.read(new Uint8Array(0), true));
   return recorder.failure ?? lost;
@@ -356,6 +383,7 @@ export async function startBackgroundResponse(input: {
   }, HEARTBEAT_MS);
   const work = async () => {
     let failure = lost;
+    const recorder = new ResponseEventRecorder();
     try {
       let active: boolean;
       try {
@@ -371,13 +399,13 @@ export async function startBackgroundResponse(input: {
         return;
       }
       beating = false;
-      failure = await consume(await dispatch(), run);
+      failure = await consume(await dispatch(), run, recorder);
     } catch (error) {
       reportFailure(deps, "background_response_failed", plan.id, error);
     } finally {
       clearInterval(heartbeat);
       await run
-        .finish(queued, failure)
+        .finish(queued, failure, input.isStream ? recorder.failureSequence : undefined)
         .catch((error) => reportFailure(deps, "response_store_failed", plan.id, error));
     }
   };

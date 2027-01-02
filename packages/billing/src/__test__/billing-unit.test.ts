@@ -524,13 +524,12 @@ describe("MemoryQuotaGuard", () => {
               cash_atoms: "1000",
               balance_version: "1",
               frozen_debt: false,
-              now_iso: "2026-12-21T00:00:00.000000Z",
               now_ms: "1700000000000",
               epoch_min: "28333333",
             },
           ];
         }
-        if (q.includes("INSERT INTO public.usage_charges")) return [{ id: "chg-1" }];
+        if (q.includes("INSERT INTO public.usage_charges")) return { affectedRows: 1 };
         return [];
       },
       { array: (v: unknown) => v, json: (v: unknown) => v },

@@ -6,10 +6,13 @@ import {
 } from '@gateway/console-ui/lib/money'
 import {
   ceilRational,
+  addRational,
+  ZERO_RATIONAL,
   compileSnapshot,
   evaluateCompiledSnapshotInternal,
   formatRational,
   multiplyRational,
+  normalizeUsageForSnapshot,
   parseRational,
   UNIT_RATIONAL,
   type ExactRational,
@@ -241,16 +244,20 @@ export function evaluateRateCardViaKernel(
   const sanitized = sanitizeUsageForKernel(effectiveCard, input.usage)
   let result: ReturnType<typeof evaluateCompiledSnapshotInternal>
   try {
-    result = evaluateCompiledSnapshotInternal(compiled, sanitized.usage, {
-      collectBreakdown: true,
-      inputCharacters: input.inputCharacters ?? sanitized.inputCharacters,
-      attrs: mergedAttrs,
-      estimatedInputTokens:
-        input.estimatedInputTokens ?? sanitized.estimatedInputTokens,
-      outputBound: input.outputBound ?? sanitized.outputBound,
-      requestMetrics: input.requestMetrics,
-      customMetrics: input.customMetrics,
-    })
+    result = evaluateCompiledSnapshotInternal(
+      compiled,
+      normalizeUsageForSnapshot(compiled, sanitized.usage),
+      {
+        collectBreakdown: true,
+        inputCharacters: input.inputCharacters ?? sanitized.inputCharacters,
+        attrs: mergedAttrs,
+        estimatedInputTokens:
+          input.estimatedInputTokens ?? sanitized.estimatedInputTokens,
+        outputBound: input.outputBound ?? sanitized.outputBound,
+        requestMetrics: input.requestMetrics,
+        customMetrics: input.customMetrics,
+      }
+    )
   } catch {
     return makeUnavailableEstimate(
       currency,
@@ -273,6 +280,8 @@ export function evaluateRateCardViaKernel(
     preModifierAtoms > totalAtoms ? preModifierAtoms - totalAtoms : 0n
 
   const breakdown: CostBreakdownItem[] = []
+  let cumulative = ZERO_RATIONAL
+  let allocated = 0n
   for (const comp of result.components) {
     const compNum = BigInt(comp.numerator)
     if (comp.curve === 'FORMULA' && compNum <= 0n) continue
@@ -280,9 +289,13 @@ export function evaluateRateCardViaKernel(
       numerator: compNum,
       denominator: BigInt(comp.denominator),
     }
-    const atoms = ceilRational(
+    cumulative = addRational(
+      cumulative,
       multiplyRational(compBase, compiled.combinedMultiplier)
     )
+    const rounded = ceilRational(cumulative)
+    const atoms = rounded - allocated
+    allocated = rounded
     const isFormulaTerm = comp.curve === 'FORMULA'
     breakdown.push({
       dimension: comp.dimension,

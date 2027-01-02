@@ -2,7 +2,8 @@ import { ModelError, isPlainObject } from "../../values/errors.ts";
 import { mapResponsesCitationTitles } from "../responses/citations.ts";
 import { createCitationTitleRewrites } from "../shared/citations.ts";
 import { isResponsesTerminalEvent } from "../wire/finish.ts";
-import { copyExact, numberLiteral } from "../wire/json.ts";
+import { responseSequence } from "../responses/sequence.ts";
+import { copyExact } from "../wire/json.ts";
 import { SSEParser, STREAM_TERMINAL_BUFFER_BYTES, createTerminalBuffer } from "../wire/sse.ts";
 import {
   assertByteBudget,
@@ -44,7 +45,6 @@ import {
 const ORDERED_PASSTHROUGH_BYTES = STREAM_TERMINAL_BUFFER_BYTES;
 const MAX_REVIEWED_CHARS = STREAM_TERMINAL_BUFFER_BYTES;
 const MAX_OPEN_PARTS = 4_096;
-const maxSequence = Number.MAX_SAFE_INTEGER - 1_000_000_000;
 const reviewedDeltas = new Set([outputText, refusalText, summaryText, reasoningText]);
 const reasoningDeltas = new Set([summaryText, reasoningText]);
 
@@ -115,12 +115,7 @@ export function createResponsesStreamReview<D extends TextReviewDecision>(
   function orderSequence(body: ObjectValue): number | undefined {
     const value = body.sequence_number;
     if (value === undefined) return undefined;
-    const usable =
-      typeof value === "number" &&
-      value < maxSequence &&
-      Number.isSafeInteger(value) &&
-      numberLiteral(body, "sequence_number") === undefined;
-    const sequence = Math.max(usable ? value : 0, lastSequence + 1);
+    const sequence = responseSequence(body, lastSequence + 1);
     lastSequence = sequence;
     body.sequence_number = sequence;
     return sequence;

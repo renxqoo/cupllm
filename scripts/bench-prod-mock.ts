@@ -1,7 +1,13 @@
+import { settlementFixture } from "./bench-settlement-stream.ts";
+
 const portArg = process.argv.find((a) => a.startsWith("--port="));
 const delayArg = process.argv.find((a) => a.startsWith("--delay-ms="));
 const port = portArg ? Number(portArg.slice("--port=".length)) : 19090;
 const delayMs = delayArg ? Number(delayArg.slice("--delay-ms=".length)) : 0;
+const { inputTokens, intervalMs, prompt } = settlementFixture(
+  process.argv.find((a) => a.startsWith("--input-tokens="))?.split("=")[1],
+  process.argv.find((a) => a.startsWith("--interval-ms="))?.split("=")[1],
+);
 const mixed = process.argv.includes("--mixed");
 
 if (!Number.isInteger(port) || port <= 0 || port > 65535) {
@@ -25,9 +31,9 @@ const CHAT_RESPONSE_BYTES = new TextEncoder().encode(
       },
     ],
     usage: {
-      prompt_tokens: 12,
+      prompt_tokens: inputTokens,
       completion_tokens: 8,
-      total_tokens: 20,
+      total_tokens: inputTokens + 8,
     },
   }),
 );
@@ -45,6 +51,8 @@ const JSON_HEADERS = {
   connection: "keep-alive",
 } as const;
 
+const burst = process.argv.includes("--burst");
+const separateFinish = process.argv.includes("--separate-finish");
 const streamFrames = Array.from("abcdefgh", (content, index) => {
   const frame = (choices: unknown[], usage?: object) =>
     "data: " +
@@ -62,21 +70,32 @@ const streamFrames = Array.from("abcdefgh", (content, index) => {
     {
       index: 0,
       delta: { content, ...(index === 0 ? { role: "assistant" } : {}) },
-      finish_reason: end ? "stop" : null,
+      finish_reason: end && !separateFinish ? "stop" : null,
     },
   ]);
   const trailer = end
-    ? frame([], { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 }) + "data: [DONE]\n\n"
+    ? (separateFinish ? frame([{ index: 0, delta: {}, finish_reason: "stop" }]) : "") +
+      frame([], {
+        prompt_tokens: inputTokens,
+        completion_tokens: 8,
+        total_tokens: inputTokens + 8,
+      }) +
+      "data: [DONE]\n\n"
     : "";
   return new TextEncoder().encode(chunk + trailer);
 });
 
+let hold: ReturnType<typeof Promise.withResolvers<void>>[] | undefined;
+
 function streamAnswer(): Response {
+  const gate = hold ? Promise.withResolvers<void>() : undefined;
+  if (gate) hold!.push(gate);
   let index = 0;
   return new Response(
     new ReadableStream<Uint8Array>({
       async pull(controller) {
-        if (index > 0) await Bun.sleep(4);
+        if (index === 1 && gate) await gate.promise;
+        if (index > 0) await Bun.sleep(intervalMs);
         controller.enqueue(streamFrames[index++]!);
         if (index === streamFrames.length) controller.close();
       },
@@ -91,9 +110,26 @@ const server = Bun.serve({
   idleTimeout: 120,
   async fetch(req: Request): Promise<Response> {
     const url = req.url;
+    if (mixed && req.method === "POST" && url.endsWith("/bench/hold")) {
+      if (hold) return new Response(null, { status: 409 });
+      hold = [];
+      return new Response(null, { status: 204 });
+    }
+    if (mixed && req.method === "POST" && url.endsWith("/bench/release")) {
+      const waiting = hold;
+      hold = undefined;
+      if (!waiting) return new Response(null, { status: 409 });
+      for (const [i, gate] of waiting.entries()) {
+        if (!burst && i && i % 64 === 0) await Bun.sleep(4);
+        gate.resolve();
+      }
+      return new Response(null, { status: 204 });
+    }
     if (req.method === "POST" && url.includes("/chat/completions")) {
       if (mixed) {
-        const body = (await req.json()) as { stream?: boolean };
+        const body = (await req.json()) as { stream?: boolean; messages?: { content: string }[] };
+        if (inputTokens !== 12 && body.messages?.[0]?.content !== prompt)
+          return new Response("Incomplete prompt", { status: 400 });
         if (body.stream) return streamAnswer();
       } else if (req.body) await req.bytes();
       if (delayMs > 0) {

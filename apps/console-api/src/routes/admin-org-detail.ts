@@ -144,6 +144,10 @@ export function registerAdminOrgDetailRoutes(app: Hono<ConsoleEnv>, deps: Consol
           error_count: string;
           input_tokens: string;
           output_tokens: string;
+          cache_read_tokens: string;
+          cache_write_5m_tokens: string;
+          cache_write_1h_tokens: string;
+          cache_write_12h_tokens: string;
           customer_cost_atoms: string;
           refunded_atoms: string;
         }[]
@@ -153,6 +157,10 @@ export function registerAdminOrgDetailRoutes(app: Hono<ConsoleEnv>, deps: Consol
           count(*) FILTER (WHERE status = 'ERROR')::text AS error_count,
           coalesce(sum(input_tokens), 0)::text AS input_tokens,
           coalesce(sum(output_tokens), 0)::text AS output_tokens,
+          coalesce(sum(cache_read_tokens), 0)::text AS cache_read_tokens,
+          coalesce(sum(cache_write_5m_tokens), 0)::text AS cache_write_5m_tokens,
+          coalesce(sum(cache_write_1h_tokens), 0)::text AS cache_write_1h_tokens,
+          coalesce(sum(cache_write_12h_tokens), 0)::text AS cache_write_12h_tokens,
           coalesce(sum(customer_cost_atoms), 0)::text AS customer_cost_atoms,
           coalesce(sum(refunded_atoms), 0)::text AS refunded_atoms
         FROM public.usage_charges
@@ -203,6 +211,10 @@ export function registerAdminOrgDetailRoutes(app: Hono<ConsoleEnv>, deps: Consol
         error_count: usage30dRow?.error_count ?? "0",
         input_tokens: usage30dRow?.input_tokens ?? "0",
         output_tokens: usage30dRow?.output_tokens ?? "0",
+        cache_read_tokens: usage30dRow?.cache_read_tokens ?? "0",
+        cache_write_5m_tokens: usage30dRow?.cache_write_5m_tokens ?? "0",
+        cache_write_1h_tokens: usage30dRow?.cache_write_1h_tokens ?? "0",
+        cache_write_12h_tokens: usage30dRow?.cache_write_12h_tokens ?? "0",
         customer_cost_atoms: customerCostAtoms.toString(),
         refunded_atoms: refundedAtoms.toString(),
         net_cost_atoms: (customerCostAtoms - refundedAtoms).toString(),

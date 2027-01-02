@@ -12,7 +12,7 @@ export const DIM_CW_AGG = 8;
 export const DIM_CW_5M = 16;
 export const DIM_CW_1H = 32;
 export const DIM_REQ = 64;
-export const TEXT_INPUT_MASK = DIM_IN | DIM_CACHED | DIM_CW_AGG | DIM_CW_5M | DIM_CW_1H;
+const TEXT_INPUT_MASK = DIM_IN | DIM_CACHED | DIM_CW_AGG | DIM_CW_5M | DIM_CW_1H;
 
 function dimBit(dim: Dimension): number {
   switch (dim) {
@@ -76,6 +76,7 @@ export type FastLinearTier = {
 export type FastLinearPlan = {
   readonly hasCliff: boolean;
   readonly cliffDriverMask: number;
+  readonly hasTextDriver: Readonly<Record<CacheWriteScope, boolean>>;
   readonly cliffHasAggCw: boolean;
   readonly cliffHasTtlCw: boolean;
   readonly cliffHasUnboundedNonTextDriver: boolean;
@@ -332,9 +333,16 @@ export function getFastLinearPlan(compiled: CompiledSnapshot): FastLinearPlan | 
   const ceilingOf = (dim: Dimension): bigint | null =>
     card.raw.ceilings[dim] !== undefined ? parseNonNegIntFast(card.raw.ceilings[dim]!) : null;
   const hasOutput = (activeMask & DIM_OUT) !== 0;
+  const hasTextDriver = (scope: CacheWriteScope) =>
+    card.cliff !== null && reservableInputDimensions(card.cliff.driver, scope).length > 0;
   const plan: FastLinearPlan = {
     hasCliff: card.cliff !== null,
     cliffDriverMask,
+    hasTextDriver: {
+      none: hasTextDriver("none"),
+      "5m": hasTextDriver("5m"),
+      any: hasTextDriver("any"),
+    },
     cliffHasAggCw: card.cliff?.hasAggregateCacheWrite ?? false,
     cliffHasTtlCw: card.cliff?.hasTtlCacheWrite ?? false,
     cliffHasUnboundedNonTextDriver,

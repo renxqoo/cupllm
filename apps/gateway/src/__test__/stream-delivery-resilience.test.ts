@@ -544,64 +544,242 @@ describe("stream delivery resilience and deterministic acceptance rules", () => 
     expect(o3Charges[0]!.pricingSnapshot?.reported_usage).toBeUndefined();
   });
 
-  test("stream checkpoints suppress retry callbacks when closed or superseded by synchronous save", async () => {
-    let releaseClose!: (value: RequestFailure | undefined) => void;
-    let closeCalls = 0;
-    const closeRetries: number[] = [];
-    const closeStops: RequestFailure[] = [];
-    const closeCheckpoints = createStreamCheckpoints({
-      deps: { config: { holdRenewIntervalMs: 10 } } as never,
-      accounting: {
-        checkpoint: () => {
-          closeCalls += 1;
-          return new Promise<RequestFailure | undefined>((resolve) => {
-            releaseClose = resolve;
-          });
-        },
-      } as never,
-      answer: () => ({}) as never,
-      stop: (failure) => void closeStops.push(failure),
-      onBackgroundRetry: (_failure, count) => void closeRetries.push(count),
-    });
-    closeCheckpoints.notify();
-    await until(() => closeCalls === 1);
-    const closing = closeCheckpoints.close();
-    releaseClose(BILLING_UNAVAILABLE);
-    await closing;
-    expect(closeCalls).toBe(1);
-    expect(closeRetries).toEqual([]);
-    expect(closeStops).toEqual([]);
-
-    let releaseFirst!: (value: RequestFailure | undefined) => void;
-    let saveCalls = 0;
-    const saveRetries: number[] = [];
-    const saveStops: RequestFailure[] = [];
-    const saveCheckpoints = createStreamCheckpoints({
-      deps: { config: { holdRenewIntervalMs: 10 } } as never,
-      accounting: {
-        checkpoint: () => {
-          saveCalls += 1;
-          if (saveCalls === 1) {
-            return new Promise<RequestFailure | undefined>((resolve) => {
-              releaseFirst = resolve;
-            });
-          }
-          return Promise.resolve(BILLING_UNAVAILABLE);
-        },
-      } as never,
-      answer: () => ({}) as never,
-      stop: (failure) => void saveStops.push(failure),
-      onBackgroundRetry: (_failure, count) => void saveRetries.push(count),
-    });
-    saveCheckpoints.notify();
-    await until(() => saveCalls === 1);
-    const saving = saveCheckpoints.save();
-    releaseFirst(BILLING_UNAVAILABLE);
-    expect(await saving).toEqual(BILLING_UNAVAILABLE);
-    await saveCheckpoints.close();
-    expect(saveCalls).toBe(2);
-    expect(saveRetries).toEqual([]);
-    expect(saveStops).toEqual([]);
-    expect(saveCheckpoints.failure()).toEqual(BILLING_UNAVAILABLE);
-  });
+  test.each(["close", "save", "save-error"] as const)(
+    "property: %s supersedes transient background checkpoint retries without hiding an exhausted hold",
+    async (mode) => {
+      for (const background of [undefined, BILLING_UNAVAILABLE, HOLD_EXHAUSTED]) {
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<RequestFailure | undefined>();
+        const retries: number[] = [];
+        const stops: RequestFailure[] = [];
+        const foreground = mode === "save-error" ? BILLING_UNAVAILABLE : undefined;
+        let calls = 0;
+        const checkpoints = createStreamCheckpoints({
+          deps: { config: { holdRenewIntervalMs: 10 } } as never,
+          accounting: {
+            checkpoint: async () => {
+              if (++calls > 1) return foreground;
+              entered.resolve();
+              return release.promise;
+            },
+          } as never,
+          answer: () => ({}) as never,
+          stop: (failure) => void stops.push(failure),
+          onBackgroundRetry: (_failure, count) => void retries.push(count),
+        });
+        checkpoints.notify();
+        await entered.promise;
+        const closing = mode === "close";
+        const exhausted = !closing && background === HOLD_EXHAUSTED;
+        const completed = closing ? checkpoints.close() : checkpoints.save();
+        release.resolve(background);
+        const outcome = await completed;
+        await checkpoints.close();
+        expect(outcome).toEqual(exhausted ? HOLD_EXHAUSTED : foreground);
+        expect(checkpoints.failure()).toEqual(exhausted ? HOLD_EXHAUSTED : foreground);
+        expect(calls).toBe(closing || exhausted ? 1 : 2);
+        expect(retries).toEqual([]);
+        expect(stops).toEqual(exhausted ? [HOLD_EXHAUSTED] : []);
+      }
+    },
+  );
 });
+
+async function resetAfter(
+  parts: Uint8Array[],
+  options: {
+    review?: boolean;
+    rejectSettlement?: boolean;
+    preset?: string;
+    onExtraRead?: () => void;
+    cancel?: () => Promise<void>;
+  } = {},
+) {
+  const fx = makeGatewayUnitFixture({
+    upstreamBaseUrl: "https://upstream.example/v1",
+    secondUpstreamBaseUrl: "https://backup.example/v1",
+    preset: options.preset ?? "openai",
+    piiMode: options.review ? "block" : "off",
+  });
+  try {
+    const charges: SettlementItem[] = [];
+    let calls = 0;
+    let index = 0;
+    const upstream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          const part = parts[index++];
+          if (part) controller.enqueue(part);
+          else {
+            options.onExtraRead?.();
+            controller.error(new Error("Connection reset"));
+          }
+        },
+        cancel() {
+          return options.cancel?.();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const response = await proxyInferenceRequest({
+      deps: {
+        ...fx.deps,
+        transport: {
+          ...fx.deps.transport,
+          tryPrepareDispatchSync: () => null,
+          async fetchFast() {
+            calls++;
+            return {
+              fast: false,
+              response: new Response(upstream, {
+                headers: { "content-type": "text/event-stream" },
+              }),
+            };
+          },
+        },
+        settlementBatcher: {
+          ...fx.deps.settlementBatcher,
+          async submit(item) {
+            charges.push(item);
+            if (options.rejectSettlement) throw new Error("Settlement rejected");
+            return fx.deps.settlementBatcher.submit(item);
+          },
+        },
+      },
+      operation: "chat",
+      request: new Request("http://gw.local/v1/chat/completions", {
+        method: "POST",
+        headers: { authorization: `Bearer ${TEST_RAW_KEY}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          model: fx.model.publicId,
+          messages: [{ role: "user", content: "hi" }],
+          stream: true,
+        }),
+      }),
+    });
+    const text = await response.text();
+    expect(calls).toBe(1);
+    expect(upstream.locked).toBe(false);
+    expect(fx.deps.metrics.renderPrometheus()).toContain("stg_gateway_active_streams 0");
+    expect((await fx.quotaGuard.inspectOrgState(fx.apiKeyRecord.organizationId))?.holdsCount).toBe(
+      0,
+    );
+    expect(charges).toHaveLength(1);
+    return { text, status: response.status, charge: charges[0]! };
+  } finally {
+    fx.close();
+  }
+}
+
+test.each([true, false])(
+  "property: reset after [DONE] retains every byte split of a terminal delta (review=%s)",
+  async (review) => {
+    const wire = Buffer.concat([chunk("完整答案", 5, "stop", 12), DONE]);
+    for (let cut = 1; cut <= wire.length; cut++) {
+      const parts = cut === wire.length ? [wire] : [wire.subarray(0, cut), wire.subarray(cut)];
+      const { status, text, charge } = await resetAfter(parts, { review });
+      const label = `cut=${cut} ${text}`;
+      expect(status, label).toBe(200);
+      expect(text.match(/完整答案/g), label).toEqual(["完整答案"]);
+      expect(text.match(/data: \[DONE\]/g), label).toEqual(["data: [DONE]"]);
+      expect(text, label).not.toContain("event: error");
+      expect(charge.errorCode, label).toBeUndefined();
+      expect(charge, label).toMatchObject({
+        inputTokens: 12n,
+        outputTokens: 5n,
+        customerCostAtoms: 44_000n,
+      });
+    }
+  },
+);
+
+test("a reset after a stop reason loses the answer when the final sentinel is missing", async () => {
+  const { text, charge } = await resetAfter([chunk("finished", 5, "stop", 12)]);
+  expect(text).toContain("finished");
+  expect(text).toContain("data: [DONE]");
+  expect(charge.errorCode).toBeUndefined();
+  expect(charge.customerCostAtoms).toBe(44_000n);
+});
+
+test("a reset after a Gemini trailer keeps the converted answer and trailing usage", async () => {
+  const { text, charge } = await resetAfter(
+    [
+      encode(
+        'data: {"candidates":[{"content":{"parts":[{"text":"final answer"}]},"finishReason":"STOP"}]}\n\n',
+      ),
+      encode(
+        'data: {"usageMetadata":{"promptTokenCount":17,"candidatesTokenCount":11,"totalTokenCount":28}}\n\n',
+      ),
+    ],
+    { preset: "gemini" },
+  );
+  expect(text).toContain("final answer");
+  expect(text).toContain("data: [DONE]");
+  expect(charge).toMatchObject({ inputTokens: 17n, outputTokens: 11n, customerCostAtoms: 78_000n });
+});
+
+test("a transport reset before the protocol ends reports a partial answer", async () => {
+  const { text, charge } = await resetAfter([chunk("partial", 5, null, 12)]);
+  expect(text).toContain("partial");
+  expect(text).toContain("upstream_stream_error");
+  expect(text).not.toContain("[DONE]");
+  expect(charge).toMatchObject({ customerCostAtoms: 44_000n, errorCode: "upstream_stream_error" });
+});
+
+test("a transport reset after [DONE] cannot bypass terminal content review", async () => {
+  const { text, charge } = await resetAfter([chunk("alice@example.com", 5, "stop"), DONE], {
+    review: true,
+  });
+  expect(text).toContain("content_blocked");
+  expect(text).not.toContain("alice@example.com");
+  expect(text).not.toContain("[DONE]");
+  expect(charge.errorCode).toBe("content_blocked");
+});
+
+test("a transport reset after [DONE] cannot release an unsettled terminal delta", async () => {
+  const { text } = await resetAfter([chunk("unsaved", 5, "stop"), DONE], {
+    rejectSettlement: true,
+  });
+  expect(text).toContain("billing_unavailable");
+  expect(text).not.toContain("unsaved");
+  expect(text).not.toContain("[DONE]");
+});
+
+test.each(["same packet", "separate packets", "reviewed"] as const)(
+  "property: %s terminal content settles and reaches the client while upstream cleanup is still pending",
+  async (mode) => {
+    const terminal = chunk("complete", 5, "stop", 12);
+    const parts = mode === "same packet" ? [Buffer.concat([terminal, DONE])] : [terminal, DONE];
+    const cleanup = Promise.withResolvers<void>();
+    let cancelled = false;
+    let readPastEnd = false;
+    let delivered = false;
+    const result = resetAfter(parts, {
+      review: mode === "reviewed",
+      onExtraRead: () => {
+        readPastEnd = true;
+      },
+      cancel: () => {
+        cancelled = true;
+        return cleanup.promise;
+      },
+    });
+    const markDelivered = () => {
+      delivered = true;
+    };
+    void result.then(markDelivered, markDelivered);
+    try {
+      await until(() => delivered);
+      const { text, charge } = await result;
+      expect(readPastEnd).toBe(false);
+      expect(cancelled).toBe(true);
+      expect(text.match(/complete/g)).toEqual(["complete"]);
+      expect(text.match(/data: \[DONE\]/g)).toEqual(["data: [DONE]"]);
+      expect(charge.customerCostAtoms).toBe(44_000n);
+      expect(charge.errorCode).toBeUndefined();
+    } finally {
+      cleanup.resolve();
+      await result;
+    }
+  },
+);

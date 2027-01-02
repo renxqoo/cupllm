@@ -2,13 +2,18 @@ import { type UseQueryResult } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { Amount } from '@gateway/console-ui/display/amount'
 import { StatCard } from '@gateway/console-ui/display/stat-card'
+import { formatCacheWrites } from '@gateway/console-ui/lib/cache-usage'
 import { type CurrencyCatalog } from '@gateway/console-ui/lib/money'
 import { QueryContent } from '@gateway/console-ui/page/query-content'
 import { SectionCard } from '@gateway/console-ui/page/section-card'
 import { type SettlementCurrency } from '@gateway/kernel'
 import { type UsageSummaryResponse } from '@/api/billing'
 import { UsageChart } from '@/components/display/usage-chart'
-import { buildChartPoints, formatUsageCount } from './usage-aggregations'
+import {
+  reportTokenTotal,
+  buildChartPoints,
+  formatUsageCount,
+} from './usage-aggregations'
 
 export function UsageSummarySection({
   summaryQuery,
@@ -82,12 +87,9 @@ export function UsageSummarySection({
                 }
               />
               <StatCard
-                label='输入 / 输出 Token'
-                value={formatUsageCount(
-                  BigInt(summary.totals.input_tokens) +
-                    BigInt(summary.totals.output_tokens)
-                )}
-                hint={`输入 ${formatUsageCount(summary.totals.input_tokens)} · 输出 ${formatUsageCount(summary.totals.output_tokens)}`}
+                label='Token 总量'
+                value={formatUsageCount(reportTokenTotal(summary.totals))}
+                hint={`输入 ${formatUsageCount(summary.totals.input_tokens)} · 输出 ${formatUsageCount(summary.totals.output_tokens)} · 缓存读 ${formatUsageCount(summary.totals.cache_read_tokens)} · ${formatCacheWrites(summary.totals)}`}
               />
               <StatCard
                 label='累计退款'

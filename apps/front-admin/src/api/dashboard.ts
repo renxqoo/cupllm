@@ -107,6 +107,9 @@ export type AnalyticsTimeseriesPoint = {
   input_tokens: string
   output_tokens: string
   cache_read_tokens: string
+  cache_write_5m_tokens: string
+  cache_write_1h_tokens: string
+  cache_write_12h_tokens: string
   reasoning_tokens: string
   supplier_cost_usd_atoms: string
   net_revenue_reporting_atoms: string
@@ -126,6 +129,9 @@ export type AnalyticsBreakdownRow = {
   input_tokens: string
   output_tokens: string
   cache_read_tokens: string
+  cache_write_5m_tokens: string
+  cache_write_1h_tokens: string
+  cache_write_12h_tokens: string
   reasoning_tokens: string
   customer_cost_atoms: string
   refunded_atoms: string
@@ -152,6 +158,10 @@ export type AnalyticsTimeseriesResponse = {
     total_error_count?: string
     input_tokens: string
     output_tokens: string
+    cache_read_tokens: string
+    cache_write_5m_tokens: string
+    cache_write_1h_tokens: string
+    cache_write_12h_tokens: string
     supplier_cost_usd_atoms: string
     net_revenue_reporting_atoms: string
     supplier_cost_reporting_atoms: string

@@ -377,16 +377,16 @@ test.each([128, 256, 512])(
   "disconnect after the protocol completes must not replace final usage with a %i character estimate",
   async (length) => {
     const client = new AbortController();
-    const { ask, checkpoints, charges } = controlled(
-      Buffer.concat([chunk("a".repeat(length), 16), chunk("", 16, "stop"), DONE]),
-      { renewMs: 60_000 },
-    );
+    const first = chunk("a".repeat(length), 15);
+    const body = Buffer.concat([first, chunk("b", 16), chunk("", 16, "stop"), DONE]);
+    const { ask, checkpoints, charges } = controlled(body, { renewMs: 60_000 });
     await withReader(ask({ stream: true }, { signal: client.signal }), async (reader) => {
       expect(await readNext(reader)).toContain("a".repeat(length));
       await until(() => checkpoints.length === 1);
       client.abort();
       await until(() => charges.length === 1);
-      expect([checkpoints[0]?.outputTokens, charges[0]?.outputTokens]).toEqual([16n, 16n]);
+      expect(outputs(checkpoints)).toEqual([16n]);
+      expect(charges[0]).toMatchObject({ outputTokens: 16n, errorCode: "client_aborted" });
     });
   },
 );

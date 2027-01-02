@@ -1,3 +1,5 @@
+import { readJsonObject } from "@gateway/db";
+import { isSettlementCurrency } from "@gateway/kernel";
 import { UUID_RE, type PendingSettlement, type SettlementItem } from "./types.ts";
 
 type AtomField = {
@@ -10,6 +12,7 @@ const INTEGER_FIELDS: Record<AtomField, true> = {
   cacheReadTokens: true,
   cacheWrite5mTokens: true,
   cacheWrite1hTokens: true,
+  cacheWrite12hTokens: true,
   reasoningTokens: true,
   mediaUnits: true,
   customerCostAtoms: true,
@@ -50,6 +53,7 @@ const positions = {
   subsidyAtoms: 25,
   latencyMs: 26,
   errorCode: 27,
+  cacheWrite12hTokens: 28,
 } satisfies Record<StoredField, number>;
 const fields = (Object.keys(positions) as StoredField[]).sort(
   (a, b) => positions[a] - positions[b],
@@ -63,9 +67,7 @@ export type StoredRow = {
   recover_after_ms: string;
 };
 
-function atomText(value: bigint | undefined): string | null {
-  return value === undefined ? null : value.toString();
-}
+const optBig = (value: bigint | undefined) => (value !== undefined ? value.toString() : null);
 
 function packStoredFields(item: SettlementItem): unknown[] {
   return [
@@ -84,19 +86,20 @@ function packStoredFields(item: SettlementItem): unknown[] {
     item.responseId ?? null,
     item.ttftMs ?? null,
     item.pricingSnapshot ?? null,
-    atomText(item.inputTokens),
-    atomText(item.outputTokens),
-    atomText(item.cacheReadTokens),
-    atomText(item.cacheWrite5mTokens),
-    atomText(item.cacheWrite1hTokens),
-    atomText(item.reasoningTokens),
-    atomText(item.mediaUnits),
+    optBig(item.inputTokens),
+    optBig(item.outputTokens),
+    optBig(item.cacheReadTokens),
+    optBig(item.cacheWrite5mTokens),
+    optBig(item.cacheWrite1hTokens),
+    optBig(item.reasoningTokens),
+    optBig(item.mediaUnits),
     item.customerCostAtoms.toString(),
-    atomText(item.supplierCostAtoms),
-    atomText(item.supplierCostUsdAtoms),
-    atomText(item.subsidyAtoms),
+    optBig(item.supplierCostAtoms),
+    optBig(item.supplierCostUsdAtoms),
+    optBig(item.subsidyAtoms),
     item.latencyMs ?? null,
     item.errorCode ?? null,
+    optBig(item.cacheWrite12hTokens),
   ];
 }
 
@@ -120,19 +123,20 @@ function packFullItem(item: SettlementItem): unknown[] {
     item.responseId ?? null,
     item.ttftMs ?? null,
     item.pricingSnapshot ?? null,
-    atomText(item.inputTokens),
-    atomText(item.outputTokens),
-    atomText(item.cacheReadTokens),
-    atomText(item.cacheWrite5mTokens),
-    atomText(item.cacheWrite1hTokens),
-    atomText(item.reasoningTokens),
-    atomText(item.mediaUnits),
+    optBig(item.inputTokens),
+    optBig(item.outputTokens),
+    optBig(item.cacheReadTokens),
+    optBig(item.cacheWrite5mTokens),
+    optBig(item.cacheWrite1hTokens),
+    optBig(item.reasoningTokens),
+    optBig(item.mediaUnits),
     item.customerCostAtoms.toString(),
-    atomText(item.supplierCostAtoms),
-    atomText(item.supplierCostUsdAtoms),
-    atomText(item.subsidyAtoms),
+    optBig(item.supplierCostAtoms),
+    optBig(item.supplierCostUsdAtoms),
+    optBig(item.subsidyAtoms),
     item.latencyMs ?? null,
     item.errorCode ?? null,
+    optBig(item.cacheWrite12hTokens),
   ];
 }
 
@@ -184,7 +188,7 @@ function unpack(values: unknown): SettlementItem {
   if (id !== null && typeof id !== "string") throw new Error("Invalid settlement owner");
   const item: Record<string, unknown> = { requestId, organizationId };
   if (id !== null) item.id = id;
-  for (let i = 0; i < fields.length; i++)
+  for (let i = 0; i < values.length - 3; i++)
     if (values[i + 3] !== null) item[fields[i]!] = values[i + 3];
   return item as SettlementItem;
 }
@@ -201,7 +205,9 @@ function readRow(row: StoredRow) {
 export function decodeSettlement(requestId: string, raw: string | StoredRow): PendingSettlement {
   const entry = (typeof raw === "string" ? JSON.parse(raw) : readRow(raw)) as
     (Partial<PendingSettlement> & { stream?: string }) | null;
-  const item = Array.isArray(entry?.item) ? unpack(entry.item) : entry?.item;
+  const stored = entry?.item;
+  const prior = typeof raw === "string" && (!Array.isArray(stored) || stored.length === 31);
+  const item = Array.isArray(stored) ? unpack(prior ? [...stored, null] : stored) : stored;
   if (item) {
     for (let i = 0; i < INTEGER_FIELD_KEYS.length; i++) {
       const field = INTEGER_FIELD_KEYS[i]!;
@@ -211,12 +217,34 @@ export function decodeSettlement(requestId: string, raw: string | StoredRow): Pe
         throw new Error("Invalid settlement quantity");
       item[field] = BigInt(value);
     }
+    if (prior && item.cacheWrite12hTokens === undefined && !item.cacheWrite1hTokens) {
+      const usage = readJsonObject(item.pricingSnapshot?.usage);
+      const long = usage?.cache_write_12h_tokens;
+      if (
+        item.cacheWrite5mTokens !== undefined &&
+        usage?.cache_write_tokens === String(item.cacheWrite5mTokens) &&
+        typeof long === "string" &&
+        isDigits(long) &&
+        BigInt(long) <= item.cacheWrite5mTokens &&
+        usage.cache_write_5m_tokens === undefined &&
+        usage.cache_write_1h_tokens === undefined
+      ) {
+        item.cacheWrite12hTokens = BigInt(long);
+        item.cacheWrite5mTokens -= item.cacheWrite12hTokens;
+      }
+    }
   }
   if (
     item?.requestId !== requestId ||
     !UUID_RE.test(requestId) ||
     typeof item.organizationId !== "string" ||
     !UUID_RE.test(item.organizationId) ||
+    typeof item.modelId !== "string" ||
+    !UUID_RE.test(item.modelId) ||
+    typeof item.operation !== "string" ||
+    !item.operation.trim() ||
+    (item.status !== "SETTLED" && item.status !== "ERROR") ||
+    !isSettlementCurrency(item.customerCurrency) ||
     typeof item.customerCostAtoms !== "bigint" ||
     typeof entry?.recoverAfterMs !== "number" ||
     !Number.isSafeInteger(entry.recoverAfterMs)

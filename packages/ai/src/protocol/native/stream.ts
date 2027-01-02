@@ -14,6 +14,7 @@ import { assertSafeFieldPath } from "../../provider/guards.ts";
 import { isPlainObject } from "../../values/errors.ts";
 import { type Protocol, type Usage, type UsageCachePartition } from "../../values/vocabulary.ts";
 
+const MAX_SPLIT_CHAT_EVENT_CHARS = 64 * 1024;
 const passthroughEncoder = new TextEncoder();
 const EMPTY_OBJECT: Record<string, unknown> = Object.freeze({});
 
@@ -88,9 +89,57 @@ function isCanonicalPassthroughWire(event: SSEEvent): boolean {
   );
 }
 
+export function splitChatTerminalText(
+  event: SSEEvent,
+  body: Record<string, unknown>,
+  model: string,
+): [Uint8Array, Uint8Array] | undefined {
+  if (
+    event.event !== "message" ||
+    event.id ||
+    event.repaired ||
+    event.stray ||
+    event.data.length > MAX_SPLIT_CHAT_EVENT_CHARS ||
+    !isCanonicalPassthroughWire(event) ||
+    body.object !== "chat.completion.chunk" ||
+    typeof body.id !== "string" ||
+    !body.id ||
+    typeof body.model !== "string" ||
+    !body.model ||
+    typeof body.created !== "number" ||
+    body.created < 0 ||
+    !Number.isSafeInteger(body.created) ||
+    !Array.isArray(body.choices) ||
+    body.choices.length !== 1 ||
+    Object.keys(body).length !== 5
+  )
+    return;
+  const choice = body.choices[0];
+  if (
+    !isPlainObject(choice) ||
+    choice.index !== 0 ||
+    choice.finish_reason !== "stop" ||
+    !isPlainObject(choice.delta) ||
+    Object.keys(choice).length !== 3
+  )
+    return;
+  const { delta } = choice;
+  if (
+    typeof delta.content !== "string" ||
+    !delta.content ||
+    (delta.role !== undefined && delta.role !== "assistant") ||
+    Object.keys(delta).length !== (delta.role === undefined ? 1 : 2)
+  )
+    return;
+  return [
+    encodeSSE({ ...body, model, choices: [{ ...choice, finish_reason: null }] }),
+    encodeSSE({ ...body, model, choices: [{ ...choice, delta: {} }] }),
+  ];
+}
+
 export type SameProtocolEventOptions = {
   chatCreated?: number | undefined;
-  assignSequenceNumber?: ((current: unknown) => number | undefined) | undefined;
+  assignSequenceNumber?: ((body: Record<string, unknown>) => number) | undefined;
 };
 
 export function encodeSameProtocolEvent(
@@ -126,8 +175,8 @@ export function encodeSameProtocolEvent(
     }
   }
   if (source === "responses" && options?.assignSequenceNumber) {
-    const assigned = options.assignSequenceNumber(body.sequence_number);
-    if (assigned !== undefined) {
+    const assigned = options.assignSequenceNumber(body);
+    if (assigned !== body.sequence_number) {
       body.sequence_number = assigned;
       modified = true;
     }

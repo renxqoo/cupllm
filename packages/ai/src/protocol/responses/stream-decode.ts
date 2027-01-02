@@ -11,7 +11,7 @@ import {
 } from "./stream-tools.ts";
 import { isResponsesTerminalEvent } from "../wire/finish.ts";
 import { readUnknownText } from "../wire/conversation-text.ts";
-import { observePlaintext } from "../usage/plaintext.ts";
+import { createTextFields, observePlaintext } from "../usage/plaintext.ts";
 import { readSearchQuery } from "../shared/citations.ts";
 import type { StreamDecoder, StreamDecoderContext, StreamDelta } from "../ir/stream.ts";
 
@@ -33,6 +33,7 @@ export function createResponsesStreamDecoder({
   adaptations,
 }: StreamDecoderContext): StreamDecoder {
   const convert = sink !== undefined;
+  const fields = createTextFields(2 * 4_096 + Math.floor(maxAggregate / 32));
   let content: ResponsesStreamContent | undefined;
   let toolArguments: ResponsesToolArguments | undefined;
   let namedCustomTool = false;
@@ -48,14 +49,15 @@ export function createResponsesStreamDecoder({
 
   const observeContent: Parameters<ResponsesStreamContent["consume"]>[3] = (
     delta,
-    _part,
-    _kind,
+    part,
+    kind,
     render = true,
   ) => {
     if (delta.type === "reasoning") frameAddsThought = true;
     else frameHasSourceText = true;
-    observePlaintext(observed, delta.text);
-    if (render) framePushDelta(delta);
+    const textField = fields.get(`${kind ?? delta.type}:${delta.index}:${part}`);
+    observePlaintext(observed, delta.text, textField);
+    if (render) framePushDelta({ ...delta, textField });
   };
 
   const observeTool = (
@@ -63,37 +65,39 @@ export function createResponsesStreamDecoder({
     frame: ResponsesToolFrame,
     terminalSnapshot = false,
   ) => {
-    toolArguments ??= new ResponsesToolArguments(maxAggregate, adaptations);
-    const argumentsByIndex = toolArguments;
-    const outputIndex = argumentsByIndex.place(reportedIndex, frame, terminalSnapshot);
+    toolArguments ??= new ResponsesToolArguments(maxAggregate, adaptations, convert);
+    const {
+      index: outputIndex,
+      id,
+      addition,
+      initial,
+      startsTool,
+      conflict,
+    } = toolArguments.observe(reportedIndex, frame, terminalSnapshot);
     const tool = sink?.tool(outputIndex);
-    const { addition, full, startsTool, alreadyClosed } = argumentsByIndex.observe(
-      outputIndex,
-      frame,
-      convert,
-    );
     if (frame.kind === "close" && frame.incomplete) (frameTruncatedTools ??= []).push(outputIndex);
     if (
       tool &&
       frame.kind === "close" &&
-      ((frame.id && frame.id !== tool.id) ||
+      ((frame.id && tool.id && frame.id !== tool.id) ||
         (frame.name && (toolNames?.get(frame.name) ?? frame.name) !== tool.name) ||
-        (alreadyClosed && frame.arguments !== tool.args) ||
-        (terminalSnapshot && !frame.arguments.startsWith(tool.args)))
+        conflict)
     )
       adaptations.add("tool_identity");
     frameHasNamedTool ||= Boolean(frame.name?.trim());
     if (startsTool) observePlaintext(observed, frame.name ?? "");
-    observePlaintext(observed, addition);
-    if (startsTool || (tool && addition)) {
+    if (addition) observePlaintext(observed, addition, fields.get(outputIndex));
+    const bindId = !tool?.id && id;
+    if (startsTool || (tool && (addition || bindId))) {
       framePushDelta({
         type: "tool",
         index: outputIndex,
-        text: tool ? addition : full,
-        ...(!tool && frame.id !== undefined ? { id: frame.id } : {}),
+        text: tool ? addition : initial,
+        ...(bindId ? { id } : {}),
         ...(!tool && frame.name !== undefined ? { name: frame.name } : {}),
       });
     }
+    return outputIndex;
   };
 
   const observeItem = (outputIndex: number, item: Record<string, unknown>) => {
@@ -157,13 +161,12 @@ export function createResponsesStreamDecoder({
       ));
       lanes.consume(rawType, body, index, observeContent);
       const toolFrame = readResponsesToolFrame(rawType, body);
-      if (toolFrame) observeTool(index, toolFrame);
-      else if (
-        rawType === "response.output_item.done" &&
-        body.item === undefined &&
-        sink?.tool(index)
-      ) {
-        toolArguments?.close(index);
+      let closedBlock: number | undefined;
+      if (toolFrame) {
+        const slot = observeTool(index, toolFrame);
+        if (toolFrame.kind === "close") closedBlock = slot;
+      } else if (rawType === "response.output_item.done" && body.item === undefined) {
+        closedBlock = toolArguments?.closeMarker(readIndex(body.output_index ?? body.index), body);
       } else if (
         rawType === "response.output_item.added" ||
         (rawType === "response.output_item.done" && body.item !== undefined)
@@ -173,6 +176,7 @@ export function createResponsesStreamDecoder({
       if (responsesTerminal) {
         const { output } = optionalObject(body.response);
         const items: unknown[] = Array.isArray(output) ? output : [];
+        toolArguments?.reserveFinal(items);
         for (let outputIndex = 0; outputIndex < items.length; outputIndex++) {
           const item = optionalObject(items[outputIndex]);
           const frame = readResponsesToolFrame("response.output_item.done", { item });
@@ -205,9 +209,7 @@ export function createResponsesStreamDecoder({
         addsThought: frameAddsThought,
         finish: endsIncomplete(rawType, body) ? responsesIncompleteFinish(body) : undefined,
         ...(frameTruncatedTools ? { truncatedTools: frameTruncatedTools } : {}),
-        ...(rawType === "response.output_item.done"
-          ? { closedBlock: readIndex(body.index ?? body.output_index) }
-          : {}),
+        ...(closedBlock !== undefined && { closedBlock }),
       };
     },
   };

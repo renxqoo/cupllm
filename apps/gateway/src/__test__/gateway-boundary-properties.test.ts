@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { parseClientJson, parseProviderJson } from "@gateway/ai";
 import { readStartingAfter } from "../background-responses.ts";
 import { classifyUpstreamRefusal } from "../inference/attempt/lifecycle.ts";
 import {
@@ -298,6 +299,18 @@ describe("Gateway boundary hardening properties and regressions", () => {
     },
   );
 
+  test.each(["0.000000000000000001", "5.000000000000000001", "9007199254740.993"])(
+    "property: fallback video usage preserves %s seconds from the response or request",
+    (seconds) => {
+      const response = parseProviderJson(`{"seconds":${seconds}}`) as Record<string, unknown>;
+      const request = parseClientJson(`{"duration":${seconds}}`) as Record<string, unknown>;
+      expect(videoDurationFields(undefined, response, { seconds: 42 }, true).video_seconds).toBe(
+        seconds,
+      );
+      expect(videoDurationFields(undefined, {}, request, true).video_seconds).toBe(seconds);
+    },
+  );
+
   test("symptom: falsy video seconds, invalid starting_after, moderation segmented hold, and out-of-range file metadata bypass guards", async () => {
     expect(
       videoDurationFields(undefined, { seconds: "" }, { seconds: 0, duration: "6.5" }, true),
@@ -532,3 +545,41 @@ describe("Gateway boundary hardening properties and regressions", () => {
     },
   );
 });
+
+test.each([4096, 65536])(
+  "property: upstream error prefix at %i bytes reaches fallback before cancellation completes",
+  async (limit) => {
+    for (const extra of [0, 1]) {
+      const cancel = Promise.withResolvers<void>();
+      const cleanup = Promise.withResolvers<void>();
+      const bytes = new Uint8Array(limit + extra).fill(65);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(bytes);
+        },
+        cancel() {
+          cancel.resolve();
+          return cleanup.promise;
+        },
+      });
+      const pending = readUpstreamError(
+        { fast: false, response: new Response(stream, { status: 502 }) },
+        limit,
+        new AbortController().signal,
+      );
+      try {
+        await cancel.promise;
+        const prefix = await Promise.race([
+          pending,
+          new Promise<null>((resolve) => setImmediate(resolve, null)),
+        ]);
+        expect(prefix?.byteLength).toBe(limit);
+        expect(prefix).toEqual(bytes.subarray(0, limit));
+        expect(stream.locked).toBe(false);
+      } finally {
+        cleanup.resolve();
+        await pending;
+      }
+    }
+  },
+);

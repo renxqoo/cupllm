@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { RedisClient } from "bun";
-import { BILLING_LUA_SCRIPTS, createRedisQuotaGuard } from "../index.ts";
+import { BILLING_LUA_SCRIPTS, createRedisQuotaGuard, QuotaUnavailableError } from "../index.ts";
 import { makeKeySnap, makeOrgSnap, startTestRedis, type TestRedis } from "./redis-fixture.ts";
 
 let redis: TestRedis | null = null;
@@ -38,7 +38,130 @@ afterAll(async () => {
 });
 
 describe("Cross-org Redis multi-org batching and fast checkpoint matching", () => {
-  test("cross-org RESERVE_MULTI and cross-lane SYNC_SETTLE_MULTI execute in single EVALSHA calls with exact per-org isolation", async () => {
+  test("property: unlimited neighbors never inherit RPM or TPM counters from a limited request", async () => {
+    const guard = createRedisQuotaGuard(redisUrl, { keyPrefix: "mixed-rate" });
+    try {
+      for (let first = 0; first < 256; first += 32) {
+        const tenants = Array.from({ length: 32 }, (_, i) => ({
+          organizationId: nextOrgId(),
+          apiKeyId: nextKeyId(first + i),
+          modelId: "model",
+          mask: first + i,
+        }));
+        await Promise.all(
+          tenants.map((t) => guard.syncBalance(makeOrgSnap(t.organizationId, 1000n, 1n))),
+        );
+        const requests = tenants.flatMap(({ mask, ...scope }) =>
+          [0, mask, 0, mask, mask].map((m, index) => ({
+            ...scope,
+            requestId: `mixed-${mask}-${index}`,
+            maxEstAtoms: 1n,
+            estTokens: 2n,
+            orgRpmLimit: m & 1 ? 2 : 0,
+            rpmLimit: m & 2 ? 2 : 0,
+            orgModelRpmLimit: m & 4 ? 2 : 0,
+            keyModelRpmLimit: m & 8 ? 2 : 0,
+            orgTpmLimit: m & 16 ? 4n : 0n,
+            tpmLimit: m & 32 ? 4n : 0n,
+            orgModelTpmLimit: m & 64 ? 4n : 0n,
+            keyModelTpmLimit: m & 128 ? 4n : 0n,
+          })),
+        );
+        const results = await Promise.all(requests.map((req) => guard.reserve(req)));
+        for (const [i, { mask }] of tenants.entries()) {
+          const [before, limited, after, second, repeat] = results.slice(i * 5, i * 5 + 5);
+          expect(
+            [before?.status, limited?.status, after?.status, second?.status],
+            String(mask),
+          ).toEqual(["OK", "OK", "OK", "OK"]);
+          if (
+            before?.status !== "OK" ||
+            limited?.status !== "OK" ||
+            after?.status !== "OK" ||
+            second?.status !== "OK"
+          )
+            throw new Error(String(mask));
+          expect([before.rateLimit, after.rateLimit], String(mask)).toEqual([undefined, undefined]);
+          expect(
+            [limited.rateLimit?.requests?.remaining, limited.rateLimit?.tokens?.remaining],
+            String(mask),
+          ).toEqual([mask & 15 ? 1 : undefined, mask & 240 ? 2 : undefined]);
+          expect(
+            [second.rateLimit?.requests?.remaining, second.rateLimit?.tokens?.remaining],
+            String(mask),
+          ).toEqual([mask & 15 ? 0 : undefined, mask & 240 ? 0 : undefined]);
+          expect(repeat, String(mask)).toMatchObject(
+            mask
+              ? { status: "REJECT", reason: mask & 15 ? "RATE_LIMIT_RPM" : "RATE_LIMIT_TPM" }
+              : { status: "OK" },
+          );
+        }
+      }
+    } finally {
+      await guard.close();
+    }
+  });
+
+  test("property: interrupted finalization cannot release a neighboring hold on settlement retry", async () => {
+    const prefix = "retry-hold";
+    const guard = createRedisQuotaGuard(redisUrl, { keyPrefix: prefix });
+    try {
+      for (const cost of [0n, 1n, 99n, 100n]) {
+        const organizationId = nextOrgId();
+        const apiKeyId = nextKeyId(800 + Number(cost));
+        const requestId = nextOrgId();
+        const counter = `${prefix}:conc:key:${apiKeyId}`;
+        await guard.syncBalance(makeOrgSnap(organizationId, 1000n, 1n));
+        for (const [id, amount] of [
+          [requestId, 100n],
+          [nextOrgId(), 137n],
+        ] as const) {
+          expect(
+            (
+              await guard.reserve({
+                organizationId,
+                apiKeyId,
+                requestId: id,
+                maxEstAtoms: amount,
+                keyMaxConcurrency: 2,
+              })
+            ).status,
+          ).toBe("OK");
+        }
+        await rawRedis!.send("RENAME", [counter, counter + ":saved"]);
+        await rawRedis!.send("SET", [counter, "invalid"]);
+        const item = {
+          id: requestId,
+          requestId,
+          organizationId,
+          apiKeyId,
+          modelId: nextOrgId(),
+          operation: "chat",
+          status: "SETTLED",
+          customerCurrency: "USD",
+          customerCostAtoms: cost,
+          createdAt: new Date().toISOString(),
+        } as const;
+        await expect(guard.settlementJournal!.record([item], Date.now() + 30000)).rejects.toThrow(
+          QuotaUnavailableError,
+        );
+        await rawRedis!.send("RENAME", [counter + ":saved", counter]);
+        await guard.syncSettleBatch([
+          { organizationId, requestId, orgBalance: makeOrgSnap(organizationId, 1000n - cost, 2n) },
+        ]);
+        expect(await guard.inspectOrgState(organizationId), String(cost)).toMatchObject({
+          reservedAtoms: 137n,
+          inflight: 1,
+          holdsCount: 1,
+        });
+        expect(await rawRedis!.send("GET", [counter])).toBe("1");
+      }
+    } finally {
+      await guard.close();
+    }
+  });
+
+  test("cross-org RESERVE_MULTI and cross-lane SYNC_SETTLE_MULTI preserve isolation and batch boundaries when callers reuse arrays", async () => {
     const prefix = "stg_multi_org";
     const qg = createRedisQuotaGuard(redisUrl, { keyPrefix: prefix, defaultGwId: "gw-multi" });
     try {
@@ -186,7 +309,10 @@ describe("Cross-org Redis multi-org batching and fast checkpoint matching", () =
           ];
         }),
       );
-      const laneResults = await Promise.all(laneBatches.map((batch) => qg.syncSettleBatch(batch)));
+      const syncing = laneBatches.map((batch) => qg.syncSettleBatch(batch));
+      laneBatches[0]!.length = 0;
+      const laneResults = await Promise.all(syncing);
+      expect(laneResults.map((batch) => batch.length)).toEqual([4, 4, 4, 2]);
       expect((await countEvalAndSha()) - beforeSync).toBe(1);
 
       for (const batchRes of laneResults) {
@@ -348,6 +474,52 @@ describe("Cross-org Redis multi-org batching and fast checkpoint matching", () =
     }
   });
 
+  test("property: concurrent reservations split across adjacent event-loop turns share one Redis operation", async () => {
+    for (const [first, last] of [
+      [2, 1],
+      [8, 42],
+      [31, 19],
+      [128, 128],
+    ] as const) {
+      const batches: number[] = [];
+      const client = {
+        connected: true,
+        async send(command: string, args: readonly (string | number)[]) {
+          if (command !== "EVALSHA" || args[0] !== BILLING_LUA_SCRIPTS.RESERVE_BATCH.sha1)
+            throw new Error("Unexpected Redis operation");
+          const count = Number(args[9]);
+          batches.push(count);
+          return Array.from({ length: count }, (_, i) =>
+            i % 2 === 0
+              ? ["OK", "", "1700000000000", "1", "1", "", "0"]
+              : ["REJECT", "INSUFFICIENT_BALANCE", "1700000000000", "1", "1"],
+          );
+        },
+      } as unknown as RedisClient;
+      const guard = createRedisQuotaGuard(client);
+      const organizationId = nextOrgId();
+      const reserve = (n: number, offset: number) =>
+        Array.from({ length: n }, (_, i) =>
+          guard.reserve({
+            organizationId,
+            requestId: "r-" + (i + offset),
+            maxEstAtoms: 1n,
+          }),
+        );
+      try {
+        const head = reserve(first, 0);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const results = await Promise.all([...head, ...reserve(last, first)]);
+        expect(batches, `${first}+${last}`).toEqual([first + last]);
+        expect(results.map((r) => r.status)).toEqual(
+          Array.from({ length: first + last }, (_, i) => (i % 2 === 0 ? "OK" : "REJECT")),
+        );
+      } finally {
+        await guard.close();
+      }
+    }
+  });
+
   test("in-flight backpressure coalesces staggered reserves and syncSettleBatch calls and close rejects queued items cleanly", async () => {
     const orgA = nextOrgId();
     const orgB = nextOrgId();
@@ -357,8 +529,8 @@ describe("Cross-org Redis multi-org batching and fast checkpoint matching", () =
       connect: async () => undefined,
       close: () => undefined,
       send: (cmd: string, args: readonly (string | number)[]) => {
-        if (cmd !== "EVALSHA") return Promise.resolve(null);
-        const sha = String(args[0]);
+        if (cmd !== "EVALSHA" && cmd !== "EVAL") return Promise.resolve(null);
+        const sha = cmd === "EVAL" ? Bun.SHA1.hash(String(args[0]), "hex") : String(args[0]);
         const deferred = Promise.withResolvers<unknown>();
         gates.push({
           sha,

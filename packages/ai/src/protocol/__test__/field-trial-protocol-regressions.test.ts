@@ -121,111 +121,131 @@ describe("Field-trial protocol and metering regressions", () => {
     }
   });
 
-  test("symptom: resolveOutputReservationBounds allows requested max output tokens exceeding model hardModelOutputLimit while clamping reservation cap", () => {
-    for (const [op, body, field] of [
-      ["chat", { max_tokens: 1_000_000 }, "max_tokens"],
-      ["chat", { max_completion_tokens: 1_000_000 }, "max_completion_tokens"],
-      ["responses", { max_output_tokens: 1_000_000 }, "max_output_tokens"],
-      ["messages", { max_tokens: 1_000_000 }, "max_tokens"],
-      [
-        "gemini",
-        { generationConfig: { maxOutputTokens: 1_000_000 } },
+  const messages = [{ role: "user", content: "hi" }];
+  for (const { provider, operation, body, fields } of [
+    {
+      provider: makeProvider("openai_chat", "openai", "/v1/chat/completions"),
+      operation: "chat",
+      body: { model: "m1", messages },
+      fields: ["max_tokens", "max_completion_tokens"],
+    },
+    {
+      provider: makeProvider("openai_responses", "openai", "/v1/responses"),
+      operation: "responses",
+      body: { model: "m1", input: "hi" },
+      fields: ["max_output_tokens"],
+    },
+    {
+      provider: makeProvider("anthropic_messages", "anthropic", "/v1/messages"),
+      operation: "messages",
+      body: { model: "m1", messages },
+      fields: ["max_tokens"],
+    },
+    {
+      provider: makeProvider("gemini", "gemini", "/v1beta/models/${encoded_model}:generateContent"),
+      operation: "gemini",
+      body: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+      fields: [
         "generationConfig.maxOutputTokens",
+        "generationConfig.max_output_tokens",
+        "generation_config.maxOutputTokens",
+        "generation_config.max_output_tokens",
       ],
-      ["completions", { max_tokens: 1_000_000 }, "max_tokens"],
-    ] as const) {
-      expect(() => resolveOutputReservationBounds(body, op, 1_024, 0, 16_384)).toThrow(
-        expect.objectContaining({
-          status: 400,
-          code: "invalid_request",
-          message: `Requested ${field} (1000000) exceeds model max_output_tokens (16384)`,
-        }),
-      );
-    }
+    },
+    {
+      provider: makeProvider("openai_chat", "openai", "/v1/completions"),
+      operation: "completions",
+      body: { model: "m1", prompt: "hi" },
+      fields: ["max_tokens"],
+    },
+  ] as const) {
+    for (const field of fields) {
+      const [outer, inner] = field.split(".");
+      function withLimit(requested: number) {
+        return { ...body, [outer!]: inner ? { [inner]: requested } : requested };
+      }
 
-    const clampedByCap = resolveOutputReservationBounds(
-      { max_tokens: 16_384 },
-      "chat",
-      1_024,
-      0,
-      32_768,
-    );
-    expect(clampedByCap).toEqual({ outputBound: 1_024, maxOutputBound: 1_024 });
-  });
+      test(`regression: ${operation} ${field} above model limit must fail even with a lower reservation cap`, () => {
+        for (const requested of [16_385, 1_000_000]) {
+          expect(() =>
+            resolveOutputReservationBounds(withLimit(requested), operation, 1_024, 0, 16_384),
+          ).toThrow(
+            expect.objectContaining({
+              status: 400,
+              code: "invalid_request",
+              message: `Requested ${field} (${requested}) exceeds model max_output_tokens (16384)`,
+            }),
+          );
+        }
+      });
 
-  test("symptom: prepareUpstreamRequest fails to clamp explicit outbound output limits across chat, responses, messages, gemini, and completions", async () => {
-    const controller = new AbortController();
-    const cases = [
-      {
-        provider: makeProvider("openai_chat", "openai", "/v1/chat/completions"),
-        operation: "chat" as const,
-        clientBody: { model: "m1", messages: [{ role: "user", content: "hi" }], max_tokens: 4000 },
-        check: (parsed: Record<string, unknown>) => expect(parsed.max_tokens).toBe(120),
-      },
-      {
-        provider: makeProvider("openai_chat", "openai", "/v1/chat/completions"),
-        operation: "chat" as const,
-        clientBody: {
-          model: "m1",
-          messages: [{ role: "user", content: "hi" }],
-          max_completion_tokens: 4000,
-        },
-        check: (parsed: Record<string, unknown>) => expect(parsed.max_completion_tokens).toBe(120),
-      },
-      {
-        provider: makeProvider("openai_responses", "openai", "/v1/responses"),
-        operation: "responses" as const,
-        clientBody: { model: "m1", input: "hi", max_output_tokens: 4000 },
-        check: (parsed: Record<string, unknown>) => expect(parsed.max_output_tokens).toBe(120),
-      },
-      {
-        provider: makeProvider("anthropic_messages", "anthropic", "/v1/messages"),
-        operation: "messages" as const,
-        clientBody: { model: "m1", messages: [{ role: "user", content: "hi" }], max_tokens: 4000 },
-        check: (parsed: Record<string, unknown>) => expect(parsed.max_tokens).toBe(120),
-      },
-      {
-        provider: makeProvider(
-          "gemini",
-          "gemini",
-          "/v1beta/models/${encoded_model}:generateContent",
-        ),
-        operation: "gemini" as const,
-        clientBody: {
-          contents: [{ role: "user", parts: [{ text: "hi" }] }],
-          generationConfig: { maxOutputTokens: 4000 },
-        },
-        check: (parsed: Record<string, unknown>) =>
-          expect((parsed.generationConfig as Record<string, unknown>).maxOutputTokens).toBe(120),
-      },
-      {
-        provider: makeProvider("openai_chat", "openai", "/v1/completions"),
-        operation: "completions" as const,
-        clientBody: { model: "m1", prompt: "hi", max_tokens: 4000 },
-        check: (parsed: Record<string, unknown>) => expect(parsed.max_tokens).toBe(120),
-      },
-    ];
-    for (const c of cases) {
-      const binding = compileProviderBinding(c.provider, {
-        baseUrl: "https://upstream.example.test",
-        upstreamModel: "m1",
-        channelAdapterConfig: undefined,
-        routeAdapterOverrides: undefined,
-        requestPolicy: undefined,
+      test(`regression: ${operation} ${field} at or below the model limit respects the reservation cap`, () => {
+        for (const [requested, modelLimit, expected] of [
+          [1, 16_384, 1],
+          [1_023, 16_384, 1_023],
+          [1_024, 16_384, 1_024],
+          [1_025, 16_384, 1_024],
+          [16_383, 16_384, 1_024],
+          [16_384, 16_384, 1_024],
+          [16_384, 32_768, 1_024],
+        ] as const) {
+          const bounds = resolveOutputReservationBounds(
+            withLimit(requested),
+            operation,
+            1_024,
+            0,
+            modelLimit,
+          );
+          expect(bounds, `requested=${requested}, modelLimit=${modelLimit}`).toEqual({
+            outputBound: expected,
+            maxOutputBound: expected,
+          });
+        }
       });
-      const prepared = await prepareUpstreamRequest({
-        binding,
-        signer,
-        operation: c.operation,
-        clientBody: c.clientBody,
-        outputBound: 120,
-        isStream: false,
-        signal: controller.signal,
+
+      test(`regression: outbound ${operation} ${field} is capped without raising smaller limits`, async () => {
+        const binding = compileProviderBinding(provider, {
+          baseUrl: "https://upstream.example.test",
+          upstreamModel: "m1",
+          channelAdapterConfig: undefined,
+          routeAdapterOverrides: undefined,
+          requestPolicy: undefined,
+        });
+        for (const [requested, expected] of [
+          [1, 1],
+          [119, 119],
+          [120, 120],
+          [121, 120],
+          [4_000, 120],
+        ] as const) {
+          const prepared = await prepareUpstreamRequest({
+            binding,
+            signer,
+            operation,
+            clientBody: withLimit(requested),
+            outputBound: 120,
+            isStream: false,
+            signal: new AbortController().signal,
+          });
+          const parsed = JSON.parse(String(prepared.body)) as Record<string, unknown>;
+          const emitted = fields.filter((path) => {
+            const [key, child] = path.split(".");
+            const value = parsed[key!];
+            return child
+              ? (value as Record<string, unknown> | undefined)?.[child] !== undefined
+              : value !== undefined;
+          });
+          const label = `requested=${requested}`;
+          if (operation === "gemini" && field !== "generationConfig.maxOutputTokens") {
+            expect(emitted, label).toHaveLength(1);
+          } else {
+            expect(emitted, label).toEqual([field]);
+          }
+          expect(parsed, label).toHaveProperty(emitted[0]!, expected);
+        }
       });
-      const parsed = JSON.parse(String(prepared.body)) as Record<string, unknown>;
-      c.check(parsed);
     }
-  });
+  }
 
   test("symptom: estimateRequestTokens underestimates tiny conversational prompts by omitting message framing overhead", () => {
     const chatTiny = estimateRequestTokens("chat", {

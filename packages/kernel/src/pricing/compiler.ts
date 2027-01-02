@@ -78,6 +78,7 @@ export type CompileRatingPlanInput = {
 };
 
 export type CompiledRatingPlan = {
+  readonly bindWildcardCard?: (card: RateCard, model: string) => RateCard;
   cardsBySideModel: Record<PricingSide, Map<string, RateCard[]>>;
   wildcardCardsBySide: Record<PricingSide, RateCard[]>;
   modifiersBySideModel: Record<PricingSide, Map<string, CompiledModifier[]>>;
@@ -104,6 +105,12 @@ export function compileRateCard(card: RateCard): CompiledRateCard {
   if (card.quantizers) {
     for (const [dim, q] of Object.entries(card.quantizers)) {
       if (!q) continue;
+      if (
+        dim.endsWith("_tokens") &&
+        (q.step === undefined || q.step === "1") &&
+        (q.min_units === undefined || q.min_units === "0" || q.min_units === "1")
+      )
+        continue;
       quantizers[dim as Dimension] = {
         minUnits: q.min_units !== undefined ? parseDecimalToRational(q.min_units) : null,
         step: q.step !== undefined ? parseDecimalToRational(q.step) : null,

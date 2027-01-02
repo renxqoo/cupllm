@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { invoicesApi, orgsApi } from '@/api'
 import { Amount } from '@gateway/console-ui/display/amount'
+import { formatCacheWrites } from '@gateway/console-ui/lib/cache-usage'
 import { formatDateTime } from '@gateway/console-ui/lib/datetime'
 import {
   formatCurrencyAtoms,
@@ -160,8 +161,11 @@ export function OrgUsageAndInvoicesPanel({ org }: { org: AdminOrg }) {
                                 </div>
                               </TableCell>
                               <TableCell className='font-mono-tabular text-right text-[12px] whitespace-nowrap text-[var(--text-secondary)]'>
-                                {Number(item.input_tokens).toLocaleString()} /{' '}
-                                {Number(item.output_tokens).toLocaleString()}
+                                {BigInt(item.input_tokens).toLocaleString()} /{' '}
+                                {BigInt(item.output_tokens).toLocaleString()}
+                                <span className='block text-xs text-[var(--text-muted)]'>
+                                  {formatCacheWrites(item)}
+                                </span>
                               </TableCell>
                               <TableCell className='text-right whitespace-nowrap'>
                                 <div className='font-semibold'>
@@ -222,11 +226,16 @@ export function OrgUsageAndInvoicesPanel({ org }: { org: AdminOrg }) {
             {({ budget_summary, active_api_key_count, usage_30d }) => {
               const reqCount = Number(usage_30d?.request_count ?? '0')
               const errCount = Number(usage_30d?.error_count ?? '0')
-              const inputTokens = Number(usage_30d?.input_tokens ?? '0')
-              const outputTokens = Number(usage_30d?.output_tokens ?? '0')
+              const inputTokens = BigInt(usage_30d?.input_tokens ?? '0')
+              const outputTokens = BigInt(usage_30d?.output_tokens ?? '0')
               const refunded = BigInt(usage_30d?.refunded_atoms ?? '0')
               return (
                 <div className='grid grid-cols-1 gap-3.5 sm:grid-cols-2'>
+                  {usage_30d && (
+                    <div className='text-xs sm:col-span-2'>
+                      {formatCacheWrites(usage_30d)}
+                    </div>
+                  )}
                   <div className='token-well flex flex-col justify-between gap-1.5 p-4'>
                     <div className='text-[12px] font-medium text-[var(--text-muted)]'>
                       近 30 天净消费

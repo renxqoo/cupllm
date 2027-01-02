@@ -2,6 +2,48 @@ import { describe, expect, test } from "bun:test";
 import { extractPlaygroundUsage } from "../protocol/playground.ts";
 
 describe("extractPlaygroundUsage", () => {
+  test.each(["5m", "1h"])(
+    "property: a lone %s write counter contributes exactly once to the Messages total",
+    (ttl) => {
+      for (const writes of [0, 1, 19]) {
+        for (const total of [undefined, writes]) {
+          const usage = {
+            input_tokens: 11,
+            cache_read_input_tokens: 3,
+            cache_creation_input_tokens: total,
+            cache_creation: { [`ephemeral_${ttl}_input_tokens`]: writes },
+          };
+          for (const payload of [
+            { usage: { ...usage, output_tokens: 7 } },
+            [
+              { type: "message_start", message: { usage } },
+              { type: "message_delta", usage: { output_tokens: 7 } },
+            ],
+          ])
+            expect(extractPlaygroundUsage("messages", payload)).toMatchObject({
+              cacheWriteTokens: writes,
+              totalTokens: 21 + writes,
+            });
+        }
+      }
+    },
+  );
+
+  test("property: derived totals beyond the safe range are never rounded or partially counted", () => {
+    for (const writes of [2n ** 53n - 1n, 2n ** 53n, 2n ** 63n]) {
+      const usage = {
+        input_tokens: 1,
+        output_tokens: 2,
+        cache_creation_input_tokens: String(writes),
+      };
+      expect(extractPlaygroundUsage("messages", { usage })).toMatchObject({
+        inputTokens: 1,
+        outputTokens: 2,
+      });
+      expect(extractPlaygroundUsage("messages", { usage })?.totalTokens).toBeUndefined();
+    }
+  });
+
   test("extracts OpenAI chat usage with cached prompt tokens and reasoning tokens", () => {
     expect(
       extractPlaygroundUsage("chat", [

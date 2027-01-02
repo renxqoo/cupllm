@@ -1,4 +1,5 @@
 import '@/styles/index.css'
+import { emptyCache } from '@/test-utils/cache-usage'
 import { clientServer, testSession } from '@/test-utils/client-server'
 import { renderApp } from '@/test-utils/render-app'
 import { extractPlaygroundUsage } from '@gateway/ai/playground'
@@ -283,9 +284,7 @@ describe('field trial playground, docs embeddings, and preset decoupling', () =>
             status: 'SETTLED',
             input_tokens: '180',
             output_tokens: '60',
-            cache_read_tokens: '0',
-            cache_write_5m_tokens: '0',
-            cache_write_1h_tokens: '0',
+            ...emptyCache,
             reasoning_tokens: '0',
             media_units: '0',
             customer_currency: 'USD',
@@ -310,9 +309,7 @@ describe('field trial playground, docs embeddings, and preset decoupling', () =>
             status: 'SETTLED',
             input_tokens: '120',
             output_tokens: '45',
-            cache_read_tokens: '0',
-            cache_write_5m_tokens: '0',
-            cache_write_1h_tokens: '0',
+            ...emptyCache,
             reasoning_tokens: '0',
             media_units: '0',
             customer_currency: 'USD',
@@ -590,3 +587,49 @@ describe('field trial playground, docs embeddings, and preset decoupling', () =>
     }
   })
 })
+
+it.each([
+  [0, '$0.02'],
+  [3000, '$0.038'],
+  [10000, '$0.08'],
+] as const)(
+  'property: Playground prices a 12h subset of %i once',
+  (long, amount) => {
+    const pricing = pricedChatModel.pricing!
+    const card = pricing.rate_cards[0]!
+    const model = {
+      ...pricedChatModel,
+      pricing: {
+        ...pricing,
+        rate_cards: [
+          {
+            ...card,
+            rates: {
+              ...card.rates,
+              cache_write_tokens: { numerator: '2000', denominator: '1' },
+              cache_write_12h_tokens: { numerator: '8000', denominator: '1' },
+            },
+          },
+        ],
+      },
+    }
+    const usage = extractPlaygroundUsage('chat', {
+      usage: {
+        prompt_tokens: 10000,
+        completion_tokens: 0,
+        prompt_tokens_details: {
+          cache_write_tokens: 10000,
+          cache_write_tokens_details: { ttl_12h_tokens: long },
+        },
+      },
+    })
+    expect(usage).toMatchObject({
+      totalTokens: 10000,
+      cacheWriteTokens: 10000,
+      cacheWrite12hTokens: long,
+    })
+    expect(estimatePlaygroundUsageCost(model, 'chat', usage, 'USD')).toBe(
+      amount
+    )
+  }
+)

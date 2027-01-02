@@ -8,6 +8,7 @@ import {
 } from "@gateway/billing";
 import { fastUuidV7 } from "@gateway/db";
 import { runAsyncTasksJob } from "../../apps/worker/src/index.ts";
+import { forEachSeed } from "../support/random.ts";
 import {
   createAsyncParityFixture,
   keyring,
@@ -44,8 +45,8 @@ beforeAll(async () => {
   const formula = {
     version: 1,
     mode: "expression",
-    expr: "video_seconds * 0.3 + output_tokens * 0.001",
-    reserve_expr: "video_seconds * 0.3 + output_tokens * 0.001",
+    expr: "video_seconds * 0.3 + output_tokens * 0.001 + (cache_write_tokens - cache_write_12h_tokens) * 0.002 + cache_write_12h_tokens * 0.005",
+    reserve_expr: "video_seconds * 0.3 + output_tokens * 0.001 + cache_write_tokens * 0.005",
     async_calibrate: true,
   };
   await f.db`
@@ -55,7 +56,7 @@ beforeAll(async () => {
     )
     VALUES (
       ${fastUuidV7()}::uuid, ${modelId}::uuid, 'videos', 'CUSTOMER', 'USD', 'PROVIDER_USAGE',
-      '{}'::jsonb, ${{ video_seconds: "60", output_tokens: "4096" }}::jsonb, ${{ formula }}::jsonb,
+      '{}'::jsonb, ${{ video_seconds: "60", output_tokens: "4096", cache_write_tokens: "100", cache_write_12h_tokens: "100" }}::jsonb, ${{ formula }}::jsonb,
       1, '2026-01-01T00:00:00Z'::timestamptz, 'MANUAL', ${"c".repeat(64)}
     )
   `;
@@ -263,6 +264,22 @@ test.each([
   },
 );
 
+test("property: terminal token aliases and stored duration produce the same debit on either poller", async () => {
+  await forEachSeed(8, async (random, seed) => {
+    const output = random.int(1, 4096);
+    const seconds = seed % 2 === 0 ? random.int(1, 60) : undefined;
+    const expected = BigInt(seconds ?? 4) * PER_SECOND + BigInt(output) * PER_TOKEN;
+    for (const key of ["completion_tokens", "output_tokens"]) {
+      const result = await settle({
+        status: "succeeded",
+        usage: { [key]: output, ...(seconds === undefined ? {} : { video_seconds: seconds }) },
+      });
+      expect(result).toMatchObject({ status: "SUCCEEDED", paid: expected });
+    }
+  });
+  await f.assertConserved();
+});
+
 test.each([
   [{ status: "failed", error_code: "internal_error" }, "UPSTREAM_SYSTEM", 0n],
   [{ status: "failed", error_code: "content_policy" }, "CONTENT_POLICY", HOLD_ATOMS],
@@ -337,6 +354,40 @@ test.each([
     await f.assertConserved();
   },
 );
+
+test("property: prior refunds either side of the final credit preserve subsidy and rollup totals after replay", async () => {
+  await forEachSeed(6, async (random, seed) => {
+    const seconds = random.int(1, 3);
+    const due = BigInt(seconds) * 100_000_000n;
+    const offset = BigInt((seed % 3) - 1);
+    const refund = 400_000_000n - due + offset;
+    const task = await createTask(
+      { status: "succeeded", usage: { video_seconds: seconds } },
+      SUBSIDIZED,
+    );
+    if (seed % 2 === 0) await drainUsageDailyRollups(f.workerDb);
+    const request = {
+      chargeId: task.chargeId,
+      amountAtoms: refund,
+      reason: "operator goodwill",
+      idempotencyKey: `goodwill:${task.taskId}`,
+    };
+    await refundUsageCharge(f.db, f.quotaGuard, request);
+    await refundUsageCharge(f.db, f.quotaGuard, request);
+    expect((await outcome(task)).paid).toBe(400_000_000n - refund);
+    await poll(task);
+    await poll(task);
+    const paid = offset > 0n ? due - offset : due;
+    expect((await outcome(task)).paid).toBe(paid);
+    const expected = {
+      net: String(paid),
+      subsidy: String(due),
+      supplier: String(BigInt(seconds) * 110_000_000n),
+    };
+    expect(await ledger(task.orgId)).toEqual({ charges: expected, rollup: expected });
+    await f.assertConserved();
+  });
+});
 
 test.each([
   ["before", 2],
@@ -462,147 +513,49 @@ test.each([1, 2, 4, 6])(
   },
 );
 
-test("a higher final price draws the subscription, then grants, then cash, and counts against the member", async () => {
-  const org = await f.seedOrg({
-    slug: "waterfall",
-    subAtoms: 500_000_000n,
-    grantAtoms: 300_000_000n,
-    cashAtoms: 1_000_000_000n,
-    spendLimitAtoms: 50_000_000_000n,
-    spendLimitWindow: "LIFETIME",
-  });
-  const memberId = fastUuidV7();
-  await f.db`INSERT INTO public.users (id, email, name) VALUES (${memberId}::uuid, 'waterfall@example.com', 'Member')`;
-  await f.db`
+test.each([
+  499_999_999n,
+  500_000_000n,
+  500_000_001n,
+  799_999_999n,
+  800_000_000n,
+  800_000_001n,
+  900_000_000n,
+])(
+  "property: final charge %s exhausts subscription before grants and grants before cash exactly once",
+  async (target) => {
+    const org = await f.seedOrg({
+      slug: "waterfall",
+      subAtoms: 500_000_000n,
+      grantAtoms: 300_000_000n,
+      cashAtoms: 1_000_000_000n,
+      spendLimitAtoms: 50_000_000_000n,
+      spendLimitWindow: "LIFETIME",
+    });
+    const memberId = fastUuidV7();
+    await f.db`INSERT INTO public.users (id, email, name) VALUES (${memberId}::uuid, ${`waterfall-${memberId}@example.com`}, 'Member')`;
+    await f.db`
     INSERT INTO public.enterprise_member_allocations (organization_id, user_id, currency, allocated_atoms)
     VALUES (${org.orgId}::uuid, ${memberId}::uuid, 'USD', 5000000000)
   `;
-  const [model] = await f.db<{ id: string }[]>`
-    SELECT id FROM public.models WHERE public_id = ${PLAIN}
-  `;
-  const settled = await settleChargeBatch(f.db, [
-    {
-      requestId: fastUuidV7(),
-      organizationId: org.orgId,
-      apiKeyId: org.keyId,
-      memberUserId: memberId,
-      modelId: model!.id,
-      operation: "videos",
-      status: "SETTLED",
-      customerCurrency: "USD",
-      customerCostAtoms: 400_000_000n,
-      spendWindowKey: "LIFETIME",
-    },
-  ]);
-  const chargeId = settled.items[0]!.chargeId!;
-  const taskId = fastUuidV7();
-  await f.db`
-    INSERT INTO public.async_tasks (
-      id, request_id, charge_id, organization_id, api_key_id, model_public_id, operation,
-      status, refund_eligibility, result_json
-    ) VALUES (
-      ${taskId}::uuid, ${fastUuidV7()}::uuid, ${chargeId}::uuid, ${org.orgId}::uuid, ${org.keyId}::uuid,
-      ${PLAIN}, 'videos', 'SUCCEEDED', 'NOT_APPLICABLE', '{}'::jsonb
-    )
-  `;
-  const balances = async () => {
-    const [row] = await f.db`
-      SELECT
-        (SELECT remaining_atoms::text FROM public.subscriptions WHERE organization_id = ${org.orgId}::uuid) AS subscription,
-        (SELECT sum(remaining_atoms)::text FROM public.wallet_grants WHERE organization_id = ${org.orgId}::uuid) AS grants,
-        (SELECT cash_atoms::text FROM public.wallets WHERE organization_id = ${org.orgId}::uuid) AS cash,
-        (SELECT spent_atoms::text FROM public.enterprise_member_allocations WHERE organization_id = ${org.orgId}::uuid) AS member,
-        (SELECT spent_atoms::text FROM public.api_key_spend_buckets WHERE api_key_id = ${org.keyId}::uuid) AS key
-    `;
-    return { ...row };
-  };
-  expect(await balances()).toEqual({
-    subscription: "100000000",
-    grants: "300000000",
-    cash: "1000000000",
-    member: "400000000",
-    key: "400000000",
-  });
-
-  const calibrated = await calibrateAsyncTaskCharge(f.db, f.quotaGuard, {
-    taskId,
-    actualCustomerCostAtoms: 900_000_000n,
-  });
-  expect(calibrated).toMatchObject({ status: "SURCHARGED", deltaAtoms: 500_000_000n });
-  expect(await balances()).toEqual({
-    subscription: "0",
-    grants: "0",
-    cash: "900000000",
-    member: "900000000",
-    key: "900000000",
-  });
-  const [surcharge] = await f.db`
-    SELECT customer_cost_atoms::text AS cost, sub_deducted_atoms::text AS sub,
-      grant_deducted_atoms::text AS grants, cash_deducted_atoms::text AS cash, member_user_id
-    FROM public.usage_charges WHERE id = ${calibrated.adjustmentChargeId}::uuid
-  `;
-  expect({ ...surcharge }).toEqual({
-    cost: "500000000",
-    sub: "100000000",
-    grants: "300000000",
-    cash: "100000000",
-    member_user_id: memberId,
-  });
-  await f.assertConserved();
-});
-
-test.each([true, false])(
-  "refunds and surcharges must not change today’s budget when the original window was yesterday or absent (limited=%s)",
-  async (limited) => {
-    const org = await f.seedOrg({
-      slug: limited ? "window" : "unlimited",
-      cashAtoms: 100_000_000_000n,
-      spendLimitAtoms: limited ? 50_000_000_000n : null,
-      spendLimitWindow: limited ? "DAILY" : null,
-    });
-    const now = Date.now();
-    const yesterday = computeSpendWindowKey("DAILY", now - 86_400_000);
-    const today = computeSpendWindowKey("DAILY", now);
     const [model] = await f.db<{ id: string }[]>`
     SELECT id FROM public.models WHERE public_id = ${PLAIN}
   `;
-    const charge = (atoms: bigint, spendWindowKey: string | null) => ({
-      requestId: fastUuidV7(),
-      organizationId: org.orgId,
-      apiKeyId: org.keyId,
-      modelId: model!.id,
-      operation: "videos",
-      status: "SETTLED" as const,
-      customerCurrency: "USD" as const,
-      customerCostAtoms: atoms,
-      spendWindowKey,
-    });
-    const batcher = f.gateway.deps.settlementBatcher;
-    const settled = await batcher.submit(charge(400_000_000n, limited ? yesterday : null));
-    if (!limited)
-      await f.db`UPDATE public.api_keys SET spend_limit_atoms = 50000000000, spend_limit_window = 'DAILY' WHERE id = ${org.keyId}::uuid`;
-    expect((await batcher.submit(charge(30_000_000n, today))).status).toBe("COMMITTED");
-    const chargeId = settled.chargeId!;
-    const spent = async () =>
-      Object.fromEntries(
-        (
-          await f.db<{ window_key: string; spent: string }[]>`
-          SELECT window_key, spent_atoms::text AS spent FROM public.api_key_spend_buckets
-          WHERE api_key_id = ${org.keyId}::uuid
-        `
-        ).map((row) => [row.window_key, row.spent]),
-      );
-    await refundUsageCharge(f.db, f.quotaGuard, {
-      chargeId,
-      amountAtoms: 10_000_000n,
-      reason: "test",
-      idempotencyKey: `window:${chargeId}`,
-    });
-    expect(await spent()).toEqual({
-      ...(limited ? { [yesterday]: "390000000" } : {}),
-      [today]: "30000000",
-    });
-
+    const settled = await settleChargeBatch(f.db, [
+      {
+        requestId: fastUuidV7(),
+        organizationId: org.orgId,
+        apiKeyId: org.keyId,
+        memberUserId: memberId,
+        modelId: model!.id,
+        operation: "videos",
+        status: "SETTLED",
+        customerCurrency: "USD",
+        customerCostAtoms: 400_000_000n,
+        spendWindowKey: "LIFETIME",
+      },
+    ]);
+    const chargeId = settled.items[0]!.chargeId!;
     const taskId = fastUuidV7();
     await f.db`
     INSERT INTO public.async_tasks (
@@ -613,17 +566,133 @@ test.each([true, false])(
       ${PLAIN}, 'videos', 'SUCCEEDED', 'NOT_APPLICABLE', '{}'::jsonb
     )
   `;
-    await calibrateAsyncTaskCharge(f.db, f.quotaGuard, {
-      taskId,
-      actualCustomerCostAtoms: 500_000_000n,
+    const balances = async () => {
+      const [row] = await f.db`
+      SELECT
+        (SELECT remaining_atoms::text FROM public.subscriptions WHERE organization_id = ${org.orgId}::uuid) AS subscription,
+        (SELECT sum(remaining_atoms)::text FROM public.wallet_grants WHERE organization_id = ${org.orgId}::uuid) AS grants,
+        (SELECT cash_atoms::text FROM public.wallets WHERE organization_id = ${org.orgId}::uuid) AS cash,
+        (SELECT spent_atoms::text FROM public.enterprise_member_allocations WHERE organization_id = ${org.orgId}::uuid) AS member,
+        (SELECT spent_atoms::text FROM public.api_key_spend_buckets WHERE api_key_id = ${org.keyId}::uuid) AS key
+    `;
+      return { ...row };
+    };
+    expect(await balances()).toEqual({
+      subscription: "100000000",
+      grants: "300000000",
+      cash: "1000000000",
+      member: "400000000",
+      key: "400000000",
     });
-    expect(await spent()).toEqual({
-      ...(limited ? { [yesterday]: "490000000" } : {}),
-      [today]: "30000000",
+
+    const input = { taskId, actualCustomerCostAtoms: target };
+    const calibrated = await calibrateAsyncTaskCharge(f.db, f.quotaGuard, input);
+    const delta = target - 400_000_000n;
+    expect(calibrated).toMatchObject({ status: "SURCHARGED", deltaAtoms: delta });
+    expect(await calibrateAsyncTaskCharge(f.db, f.quotaGuard, input)).toMatchObject({
+      status: "ALREADY_CALIBRATED",
+      adjustmentChargeId: calibrated.adjustmentChargeId,
+    });
+    const subscription = target < 500_000_000n ? 500_000_000n - target : 0n;
+    const cash = target > 800_000_000n ? 1_800_000_000n - target : 1_000_000_000n;
+    const grants = 1_800_000_000n - target - subscription - cash;
+    expect(await balances()).toEqual({
+      subscription: String(subscription),
+      grants: String(grants),
+      cash: String(cash),
+      member: String(target),
+      key: String(target),
+    });
+    const [surcharge] = await f.db`
+    SELECT customer_cost_atoms::text AS cost, sub_deducted_atoms::text AS sub,
+      grant_deducted_atoms::text AS grants, cash_deducted_atoms::text AS cash, member_user_id
+    FROM public.usage_charges WHERE id = ${calibrated.adjustmentChargeId}::uuid
+  `;
+    expect({ ...surcharge }).toEqual({
+      cost: String(delta),
+      sub: String(100_000_000n - subscription),
+      grants: String(300_000_000n - grants),
+      cash: String(1_000_000_000n - cash),
+      member_user_id: memberId,
     });
     await f.assertConserved();
   },
 );
+
+for (const limited of [true, false])
+  test.each([1n, 10_000_000n, 399_999_999n])(
+    `property: refund %s and surcharge affect only the original window (limited=${limited})`,
+    async (refund) => {
+      const org = await f.seedOrg({
+        slug: limited ? "window" : "unlimited",
+        cashAtoms: 100_000_000_000n,
+        spendLimitAtoms: limited ? 50_000_000_000n : null,
+        spendLimitWindow: limited ? "DAILY" : null,
+      });
+      const now = Date.now();
+      const yesterday = computeSpendWindowKey("DAILY", now - 86_400_000);
+      const today = computeSpendWindowKey("DAILY", now);
+      const [model] = await f.db<{ id: string }[]>`
+    SELECT id FROM public.models WHERE public_id = ${PLAIN}
+  `;
+      const charge = (atoms: bigint, spendWindowKey: string | null) => ({
+        requestId: fastUuidV7(),
+        organizationId: org.orgId,
+        apiKeyId: org.keyId,
+        modelId: model!.id,
+        operation: "videos",
+        status: "SETTLED" as const,
+        customerCurrency: "USD" as const,
+        customerCostAtoms: atoms,
+        spendWindowKey,
+      });
+      const batcher = f.gateway.deps.settlementBatcher;
+      const settled = await batcher.submit(charge(400_000_000n, limited ? yesterday : null));
+      if (!limited)
+        await f.db`UPDATE public.api_keys SET spend_limit_atoms = 50000000000, spend_limit_window = 'DAILY' WHERE id = ${org.keyId}::uuid`;
+      expect((await batcher.submit(charge(30_000_000n, today))).status).toBe("COMMITTED");
+      const chargeId = settled.chargeId!;
+      const spent = async () =>
+        Object.fromEntries(
+          (
+            await f.db<{ window_key: string; spent: string }[]>`
+          SELECT window_key, spent_atoms::text AS spent FROM public.api_key_spend_buckets
+          WHERE api_key_id = ${org.keyId}::uuid
+        `
+          ).map((row) => [row.window_key, row.spent]),
+        );
+      await refundUsageCharge(f.db, f.quotaGuard, {
+        chargeId,
+        amountAtoms: refund,
+        reason: "test",
+        idempotencyKey: `window:${chargeId}`,
+      });
+      expect(await spent()).toEqual({
+        ...(limited ? { [yesterday]: String(400_000_000n - refund) } : {}),
+        [today]: "30000000",
+      });
+
+      const taskId = fastUuidV7();
+      await f.db`
+    INSERT INTO public.async_tasks (
+      id, request_id, charge_id, organization_id, api_key_id, model_public_id, operation,
+      status, refund_eligibility, result_json
+    ) VALUES (
+      ${taskId}::uuid, ${fastUuidV7()}::uuid, ${chargeId}::uuid, ${org.orgId}::uuid, ${org.keyId}::uuid,
+      ${PLAIN}, 'videos', 'SUCCEEDED', 'NOT_APPLICABLE', '{}'::jsonb
+    )
+  `;
+      await calibrateAsyncTaskCharge(f.db, f.quotaGuard, {
+        taskId,
+        actualCustomerCostAtoms: 500_000_000n,
+      });
+      expect(await spent()).toEqual({
+        ...(limited ? { [yesterday]: String(500_000_000n - refund) } : {}),
+        [today]: "30000000",
+      });
+      await f.assertConserved();
+    },
+  );
 
 test.each([2, 4, 6])(
   "a fixed customer price must not freeze supplier cost for a %i second video",
@@ -640,6 +709,32 @@ test.each([2, 4, 6])(
       supplier: String(BigInt(seconds) * 50_000_000n),
     };
     expect(await ledger(task.orgId)).toEqual({ charges: expected, rollup: expected });
+    await f.assertConserved();
+  },
+);
+
+test.each([0, 3, 10])(
+  "property: async calibration records a 12h subset of %i exactly once across the rollup watermark",
+  async (long) => {
+    const task = await createTask({
+      status: "succeeded",
+      usage: { video_seconds: 4, cache_write_tokens: 10, cache_write_12h_tokens: long },
+    });
+    if (long !== 10) await drainUsageDailyRollups(f.workerDb);
+    await poll(task);
+    await poll(task);
+    const expected = HOLD_ATOMS + BigInt(20 + 3 * long) * 1_000_000n;
+    expect((await outcome(task)).paid).toBe(expected);
+    await drainUsageDailyRollups(f.workerDb);
+    for (const [totals] of [
+      await f.db`SELECT sum(cache_write_5m_tokens)::text AS standard,sum(cache_write_12h_tokens)::text AS extended,sum(customer_cost_atoms-refunded_atoms)::text AS net FROM public.usage_charges WHERE organization_id=${task.orgId}`,
+      await f.db`SELECT sum(cache_write_5m_tokens)::text AS standard,sum(cache_write_12h_tokens)::text AS extended,sum(customer_cost_atoms-refunded_atoms)::text AS net FROM public.usage_daily_rollups WHERE organization_id=${task.orgId}`,
+    ])
+      expect(totals).toEqual({
+        standard: String(10 - long),
+        extended: String(long),
+        net: String(expected),
+      });
     await f.assertConserved();
   },
 );

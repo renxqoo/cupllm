@@ -48,6 +48,12 @@ export function buildRollupModelColumns(
       header: '缓存读取',
       cell: ({ row }) => formatUsageCount(row.original.cacheReadTokens),
     },
+    ...(['5m', '1h', '12h'] as const).map((ttl) => ({
+      accessorKey: `cacheWrite${ttl}Tokens`,
+      header: `写入 ${ttl === '5m' ? '标准/5m' : ttl}`,
+      cell: ({ row }: { row: { original: ModelRollupRow } }) =>
+        formatUsageCount(row.original[`cacheWrite${ttl}Tokens`]),
+    })),
     {
       accessorKey: 'reasoningTokens',
       header: '推理 Token',

@@ -1,4 +1,6 @@
+import { decodeResponse, encodeResponse } from "../convert/response.ts";
 import { StreamTranslator } from "../convert/stream.ts";
+import { extractFinalUsage } from "../usage/usage.ts";
 import { publicUsage } from "../usage/public.ts";
 import { SSEParser } from "../wire/sse.ts";
 import { expect, test } from "bun:test";
@@ -146,3 +148,70 @@ test("property: Chat to Responses delivers parallel tool calls in declared index
     ]);
   }
 });
+
+test("property: a single Messages cache TTL survives conversion to OpenAI and back as writes", () => {
+  for (const field of ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"]) {
+    for (const count of [0, 1, 19, 1000]) {
+      const answer = decodeResponse(
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "text", text: "ok" }],
+          stop_reason: "end_turn",
+          usage: {
+            input_tokens: 11,
+            cache_read_input_tokens: 3,
+            cache_creation: { [field]: count },
+            output_tokens: 7,
+          },
+        },
+        "messages",
+        "anthropic",
+      );
+      for (const target of ["chat", "responses"] as const) {
+        const converted = encodeResponse(answer, target, "model");
+        expect(decodeResponse(converted, target, "openai").usage).toMatchObject({
+          input_tokens: "11",
+          cached_input_tokens: "3",
+          cache_write_tokens: String(count),
+          output_tokens: "7",
+        });
+      }
+    }
+  }
+});
+
+test.each(["chat", "responses"] as const)(
+  "property: %s prompt totals include 12h writes once and preserve explicit zero",
+  (target) => {
+    for (const total of [0, 1, 17, 123456]) {
+      for (const long of new Set([0, Math.floor(total / 2), total])) {
+        const expected = {
+          input_tokens: "11",
+          cached_input_tokens: "3",
+          output_tokens: "7",
+          cache_write_tokens: String(total),
+          cache_write_12h_tokens: String(long),
+        };
+        const usage = publicUsage(expected, target);
+        expect(usage).toMatchObject({
+          total_tokens: 21 + total,
+          [target === "chat" ? "prompt_tokens" : "input_tokens"]: 14 + total,
+          [target === "chat" ? "prompt_tokens_details" : "input_tokens_details"]: {
+            cache_write_tokens: total,
+            cache_write_tokens_details: { ttl_12h_tokens: long },
+          },
+        });
+        expect(extractFinalUsage({ usage }, "openai")).toMatchObject(expected);
+        expect(publicUsage(expected, "messages")).toMatchObject({
+          input_tokens: 11,
+          cache_creation_input_tokens: total,
+        });
+        expect(publicUsage(expected, "gemini")).toMatchObject({
+          promptTokenCount: 14 + total,
+          totalTokenCount: 21 + total,
+        });
+      }
+    }
+  },
+);

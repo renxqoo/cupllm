@@ -97,26 +97,34 @@ describe("AI-1 exact JSON fast path vs reviver path", () => {
     }
   });
 
-  test("symptom: replaceResponseText on Responses body drops top-level and nested exact numeric literals when output_text matches source", () => {
-    const raw =
-      '{"id":"resp_1","created_at":9007199254740993,"output_text":"secret token","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"secret token","seq":9007199254740995}]}],"usage":{"total_tokens":9007199254740997}}';
-    const parsed = parseProviderJson(raw) as Record<string, unknown>;
-    const reviewed = replaceResponseText(
-      parsed,
-      "responses",
-      "answer",
-      "secret token",
-      "[redacted]",
-      "req-1",
-    );
-    expect(hasExactLiterals(reviewed)).toBe(true);
-    expect(numberLiteral(reviewed, "created_at")).toBe("9007199254740993");
-    const serialized = stringifyExact(reviewed);
-    expect(serialized).toContain('"created_at":9007199254740993');
-    expect(serialized).toContain('"seq":9007199254740995');
-    expect(serialized).toContain('"total_tokens":9007199254740997');
-    expect(serialized).toContain('"output_text":"[redacted]"');
-  });
+  test.each([
+    ["9007199254740993", "9007199254740995", "9007199254740997"],
+    ["1.000000000000000001", "90071992547409931234e-17", "18446744073709551617"],
+    ["10000000000000001e+1", "0.0000000000000001234567890123456789", "9007199254740993"],
+  ] as const)(
+    "symptom: replaceResponseText on Responses body drops top-level and nested exact numeric literals when output_text matches source (%s)",
+    (created, seq, total) => {
+      const raw = `{"id":"resp_1","created_at":${created},"output_text":"secret token","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"secret token","seq":${seq}}]}],"usage":{"total_tokens":${total}}}`;
+      const parsed = parseProviderJson(raw) as Record<string, unknown>;
+      const reviewed = replaceResponseText(
+        parsed,
+        "responses",
+        "answer",
+        "secret token",
+        "[redacted]",
+        "req-1",
+      );
+      expect(hasExactLiterals(reviewed)).toBe(true);
+      expect(numberLiteral(reviewed, "created_at")).toBe(created);
+      const serialized = stringifyExact(reviewed);
+      expect(serialized).toContain(`"created_at":${created}`);
+      expect(serialized).toContain(`"seq":${seq}`);
+      expect(serialized).toContain(`"total_tokens":${total}`);
+      expect(serialized).toContain('"output_text":"[redacted]"');
+      expect(serialized).toContain('"text":"[redacted]"');
+      expect(serialized).not.toContain("secret token");
+    },
+  );
 
   test("symptom: parseClientJson halves object field budget by counting both colons and commas", () => {
     const pairs = Array.from({ length: 80_000 }, (_, i) => `"k${i}":1`);
@@ -313,3 +321,19 @@ describe("AI-2 zero-copy multi-line SSE passthrough and fast helpers", () => {
     }
   });
 });
+
+test.each([1, 2, 100, 1000])(
+  "property: the first element of each of %i nested arrays counts toward the client JSON budget",
+  (groups) => {
+    const payload = (count: number) => {
+      const row = "[" + "1,".repeat(Math.floor(count / groups) - 1) + "1]";
+      return "[" + Array(groups).fill(row).join(",") + "]";
+    };
+    const atLimit = payload(100_000 - groups);
+    const overLimit = atLimit.slice(0, -2) + ",1]]";
+    expect((parseClientJson(atLimit) as number[][]).flat()).toHaveLength(100_000 - groups);
+    expect(() => parseClientJson(overLimit)).toThrow(
+      expect.objectContaining({ code: "invalid_request" }),
+    );
+  },
+);

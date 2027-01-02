@@ -1,7 +1,7 @@
 import { type ModelError, optionalObject } from "../../values/errors.ts";
 import type { Usage } from "../../values/vocabulary.ts";
 import { geminiOutputTokens } from "./evidence.ts";
-import { retainInputEvidence } from "./input.ts";
+import { providerInputs, retainInputEvidence } from "./input.ts";
 import { readUsageQuantity, usageTotalConflict, usageTotalConflicts } from "./usage.ts";
 
 export type GeminiTerminalCounts = Partial<
@@ -50,18 +50,16 @@ function advanceGeminiTerminalCounts(
     const withoutExtraThoughts = (prompt ?? cache ?? 0n) + (tool ?? 0n) + (nextCandidates ?? 0n);
     const sum = withoutExtraThoughts + (thoughts ?? 0n);
     const total = BigInt(declaredTotal);
-    const inclusive =
-      nextCandidates !== undefined &&
-      nextCandidates >= (thoughts ?? 0n) &&
-      withoutExtraThoughts === total;
+    const canIncludeThoughts = nextCandidates !== undefined && nextCandidates >= (thoughts ?? 0n);
+    const minimum = canIncludeThoughts ? withoutExtraThoughts : sum;
     if (
-      !inclusive &&
-      (sum > total ||
-        (prompt !== undefined &&
-          tool !== undefined &&
-          nextCandidates !== undefined &&
-          thoughts !== undefined &&
-          sum !== total))
+      minimum > total ||
+      (prompt !== undefined &&
+        tool !== undefined &&
+        nextCandidates !== undefined &&
+        thoughts !== undefined &&
+        minimum !== total &&
+        sum !== total)
     ) {
       return;
     }
@@ -74,6 +72,8 @@ export function createGeminiStreamUsage() {
   let pendingFinalCandidates: string | undefined;
   let terminalCounts: GeminiTerminalCounts = {};
   let pendingTotal: string | undefined;
+  let provisional:
+    { candidates: bigint; thoughts: bigint; sum: bigint; total: string | undefined } | undefined;
 
   return {
     get total(): string | undefined {
@@ -82,14 +82,48 @@ export function createGeminiStreamUsage() {
     get thoughtUsagePending(): boolean {
       return thoughtUsagePending;
     },
-    observeRecoveredThoughts(): void {
-      thoughtUsagePending = false;
+    observeRecovery(total: string | undefined, hasFrameThoughts: boolean): void {
+      if (total !== undefined) pendingTotal = total;
+      if (hasFrameThoughts) thoughtUsagePending = false;
+    },
+    get provisionalFloor(): bigint | undefined {
+      return provisional?.sum;
+    },
+    confirmedFloor(usage: Usage, output: string | undefined): string | undefined {
+      const inputs = providerInputs.get(usage);
+      const count = inputs?.geminiCandidates;
+      if (!count || !usage.reasoning_tokens || !output) return output;
+      const candidates = BigInt(count);
+      const thoughts = BigInt(usage.reasoning_tokens);
+      if (!thoughts || candidates < thoughts) return output;
+      const total = inputs?.geminiTotal ?? pendingTotal;
+      if (output === count && total !== undefined) {
+        if (
+          provisional &&
+          (provisional.total === undefined || provisional.total === total) &&
+          candidates >= provisional.candidates &&
+          thoughts >= provisional.thoughts
+        )
+          provisional = undefined;
+        return output;
+      }
+      if (total !== undefined && inputs.prompt !== undefined && inputs.tool !== undefined)
+        return output;
+      const sum = BigInt(output);
+      if (!provisional || sum > provisional.sum || (sum === provisional.sum && total !== undefined))
+        provisional = { candidates, thoughts, sum, total };
+      return count;
     },
     outputTokenFloor(count: string | undefined, usage: Usage | undefined): string | undefined {
       const reasoning = usage?.reasoning_tokens;
       const input = promptTokenTotal(usage);
       return count !== undefined && reasoning !== undefined
-        ? geminiOutputTokens(count, reasoning, input?.toString(), pendingTotal)
+        ? geminiOutputTokens(
+            count,
+            reasoning,
+            input?.toString(),
+            pendingTotal ?? (usage && providerInputs.get(usage)?.geminiTotal),
+          )
         : count;
     },
     settlementUsage(usage: Usage | undefined): Usage | undefined {
@@ -160,10 +194,11 @@ export function createGeminiStreamUsage() {
       }
       if (!reported) return { hasFreshOutput: false };
       const input = promptTokenTotal(reported);
-      const total = pendingTotal;
+      const total = pendingTotal ?? providerInputs.get(reported)?.geminiTotal;
       const reasoning = reported.reasoning_tokens ?? "0";
       const inferredZero =
         candidateCount === undefined &&
+        terminalCounts.candidates === undefined &&
         total !== undefined &&
         input !== undefined &&
         BigInt(total) === input + BigInt(reasoning);

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { inspectMeteredRequestSignals } from "../metering-attrs.ts";
-import { extractRequestPricingMetrics } from "../pricing-metrics.ts";
+import { extractRequestPricingMetrics } from "../index.ts";
 import { responsesStreamCodec } from "../protocol/responses/stream-codec.ts";
 import { geminiStreamCodec } from "../protocol/gemini/stream-codec.ts";
 import { createGeminiJsonArrayStreamTransform } from "../protocol/gemini/stream-json.ts";
@@ -128,23 +128,68 @@ describe("ai boundary and exception security regressions", () => {
     expect(normal.attrs?.reasoning_effort).toBe("high");
   });
 
-  test("symptom BV-06: invalid pricing metrics throw 400 ModelError instead of silently falling back to null", () => {
-    expect(() =>
-      extractRequestPricingMetrics("images", { steps: 0, num_inference_steps: 50 }),
-    ).toThrow(ModelError);
-    expect(() => extractRequestPricingMetrics("images", { n: 1.5 })).toThrow(ModelError);
-    expect(() => extractRequestPricingMetrics("images", { width: -10 })).toThrow(ModelError);
-    expect(() => extractRequestPricingMetrics("images", { size: "1024x1024x99" })).toThrow(
-      ModelError,
-    );
-    expect(() => extractRequestPricingMetrics("videos", { fps: 0 })).toThrow(ModelError);
+  function rejectMetrics(operation: "images" | "videos", body: Record<string, unknown>) {
+    try {
+      extractRequestPricingMetrics(operation, body);
+    } catch (error) {
+      expect(error, JSON.stringify(body)).toBeInstanceOf(ModelError);
+      expect(error, JSON.stringify(body)).toMatchObject({ status: 400, code: "invalid_request" });
+      return;
+    }
+    throw new Error("Accepted invalid pricing metrics: " + JSON.stringify(body));
+  }
 
-    const autoSize = extractRequestPricingMetrics("images", { size: "auto", n: 2 });
-    expect(autoSize.n).toBe("2");
-    expect(() => extractRequestPricingMetrics("images", { size: "1000000x1000000" })).toThrow(
-      ModelError,
+  for (const [field, max] of [
+    ["steps", 10_000],
+    ["num_inference_steps", 10_000],
+    ["n", 1000],
+    ["width", 65_536],
+    ["height", 65_536],
+    ["fps", 240],
+  ] as const) {
+    test(
+      "BV-06 pricing rejects malformed and out-of-range " + field + " without falling back",
+      () => {
+        const operation = field === "fps" ? "videos" : "images";
+        const metric = field === "num_inference_steps" ? "steps" : field;
+        for (const valid of [1, max]) {
+          for (const value of [valid, String(valid)])
+            expect(extractRequestPricingMetrics(operation, { [field]: value })[metric]).toBe(
+              String(valid),
+            );
+        }
+        for (const value of [0, -10, 1.5, max + 1, "0", "1.5", String(max + 1), ""])
+          rejectMetrics(operation, { [field]: value });
+      },
     );
+  }
+
+  test("BV-06 an invalid or contradictory steps alias cannot be hidden by a valid one", () => {
+    for (const steps of [1, 50, 10_000]) {
+      expect(
+        extractRequestPricingMetrics("images", { steps, num_inference_steps: String(steps) }).steps,
+      ).toBe(String(steps));
+      for (const other of [0, 1.5, steps === 1 ? 2 : steps - 1]) {
+        rejectMetrics("images", { steps, num_inference_steps: other });
+        rejectMetrics("images", { steps: other, num_inference_steps: steps });
+      }
+    }
   });
+
+  for (const operation of ["images", "videos"] as const)
+    test("BV-06 " + operation + " size must agree with each explicit dimension", () => {
+      expect(extractRequestPricingMetrics(operation, { size: "auto", n: 2 }).n).toBe("2");
+      for (const size of ["1024x1024x99", "1000000x1000000", "65537x1", "1x65537", "0x1", "1x0"])
+        rejectMetrics(operation, { size });
+      for (const separator of ["x", "X", "*"]) {
+        const size = "511" + separator + "1024";
+        expect(
+          extractRequestPricingMetrics(operation, { size, width: 511, height: "1024" }),
+        ).toMatchObject({ width: "511", height: "1024" });
+        rejectMetrics(operation, { size, width: 512 });
+        rejectMetrics(operation, { size, height: 1023 });
+      }
+    });
 
   test("BV-14 an over-budget file URI fails explicitly instead of losing its ownership check", () => {
     const refs = (fileUri: string) =>

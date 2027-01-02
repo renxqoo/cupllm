@@ -1,5 +1,4 @@
 import {
-  cacheWritePartitionMatches,
   dimensions,
   hostedToolDimensions,
   type Dimension,
@@ -186,97 +185,6 @@ function collectPricedDimensions(card: RateCard): {
   return { dims, hasReasoning }
 }
 
-function reconcileCacheWriteUsage(usage: Usage, pricedDims: Set<Dimension>) {
-  const has12h =
-    pricedDims.has('cache_write_12h_tokens') ||
-    usage.cache_write_12h_tokens !== undefined
-  if (has12h) {
-    delete usage.cache_write_5m_tokens
-    delete usage.cache_write_1h_tokens
-    if (usage.cache_write_12h_tokens !== undefined) {
-      const w12 = BigInt(usage.cache_write_12h_tokens)
-      const wTot = BigInt(usage.cache_write_tokens ?? '0')
-      usage.cache_write_tokens = (wTot < w12 ? w12 : wTot).toString()
-    }
-    return
-  }
-
-  const hasTtl5m = pricedDims.has('cache_write_5m_tokens')
-  const hasTtl1h = pricedDims.has('cache_write_1h_tokens')
-  const hasAgg = pricedDims.has('cache_write_tokens')
-
-  if (hasTtl5m || hasTtl1h) {
-    const anyCacheWrite =
-      (usage.cache_write_tokens !== undefined &&
-        usage.cache_write_tokens !== '0') ||
-      (usage.cache_write_5m_tokens !== undefined &&
-        usage.cache_write_5m_tokens !== '0') ||
-      (usage.cache_write_1h_tokens !== undefined &&
-        usage.cache_write_1h_tokens !== '0')
-    if (anyCacheWrite) {
-      if (hasTtl5m && usage.cache_write_5m_tokens === undefined) {
-        usage.cache_write_5m_tokens = '0'
-      }
-      if (hasTtl1h && usage.cache_write_1h_tokens === undefined) {
-        usage.cache_write_1h_tokens = '0'
-      }
-    }
-    if (
-      usage.cache_write_tokens !== undefined &&
-      !cacheWritePartitionMatches(
-        usage.cache_write_tokens,
-        usage.cache_write_5m_tokens,
-        usage.cache_write_1h_tokens
-      )
-    ) {
-      const w5 = BigInt(usage.cache_write_5m_tokens ?? '0')
-      const w1 = BigInt(usage.cache_write_1h_tokens ?? '0')
-      usage.cache_write_tokens = (w5 + w1).toString()
-    }
-    return
-  }
-
-  if (hasAgg) {
-    if (
-      usage.cache_write_tokens === undefined &&
-      (usage.cache_write_5m_tokens !== undefined ||
-        usage.cache_write_1h_tokens !== undefined)
-    ) {
-      const w5 = BigInt(usage.cache_write_5m_tokens ?? '0')
-      const w1 = BigInt(usage.cache_write_1h_tokens ?? '0')
-      usage.cache_write_tokens = (w5 + w1).toString()
-      usage.cache_write_5m_tokens = w5.toString()
-      usage.cache_write_1h_tokens = w1.toString()
-      return
-    }
-    if (
-      usage.cache_write_tokens !== undefined &&
-      !cacheWritePartitionMatches(
-        usage.cache_write_tokens,
-        usage.cache_write_5m_tokens,
-        usage.cache_write_1h_tokens
-      )
-    ) {
-      delete usage.cache_write_5m_tokens
-      delete usage.cache_write_1h_tokens
-    }
-    return
-  }
-
-  if (
-    !cacheWritePartitionMatches(
-      usage.cache_write_tokens,
-      usage.cache_write_5m_tokens,
-      usage.cache_write_1h_tokens,
-      usage.cache_write_12h_tokens
-    )
-  ) {
-    delete usage.cache_write_5m_tokens
-    delete usage.cache_write_1h_tokens
-    delete usage.cache_write_12h_tokens
-  }
-}
-
 export type SanitizedKernelUsage = {
   usage: Usage
   inputCharacters?: string
@@ -363,8 +271,6 @@ export function sanitizeUsageForKernel(
       if (curOut < minOut) usage.output_tokens = minOut.toString()
     }
   }
-
-  reconcileCacheWriteUsage(usage, pricedDims)
 
   const inNum =
     usage.input_tokens !== undefined ? Number(usage.input_tokens) : undefined

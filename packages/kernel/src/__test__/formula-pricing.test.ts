@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { forEachSeed } from "../../../../tests/support/random.ts";
 import {
   DomainError,
   compileFormulaSpec,
@@ -318,6 +319,29 @@ describe("V11 Formula & Multi-Resource Pricing Kernel (V11-1..V11-6, V11-10)", (
       expect(negative.errors.join()).toContain("Output heavy");
     },
   );
+
+  test("property: the output-heavy price one atom below zero is rejected, zero and one atom are publishable", async () => {
+    await forEachSeed(24, (random) => {
+      const maxOutputTokens = random.int(3, 65_536);
+      for (const offset of [-1, 0, 1]) {
+        const expr = `(input_tokens * ${maxOutputTokens + offset} - output_tokens) / 1000000000`;
+        const price = previewAndValidateFormula({
+          spec: { version: 1, mode: "expression", expr, reserve_expr: "10" },
+          side: "SUPPLIER",
+          currency: "USD",
+          operation: "chat",
+          contextWindow: 128_000,
+          maxOutputTokens,
+        });
+        expect(price.valid).toBe(offset >= 0);
+        if (offset < 0) expect(price.errors.join()).toContain("Output heavy");
+        else
+          expect(price.samples.find((s) => s.label.startsWith("Output heavy"))?.actual_atoms).toBe(
+            String(offset),
+          );
+      }
+    });
+  });
 
   test("V11-4 & V11-5: simplex-corner reservation without over-hold, guardrail rejections, and reserve_expr", () => {
     const card: RateCard = {

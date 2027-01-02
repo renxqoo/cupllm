@@ -78,6 +78,7 @@ export type GatewayInstance = {
 
 export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInstance {
   const { db, config } = options;
+  const metrics = createGatewayMetrics();
   const ownsQuotaGuard = !options.quotaGuard;
   const quotaGuard =
     options.quotaGuard ??
@@ -85,6 +86,10 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
       keyPrefix: config.redisKeyPrefix,
       defaultHoldTtlMs: config.holdTtlMs,
       defaultGwId: config.instanceId,
+      onReserveTiming(queueMs, roundTripMs) {
+        metrics.recordPhase("reserve_queue", queueMs);
+        metrics.recordPhase("reserve_redis", roundTripMs);
+      },
     });
 
   const settlementBatcher = createSettlementBatcher(db, quotaGuard, {
@@ -92,6 +97,10 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
     lowLoadFlushMs: config.adaptiveLowFlushMs,
     highLoadFlushMs: config.adaptiveHighFlushMs,
     maxBatchSize: config.batchMaxSize,
+    onWalletTiming(queueMs, txMs) {
+      metrics.recordPhase("wallet_queue", queueMs);
+      metrics.recordPhase("wallet_tx", txMs);
+    },
   });
 
   const nowMs = options.nowMs ?? (() => Date.now());
@@ -109,7 +118,7 @@ export function createGatewayApp(options: CreateGatewayAppOptions): GatewayInsta
       now: nowMs,
       onKeyCooldownChange: keyCooldowns.enqueue,
     });
-  const metrics = createGatewayMetrics();
+
   const apiKeyCache = createApiKeyCache(db, {
     ttlMs: config.apiKeyCacheTtlMs,
     topupHoldDays: () => snapshotStore.get().settings.overdraft.topupHoldDays,

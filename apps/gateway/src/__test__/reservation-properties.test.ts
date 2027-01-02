@@ -1,3 +1,4 @@
+import { cacheEvidence, expectedCacheTokens } from "../inference/cache-expectation.ts";
 import { afterAll, describe, expect, test } from "bun:test";
 import type { Operation } from "@gateway/ai/values";
 import type { SettlementItem } from "@gateway/billing";
@@ -283,8 +284,26 @@ describe("reservation covers settlement", () => {
     expect(result).toMatchObject({ status: 200, held: 0n });
   });
 
+  test("property: tiny positive video durations within 18 decimal places reserve and charge one atom", async () => {
+    for (const seconds of [1e-13, "0.0000000000001", 1e-18, "0.000000000000000001"]) {
+      const result = await run({
+        operation: "videos",
+        path: "/v1/videos",
+        card: formula("video_seconds * 0.1"),
+        body: { prompt: "x", seconds },
+        reply: { status: "completed", seconds },
+      });
+      expect({
+        seconds,
+        status: result.status,
+        held: result.held,
+        charged: result.charged?.customerCostAtoms,
+      }).toEqual({ seconds, status: 200, held: 1n, charged: 1n });
+    }
+  });
+
   test("a video duration outside the exact decimal range is refused as an invalid request", async () => {
-    const seconds = [1e21, -1, 0, 1e-13, "0"];
+    const seconds = [1e21, -1, 0, 1e-19, "0.0000000000000000001", "0"];
     for (const value of seconds) {
       const result = await run({
         operation: "videos",
@@ -306,4 +325,34 @@ describe("reservation covers settlement", () => {
     for (let seed = 1; seed <= 300; seed++) seen.add(randomCall(createRandom(seed)).operation);
     expect([...seen].sort()).toEqual(["chat", "embeddings", "images", "transcription"]);
   });
+});
+
+test("property: a redundant cache write total cannot shorten the one-hour hit window", () => {
+  for (const total of [1, 10, 100000]) {
+    for (const short of [0, 1, total]) {
+      const long = total - short;
+      const split = { cache_write_5m_tokens: String(short), cache_write_1h_tokens: String(long) };
+      const aggregate = { cache_write_tokens: String(total) };
+      for (const usage of [
+        split,
+        { ...aggregate, ...split },
+        { ...aggregate, cache_write_1h_tokens: String(long) },
+        { ...aggregate, cache_write_5m_tokens: String(short) },
+      ]) {
+        const evidence = {
+          input: total,
+          output: 1,
+          channelId: "c",
+          channelKeyId: "k",
+          endedAtMs: 1000,
+          ...cacheEvidence(usage, true),
+        };
+        const expires = 1000 + (short === 0 ? 59 : 4) * 60000;
+        const predicted = (nowMs: number) =>
+          expectedCacheTokens(evidence, { nowMs, cacheMarked: true, channelKeyId: "k" });
+        expect(predicted(expires)).toBe(total);
+        expect(predicted(expires + 1)).toBe(0);
+      }
+    }
+  }
 });

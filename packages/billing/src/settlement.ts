@@ -1,7 +1,7 @@
-import { extractPgCode, extractPgConstraint, isPgContention, isPgUnavailable } from "@gateway/db";
+import { isPgUnavailable } from "@gateway/db";
 import type { SQL } from "bun";
 import { createDatabaseHealthProbe } from "./db-health-probe.ts";
-import { hydrateKeySpend, hydrateMemberAllocation, hydrateOrgBalance } from "./hydration.ts";
+import { failedItem, settleChargeBatch } from "./settlement-batch.ts";
 import { report } from "./settlement-log.ts";
 import {
   claimDueSettlements,
@@ -9,215 +9,20 @@ import {
   RECOVERY_LEASE_MS,
   refuseSettlements,
 } from "./settlement-recovery.ts";
-import { createSettlementRecorder, type Recording } from "./settlement-recorder.ts";
-import { keepHolds, REFUSED_RETRY_MS, syncSettled } from "./settlement-sync.ts";
 import {
-  BatchConflictRetryError,
-  type ExistingChargeRow,
-  existingChargeResult,
-  keySpendId,
-  memberAllocationId,
-  settleChunkInTx,
-} from "./settlement-tx.ts";
+  createSettlementRecorder,
+  type FinalRecordHandle,
+  type Recording,
+} from "./settlement-recorder.ts";
+import { keepHolds, REFUSED_RETRY_MS, syncSettled } from "./settlement-sync.ts";
 import * as B from "./types.ts";
-import { createDebouncedIdQueue } from "./write-queue.ts";
+import { createCoalescingWriteQueue, createDebouncedIdQueue } from "./write-queue.ts";
 
 const DATABASE_PROBE_MS = 1_000;
 const PAID_STATUSES: ReadonlySet<B.SettlementItemResult["status"]> = new Set([
   "COMMITTED",
   "ALREADY_SETTLED",
 ]);
-
-function mergeOrgSnapshot(
-  snapshots: Map<string, B.HydratedOrgBalance>,
-  candidate: B.HydratedOrgBalance,
-): void {
-  const current = snapshots.get(candidate.organizationId);
-  if (
-    !current ||
-    candidate.balanceVersion > current.balanceVersion ||
-    (candidate.balanceVersion === current.balanceVersion &&
-      candidate.hydratedAsOfMs > current.hydratedAsOfMs)
-  ) {
-    snapshots.set(candidate.organizationId, candidate);
-  }
-}
-
-function failedItem(item: B.SettlementItem, error: unknown): B.SettlementItemResult {
-  const databaseDown = isPgUnavailable(error);
-  const retryable =
-    databaseDown || error instanceof BatchConflictRetryError || isPgContention(error);
-  return {
-    requestId: item.requestId,
-    chargeId: null,
-    organizationId: item.organizationId,
-    status: "ERROR",
-    subDeductedAtoms: 0n,
-    grantDeductedAtoms: 0n,
-    cashDeductedAtoms: 0n,
-    errorCode:
-      extractPgCode(error) ?? (error instanceof B.BillingError ? error.code : "SETTLEMENT_ERROR"),
-    error: error instanceof Error ? error.message : String(error),
-    ...(retryable ? { retryable } : {}),
-    ...(databaseDown ? { databaseDown } : {}),
-  };
-}
-
-function unavailableResult(chunk: readonly B.SettlementItem[], error: unknown): B.SettlementResult {
-  return {
-    items: chunk.map((item) => failedItem(item, error)),
-    orgSnapshots: new Map(),
-    keySpendSnapshots: new Map(),
-    memberAllocationSnapshots: new Map(),
-  };
-}
-
-async function resolveSingleError(
-  db: SQL,
-  item: B.SettlementItem,
-  error: unknown,
-): Promise<B.SettlementResult> {
-  const orgSnapshots = new Map<string, B.HydratedOrgBalance>();
-  const keySpendSnapshots = new Map<string, B.HydratedKeySpend>();
-  const memberAllocationSnapshots = new Map<string, B.HydratedMemberAllocation>();
-  const pgCode = extractPgCode(error);
-  const pgConstraint = extractPgConstraint(error);
-  const orgSnap = await hydrateOrgBalance(db, item.organizationId).catch(() => null);
-  if (orgSnap) orgSnapshots.set(orgSnap.organizationId, orgSnap);
-  if (
-    error instanceof BatchConflictRetryError ||
-    (pgCode === "23505" && (!pgConstraint || pgConstraint.includes("request_id")))
-  ) {
-    const [existing]: ExistingChargeRow[] = await db`
-      SELECT
-        request_id,
-        id,
-        (input_tokens + output_tokens + cache_read_tokens + cache_write_5m_tokens + cache_write_1h_tokens)::text AS settled_tokens,
-        sub_deducted_atoms::text,
-        grant_deducted_atoms::text,
-        cash_deducted_atoms::text
-      FROM public.usage_charges
-      WHERE request_id = ${item.requestId}::uuid
-    `;
-    if (existing) {
-      const keySpend =
-        item.apiKeyId && item.spendWindowKey
-          ? await hydrateKeySpend(db, item.apiKeyId, item.spendWindowKey).catch(() => null)
-          : null;
-      if (keySpend)
-        keySpendSnapshots.set(keySpendId(keySpend.apiKeyId, keySpend.windowKey), keySpend);
-      const memberAllocation = item.memberUserId
-        ? await hydrateMemberAllocation(db, item.organizationId, item.memberUserId).catch(
-            () => null,
-          )
-        : null;
-      if (memberAllocation) {
-        memberAllocationSnapshots.set(
-          memberAllocationId(memberAllocation.organizationId, memberAllocation.userId),
-          memberAllocation,
-        );
-      }
-      return {
-        items: [existingChargeResult(item, existing)],
-        orgSnapshots,
-        keySpendSnapshots,
-        memberAllocationSnapshots,
-      };
-    }
-  }
-  return {
-    items: [failedItem(item, error)],
-    orgSnapshots,
-    keySpendSnapshots,
-    memberAllocationSnapshots,
-  };
-}
-
-async function settleRecursive(
-  db: SQL,
-  chunk: readonly B.SettlementItem[],
-  retries = 0,
-): Promise<B.SettlementResult> {
-  try {
-    return await settleChunkInTx(db, chunk);
-  } catch (error) {
-    if (extractPgCode(error) === "40001" && retries < 3) {
-      return settleRecursive(db, chunk, retries + 1);
-    }
-    if (isPgUnavailable(error)) return unavailableResult(chunk, error);
-    if (chunk.length === 1) {
-      return resolveSingleError(db, chunk[0]!, error).catch((resolveErr) =>
-        unavailableResult(chunk, resolveErr),
-      );
-    }
-    const mid = Math.floor(chunk.length / 2);
-    const [left, right] = [
-      await settleRecursive(db, chunk.slice(0, mid)),
-      await settleRecursive(db, chunk.slice(mid)),
-    ];
-    for (const orgSnap of right.orgSnapshots.values()) mergeOrgSnapshot(left.orgSnapshots, orgSnap);
-    for (const [key, keySnap] of right.keySpendSnapshots) {
-      const current = left.keySpendSnapshots.get(key);
-      if (!current || keySnap.spendVersion > current.spendVersion) {
-        left.keySpendSnapshots.set(key, keySnap);
-      }
-    }
-    for (const [key, memberSnap] of right.memberAllocationSnapshots) {
-      const current = left.memberAllocationSnapshots.get(key);
-      if (
-        !current ||
-        memberSnap.allocationVersion > current.allocationVersion ||
-        (memberSnap.allocationVersion === current.allocationVersion &&
-          memberSnap.revoked &&
-          !current.revoked)
-      ) {
-        left.memberAllocationSnapshots.set(key, memberSnap);
-      }
-    }
-    return {
-      items: [...left.items, ...right.items],
-      orgSnapshots: left.orgSnapshots,
-      keySpendSnapshots: left.keySpendSnapshots,
-      memberAllocationSnapshots: left.memberAllocationSnapshots,
-    };
-  }
-}
-
-export async function settleChargeBatch(
-  db: SQL,
-  items: readonly B.SettlementItem[],
-): Promise<B.SettlementResult> {
-  if (!items.length) {
-    return {
-      items: [],
-      orgSnapshots: new Map(),
-      keySpendSnapshots: new Map(),
-      memberAllocationSnapshots: new Map(),
-    };
-  }
-  const seen = new Set<string>();
-  const unique = items.filter(
-    (item) => !seen.has(item.requestId) && (seen.add(item.requestId), true),
-  );
-  const settled = await settleRecursive(db, unique);
-  if (unique.length === items.length) return settled;
-  const firstUsed = new Set<string>();
-  const byRequestId = new Map(unique.map((item, idx) => [item.requestId, settled.items[idx]!]));
-  return {
-    ...settled,
-    items: items.map((item) => {
-      const result = byRequestId.get(item.requestId)!;
-      if (!firstUsed.has(item.requestId)) {
-        firstUsed.add(item.requestId);
-        return result;
-      }
-      return {
-        ...result,
-        status: result.status === "ERROR" ? ("ERROR" as const) : ("ALREADY_SETTLED" as const),
-      };
-    }),
-  };
-}
 
 export type SettlementRecovery = {
   readonly recovered: number;
@@ -278,9 +83,12 @@ function hashLane(orgId: string, laneCount: number): number {
 }
 
 type BatchEntry = {
+  queuedAt: number;
+  submittedAtMs: number;
   item: B.SettlementItem;
   recording: Promise<Recording>;
-  onRecorded: (() => void) | undefined;
+  recHandle: FinalRecordHandle | undefined;
+  onDurable: (() => void) | undefined;
   attempts: number;
   retryUntilMs: number;
   resolve: (result: B.SettlementItemResult) => void;
@@ -290,10 +98,10 @@ type BatchEntry = {
 type SettlementLane = {
   queue: BatchEntry[];
   retries: Map<BatchEntry, ReturnType<typeof setTimeout>>;
-  flushTimer: ReturnType<typeof setTimeout> | null;
+  timer: ReturnType<typeof setTimeout> | null;
   highArmed: boolean;
-  armedAtMs: number;
   activeRun: Promise<void> | null;
+  syncing?: Promise<void>;
 };
 
 export function createSettlementBatcher(
@@ -306,64 +114,133 @@ export function createSettlementBatcher(
   const highLoadFlushMs = Math.max(lowLoadFlushMs, Math.trunc(options?.highLoadFlushMs ?? 3));
   const highLoadThreshold = Math.max(2, Math.trunc(options?.highLoadThreshold ?? 16));
   const maxBatchSize = Math.max(1, Math.trunc(options?.maxBatchSize ?? 256));
+  const idleMergeMax = Math.min(maxBatchSize, 32);
   const retryWindowMs = Math.max(0, Math.trunc(options?.retryWindowMs ?? 300_000));
   const drainRetryMs = Math.max(0, Math.trunc(options?.drainRetryMs ?? 5_000));
   const maxAsyncPending = Math.max(1024, maxBatchSize * laneCount);
   const journal = quotaGuard?.settlementJournal;
   const journaling = new Set<Promise<void>>();
+  const checkpointedIds = new Map<string, number>();
+  let nextCheckpointSweep = 0;
   const dbProbe = createDatabaseHealthProbe(db, DATABASE_PROBE_MS);
   let pendingCount = 0;
 
   const lanes: SettlementLane[] = Array.from({ length: laneCount }, () => ({
     queue: [],
     retries: new Map(),
-    flushTimer: null,
+    timer: null,
     highArmed: false,
-    armedAtMs: 0,
     activeRun: null,
   }));
 
-  const stopFlushTimer = (lane: SettlementLane) => {
-    if (lane.flushTimer) {
-      clearTimeout(lane.flushTimer);
-      lane.flushTimer = null;
-    }
+  let idleCeilingTimer: ReturnType<typeof setTimeout> | null = null;
+  let idleWaveTarget = 0;
+  let parallelHoldUntilMs = 0;
+
+  const clearLaneTimer = (lane: SettlementLane) => {
+    clearTimeout(lane.timer ?? undefined);
+    lane.timer = null;
     lane.highArmed = false;
   };
+  const stopIdleTimer = () => {
+    if (idleCeilingTimer) {
+      clearTimeout(idleCeilingTimer);
+      idleCeilingTimer = null;
+    }
+  };
+  const stopAllTimers = () => {
+    stopIdleTimer();
+    for (const lane of lanes) clearLaneTimer(lane);
+  };
+  const totalQueued = () => {
+    let sum = 0;
+    for (let i = 0; i < lanes.length; i++) sum += lanes[i]!.queue.length;
+    return sum;
+  };
+  const allLanesIdle = () => lanes.every((lane) => !lane.activeRun);
+  const canIdleMerge = (total: number) =>
+    laneCount > 1 && total <= idleMergeMax && Date.now() >= parallelHoldUntilMs;
 
-  const armFlushTimer = (lane: SettlementLane, delayMs: number, highArmed: boolean) => {
-    lane.highArmed = highArmed;
-    lane.flushTimer = setTimeout(() => {
-      lane.flushTimer = null;
-      lane.highArmed = false;
-      startLane(lane);
-    }, delayMs);
+  const dispatchReadyLanes = () => {
+    if (allLanesIdle()) {
+      const total = totalQueued();
+      if (total === 0) return stopAllTimers();
+      if (canIdleMerge(total)) {
+        stopAllTimers();
+        return startMerged();
+      }
+    }
+    stopIdleTimer();
+    for (const lane of lanes) {
+      if (!lane.activeRun && lane.queue.length > 0) startSingleLane(lane);
+    }
   };
 
-  const scheduleLane = (lane: SettlementLane) => {
-    if (lane.activeRun || !lane.queue.length) return;
-    if (lane.queue.length >= maxBatchSize) {
-      stopFlushTimer(lane);
-      startLane(lane);
-    } else if (!lane.flushTimer) {
-      const isHighLoad = lane.queue.length >= highLoadThreshold;
-      lane.armedAtMs = Date.now();
-      armFlushTimer(lane, isHighLoad ? highLoadFlushMs : lowLoadFlushMs, isHighLoad);
-    } else if (
-      !lane.highArmed &&
-      highLoadFlushMs > lowLoadFlushMs &&
-      lane.queue.length >= highLoadThreshold
-    ) {
-      clearTimeout(lane.flushTimer);
-      const elapsed = Date.now() - lane.armedAtMs;
-      const remaining = Math.max(1, highLoadFlushMs - elapsed);
-      armFlushTimer(lane, remaining, true);
+  const scheduleSingleLane = (lane: SettlementLane) => {
+    if (lane.activeRun || !lane.queue.length) return clearLaneTimer(lane);
+    if (lane.queue.length >= maxBatchSize) return startSingleLane(lane);
+    const isHighLoad = lane.queue.length >= highLoadThreshold;
+    if (lane.timer && (lane.highArmed || !isHighLoad || highLoadFlushMs === lowLoadFlushMs)) return;
+    const windowMs = isHighLoad ? highLoadFlushMs : lowLoadFlushMs;
+    const elapsed = performance.now() - lane.queue[0]!.queuedAt;
+    if (windowMs > 0 && elapsed >= windowMs) return startSingleLane(lane);
+    clearLaneTimer(lane);
+    lane.highArmed = isHighLoad;
+    lane.timer = setTimeout(
+      () => startSingleLane(lane),
+      Math.max(0, Math.ceil(windowMs - elapsed)),
+    );
+  };
+
+  const schedule = (target?: SettlementLane) => {
+    if (allLanesIdle()) {
+      const total = totalQueued();
+      if (total === 0) return stopAllTimers();
+      if (canIdleMerge(total)) {
+        const triggerAt = idleWaveTarget >= highLoadThreshold ? idleWaveTarget : 0;
+        if (
+          total === maxBatchSize ||
+          (triggerAt > 0 && total >= triggerAt && target?.queue.length !== total)
+        ) {
+          stopIdleTimer();
+          dispatchReadyLanes();
+          return;
+        }
+        if (!idleCeilingTimer) {
+          const now = performance.now();
+          let oldest = now;
+          for (const lane of lanes) oldest = Math.min(oldest, lane.queue[0]?.queuedAt ?? now);
+          const delay = lowLoadFlushMs - (now - oldest);
+          if (lowLoadFlushMs > 0 && delay <= 0) return dispatchReadyLanes();
+          idleCeilingTimer = setTimeout(
+            () => {
+              idleCeilingTimer = null;
+              stopIdleTimer();
+              const queued = totalQueued();
+              if (queued > 0 && queued <= idleMergeMax) {
+                idleWaveTarget = queued >= highLoadThreshold ? queued : 0;
+              }
+              dispatchReadyLanes();
+            },
+            Math.max(0, Math.ceil(delay)),
+          );
+        }
+        return;
+      }
+      if (total > idleMergeMax) {
+        if (total >= maxBatchSize || target?.queue.length !== total) return dispatchReadyLanes();
+        if (idleCeilingTimer) return;
+      }
     }
+    stopIdleTimer();
+    if (target) scheduleSingleLane(target);
+    else for (const lane of lanes) scheduleSingleLane(lane);
   };
 
   const requeueEntry = (lane: SettlementLane, entry: BatchEntry) => {
     clearTimeout(lane.retries.get(entry));
     lane.retries.delete(entry);
+    entry.queuedAt = performance.now();
     lane.queue.push(entry);
   };
 
@@ -375,7 +252,7 @@ export function createSettlementBatcher(
       entry,
       setTimeout(() => {
         requeueEntry(lane, entry);
-        scheduleLane(lane);
+        schedule(lane);
       }, delayMs),
     );
     return true;
@@ -402,6 +279,8 @@ export function createSettlementBatcher(
     const charges = entries.filter((entry) => entry.item.status === "SETTLED");
     const retained = new Set<BatchEntry>();
     if (!charges.length) return retained;
+    for (const entry of charges) recorder.expedite(entry.recHandle);
+    recorder.flush();
     await Promise.all(charges.map((entry) => entry.recording));
     const renew = async (batch: readonly BatchEntry[]) => {
       const states = await recorder.recordBatch(
@@ -415,7 +294,7 @@ export function createSettlementBatcher(
         retained.add(entry);
         if (prior === "durable" || next === "none") continue;
         entry.recording = Promise.resolve(next);
-        if (next === "durable") entry.onRecorded?.();
+        if (next === "durable") entry.onDurable?.();
       }
     };
     await renew(charges);
@@ -424,120 +303,236 @@ export function createSettlementBatcher(
     return retained;
   };
 
-  const cleanupQueue = createDebouncedIdQueue({
+  const redisCleanupQueue = createDebouncedIdQueue({
     maxBatchSize,
-    delayMs: Math.min(highLoadFlushMs, 10),
+    delayMs: lowLoadFlushMs === 0 ? 0 : Math.min(Math.max(highLoadFlushMs, 15), 25),
     track: trackBackground,
-    flushIds: (ids) => (journal ? forgetSettlements(db, journal, ids) : Promise.resolve()),
+    flushIds: (ids) => (journal ? journal.forget(ids) : Promise.resolve()),
+  });
+
+  const fullCleanupQueue = createCoalescingWriteQueue<string>({
+    maxBatchSize,
+    initialDelayMs: Math.min(highLoadFlushMs, 10),
+    coalesceDelayMs: Math.min(highLoadFlushMs, 10),
+    maxConcurrent: 1,
+    track: trackBackground,
+    write: (ids) => (journal ? forgetSettlements(db, journal, ids) : Promise.resolve()),
   });
 
   const forgetRecorded = (entries: readonly BatchEntry[]) => {
     const charges = entries.filter((entry) => entry.item.status === "SETTLED");
     if (!journal || charges.length === 0) return;
     trackBackground(
-      Promise.all(charges.map((entry) => entry.recording)).then(() => {
-        cleanupQueue.pushMany(charges.map(({ item }) => item.requestId));
+      Promise.all(charges.map((entry) => entry.recording)).then((states) => {
+        const redisOnly: string[] = [];
+        const full: string[] = [];
+        const now = Date.now();
+        for (let i = 0; i < charges.length; i++) {
+          const state = states[i]!;
+          const entry = charges[i]!;
+          const reqId = entry.item.requestId;
+          const hadCheckpoint = checkpointedIds.delete(reqId);
+          if (
+            hadCheckpoint ||
+            state === "durable" ||
+            state === "redis_pg" ||
+            now >= entry.submittedAtMs + RECOVERY_LEASE_MS - 5_000
+          ) {
+            full.push(reqId);
+          } else {
+            redisOnly.push(reqId);
+          }
+        }
+        if (redisOnly.length > 0) redisCleanupQueue.pushMany(redisOnly);
+        for (const id of full) fullCleanupQueue.push(id);
       }),
     );
   };
 
-  const startLane = (lane: SettlementLane) => {
-    if (lane.activeRun || !lane.queue.length) return;
-    lane.activeRun = (async () => {
-      while (lane.queue.length) {
-        const batch = lane.queue.splice(0, maxBatchSize);
-        try {
-          const settlement = await settleChargeBatch(
-            db,
-            batch.map((entry) => entry.item),
-          );
-          dbProbe.markFromResults(settlement.items);
-          const failingByRetryable = (retryable: boolean) =>
-            batch.filter((_, idx) => {
-              const result = settlement.items[idx]!;
-              return result.status === "ERROR" && Boolean(result.retryable) === retryable;
-            });
-          const waiting = await keepRecorded(failingByRetryable(true), RECOVERY_LEASE_MS);
-          const refused = await keepRecorded(failingByRetryable(false), REFUSED_RETRY_MS);
-
-          const doneEntries: BatchEntry[] = [];
-          const doneResults: B.SettlementItemResult[] = [];
-          const keptEntries: {
-            readonly entry: BatchEntry;
-            readonly result: B.SettlementItemResult;
-          }[] = [];
-          const retriedEntries: BatchEntry[] = [];
-
-          for (const [idx, entry] of batch.entries()) {
-            const result = settlement.items[idx]!;
-            if (waiting.has(entry) && retryEntryLater(lane, entry)) {
-              retriedEntries.push(entry);
-              continue;
-            }
-            const failure = {
-              subject: entry.item.requestId,
-              error: result.error,
-              detail: { error_code: result.errorCode, item: entry.item },
-            };
-            if (waiting.has(entry) || refused.has(entry)) {
-              report(
-                db,
-                waiting.has(entry)
-                  ? { ...failure, code: "settlement_deferred", subject: entry.item.organizationId }
-                  : { ...failure, code: "settlement_refused" },
-              );
-              keptEntries.push({ entry, result });
-              continue;
-            }
-            if (result.status === "ERROR" && entry.item.status === "SETTLED") {
-              report(db, { ...failure, code: "settlement_lost" });
-            }
-            doneEntries.push(entry);
-            doneResults.push(result);
-          }
-
-          if (retriedEntries.length > 0) {
-            const failure = settlement.items.find((result) => result.retryable)!;
-            report(db, {
-              code: "settlement_retry",
-              error: failure.error,
-              detail: { count: retriedEntries.length, error_code: failure.errorCode },
-            });
-          }
-
-          if (quotaGuard) {
-            const doneItems = doneEntries.map((entry) => entry.item);
-            const keptItems = keptEntries.map(({ entry }) => entry.item);
-            const [synced] = await Promise.all([
-              syncSettled(db, quotaGuard, doneItems, doneResults, settlement),
-              keepHolds(db, quotaGuard, keptItems),
-            ]);
-            if (synced) {
-              forgetRecorded(
-                doneEntries.filter((_, idx) => PAID_STATUSES.has(doneResults[idx]!.status)),
-              );
-            }
-          }
-
-          for (const [idx, entry] of doneEntries.entries()) entry.resolve(doneResults[idx]!);
-          for (const { entry, result } of keptEntries) {
-            entry.resolve(
-              (await entry.recording) === "durable"
-                ? { ...result, status: "DEFERRED", chargeId: entry.item.id ?? null }
-                : { ...result, status: "ERROR", chargeId: null, recoveryPending: true },
-            );
-          }
-        } catch (error) {
-          if (isPgUnavailable(error)) {
-            dbProbe.markFromResults([{ databaseDown: true }]);
-          }
-          for (const entry of batch) entry.reject(error);
+  const processBatch = async (group: readonly SettlementLane[], batch: BatchEntry[]) => {
+    try {
+      const items = batch.map((entry) => entry.item);
+      let oldestQueuedAt = 0;
+      if (options?.onWalletTiming) {
+        oldestQueuedAt = batch[0]!.queuedAt;
+        for (let i = 1; i < batch.length; i++) {
+          if (batch[i]!.queuedAt < oldestQueuedAt) oldestQueuedAt = batch[i]!.queuedAt;
         }
+      }
+      const walletStart = options?.onWalletTiming ? performance.now() : 0;
+      const settlement = await settleChargeBatch(db, items);
+      if (options?.onWalletTiming) {
+        try {
+          options.onWalletTiming(walletStart - oldestQueuedAt, performance.now() - walletStart);
+        } catch {}
+      }
+      dbProbe.markFromResults(settlement.items);
+      let paid = 0;
+      for (const [index, result] of settlement.items.entries()) {
+        if (!PAID_STATUSES.has(result.status)) continue;
+        paid++;
+        const entry = batch[index]!;
+        if (journal) recorder.markCommitted(entry.recHandle);
+        if (result.status === "COMMITTED" && entry.item.id === result.chargeId) entry.onDurable?.();
+      }
+      const priorSyncs = new Set<Promise<void>>();
+      for (const lane of group) {
+        if (lane.syncing) {
+          priorSyncs.add(lane.syncing);
+          delete lane.syncing;
+        }
+      }
+      if (priorSyncs.size) await Promise.all(priorSyncs);
+      if (paid === batch.length) {
+        const complete = (synced: boolean) => {
+          if (synced) forgetRecorded(batch);
+          for (const [idx, entry] of batch.entries()) entry.resolve(settlement.items[idx]!);
+        };
+        if (!quotaGuard) complete(false);
+        else {
+          const syncing = syncSettled(db, quotaGuard, items, settlement.items, settlement)
+            .then(complete)
+            .catch((error: unknown) => {
+              for (const entry of batch) entry.reject(error);
+            })
+            .finally(() => {
+              for (const lane of group) {
+                if (lane.syncing === syncing) delete lane.syncing;
+              }
+            });
+          for (const lane of group) lane.syncing = syncing;
+          trackBackground(syncing);
+        }
+        return;
+      }
+      const failingByRetryable = (retryable: boolean) =>
+        batch.filter((_, idx) => {
+          const result = settlement.items[idx]!;
+          return result.status === "ERROR" && Boolean(result.retryable) === retryable;
+        });
+      const waiting = await keepRecorded(failingByRetryable(true), RECOVERY_LEASE_MS);
+      const refused = await keepRecorded(failingByRetryable(false), REFUSED_RETRY_MS);
+
+      const doneEntries: BatchEntry[] = [];
+      const doneResults: B.SettlementItemResult[] = [];
+      const keptEntries: {
+        readonly entry: BatchEntry;
+        readonly result: B.SettlementItemResult;
+      }[] = [];
+      const retriedEntries: BatchEntry[] = [];
+
+      for (const [idx, entry] of batch.entries()) {
+        const result = settlement.items[idx]!;
+        const homeLane = lanes[hashLane(entry.item.organizationId, laneCount)]!;
+        if (waiting.has(entry) && retryEntryLater(homeLane, entry)) {
+          retriedEntries.push(entry);
+          continue;
+        }
+        const failure = {
+          subject: entry.item.requestId,
+          error: result.error,
+          detail: { error_code: result.errorCode, item: entry.item },
+        };
+        if (waiting.has(entry) || refused.has(entry)) {
+          report(
+            db,
+            waiting.has(entry)
+              ? { ...failure, code: "settlement_deferred", subject: entry.item.organizationId }
+              : { ...failure, code: "settlement_refused" },
+          );
+          keptEntries.push({ entry, result });
+          continue;
+        }
+        if (result.status === "ERROR" && entry.item.status === "SETTLED") {
+          report(db, { ...failure, code: "settlement_lost" });
+        }
+        doneEntries.push(entry);
+        doneResults.push(result);
+      }
+
+      if (retriedEntries.length > 0) {
+        const failure = settlement.items.find((result) => result.retryable)!;
+        report(db, {
+          code: "settlement_retry",
+          error: failure.error,
+          detail: { count: retriedEntries.length, error_code: failure.errorCode },
+        });
+      }
+
+      if (quotaGuard) {
+        const doneItems = doneEntries.map((entry) => entry.item);
+        const keptItems = keptEntries.map(({ entry }) => entry.item);
+        const [synced] = await Promise.all([
+          syncSettled(db, quotaGuard, doneItems, doneResults, settlement),
+          keepHolds(db, quotaGuard, keptItems),
+        ]);
+        if (synced) {
+          forgetRecorded(
+            doneEntries.filter((_, idx) => PAID_STATUSES.has(doneResults[idx]!.status)),
+          );
+        }
+      }
+
+      for (const [idx, entry] of doneEntries.entries()) entry.resolve(doneResults[idx]!);
+      for (const { entry, result } of keptEntries) {
+        entry.resolve(
+          (await entry.recording) === "durable"
+            ? { ...result, status: "DEFERRED", chargeId: entry.item.id ?? null }
+            : { ...result, status: "ERROR", chargeId: null, recoveryPending: true },
+        );
+      }
+    } catch (error) {
+      if (isPgUnavailable(error)) {
+        dbProbe.markFromResults([{ databaseDown: true }]);
+      }
+      for (const entry of batch) {
+        if (journal) recorder.expedite(entry.recHandle);
+        entry.reject(error);
+      }
+      if (journal) recorder.flush();
+    }
+  };
+
+  const startMerged = () => {
+    if (!allLanesIdle()) return;
+    const touched = lanes.filter((lane) => lane.queue.length > 0);
+    const batch = touched.flatMap((lane) => lane.queue.splice(0));
+    if (batch.length >= highLoadThreshold) idleWaveTarget = Math.max(idleWaveTarget, batch.length);
+    const run = processBatch(touched, batch).finally(() => {
+      for (const lane of touched) lane.activeRun = null;
+      const remaining = totalQueued();
+      if (remaining > idleMergeMax) return dispatchReadyLanes();
+      if (remaining > 0 && batch.length + remaining >= highLoadThreshold) {
+        idleWaveTarget = Math.max(idleWaveTarget, Math.min(idleMergeMax, batch.length + remaining));
+      }
+      if (
+        remaining &&
+        (lowLoadFlushMs === 0 || remaining >= Math.max(highLoadThreshold, idleWaveTarget))
+      ) {
+        dispatchReadyLanes();
+      } else schedule();
+    });
+    for (const lane of touched) lane.activeRun = run;
+  };
+
+  const startSingleLane = (lane: SettlementLane) => {
+    if (lane.activeRun || !lane.queue.length) return;
+    clearLaneTimer(lane);
+    const run = (async () => {
+      for (;;) {
+        const total = totalQueued();
+        if (total > idleMergeMax && total > lane.queue.length && lane.queue.length)
+          parallelHoldUntilMs = Date.now() + 2_000;
+        const batch = lane.queue.splice(0, maxBatchSize);
+        if (!batch.length) break;
+        await processBatch([lane], batch);
+        if (lowLoadFlushMs > 0 && lane.queue.length < highLoadThreshold) break;
       }
     })().finally(() => {
       lane.activeRun = null;
-      scheduleLane(lane);
+      schedule();
     });
+    lane.activeRun = run;
   };
 
   return {
@@ -546,16 +541,29 @@ export function createSettlementBatcher(
     },
     acceptsAsyncDelivery: () => !dbProbe.isDown() && pendingCount < maxAsyncPending,
     databaseReady: () => dbProbe.ready(),
-    checkpoint: async (item) => (await recorder.writeStream(item, false)) === true,
-    async submit(item, onRecorded, source) {
-      const dated = { ...item, createdAt: item.createdAt ?? new Date().toISOString() };
+    checkpoint: async (item) => {
+      if (!journal) return false;
+      const now = Date.now();
+      checkpointedIds.set(item.requestId, now);
+      if (checkpointedIds.size > 4096 && now >= nextCheckpointSweep) {
+        nextCheckpointSweep = now + RECOVERY_LEASE_MS;
+        const cutoff = now - RECOVERY_LEASE_MS;
+        for (const [id, ts] of checkpointedIds) {
+          if (ts < cutoff) checkpointedIds.delete(id);
+        }
+      }
+      return (await recorder.writeStream(item, false)) === true;
+    },
+    async submit(item, onDurable, source) {
+      const submittedAtMs = Date.now();
+      const dated = { ...item, createdAt: item.createdAt ?? new Date(submittedAtMs).toISOString() };
       let notified = false;
-      const notifyRecorded = onRecorded
+      const notifyDurable = onDurable
         ? () => {
             if (notified) return;
             notified = true;
             try {
-              onRecorded();
+              onDurable();
             } catch (error) {
               report(db, { code: "settlement_recovery_failed", error });
             }
@@ -564,6 +572,7 @@ export function createSettlementBatcher(
       pendingCount += 1;
       try {
         let recording: Promise<Recording>;
+        let recHandle: FinalRecordHandle | undefined;
         if (source === "stream") {
           const stored = await recorder.writeStream(dated, true);
           if (!stored) {
@@ -577,30 +586,29 @@ export function createSettlementBatcher(
             );
           }
           recording = Promise.resolve("durable");
+        } else if (journal && item.status === "SETTLED") {
+          const rec = recorder.recordFinal(dated, notifyDurable);
+          recording = rec.promise;
+          recHandle = rec.handle;
         } else {
-          recording =
-            journal && item.status === "SETTLED"
-              ? recorder.recordFinal(dated)
-              : Promise.resolve("none");
+          recording = Promise.resolve("none");
         }
         return await new Promise<B.SettlementItemResult>((resolve, reject) => {
           const lane = lanes[hashLane(item.organizationId, laneCount)]!;
           lane.queue.push({
+            queuedAt: performance.now(),
+            submittedAtMs,
             item: dated,
             recording,
-            onRecorded: notifyRecorded,
+            recHandle,
+            onDurable: notifyDurable,
             attempts: 0,
-            retryUntilMs: Date.now() + retryWindowMs,
+            retryUntilMs: submittedAtMs + retryWindowMs,
             resolve,
             reject,
           });
-          scheduleLane(lane);
-          if (notifyRecorded)
-            trackBackground(
-              recording.then((state) => {
-                if (state === "durable") notifyRecorded();
-              }),
-            );
+          schedule(lane);
+          if (source === "stream") notifyDurable?.();
         });
       } finally {
         pendingCount -= 1;
@@ -610,20 +618,23 @@ export function createSettlementBatcher(
       const retryUntilMs = Date.now() + drainRetryMs;
       for (;;) {
         recorder.flush();
-        const activeRuns: Promise<void>[] = [];
+        stopAllTimers();
         for (const lane of lanes) {
-          stopFlushTimer(lane);
           for (const entry of lane.retries.keys()) {
             entry.retryUntilMs = Math.min(entry.retryUntilMs, retryUntilMs);
             requeueEntry(lane, entry);
           }
-          startLane(lane);
-          if (lane.activeRun) activeRuns.push(lane.activeRun);
         }
-        if (!activeRuns.length) {
+        dispatchReadyLanes();
+        const activeRuns = new Set<Promise<void>>();
+        for (const lane of lanes) {
+          if (lane.activeRun) activeRuns.add(lane.activeRun);
+        }
+        if (!activeRuns.size) {
           await Promise.all(journaling);
           recorder.flush();
-          cleanupQueue.flush();
+          redisCleanupQueue.flush();
+          fullCleanupQueue.flush();
           if (
             journaling.size ||
             lanes.some((lane) => lane.queue.length || lane.activeRun || lane.retries.size)

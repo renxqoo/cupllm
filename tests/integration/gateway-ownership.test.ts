@@ -272,23 +272,50 @@ describe("a file ID in a provider answer", () => {
   const generate = (rawKey: string) =>
     send(rawKey, "POST", "/v1/responses", { model: MODEL, input: "x", tools });
 
-  test("symptom: naming another organization's file made it readable", async () => {
-    const [owner, thief] = [await seedOrganization(), await seedOrganization()];
-    const fileId = `file_${crypto.randomUUID()}`;
-    answer = () => message("done", [citation(fileId)]);
-    await generate(owner.rawKey);
-    await generate(thief.rawKey);
-    expect((await call(owner.rawKey, "GET", `/v1/files/${fileId}`)).status).toBe(200);
-    expect((await call(thief.rawKey, "GET", `/v1/files/${fileId}`)).status).toBe(404);
+  test("property: repeated citations cannot transfer a provider file to another member or organization", async () => {
+    const organization = await seedOrganization();
+    const outsider = await seedOrganization();
+    const principals = [
+      await addMember(organization.orgId, "MEMBER"),
+      await addMember(organization.orgId, "MEMBER"),
+      organization,
+      outsider,
+    ];
+    for (const [ownerIndex, owner] of principals.entries()) {
+      const fileId = `file_${crypto.randomUUID()}`;
+      answer = () => message("done", [citation(fileId)]);
+      await generate(owner.rawKey);
+      answer = () => message("again", [citation(fileId), citation(fileId)]);
+      for (const actor of principals) await generate(actor.rawKey);
+      for (const [readerIndex, reader] of principals.entries()) {
+        const visible = reader === owner || (reader === organization && owner !== outsider);
+        const response = await call(reader.rawKey, "GET", `/v1/files/${fileId}`);
+        expect(response.status, `owner ${ownerIndex}, reader ${readerIndex}`).toBe(
+          visible ? 200 : 404,
+        );
+        await response.body?.cancel();
+      }
+    }
   });
 
-  test("symptom: a file ID echoed from the request was registered as generated", async () => {
+  test("property: only output citations grant access when echoed request fields contain file IDs", async () => {
     const { rawKey } = await seedOrganization();
-    const fileId = `file_${crypto.randomUUID()}`;
-    const echoed = { ...tools[0], description: citation(fileId) };
-    answer = () => ({ ...message("done"), tools: [echoed], metadata: citation(fileId) });
-    await generate(rawKey);
-    expect((await call(rawKey, "GET", `/v1/files/${fileId}`)).status).toBe(404);
+    for (let mask = 1; mask < 8; mask++) {
+      const fileId = `file_${crypto.randomUUID()}`;
+      const outputId = `file_${crypto.randomUUID()}`;
+      const echoed = citation(fileId);
+      answer = () => ({
+        ...message("done", [citation(outputId)]),
+        ...(mask & 1 ? { tools: [{ ...tools[0], description: echoed }] } : {}),
+        ...(mask & 2 ? { metadata: echoed } : {}),
+        ...(mask & 4 ? { input: [message("echoed", [echoed]).output[0]] } : {}),
+      });
+      await generate(rawKey);
+      await send(rawKey, "GET", `/v1/files/${outputId}`);
+      const response = await call(rawKey, "GET", `/v1/files/${fileId}`);
+      expect(response.status, `echo mask ${mask}`).toBe(404);
+      await response.body?.cancel();
+    }
   });
 });
 

@@ -1,4 +1,5 @@
 import type { CacheWriteScope, Usage } from "@gateway/ai/values";
+import { splitCacheDurations, unpricedCacheWrites } from "./text-dimensions.ts";
 import { gcdBigInt } from "../money.ts";
 import { MAX_ATOMS } from "./rational.ts";
 import type { ReservationOutputBound } from "../reservation.ts";
@@ -14,7 +15,6 @@ import {
   DIM_REQ,
   getFastLinearPlan,
   parseNonNegIntFast,
-  TEXT_INPUT_MASK,
   type FastLinearPlan,
   type FastLinearRates,
   type FastLinearTier,
@@ -129,12 +129,10 @@ function prepareFastUsage(
   if (normalizedMode) {
     if (plan.hasSplitCacheWrites && !plan.hasAggregateCacheWrite) {
       if (effCwAgg !== null && (effCw5m === null || effCw1h === null)) {
-        const rem = effCwAgg - (effCw5m ?? effCw1h ?? 0n);
-        if (rem >= 0n) {
-          const orig5m = effCw5m;
-          effCw5m = orig5m ?? rem;
-          effCw1h = effCw1h ?? (orig5m === null ? 0n : rem);
-        }
+        const split = splitCacheDurations(effCwAgg, effCw5m, effCw1h);
+        if (!split) return null;
+        effCw5m = split.short;
+        effCw1h = split.hourly;
       }
     } else if (!plan.hasSplitCacheWrites && plan.hasAggregateCacheWrite) {
       if (effCwAgg === null && (effCw5m !== null || effCw1h !== null)) {
@@ -228,15 +226,13 @@ function prepareFastUsage(
   if (forcedCliffTierIndex === undefined && inQty !== null && tier.hasInput) {
     if (!tier.hasCachedInput && cachedQty !== null) unpricedCache += cachedQty;
     if (!tier.hasCacheWriteAgg) {
-      const ambiguous =
-        (tier.hasCacheWrite5m && effCw5m === null) || (tier.hasCacheWrite1h && effCw1h === null);
-      if (!ambiguous) {
-        const totalCw = effCwAgg !== null ? effCwAgg : (effCw5m ?? 0n) + (effCw1h ?? 0n);
-        unpricedCache +=
-          totalCw -
-          (tier.hasCacheWrite5m ? (effCw5m ?? 0n) : 0n) -
-          (tier.hasCacheWrite1h ? (effCw1h ?? 0n) : 0n);
-      }
+      unpricedCache += unpricedCacheWrites(
+        effCwAgg,
+        effCw5m,
+        effCw1h,
+        tier.hasCacheWrite5m,
+        tier.hasCacheWrite1h,
+      );
     }
   }
 
@@ -396,7 +392,7 @@ function computeFastLinearReservation(
       globalMaxDriver = tiers[tiers.length - 1]!.minDriver;
     } else {
       const mask = plan.cliffDriverMask;
-      if ((mask & TEXT_INPUT_MASK) !== 0) globalMaxDriver += estIn;
+      if (plan.hasTextDriver[scope]) globalMaxDriver += estIn;
       if ((mask & DIM_OUT) !== 0) globalMaxDriver += totalOut;
       if ((mask & DIM_REQ) !== 0) {
         globalMaxDriver += plan.hasRequests ? 1n : (plan.requestsCeiling ?? 0n);

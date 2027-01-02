@@ -19,6 +19,9 @@ type GenerationRow = {
   input_tokens: string;
   output_tokens: string;
   cache_read_tokens: string;
+  cache_write_5m_tokens: string;
+  cache_write_1h_tokens: string;
+  cache_write_12h_tokens: string;
   reasoning_tokens: string;
   media_units: string;
   customer_cost_atoms: string;
@@ -78,6 +81,9 @@ export function registerGenerationRoutes(app: Hono<GatewayHonoEnv>, deps: Gatewa
           uc.input_tokens::text,
           uc.output_tokens::text,
           uc.cache_read_tokens::text,
+          uc.cache_write_5m_tokens::text,
+          uc.cache_write_1h_tokens::text,
+          uc.cache_write_12h_tokens::text,
           uc.reasoning_tokens::text,
           uc.media_units::text,
           uc.customer_cost_atoms::text,
@@ -113,6 +119,9 @@ export function registerGenerationRoutes(app: Hono<GatewayHonoEnv>, deps: Gatewa
           tokens_prompt: Number(row.input_tokens),
           tokens_completion: Number(row.output_tokens),
           cached_tokens: Number(row.cache_read_tokens),
+          cache_write_5m_tokens: row.cache_write_5m_tokens,
+          cache_write_1h_tokens: row.cache_write_1h_tokens,
+          cache_write_12h_tokens: row.cache_write_12h_tokens,
           reasoning_tokens: Number(row.reasoning_tokens),
           media_units: Number(row.media_units),
           total_cost_atoms: row.customer_cost_atoms,

@@ -25,7 +25,6 @@ import {
   evaluateCompiledErrorRules,
   mergeUsageSources,
   mergeUsageWithCompiledAliases,
-  type MatchedProviderError,
 } from "./declarative.ts";
 import { type MergedProviderOverrides } from "./request-config.ts";
 import { ModelError } from "../values/errors.ts";
@@ -55,14 +54,11 @@ export type ProviderStreamOptions = {
   toolNames?: ToolNames | undefined;
   thinkingDisplay?: ThinkingDisplay | undefined;
   includeChatUsage: boolean;
+  splitTerminalText?: boolean;
   estimatedInputTokens?: number | undefined;
   candidates?: number | undefined;
   maxAggregateBytes?: number | undefined;
-  observeResponse?: (
-    body: Record<string, unknown> | undefined,
-    event: string,
-    error?: MatchedProviderError,
-  ) => void;
+  observeResponse?: (body: Record<string, unknown>) => void;
 };
 
 export type ProviderStream = ReturnType<typeof createProviderStream>;
@@ -434,12 +430,14 @@ export function createProviderStream(options: ProviderStreamOptions) {
     options.model,
     {
       cachePartition: overrides.usage_cache_partition,
+      observeResponse: options.observeResponse,
       reasoningPath: overrides.chatReasoningPath,
       eagerInputTools: options.eagerInputTools,
       toolBindings: options.toolBindings,
       toolNames: options.toolNames,
       thinkingDisplay: options.thinkingDisplay,
       includeChatUsage: options.includeChatUsage,
+      splitTerminalText: options.splitTerminalText,
       estimatedInputTokens: options.estimatedInputTokens,
       candidates: options.candidates,
       ...(options.maxAggregateBytes !== undefined && { maxAggregate: options.maxAggregateBytes }),
@@ -459,35 +457,16 @@ export function createProviderStream(options: ProviderStreamOptions) {
     trackSourceContent: boolean,
     parsedBody: Record<string, unknown> | undefined,
   ): ProviderStreamFrame {
-    const observe = options.observeResponse;
-    if (!event.data || event.data === "[DONE]") {
-      if (observe) {
-        observe(
-          undefined,
-          event.data === "[DONE]" && !isNamedStreamFailure(event.event) ? "[DONE]" : event.event,
-        );
-      }
-      return translator.consume(
-        event,
-        trackSourceContent,
-        parsedBody,
-        translator.usageConflict
-          ? recoveredAliases?.finality === "explicit"
-          : aliases?.finalOutputUsage === true,
-      );
-    }
     if (
-      !hasErrorRules &&
-      !hasUsageAliases &&
-      !isNamedStreamFailure(event.event) &&
-      !event.data.includes('"error"') &&
-      !event.data.includes('"response.failed"')
+      translator.ended ||
+      !event.data ||
+      event.data === "[DONE]" ||
+      (!hasErrorRules &&
+        !hasUsageAliases &&
+        !isNamedStreamFailure(event.event) &&
+        !event.data.includes('"error"') &&
+        !event.data.includes('"response.failed"'))
     ) {
-      if (observe) {
-        if (!translator.terminal || translator.source === "gemini")
-          parsedBody ??= parseProviderSseObject(event);
-        observe(parsedBody, event.event);
-      }
       return translator.consume(
         event,
         trackSourceContent,
@@ -499,16 +478,14 @@ export function createProviderStream(options: ProviderStreamOptions) {
     }
     const providerBody = parsedBody ?? parseProviderSseObject(event);
     if (!providerBody) {
-      if (observe) observe(undefined, event.event);
       return translator.consume(event, trackSourceContent);
     }
-    const error = translator.answered
-      ? undefined
-      : ((hasErrorRules
-          ? evaluateCompiledErrorRules(upstreamStatus, providerBody, compiledErrorRules)
-          : null) ?? classifyProviderResponseError(upstreamStatus, providerBody, event.event));
-    if (observe) observe(providerBody, event.event, error ?? undefined);
+    const error =
+      (hasErrorRules
+        ? evaluateCompiledErrorRules(upstreamStatus, providerBody, compiledErrorRules)
+        : null) ?? classifyProviderResponseError(upstreamStatus, providerBody, event.event);
     if (error) {
+      if (translator.answered) return translator.reportFailure();
       failedFrame = providerBody;
       throw new UpstreamStreamError(error, "Upstream stream error");
     }
@@ -534,6 +511,7 @@ export function createProviderStream(options: ProviderStreamOptions) {
       aliasedCacheWrites,
       reported,
     );
+    if (frame.ignored) return frame;
     if (aliasConflict) translator.reportUsageConflict(aliasConflict);
     if (hasUsageAliases) {
       recoveredAliases = updateRecoveredAliases(recoveredAliases, reported, frame);
@@ -574,8 +552,8 @@ export function createProviderStream(options: ProviderStreamOptions) {
     get hasNonTextOutput(): boolean {
       return translator.hasNonTextOutput;
     },
-    get terminal(): boolean {
-      return translator.terminal;
+    get ended(): boolean {
+      return translator.ended;
     },
     get protocolComplete(): boolean {
       return translator.protocolComplete;
@@ -610,8 +588,8 @@ export function createProviderStream(options: ProviderStreamOptions) {
     get adaptations(): ReadonlySet<OutputAdaptation> {
       return translator.adaptations;
     },
-    finalize(usage: Usage | undefined): Uint8Array[] {
-      return translator.finalize(usage);
+    finalize(readUsage?: () => Usage | undefined): Uint8Array[] {
+      return translator.finalize(readUsage);
     },
   };
 }

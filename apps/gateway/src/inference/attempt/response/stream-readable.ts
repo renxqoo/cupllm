@@ -64,7 +64,7 @@ export function createConversationReadableStream(input: ConversationReadableStre
   } = input;
 
   const timeouts = resolveRouteTimeouts(candidate.route, deps.config);
-  const { decoder, providerStream, policy, policyActive, responseId } = pipeline;
+  const { providerStream, policy, responseId } = pipeline;
   const { requestId, clientSignal, drainSignal } = ctx;
   const { operation } = ctx.decoded;
   const reusableBatch: Uint8Array[] = [];
@@ -82,7 +82,7 @@ export function createConversationReadableStream(input: ConversationReadableStre
   let completedCleanly = false;
   let abortedByClient = false;
   let errorEmitted = false;
-  let deliveredBytes = initialOutChunks.length > 0;
+  let deliveredBytes = false;
   let settlementError: unknown = null;
   let finalizePromise: Promise<void> | null = null;
   let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
@@ -183,6 +183,7 @@ export function createConversationReadableStream(input: ConversationReadableStre
   ): Promise<void> => {
     if (finalizePromise) return finalizePromise;
     if (phase === "opening" || phase === "streaming") phase = "stopping";
+    const finalizeStart = performance.now();
     const saved = checkpoints.close();
     const work = (async () => {
       let settledUsage: Usage | null = null;
@@ -199,11 +200,12 @@ export function createConversationReadableStream(input: ConversationReadableStre
             : null);
       try {
         readGuard.dispose();
-        await Promise.all([saved, reader.cancel().catch(() => undefined)]);
+        void reader.cancel().catch(() => undefined);
         try {
           reader.releaseLock();
         } catch {}
-        if (policyActive) {
+        await saved;
+        if (policy.active) {
           await policy.cancelPending().catch(() => undefined);
         }
         const latencyMs = performance.now() - attemptStartedAtMs;
@@ -280,6 +282,7 @@ export function createConversationReadableStream(input: ConversationReadableStre
       } finally {
         readGuard.dispose();
         detachSignals();
+        deps.metrics.recordPhase("stream_finalize", performance.now() - finalizeStart);
         deps.metrics.decrementActiveStreams();
         resolveStreamLifetime();
       }
@@ -288,18 +291,23 @@ export function createConversationReadableStream(input: ConversationReadableStre
     return finalizePromise;
   };
 
-  const consumeChunkEvents = async (bytes: Uint8Array, flush: boolean): Promise<unknown> => {
-    const { events, error } = decoder.read(bytes, flush);
-    reusableBatch.length = 0;
-    if (policyActive) {
-      await pipeline.consumeEventsAsync(events, reusableBatch, { allowFallback: false });
-    } else {
-      pipeline.consumeEventsSync(events, false, reusableBatch);
+  let outputStarted = false;
+  function enqueue(
+    controller: ReadableStreamDefaultController<Uint8Array>,
+    chunks: Iterable<Uint8Array>,
+  ) {
+    let emitted = false;
+    for (const chunk of chunks) {
+      controller.enqueue(chunk);
+      emitted = true;
     }
-    return error;
-  };
-
-  const readable = new ReadableStream<Uint8Array>({
+    if (!outputStarted && emitted && providerStream.hasTargetOutput) {
+      outputStarted = true;
+      deps.metrics.recordPhase("first_output", performance.now() - ctx.startedAtMs);
+    }
+  }
+  const readyToFinalize = () => providerStream.ended && !policy.active;
+  const source: UnderlyingDefaultSource<Uint8Array> = {
     start(controller) {
       streamController = controller;
     },
@@ -312,36 +320,33 @@ export function createConversationReadableStream(input: ConversationReadableStre
       if (currentPhase() === "opening") {
         const asyncFailure = checkpoints.failure();
         if (asyncFailure) return stopStream(asyncFailure);
-        if (accounting.isCoveredByHold(currentAnswer())) {
-          phase = "streaming";
-          for (const chunk of initialOutChunks) {
-            deliveredBytes = true;
-            controller.enqueue(chunk);
-          }
-          initialOutChunks.length = 0;
-          const notifyFailure = checkpoints.notify();
-          if (notifyFailure) return stopStream(notifyFailure);
-          return;
-        }
-        const failure = await checkpoints.save();
+        const covered = accounting.isCoveredByHold(currentAnswer());
+        const failure = covered ? undefined : await checkpoints.save();
         if (currentPhase() !== "opening" || finalizePromise) {
           await finalizeDetached();
           closeController();
           return;
         }
-        if (failure && failure !== HOLD_EXHAUSTED) return stopStream(failure);
+        if (failure && (failure !== HOLD_EXHAUSTED || pipeline.splitTerminalText))
+          return stopStream(failure);
         phase = "streaming";
-        for (const chunk of initialOutChunks) {
-          deliveredBytes = true;
-          controller.enqueue(chunk);
-        }
+        deliveredBytes = initialOutChunks.length > 0;
+        enqueue(controller, initialOutChunks);
         initialOutChunks.length = 0;
         if (failure) return stopStream(failure);
-        return;
+        if (!readyToFinalize() || (controller.desiredSize ?? 0) < 0) {
+          if (covered) {
+            const notifyFailure = checkpoints.notify();
+            if (notifyFailure) return stopStream(notifyFailure);
+          }
+          if (deliveredBytes) return;
+        }
       }
       try {
         while (currentPhase() === "streaming") {
-          const readRes = await readGuard.read(timeouts.streamIdleTimeoutMs);
+          const readRes = providerStream.ended
+            ? { done: true as const }
+            : await readGuard.read(timeouts.streamIdleTimeoutMs);
           if (currentPhase() !== "streaming") {
             await finalizeDetached();
             closeController();
@@ -349,11 +354,18 @@ export function createConversationReadableStream(input: ConversationReadableStre
           }
           if (readRes.done) {
             readGuard.dispose();
-            const error = await consumeChunkEvents(EMPTY_BYTES, true);
-            if (error) throw error;
+            if (!providerStream.ended)
+              await pipeline.consumeBytes(EMPTY_BYTES, true, reusableBatch, {
+                allowFallback: false,
+              });
             providerStream.assertComplete();
-            const { usage } = readStreamAnswer(ctx, providerStream, true);
-            const finalOut = await pipeline.finalizeTerminalChunks(usage, clientSignal);
+          } else {
+            await pipeline.consumeBytes(readRes.value, false, reusableBatch, {
+              allowFallback: false,
+            });
+          }
+          if (readRes.done && !(pipeline.splitTerminalText && reusableBatch.length > 0)) {
+            const finalOut = await pipeline.finalizeTerminalChunks(clientSignal);
             completedCleanly = true;
             const asyncFailure = checkpoints.failure();
             if (asyncFailure) return stopStream(asyncFailure);
@@ -366,14 +378,12 @@ export function createConversationReadableStream(input: ConversationReadableStre
             detachSignals();
             await finalizeDetached();
             if (currentPhase() === "closed" || closeOnSettlementError()) return;
-            for (let i = 0; i < reusableBatch.length; i++) controller.enqueue(reusableBatch[i]!);
+            enqueue(controller, reusableBatch);
             reusableBatch.length = 0;
-            for (const chunk of finalOut) controller.enqueue(chunk);
+            enqueue(controller, finalOut);
             closeController();
             return;
           }
-          const error = await consumeChunkEvents(readRes.value, false);
-          if (error) throw error;
           if (currentPhase() !== "streaming") {
             await finalizeDetached();
             closeController();
@@ -385,23 +395,23 @@ export function createConversationReadableStream(input: ConversationReadableStre
               reusableBatch.length = 0;
               return stopStream(asyncFailure);
             }
-            if (accounting.isCoveredByHold(currentAnswer())) {
-              deliveredBytes = true;
-              for (let i = 0; i < reusableBatch.length; i++) controller.enqueue(reusableBatch[i]!);
-              reusableBatch.length = 0;
-              const notifyFailure = checkpoints.notify();
-              if (notifyFailure) return stopStream(notifyFailure);
-              return;
-            }
-            const failure = await checkpoints.save();
-            if (currentPhase() !== "streaming") return;
-            if (failure) {
-              reusableBatch.length = 0;
-              return stopStream(failure);
+            const covered = accounting.isCoveredByHold(currentAnswer());
+            if (!covered) {
+              const failure = await checkpoints.save();
+              if (currentPhase() !== "streaming") return;
+              if (failure) {
+                reusableBatch.length = 0;
+                return stopStream(failure);
+              }
             }
             deliveredBytes = true;
-            for (let i = 0; i < reusableBatch.length; i++) controller.enqueue(reusableBatch[i]!);
+            enqueue(controller, reusableBatch);
             reusableBatch.length = 0;
+            if (readyToFinalize()) continue;
+            if (covered) {
+              const notifyFailure = checkpoints.notify();
+              if (notifyFailure) return stopStream(notifyFailure);
+            }
             return;
           }
         }
@@ -451,7 +461,8 @@ export function createConversationReadableStream(input: ConversationReadableStre
       detachSignals();
       void finalizeDetached();
     },
-  });
+  };
+  const readable = new ReadableStream<Uint8Array>(source, { highWaterMark: 0 });
 
   if (clientSignal.aborted) {
     onClientAbort();
